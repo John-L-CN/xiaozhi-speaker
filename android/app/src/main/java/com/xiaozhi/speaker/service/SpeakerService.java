@@ -94,6 +94,15 @@ public class SpeakerService extends Service {
             if (a != null) {
                 a.setGain(Prefs.getFloat(SpeakerService.this, "audio.inputGain", 1f));
                 a.setAec(Prefs.getBool(SpeakerService.this, "audio.aec", true));
+                boolean wakeOn = Prefs.getBool(SpeakerService.this, "wake.enabled", true);
+                a.setKws(wakeOn);
+                String words = LocalKws.wordsInput(SpeakerService.this);
+                float sens = Prefs.getFloat(SpeakerService.this, "wake.sensitivity", 0.5f);
+                if (!words.equals(LocalKws.get().inputWords())
+                        || Math.abs(sens - LocalKws.get().inputSensitivity()) > 1e-4f) {
+                    // 唤醒词/灵敏度改过：重载关键词（模型不重下），不用重启服务
+                    LocalKws.get().reload(SpeakerService.this);
+                }
             }
         }
     };
@@ -141,6 +150,14 @@ public class SpeakerService extends Service {
             app.stopService(new Intent(app, SpeakerService.class));
         } catch (Throwable t) {
             Log.w(TAG, "stopService failed", t);
+        }
+    }
+
+    /** 调试用：暂停采集投递（不停止采集线程）。 */
+    public static void pauseAudioInput(boolean paused) {
+        SpeakerService s = INSTANCE;
+        if (s != null && s.audio != null) {
+            s.audio.setPaused(paused);
         }
     }
 
@@ -314,6 +331,11 @@ public class SpeakerService extends Service {
         } catch (Throwable t) {
             Log.w(TAG, "local asr release failed", t);
         }
+        try {
+            LocalKws.get().release();
+        } catch (Throwable t) {
+            Log.w(TAG, "local kws release failed", t);
+        }
         // 5) wake lock 与前台通知
         releaseWakeLock();
         // 6) 技能执行器：停音乐、放掉技能 TTS、反注册天气缓存
@@ -362,9 +384,11 @@ public class SpeakerService extends Service {
                 broadcastError("core", "语音核心启动失败");
             }
             if (ok) {
-                // 端侧（离线）ASR 引擎：内部自起 xz-asr-init 线程加载模型，
-                // 加载结果经 asr_ready 回报核心（失败也只是回落云端，不弹错）
-                LocalAsr.get().init(this);
+                // 端侧（离线）ASR 模型：优先从 APK 内置资源安装，失败再按需下载，
+                // 装好后再起识别引擎（asr_ready 回报核心）
+                ensureLocalAsrModel();
+                // 端侧唤醒词引擎（sherpa KWS，不需要录制）：结果经 kws_ready 回报核心
+                LocalKws.get().init(this);
             }
         } catch (Throwable t) {
             // native 库加载失败 / 内存不足 / 唤醒词模板损坏
@@ -387,6 +411,55 @@ public class SpeakerService extends Service {
         });
     }
 
+    /**
+     * 端侧 ASR 模型：没装就先用 APK 内置资源安装（秒级、不联网），
+     * 内置资源缺失时才按需下载（Wi-Fi / 移动网络都会试，失败只是回落云端识别）。
+     */
+    private void ensureLocalAsrModel() {
+        final AsrModelManager m = AsrModelManager.get(this);
+        if (m.isInstalled()) {
+            LocalAsr.get().init(this);
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean ok = false;
+                try {
+                    ok = m.installFromAssets();
+                } catch (Throwable e) {
+                    Log.w(TAG, "install asr model from assets failed", e);
+                }
+                if (!ok) {
+                    // 内置资源没有：退回到下载（回调只记日志，设置页会自己刷新状态）
+                    m.download(new AsrModelManager.Callback() {
+                        @Override
+                        public void onProgress(long done, long total, String file) {
+                        }
+
+                        @Override
+                        public void onDone(boolean success, String error) {
+                            Log.i(TAG, "asr model download " + (success ? "ok" : "failed: " + error));
+                            if (success) {
+                                LocalAsr.get().invalidate(true);
+                            }
+                        }
+
+                        @Override
+                        public void onCancelled() {
+                        }
+                    });
+                    return;
+                }
+                LocalAsr asr = LocalAsr.get();
+                asr.invalidate(false);
+                asr.init(SpeakerService.this);
+            }
+        }, "xz-asr-install");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private void startAudio() {
         AudioInput a = audio;
         if (a == null) {
@@ -399,6 +472,7 @@ public class SpeakerService extends Service {
         try {
             a.setGain(Prefs.getFloat(this, "audio.inputGain", 1f));
             a.setAec(Prefs.getBool(this, "audio.aec", true));
+            a.setKws(Prefs.getBool(this, "wake.enabled", true));
             a.start();
         } catch (Throwable t) {
             // AudioRecord 构造/线程创建失败（设备无麦克风、被占用）

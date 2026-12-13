@@ -230,6 +230,9 @@ pub struct AudioPath {
     pub pending_utterance: Option<(u64, Vec<f32>)>,
     /// 端侧 ASR 引擎是否可用（Java 上报）
     pub asr_local_ready: bool,
+    /// 端侧唤醒词引擎（sherpa-onnx KWS）是否可用：可用时唤醒/唤醒词打断都由 Java 判定，
+    /// Rust 这边不再跑 MFCC+DTW 模板匹配（也就不再需要录制唤醒词）。
+    pub kws_external: bool,
     // 录制
     enrolling: bool,
     enroll_name: String,
@@ -267,6 +270,7 @@ impl AudioPath {
             xz: None,
             pending_utterance: None,
             asr_local_ready: false,
+            kws_external: false,
             enrolling: false,
             enroll_name: String::new(),
             enroll_buf: Vec::new(),
@@ -339,7 +343,8 @@ impl AudioPath {
                 while self.preroll.len() > PRE_ROLL_FRAMES {
                     self.preroll.pop_front();
                 }
-                if !self.cfg.wake.enabled {
+                if !self.cfg.wake.enabled || self.kws_external {
+                    // 端侧 KWS 可用时唤醒判定在 Java（命令 wake_hit 回来），这里不再跑模板匹配
                     return;
                 }
                 for chunk in frame.chunks(HOP) {
@@ -433,6 +438,11 @@ impl AudioPath {
                 }
             }
             BargeMode::Keyword => {
+                if self.kws_external {
+                    // 唤醒词打断由 Java 的 KWS 判定（命令 wake_hit），这里只保留回声门标定
+                    let _ = gate_hit;
+                    return false;
+                }
                 // 关键词打断：既要命中唤醒词，又要明显高于回声基线，
                 // 避免外放被自己的 TTS 触发（无 AEC 设备的关键防线）。
                 let over_echo = vf.rms_db > self.gate.baseline_db() + 6.0;
@@ -462,6 +472,43 @@ impl AudioPath {
         shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
         shared.push_event(Event::SpeakEnd { interrupted: true });
         self.begin_listen(shared, now, false);
+    }
+
+    /// 端侧 KWS 命中唤醒词（Java 发来的 `wake_hit`）。
+    ///
+    /// - 待机 / 追问窗口：正常唤醒，进入聆听；
+    /// - 播报中 / 思考中：当作「唤醒词打断」（受 `dialog.bargeIn` 约束）。
+    pub fn external_wake(&mut self, shared: &Shared, word: &str, score: f32) {
+        let now = now_ms();
+        match self.state {
+            State::Sleep | State::Followup => {
+                if !self.cfg.wake.enabled {
+                    return;
+                }
+                if now.saturating_sub(self.last_wake_ms) < self.cfg.wake.cooldown_ms as u64 {
+                    return;
+                }
+                self.last_wake_ms = now;
+                shared.push_event(Event::Wake { word: word.to_string(), score });
+                self.begin_listen(shared, now, true);
+                if let Some(xz) = &self.xz {
+                    if self.use_cloud_asr() {
+                        xz.send(XzCmd::ListenStart);
+                    }
+                }
+            }
+            State::Speaking | State::Thinking => {
+                if BargeMode::parse(&self.cfg.dialog.barge_in) == BargeMode::Off {
+                    return;
+                }
+                shared.push_event(Event::Log {
+                    level: "info".into(),
+                    msg: format!("唤醒词打断：{}", word),
+                });
+                self.interrupt(shared, "keyword", score, now);
+            }
+            _ => {}
+        }
     }
 
     fn begin_listen(&mut self, shared: &Shared, now: u64, from_wake: bool) {
@@ -517,6 +564,12 @@ impl AudioPath {
         }
 
         if self.use_cloud_asr() {
+            if self.cfg.xiaozhi.asr_mode != "cloud" && !self.asr_local_ready {
+                shared.push_event(Event::Log {
+                    level: "info".into(),
+                    msg: "端侧识别还没就绪，这一句改用云端识别".into(),
+                });
+            }
             if let Some(xz) = &self.xz {
                 xz.send(XzCmd::ListenStop);
                 self.set_state(shared, State::Thinking);
@@ -1400,6 +1453,30 @@ impl Engine {
                 }
                 json!({ "ok": true }).to_string()
             }
+            "wake_hit" => {
+                // 端侧唤醒词引擎命中（Java 的 sherpa-onnx KWS）
+                let word = v
+                    .get("word")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("小智小智")
+                    .to_string();
+                let score = v.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                let shared = self.shared.clone();
+                self.audio.lock().unwrap().external_wake(&shared, &word, score);
+                json!({ "ok": true, "word": word }).to_string()
+            }
+            "kws_ready" => {
+                let ready = v.get("ready").and_then(|x| x.as_bool()).unwrap_or(false);
+                let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
+                self.audio.lock().unwrap().kws_external = ready;
+                if !ready && !reason.is_empty() {
+                    self.shared.push_event(Event::Log {
+                        level: "info".into(),
+                        msg: format!("端侧唤醒不可用（{}），继续用录制模板或点按唤醒", reason),
+                    });
+                }
+                json!({ "ok": true, "ready": ready }).to_string()
+            }
             "asr_ready" => {
                 let ready = v.get("ready").and_then(|x| x.as_bool()).unwrap_or(false);
                 self.audio.lock().unwrap().asr_local_ready = ready;
@@ -1447,6 +1524,7 @@ impl Engine {
                 json!({
                     "ok": true,
                     "ready": a.asr_local_ready,
+                    "kwsReady": a.kws_external,
                     "pending": a.pending_utterance.is_some(),
                     "mode": self.cfg.xiaozhi.asr_mode,
                 })
@@ -1522,6 +1600,7 @@ impl Engine {
                     "version": crate::VERSION,
                     "vad_db": (a.level_db * 10.0).round() / 10.0,
                     "templates": a.templates.len(),
+                    "kwsExternal": a.kws_external,
                     "state": a.state.as_str(),
                     "running": self.running,
                 })
