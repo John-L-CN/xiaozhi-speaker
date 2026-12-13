@@ -1,0 +1,219 @@
+package com.xiaozhi.speaker.ui.settings;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.view.WindowManager;
+
+import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.ui.kit.IOSSlider;
+import com.xiaozhi.speaker.ui.kit.IOSSwitch;
+import com.xiaozhi.speaker.ui.kit.IconDraw;
+import com.xiaozhi.speaker.ui.kit.SegmentedControl;
+import com.xiaozhi.speaker.ui.kit.SettingsPage;
+import com.xiaozhi.speaker.ui.kit.SettingsRow;
+import com.xiaozhi.speaker.ui.kit.SettingsSection;
+import com.xiaozhi.speaker.ui.kit.Theme;
+import com.xiaozhi.speaker.ui.kit.Ui;
+
+import java.util.Locale;
+
+/**
+ * 显示与字幕：字幕开关/行数、24 小时制、亮度（当场预览）、夜间自动变暗、
+ * 息屏时间、时钟样式。
+ */
+public class DisplaySettingsActivity extends Activity {
+
+    private static final int[] OFF_MIN = {0, 1, 5, 10, 30};
+    private static final String[] CLOCK_STYLES = {"hero", "minimal"};
+
+    private SettingsPage page;
+    private final Throttle brightThrottle = new Throttle();
+    private final Throttle lineThrottle = new Throttle();
+
+    private SettingsRow lineRow;
+    private SettingsRow brightRow;
+    private SettingsRow offRow;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Ui.immersive(this);
+        page = new SettingsPage(this, "显示与字幕");
+        setContentView(page);
+
+        buildCaptionSection();
+        buildScreenSection();
+        buildClockSection();
+
+        page.note("字幕只在有对话时出现，行数越多越占地方；常驻客厅用 2~3 行最舒服。");
+        page.note("亮度是实时预览，松手就记住；息屏时间设成「常亮」时屏幕不会自己关。");
+    }
+
+    // ---------------------------------------------------------------- 字幕
+
+    private void buildCaptionSection() {
+        SettingsSection sec = page.section("字幕");
+
+        sec.switchRow(IconDraw.TEXT, "显示字幕", "把对话内容以文字显示在底部",
+                Prefs.getBool(this, "ui.subtitles", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(DisplaySettingsActivity.this, "ui.subtitles", checked);
+                    }
+                });
+
+        int lines = Prefs.getInt(this, "ui.captionLines", 3);
+        lines = Math.max(1, Math.min(5, lines));
+        lineRow = sec.sliderRow(IconDraw.LIST, "字幕行数", (lines - 1) / 4f,
+                new IOSSlider.OnValueChange() {
+                    @Override
+                    public void onChanged(float value, boolean fromUser) {
+                        final int n = 1 + Math.round(value * 4f);
+                        lineRow.subtitle(n + " 行");
+                        lineThrottle.submit(new Runnable() {
+                            @Override
+                            public void run() {
+                                Prefs.setInt(DisplaySettingsActivity.this, "ui.captionLines", n);
+                            }
+                        });
+                    }
+                });
+        lineRow.subtitle(lines + " 行");
+
+        sec.switchRow(IconDraw.CLOCK, "24 小时制", "关掉后下午显示为 PM",
+                Prefs.getBool(this, "ui.clock24h", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(DisplaySettingsActivity.this, "ui.clock24h", checked);
+                    }
+                });
+    }
+
+    // ---------------------------------------------------------------- 屏幕
+
+    private void buildScreenSection() {
+        SettingsSection sec = page.section("屏幕");
+
+        float b = Prefs.getFloat(this, "ui.brightness", 0.85f);
+        b = Math.max(0.3f, Math.min(1f, b));
+        applyBrightness(b);
+        brightRow = sec.sliderRow(IconDraw.SUN, "亮度", (b - 0.3f) / 0.7f,
+                new IOSSlider.OnValueChange() {
+                    @Override
+                    public void onChanged(float value, boolean fromUser) {
+                        final float v = 0.3f + 0.7f * value;
+                        applyBrightness(v);
+                        brightRow.subtitle(Math.round(v * 100) + "%");
+                        brightThrottle.submit(new Runnable() {
+                            @Override
+                            public void run() {
+                                Prefs.patch(DisplaySettingsActivity.this, "{\"ui\":{\"brightness\":"
+                                        + String.format(Locale.US, "%.3f", v) + "}}");
+                            }
+                        });
+                    }
+                });
+        brightRow.subtitle(Math.round(b * 100) + "%");
+
+        sec.switchRow(IconDraw.MOON, "夜间自动变暗", "夜里把画面压暗，避免刺眼",
+                Prefs.getBool(this, "ui.nightDim", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(DisplaySettingsActivity.this, "ui.nightDim", checked);
+                    }
+                });
+
+        final int cur = Prefs.getInt(this, "ui.screenOffMin", 0);
+        offRow = sec.valueRow(IconDraw.CLOCK, "息屏时间", offLabel(cur), null);
+        Ui.clickable(offRow, new Runnable() {
+            @Override
+            public void run() {
+                int next = OFF_MIN[0];
+                for (int i = 0; i < OFF_MIN.length; i++) {
+                    if (OFF_MIN[i] == Prefs.getInt(DisplaySettingsActivity.this, "ui.screenOffMin", 0)) {
+                        next = OFF_MIN[(i + 1) % OFF_MIN.length];
+                        break;
+                    }
+                }
+                Prefs.setInt(DisplaySettingsActivity.this, "ui.screenOffMin", next);
+                offRow.value(offLabel(next));
+            }
+        });
+    }
+
+    private static String offLabel(int min) {
+        return min <= 0 ? "常亮" : min + " 分钟";
+    }
+
+    /** 亮度预览：只改本页窗口的 screenBrightness，退出设置后由主页按配置接管。 */
+    private void applyBrightness(float v) {
+        try {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.screenBrightness = Math.max(0.01f, Math.min(1f, v));
+            getWindow().setAttributes(lp);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ---------------------------------------------------------------- 时钟
+
+    private void buildClockSection() {
+        SettingsSection sec = page.section("时钟");
+        String style = Prefs.getString(this, "ui.clockStyle", "hero");
+        int idx = "minimal".equals(style) ? 1 : 0;
+        sec.segmentRow(IconDraw.CLOCK, "时钟样式",
+                new String[]{"超大 (hero)", "极简 (minimal)"}, idx,
+                new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int index) {
+                        Prefs.setString(DisplaySettingsActivity.this, "ui.clockStyle",
+                                CLOCK_STYLES[index]);
+                    }
+                });
+    }
+
+    @Override
+    protected void onDestroy() {
+        brightThrottle.stop();
+        lineThrottle.stop();
+        super.onDestroy();
+    }
+
+    /** 滑块节流：~60ms 一次，松手后补最后一次。 */
+    private static final class Throttle {
+        private final Handler h = new Handler(Looper.getMainLooper());
+        private long last;
+        private Runnable pending;
+
+        void submit(final Runnable r) {
+            long now = SystemClock.uptimeMillis();
+            if (pending != null) {
+                h.removeCallbacks(pending);
+                pending = null;
+            }
+            long wait = 60 - (now - last);
+            if (wait <= 0) {
+                last = now;
+                r.run();
+                return;
+            }
+            pending = new Runnable() {
+                @Override
+                public void run() {
+                    pending = null;
+                    last = SystemClock.uptimeMillis();
+                    r.run();
+                }
+            };
+            h.postDelayed(pending, wait);
+        }
+
+        void stop() {
+            h.removeCallbacksAndMessages(null);
+            pending = null;
+        }
+    }
+}

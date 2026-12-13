@@ -1,0 +1,416 @@
+//! HTTP 底座：ureq 同步客户端 + 中文错误文案 + 流式逐行回调。
+//!
+//! 契约（`docs/CORE_API.md` §7）：
+//! - 所有请求统一带 `User-Agent: XiaoZhiSpeaker/1.0 (Android)`；
+//! - **非 2xx 不算错误**：照常返回 `Resp { status, body }`，由上层决定怎么处理；
+//! - 只有网络层失败（DNS / 连接 / 超时 / TLS）才 `Err(String)`，文案是可读中文。
+//!
+//! 超时策略（ureq 2.x 语义：`.timeout()` 会覆盖 `timeout_read`/`timeout_write`）：
+//! - 普通请求：`timeout_connect(t)` + `timeout(t)`，整体不超 `t`；
+//! - 流式请求：只设 `timeout_connect(t)` + `timeout_read(max(t, 60s))`，**不设整体上限**，
+//!   否则 LLM 长回复会被整体超时腰斩；逐行空闲超过 60s 才判定卡死。
+
+use std::io::{BufRead, BufReader, Read};
+use std::time::Duration;
+
+/// 统一 User-Agent，方便服务端风控与日志区分设备。
+pub const USER_AGENT: &str = "XiaoZhiSpeaker/1.0 (Android)";
+
+/// 流式读取的最小读超时：LLM 组包间隔远小于 60s。
+const MIN_READ_TIMEOUT_MS: u64 = 60_000;
+
+/// 响应体硬上限，防止异常服务端撑爆内存（TTS 音频远小于此值）。
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// multipart 分隔边界；固定值便于单测断言结构。
+const MULTIPART_BOUNDARY: &str = "XiaoZhiSpeakerBoundary7MA4YWxkTrZu0gW";
+
+/// 一次 HTTP 响应。`status` 可能是 4xx/5xx，`body` 是原始字节。
+#[derive(Debug, Clone)]
+pub struct Resp {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl Resp {
+    /// 以 UTF-8 宽容解码（非法字节替换为 `�`）。
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// 解析 JSON；失败给中文错误。
+    pub fn json(&self) -> Result<serde_json::Value, String> {
+        serde_json::from_slice::<serde_json::Value>(&self.body)
+            .map_err(|e| format!("响应不是合法 JSON：{}", e))
+    }
+}
+
+/// 把 endpoint 与 API 路径拼起来：已含该路径就直接用，否则去尾部斜杠再拼。
+///
+/// `join_api_path("https://api.x.com/v1/", "/chat/completions")`
+/// → `"https://api.x.com/v1/chat/completions"`
+pub fn join_api_path(endpoint: &str, path: &str) -> String {
+    let base = endpoint.trim().trim_end_matches('/');
+    if base.ends_with(path.trim_end_matches('/')) || base.contains(path.trim_end_matches('/')) {
+        base.to_string()
+    } else {
+        format!("{}{}", base, path)
+    }
+}
+
+// ─────────────────────────── agent 构造 ───────────────────────────
+
+fn agent(timeout_ms: u64) -> ureq::Agent {
+    let t = Duration::from_millis(timeout_ms.max(1));
+    ureq::AgentBuilder::new()
+        .timeout_connect(t)
+        .timeout(t)
+        .user_agent(USER_AGENT)
+        .build()
+}
+
+fn stream_agent(timeout_ms: u64) -> ureq::Agent {
+    let t = Duration::from_millis(timeout_ms.max(1));
+    let read = Duration::from_millis(timeout_ms.max(MIN_READ_TIMEOUT_MS));
+    ureq::AgentBuilder::new()
+        .timeout_connect(t)
+        .timeout_write(t)
+        .timeout_read(read)
+        .user_agent(USER_AGENT)
+        .build()
+}
+
+// ─────────────────────────── 错误文案 ───────────────────────────
+
+/// 把 ureq 的传输层错误翻成可读中文。`Status` 分支不会被调用（已当成功处理）。
+fn transport_err(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, _) => format!("HTTP 状态码异常：{}", code),
+        ureq::Error::Transport(t) => {
+            let detail = t
+                .message()
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| t.to_string());
+            let lower = detail.to_lowercase();
+            let head = if lower.contains("timed out") || lower.contains("timeout") {
+                "请求超时"
+            } else if matches!(t.kind(), ureq::ErrorKind::Dns) {
+                "域名解析失败"
+            } else if lower.contains("ssl")
+                || lower.contains("tls")
+                || lower.contains("certificate")
+                || lower.contains("handshake")
+            {
+                "TLS 握手失败"
+            } else if matches!(
+                t.kind(),
+                ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme
+            ) {
+                "请求地址无效"
+            } else {
+                "网络连接失败"
+            };
+            format!("{}：{}", head, detail)
+        }
+    }
+}
+
+// ─────────────────────────── 底层收发 ───────────────────────────
+
+fn read_resp(resp: ureq::Response) -> Resp {
+    let status = resp.status();
+    let mut body = Vec::new();
+    let mut reader = resp.into_reader().take(MAX_BODY_BYTES as u64);
+    // 读 body 失败时保留已读部分：状态码比 body 更重要。
+    let _ = reader.read_to_end(&mut body);
+    Resp { status, body }
+}
+
+/// 统一的「发送并保留非 2xx」收尾。
+fn send_request(req: ureq::Request, body: &[u8]) -> Result<Resp, String> {
+    match req.send_bytes(body) {
+        Ok(resp) => Ok(read_resp(resp)),
+        Err(ureq::Error::Status(_, resp)) => Ok(read_resp(resp)),
+        Err(e) => Err(transport_err(&e)),
+    }
+}
+
+/// 补默认 Content-Type（调用方显式给了就不覆盖，大小写不敏感比较）。
+fn has_header(headers: &[(&str, String)], name: &str) -> bool {
+    headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+// ─────────────────────────── 公开 API ───────────────────────────
+
+/// 同步 GET。
+pub fn get(url: &str, headers: &[(&str, String)], timeout_ms: u64) -> Result<Resp, String> {
+    let ag = agent(timeout_ms);
+    let mut req = ag.get(url);
+    for (k, v) in headers {
+        req = req.set(k, v.as_str());
+    }
+    match req.call() {
+        Ok(resp) => Ok(read_resp(resp)),
+        Err(ureq::Error::Status(_, resp)) => Ok(read_resp(resp)),
+        Err(e) => Err(transport_err(&e)),
+    }
+}
+
+/// 同步 POST（原样发送字节，默认 `application/json`）。
+pub fn post_json(
+    url: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    timeout_ms: u64,
+) -> Result<Resp, String> {
+    let ag = agent(timeout_ms);
+    let mut req = ag.post(url);
+    for (k, v) in headers {
+        req = req.set(k, v.as_str());
+    }
+    if !has_header(headers, "content-type") {
+        req = req.set("Content-Type", "application/json");
+    }
+    send_request(req, body)
+}
+
+/// multipart/form-data 上传；`file` 为 (字段名, 文件名, 内容)。
+pub fn post_multipart(
+    url: &str,
+    headers: &[(&str, String)],
+    fields: &[(&str, String)],
+    file: Option<(&str, &str, &[u8])>,
+    timeout_ms: u64,
+) -> Result<Resp, String> {
+    let (boundary, body) = build_multipart_body(fields, file);
+    let ag = agent(timeout_ms);
+    let mut req = ag.post(url);
+    for (k, v) in headers {
+        req = req.set(k, v.as_str());
+    }
+    req = req.set(
+        "Content-Type",
+        &format!("multipart/form-data; boundary={}", boundary),
+    );
+    send_request(req, &body)
+}
+
+/// 流式 POST：逐行回调（含 `data: ...` 行），回调返回 `false` 立即中断并返回当前状态码。
+pub fn post_stream(
+    url: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    timeout_ms: u64,
+    on_line: &mut dyn FnMut(&str) -> bool,
+) -> Result<u16, String> {
+    let ag = stream_agent(timeout_ms);
+    let mut req = ag.post(url);
+    for (k, v) in headers {
+        req = req.set(k, v.as_str());
+    }
+    if !has_header(headers, "content-type") {
+        req = req.set("Content-Type", "application/json");
+    }
+    let resp = match req.send_bytes(body) {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => return Err(transport_err(&e)),
+    };
+
+    let status = resp.status();
+    let mut reader = BufReader::new(resp.into_reader());
+    let mut buf: Vec<u8> = Vec::new();
+    let mut delivered = false;
+
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                // 用 lossy 解码：不因个别坏字节掐断整条流。
+                let owned = String::from_utf8_lossy(&buf).into_owned();
+                let line = owned.trim_end_matches(['\r', '\n']);
+                delivered = true;
+                if !on_line(line) {
+                    return Ok(status);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                // 已交付过内容就当作正常结束（流被截断也比丢掉已收文本好）。
+                return if delivered {
+                    Ok(status)
+                } else {
+                    Err(format!("读取响应流失败：{}", e))
+                };
+            }
+        }
+    }
+    Ok(status)
+}
+
+// ─────────────────────── multipart 拼装 ───────────────────────
+
+/// 组装 multipart body，返回 (boundary, bytes)。
+///
+/// 每个 part：`--BOUNDARY\r\n` + `Content-Disposition: ...\r\n` + 可选
+/// `Content-Type: ...\r\n` + `\r\n` + 内容 + `\r\n`；结尾 `--BOUNDARY--\r\n`。
+fn build_multipart_body(
+    fields: &[(&str, String)],
+    file: Option<(&str, &str, &[u8])>,
+) -> (String, Vec<u8>) {
+    let b = MULTIPART_BOUNDARY;
+    let mut out: Vec<u8> = Vec::new();
+
+    for (name, value) in fields {
+        out.extend_from_slice(format!("--{}\r\n", b).as_bytes());
+        out.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{}\"\r\n\r\n", name).as_bytes(),
+        );
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    if let Some((name, filename, data)) = file {
+        let ctype = content_type_for(filename);
+        out.extend_from_slice(format!("--{}\r\n", b).as_bytes());
+        out.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
+                name, filename
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(format!("Content-Type: {}\r\n\r\n", ctype).as_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\r\n");
+    }
+
+    out.extend_from_slice(format!("--{}--\r\n", b).as_bytes());
+    (b.to_string(), out)
+}
+
+fn content_type_for(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".m4a") || lower.ends_with(".mp4") {
+        "audio/mp4"
+    } else if lower.ends_with(".ogg") {
+        "audio/ogg"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    #[test]
+    fn user_agent_is_fixed_contract_value() {
+        assert_eq!(USER_AGENT, "XiaoZhiSpeaker/1.0 (Android)");
+    }
+
+    #[test]
+    fn multipart_structure_has_crlf_and_boundaries() {
+        let fields = [
+            ("model", "whisper-1".to_string()),
+            ("language", "zh".to_string()),
+        ];
+        let (boundary, body) = build_multipart_body(&fields, Some(("file", "audio.wav", b"RIFFxx")));
+        assert_eq!(boundary, MULTIPART_BOUNDARY);
+
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(text.starts_with(&format!("--{}\r\n", boundary)));
+        assert!(text.ends_with(&format!("--{}--\r\n", boundary)));
+        assert!(text.contains(
+            "Content-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n"
+        ));
+        assert!(text.contains("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"));
+
+        // 音频二进制原样嵌入
+        assert!(find(&body, b"RIFFxx").is_some());
+        // boundary 出现次数 = 2 个字段 + 1 个文件 + 1 个收尾
+        let parts = text.matches(&format!("--{}", boundary)).count();
+        assert_eq!(parts, 4, "2 字段 + 1 文件 + 收尾 = 4 处 boundary");
+        // 结构完整：任何 LF 都必须紧跟 CR，不能出现裸 LF
+        for (i, b) in body.iter().enumerate() {
+            if *b == b'\n' {
+                assert!(i > 0 && body[i - 1] == b'\r', "第 {} 字节出现裸 LF", i);
+            }
+        }
+    }
+
+    #[test]
+    fn multipart_without_file_ends_cleanly() {
+        let (boundary, body) = build_multipart_body(&[("a", "1".to_string())], None);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(
+            text,
+            format!(
+                "--{0}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--{0}--\r\n",
+                boundary
+            )
+        );
+    }
+
+    #[test]
+    fn content_type_by_extension() {
+        assert_eq!(content_type_for("audio.wav"), "audio/wav");
+        assert_eq!(content_type_for("A.MP3"), "audio/mpeg");
+        assert_eq!(content_type_for("x.m4a"), "audio/mp4");
+        assert_eq!(content_type_for("x.bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn resp_text_and_json() {
+        let ok = Resp {
+            status: 200,
+            body: br#"{"a":1}"#.to_vec(),
+        };
+        assert_eq!(ok.text(), r#"{"a":1}"#);
+        assert_eq!(ok.json().unwrap()["a"], 1);
+
+        let bad = Resp {
+            status: 500,
+            body: b"oops".to_vec(),
+        };
+        assert!(bad.json().unwrap_err().starts_with("响应不是合法 JSON"));
+    }
+
+    #[test]
+    fn join_api_path_handles_slashes_and_existing_path() {
+        assert_eq!(
+            join_api_path("https://api.x.com/v1", "/chat/completions"),
+            "https://api.x.com/v1/chat/completions"
+        );
+        assert_eq!(
+            join_api_path("https://api.x.com/v1/", "/chat/completions"),
+            "https://api.x.com/v1/chat/completions"
+        );
+        assert_eq!(
+            join_api_path("https://api.x.com/v1/chat/completions", "/chat/completions"),
+            "https://api.x.com/v1/chat/completions"
+        );
+        assert_eq!(
+            join_api_path("  https://api.x.com/v1  ", "/audio/speech"),
+            "https://api.x.com/v1/audio/speech"
+        );
+    }
+
+    #[test]
+    fn has_header_is_case_insensitive() {
+        let hs = [("Content-Type", "application/json".to_string())];
+        assert!(has_header(&hs, "content-type"));
+        assert!(!has_header(&[], "content-type"));
+    }
+}

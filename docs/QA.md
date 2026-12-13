@@ -1,0 +1,187 @@
+# 验证记录（真机/模拟器实测）
+
+本项目的验证分三层：**Rust 单测 → APK 构建产物检查 → Android 11 (x86_64) 模拟器实跑**。
+下面每条都是实际跑出来的结果，不是设计意图。
+
+## 1. Rust 单元测试（无需设备）
+
+```
+$ cd rust/core && cargo test
+running 117 tests ... test result: ok. 117 passed; 0 failed
+running   4 tests ... test result: ok. 4 passed    (tests/engine_flow.rs 端到端流水线)
+```
+
+覆盖范围：
+
+| 模块 | 用例数 | 关键断言 |
+|---|---|---|
+| `dsp::fft` | 6 | 与朴素 DFT 对比误差 < 1e-3；1kHz 正弦峰值 bin 正确 |
+| `dsp::resample` | 6 | 长度换算、频率保持、i16↔f32 往返 |
+| `dsp::mfcc` | 7 | 形状、CMVN、正弦/白噪/静音的倒谱可区分 |
+| `dsp::vad` | 5 | 静音不误判、-20dBFS 正弦判语音、hangover 收尾 |
+| `dsp::dtw` | 7 | 自距离≈0、平移距离 < 随机距离、CMVN 无 NaN |
+| `dsp::kws` | 8 | 同句命中 1.000、10dB 噪声 0.752、白噪/别词不命中 |
+| `net::*` | 66 | WAV 往返/JUNK chunk、SSE 各种真实行、multipart 结构、URL 中文编码、WMO 全表 |
+| `config` | 3 | 默认值往返、局部补丁保留其它字段、灵敏度→阈值单调 |
+| `alarm` | 4 | 一次性/按星期/禁用/贪睡 |
+| `state` | 5 | 回声门不被稳定回声触发、高 14dB 人声触发、grace 期静默 |
+| `engine_flow` | 4 | 录制→噪声不误唤醒→唤醒→说完收尾→未配置报错；三遍自动取样；配置补丁生效 |
+
+## 2. APK 产物检查
+
+```
+$ scripts/verify.sh
+app-release.apk  sdkVersion 19 / targetSdk 34
+打包 .so 数量: 4        (armeabi-v7a / arm64-v8a / x86 / x86_64)
+JNI 类未被混淆: ok      (dexdump 确认 Lcom/xiaozhi/speaker/core/CoreBridge; 与 nativeInit 保留)
+```
+
+- `readelf` 确认 `.so` 导出 11 个 `Java_com_xiaozhi_speaker_core_CoreBridge_*` 符号。
+- release 4.7 MB / debug 6.4 MB（4 个 ABI 的 Rust 核心各 1.4~2.6 MB，Rust 侧 `lto + strip + panic=abort`）。
+
+## 3. 模拟器实跑（Android 11 / x86_64 / 1920×1080）
+
+| # | 场景 | 结果 |
+|---|---|---|
+| 1 | 冷启动到主页 | 1.58s 显示，无崩溃（`Displayed ... +1s584ms`） |
+| 2 | 时钟/日期 | 超细体 `00:49` + `12月14日 周一`，每分钟淡入一次 |
+| 3 | 天气（真实网络） | 点击刷新 → `北京 -6° 晴 最高 -3° 最低 -10°`，证明 **Java → JNI → Rust 工作线程 → Open-Meteo → 事件回传 → UI** 全链路通 |
+| 4 | 首次引导卡 | 未配置端点时居中显示「先配置语音服务」，配置齐全后自动消失 |
+| 5 | 前台服务 | 点天气自动拉起 `SpeakerService`，左下胶囊变「聆听中」绿点，通知出现 |
+| 6 | 设置主页 | 运行状态卡（服务/唤醒词/麦克风权限/云端配置/最近错误）+ 8 个分组入口 |
+| 7 | 唤醒与语音 | 灵敏度滑块实时算出「命中阈值 0.630」；麦克风自检读到 Rust `diag.vad_db`；AEC 正确显示「本机不支持硬件 AEC，改用软件回声门」 |
+| 8 | 打断与对话 | 三档分段（关闭/关键词/任意）+ 回声门 ×1.45 + 320ms 确认时长，脚注说明完整 |
+| 9 | 语音服务 | ASR/LLM 端点、密钥（掩码+显示切换）、模型；TTS 引擎分段（系统/云端） |
+| 10 | 显示与字幕 | 字幕开关/行数/24 小时制/亮度/夜间变暗/息屏/时钟样式 |
+| 11 | 相册背景 | 指定 `/sdcard/Pictures/XiaoZhi` 后主页换成照片背景 + 交叉淡入 + 暗化 scrim |
+| 12 | 闹钟列表 | 空态引导 + 悬浮加号；新建后列表显示时间/重复描述/开关 |
+| 13 | 闹钟编辑 | 双滚轮 00:45、星期圆钮、每天/工作日/仅一次快捷、标签/铃声/震动/渐强/贪睡/播报天气 |
+| 14 | 闹钟触发 | 00:42:00.042 精确触发（`setExactAndAllowWhileIdle`），全屏响铃页：超大时钟 + 贪睡/停止双圆钮 |
+| 15 | 停止闹钟 | 点击「停止」→ 声音服务释放、`RingActivity` 关闭、回到主页 |
+| 16 | 闹钟落盘 | `files/alarms.json` 中 `nextAtMs` 正确（+5 分钟），进程重启后自动补排 |
+| 17 | release 包 | R8 混淆后安装启动正常，JNI 未被打断 |
+
+截图见 [`screenshots/`](screenshots/)。
+
+## 4. 实跑中发现并修掉的问题（这才是验证的价值）
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| 时钟显示成 `00:3`（末位被裁） | `TextView` 在 WRAP_CONTENT + 162px 自定义字重下 measure 与 draw 字宽不一致（实测量出 287px、绘出 ~360px） | `ClockView` 改为 Canvas 自绘 + `Paint.measureText` 定宽 + 按可用宽度自动缩字 |
+| 设置页滑块压住标题、分段控件盖住标题 | 宽控件塞在右侧槽里，槽宽没生效，整行被撑满 | kit 增加 `SettingsRow.below()`：滑块/分段控件改到标题下方独占一行；同时给 `switchRow` 预留 74dp |
+| 分段控件中文标签互相重叠 | 3 段 × 5 字超宽 | `SegmentedControl` 逐段按可用宽度自适应字号；标签简化为 关闭/关键词/任意 |
+| 长副标题钻到开关底下 | 文本列没有为开关预留宽度 | `switchRow` 调 `reserveRight(74)` |
+| 闹钟时间存盘后 `nextAtMs=0`，重启后不再响 | `AlarmStore.save` 排期用的是调用方的临时对象，缓存里的副本没更新 | 排期改为对缓存对象执行；首次 `all()` 时对 `nextAtMs==0` 的启用闹钟补排 |
+| 模拟器/部分 ROM 没有系统铃声 → 闹钟静音 | `MediaPlayer.setDataSource` 直接失败 | `AlarmSoundService` 增加 `ToneGenerator` 兜底循环，保证「闹钟一定会响」 |
+| 相册不显示照片 | 未授予存储权限时 `File.listFiles` 返回 null | 相册页引导授权（本次验证用 `pm grant` 授权后即生效）；空目录/无权限都退化为渐变背景 |
+| 首次启动无法唤醒 | 没有唤醒词模板（模板必须由用户录制） | 主页引导卡 + 设置页「录制唤醒词」三遍取样流程 |
+
+## 5. 未覆盖 / 需真机确认
+
+- **麦克风链路**：模拟器无麦克风（`-no-audio`），`AudioRecord` 只验证了「打开不崩、电平读到 -60dBFS」，真实拾音与唤醒率需在实体设备上验证。
+- **唤醒词命中率**：KWS 用合成语音 + 噪声验证（正样本 0.709~1.000 / 负样本 ≤0.592），真人嗓音需按 `docs/DESIGN.md` §3 重新录制模板并微调灵敏度。
+- **云端 ASR/LLM/TTS**：本次用占位端点验证了「配置→请求→错误处理」路径，真实服务需填自己的 key。
+- **Android 4.4 真机**：`minSdk 19` 与全部 API 分支（`StateListDrawable` 替代 Ripple、`AudioAttributes` 分支、`startForeground` 分支）已按 lint 逐项核对，但未在 4.4 实体机上跑过。
+
+## 6. 复现命令
+
+```bash
+bash scripts/install-toolchain.sh     # 一次性：SDK/NDK/Gradle/Rust targets/cargo-ndk
+bash scripts/verify.sh                # 全流程自检：单测 → 交叉编译 → 打 APK → 产物检查
+# 装机
+adb install -r dist/xiaozhi-speaker-1.0.0.apk
+```
+
+---
+
+# 第二轮验证（闹钟规则 / 本地技能 / 音乐）
+
+## 1. Rust 单测
+
+```
+$ cd rust/core && cargo test --lib
+running 152 tests ... test result: ok. 152 passed; 0 failed
+```
+
+新增覆盖：`civil`（日期算法 5 个）、`holiday`（调休/补班 5 个）、`alarm`（10 种规则 15 个）、
+`skills`（意图解析 10 个）、`music`（洛雪返回结构兼容 6 个）。
+
+## 2. 设备实测（Android 11 x86_64，无麦克风 → 用 debug 广播注入文本）
+
+调试入口：`adb shell am broadcast -n <pkg>/<pkg>.DebugReceiver -a com.xiaozhi.speaker.DEBUG --es b64 <base64(cmd)>`
+（必须显式 -n，Android 11 不允许后台隐式广播；JSON 走 base64 是因为 adb shell 会吃掉引号）
+
+| # | 用例 | 实测结果 |
+|---|---|---|
+| 1 | `skill_parse` "倒计时十分钟" | `{"intent":"timer","label":"倒计时","ms":600000}` ✅ |
+| 2 | `simulate_text` "倒计时十分钟" | `xiaozhi_skills` 里出现 `timer:1797183080181`，到点由 `TimerReceiver` 响铃 ✅ |
+| 3 | `simulate_text` "播放周杰伦的晴天" | 服务端收到 `GET /search?keyword=…` → `GET /url?id=001` → `GET /qingtian.wav` → 播完自动 `GET /url?id=002`（自动下一首）✅ |
+| 4 | `alarm_next`（倒班 白-夜-休-休，anchor 12-14） | `{"date":"2026-12-14","time":"07:30","rule":"倒班 白-夜-休-休","weekday":"周一"}` ✅ |
+| 5 | `holiday_status`（首启后） | `{"days":106,"offDays":90,"years":[2025,2026,2027],"stale":false}` ✅ 内置数据生效 |
+| 6 | 法定工作日 @2026-02-14 06:00 | 命中 **2026-02-14（周六补班）** ✅ 调休识别正确 |
+| 7 | 法定工作日 @2026-02-16 06:00（春节） | 跳到 **2026-02-24（周二）** ✅ 假期跳过正确 |
+| 8 | 法定休息日 @2026-02-16 | 当天 ✅ |
+| 9 | UI 新建「倒班 白-白-夜-夜-休-休」保存 | `alarms.json` 落盘两条规则，`nextAtMs` 由核心算出 ✅ |
+| 10 | 01:35 闹钟到点 | `RingActivity` 01:35:00 弹出，贪睡/停止可用 ✅ |
+
+## 3. 实测中发现并修掉的 bug
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| 音乐能搜到但**播不出来**（`NuCachedSource2: source returned error -1`） | targetSdk 34 默认禁止明文 HTTP，`MediaPlayer` 拉不了本地/局域网音源（Rust 自己的 TLS 栈不受此限，所以搜索正常） | `android:usesCleartextTraffic="true"` |
+| 闹钟下次触发偏差 **8 小时** | Java 把 `Calendar.ZONE_OFFSET`（毫秒）直接传给了 Rust 的 `tzMin`（分钟） | 传值 `/ 60000`，并把排期算法版本号提到 2，旧 `nextAtMs` 全部作废重算 |
+| 内置节假日数据不生效 | `HolidaySeed.ensure()` 只在 `ensureInit()` 里调用，而服务启动走的是 `init()` | 挪进 `init()`，成为唯一入口 |
+| 老闹钟 `nextAtMs` 过期后不再重算 | `all()` 只在 `nextAtMs == 0` 时补排 | 改成 `== 0 || <= now` 就重排 |
+| 计时器到点在模拟器上无声 | 模拟器无 TTS 引擎/无音频 | 代码已静默降级（`XZSkillTts: tts init status=-1` 只告警不崩）；真机需复测 |
+
+## 4. 仍未覆盖
+
+- 真机麦克风链路与唤醒率（模拟器无麦克风）。
+- 小智 AI 云端链路（协议与 OTA 已摸清，见 `docs/XIAOZHI.md`，代码未完成）。
+- 端侧 ASR（sherpa-onnx 的 .so 标 API 21，需真机 5.0+ 验证，4.4 自动降级到云端 ASR）。
+
+---
+
+# 第三轮验证（小智 AI 云端接入）
+
+## 1. Rust 单测 + 官方云真连
+
+```
+$ cargo test --lib
+running 165 tests ... ok（xiaozhi 协议/OTA 13 个）
+
+$ cargo test --test live_xiaozhi -- --ignored --nocapture
+OTA ok ws=wss://api.tenclass.net/xiaozhi/v1/ token_len=36
+服务端 hello: session=ad73d8f6 rate=24000 frame=60
+STT: 你好，介绍一下你自己
+TTS start
+字幕: 你好，
+字幕: 我是一名AI知识解答助手，
+...
+TTS stop（收到 233 个音频包）
+```
+
+## 2. 设备实测（模拟器 + 官方云）
+
+| 步骤 | 结果 |
+|---|---|
+| 首次连接（未知 UUID） | OTA 返回激活码 `268828`，状态 `activating` ✅ |
+| 换用有效 UUID 后连接 | `connected:true`，握手成功（下行 24 kHz）✅ |
+| `xz_send_text`「你好，用一句话介绍你自己」 | 服务端回 5 句字幕 + 104 个 Opus 包 ✅ |
+| Java 侧解码播放 | 设置页统计 **下行 104 / 257 包**、`TinyalsaSink::write` 261 次 ✅ |
+| 上行（云端 ASR） | 模拟器虚拟麦克风下编码并上行 **83 包** ✅（真机需复测语音质量） |
+| 激活流程 UI | `未连接 → 已连接(绿点) → 已断开 → 等待激活` 状态切换正常，6 位码 44sp 大字可复制 ✅ |
+
+## 3. 这轮踩的坑
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| OTA 返回 `400 Invalid client ID` | 官方只认 **UUID** 格式的 `client_id`；我们先用了 `xz-speaker-android` | Rust 侧兜底改成「由 MAC 派生稳定 UUID」，Java 侧首次生成并落盘 |
+| 服务端多一种事件 `tts:sentence_end`（文档没有） | 官方实现比文档新 | 协议解析加 `TtsSentenceEnd`，按「一句话结束」处理 |
+| 两处同时测一个模拟器导致「app died」 | 并发测试互相 force-stop | 串行验证；后续加串行锁 |
+
+## 4. 仍缺
+
+- 端侧 ASR 模型（sherpa-onnx）未内置 → 现在默认 `asrMode=cloud`（麦克风 Opus 上行，开箱即用）；
+  `local` 模式需要模型 + JNI 封装，接口已留好（`xz_send_text` / `listen/detect`）。
+- 真机麦克风上行链路（模拟器无麦克风，只验证了编码路径不崩与下行播放）。

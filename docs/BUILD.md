@@ -1,0 +1,89 @@
+# 构建指南
+
+## 0. 环境
+
+| 组件 | 版本 | 说明 |
+|---|---|---|
+| JDK | 17 | AGP 8.7.3 要求 |
+| Android SDK | platform 34 / build-tools 34.0.0 | `minSdk 19`，`targetSdk 34` |
+| Android NDK | 27.2.12479018 | 交叉编译 Rust |
+| Gradle | 8.9 | 项目根 `android/` |
+| Rust | 1.100+ | `aarch64/armv7/i686/x86_64-linux-android` 四个 target |
+| cargo-ndk | 4.x | `cargo ndk` 子命令 |
+
+一次性安装（本机已装好，路径写死在脚本里）：
+
+```bash
+bash scripts/install-toolchain.sh
+```
+
+## 1. 编译 Rust 核心
+
+```bash
+bash scripts/build-rust.sh
+```
+
+等价于：
+
+```bash
+export ANDROID_NDK_HOME=/home/AIcode/android-sdk/ndk/27.2.12479018
+cd rust/core
+cargo ndk -t armeabi-v7a -t arm64-v8a -t x86 -t x86_64 \
+          -o ../../android/app/src/main/jniLibs build --release
+```
+
+产物：`android/app/src/main/jniLibs/<abi>/libxiaozhi_core.so`（release 配置开了 `lto`、`strip`、`panic=abort`）。
+
+## 2. 打 APK
+
+```bash
+cd android
+export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
+export ANDROID_HOME=/home/AIcode/android-sdk
+gradle :app:assembleDebug      # 或 assembleRelease
+```
+
+产物：
+
+- `android/app/build/outputs/apk/debug/app-debug.apk`
+- `android/app/build/outputs/apk/release/app-release.apk`（`release` 用 debug 签名，可直接安装；上架请换自己的 keystore）
+
+## 3. 安装
+
+```bash
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Android 4.4 设备用 `adb install` 或直接把 APK 拷进设备点击安装（需允许“未知来源”）。
+
+## 4. 首次配置
+
+1. 允许麦克风权限（6.0+ 会弹窗；4.4 安装即授权）。
+2. 「设置 → 语音服务」填三样东西（OpenAI 兼容即可）：
+   - ASR：`https://api.openai.com/v1`、模型 `whisper-1`
+   - LLM：同上、模型 `gpt-4o-mini`
+   - TTS：`system`（离线，用系统语音）或 `cloud` + `tts-1`
+3. 「语音与唤醒 → 录制唤醒词」录 3 次「小智小智」（安静环境、正常语速）。
+4. 回主页，说「小智小智」→ 听到应答后直接说问题。
+
+## 5. 单元测试（不需要设备）
+
+```bash
+cd rust/core && cargo test        # 117 个用例：FFT/MFCC/VAD/DTW/KWS/WAV/SSE/配置/闹钟
+```
+
+## 6. 常见问题
+
+| 现象 | 处理 |
+|---|---|
+| `cargo ndk` 报找不到 NDK | 确认 `ANDROID_NDK_HOME` 指向 `ndk/27.2.12479018` |
+| Gradle 卡在下载依赖 | 本机走 Xray 代理，`android/gradle.properties` 已写 `systemProp.*.proxy*` |
+| `ring` 编译失败 | 确认 NDK 版本与 target 齐全：`rustup target list --installed` 应含 4 个 android target |
+| 装机后一唤醒就崩 | 看 `adb logcat -s XZCore`，多为 `.so` 未打包（`abiFilters` 与产物 ABI 不匹配） |
+| 4.4 设备装不上 | `minSdk 19`，但部分 ROM 需要 `android:targetSdkVersion` 降级；可临时把 `targetSdk` 改 28 再装 |
+| 无声音/采集失败 | 「语音与唤醒 → 麦克风自检」看电平；若恒为 -90，检查是否被其他应用占用麦克风 |
+
+## 7. 目录约定
+
+- `jniLibs/` 只放构建产物，**不要手改**；`.so` 由 `scripts/build-rust.sh` 生成。
+- 修改 Rust 接口（`jni_api.rs` 的 `Java_...` 函数名）必须同步 `core/CoreBridge.java`，否则 `UnsatisfiedLinkError`。

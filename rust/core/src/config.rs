@@ -1,0 +1,372 @@
+//! 配置模型：与 Java `SharedPreferences("xiaozhi")/config_json` 完全同构。
+//! 字段语义见 docs/CONFIG.md。
+
+use serde::{Deserialize, Serialize};
+
+use crate::music::MusicConfig;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Config {
+    pub wake: WakeCfg,
+    pub dialog: DialogCfg,
+    pub audio: AudioCfg,
+    pub asr: AsrCfg,
+    pub llm: LlmCfg,
+    pub tts: TtsCfg,
+    pub weather: WeatherCfg,
+    pub ui: UiCfg,
+    pub album: AlbumCfg,
+    pub music: MusicConfig,
+    pub skills: SkillsCfg,
+    pub xiaozhi: XiaozhiCfg,
+}
+
+/// 小智 AI 云端（官方 OTA + WebSocket 协议）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct XiaozhiCfg {
+    pub enabled: bool,
+    pub ota_url: String,
+    pub ws_url: String,
+    pub token: String,
+    pub device_mac: String,
+    pub client_id: String,
+    /// auto / manual / realtime
+    pub mode: String,
+    /// "local"（端侧 ASR 出文本后 detect）| "cloud"（上行 Opus 由云端识别）
+    pub asr_mode: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SkillsCfg {
+    /// 本地技能（倒计时/音量/音乐/报时）总开关
+    pub enabled: bool,
+    /// 播放前是否先播报歌名
+    pub announce_track: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WakeCfg {
+    pub enabled: bool,
+    pub threshold: f32,
+    pub sensitivity: f32,
+    pub cooldown_ms: u32,
+    pub words: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DialogCfg {
+    pub continuous: bool,
+    pub followup_ms: u32,
+    pub max_turns: u32,
+    /// "off" | "keyword" | "any"
+    pub barge_in: String,
+    pub barge_ratio: f32,
+    pub barge_min_ms: u32,
+    pub barge_grace_ms: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AudioCfg {
+    pub input_gain: f32,
+    pub aec: bool,
+    pub sample_rate: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AsrCfg {
+    pub endpoint: String,
+    pub api_key: String,
+    pub model: String,
+    pub language: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LlmCfg {
+    pub endpoint: String,
+    pub api_key: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub max_tokens: u32,
+    pub temperature: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TtsCfg {
+    /// "system" | "cloud"
+    pub engine: String,
+    pub endpoint: String,
+    pub api_key: String,
+    pub model: String,
+    pub voice: String,
+    pub speed: f32,
+    pub rate: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WeatherCfg {
+    pub city: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub refresh_min: u32,
+    pub unit: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UiCfg {
+    pub subtitles: bool,
+    pub caption_lines: u32,
+    pub clock24h: bool,
+    pub brightness: f32,
+    pub night_dim: bool,
+    pub screen_off_min: u32,
+    pub clock_style: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AlbumCfg {
+    pub enabled: bool,
+    pub folder: String,
+    pub interval_sec: u32,
+    pub shuffle: bool,
+    pub ken_burns: bool,
+    pub dim: f32,
+}
+
+impl Default for XiaozhiCfg {
+    fn default() -> Self {
+        XiaozhiCfg {
+            enabled: true,
+            ota_url: "https://api.tenclass.net/xiaozhi/ota/".into(),
+            ws_url: String::new(),
+            token: String::new(),
+            device_mac: String::new(),
+            client_id: String::new(),
+            mode: "auto".into(),
+            // 默认端侧识别；引擎/模型没就绪时自动回落云端（见 AudioPath::use_cloud_asr）
+            asr_mode: "local".into(),
+        }
+    }
+}
+
+impl Default for SkillsCfg {
+    fn default() -> Self {
+        SkillsCfg { enabled: true, announce_track: true }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            wake: WakeCfg::default(),
+            dialog: DialogCfg::default(),
+            audio: AudioCfg::default(),
+            asr: AsrCfg::default(),
+            llm: LlmCfg::default(),
+            tts: TtsCfg::default(),
+            weather: WeatherCfg::default(),
+            ui: UiCfg::default(),
+            album: AlbumCfg::default(),
+            music: MusicConfig::default(),
+            skills: SkillsCfg::default(),
+            xiaozhi: XiaozhiCfg::default(),
+        }
+    }
+}
+
+impl Default for WakeCfg {
+    fn default() -> Self {
+        WakeCfg {
+            enabled: true,
+            threshold: 0.62,
+            sensitivity: 0.5,
+            cooldown_ms: 1200,
+            words: vec!["小智小智".to_string(), "你好小智".to_string()],
+        }
+    }
+}
+
+impl Default for DialogCfg {
+    fn default() -> Self {
+        DialogCfg {
+            continuous: true,
+            followup_ms: 6000,
+            max_turns: 12,
+            barge_in: "keyword".to_string(),
+            barge_ratio: 1.45,
+            barge_min_ms: 320,
+            barge_grace_ms: 260,
+        }
+    }
+}
+
+impl Default for AudioCfg {
+    fn default() -> Self {
+        AudioCfg { input_gain: 1.0, aec: true, sample_rate: 16000 }
+    }
+}
+
+impl Default for AsrCfg {
+    fn default() -> Self {
+        AsrCfg {
+            endpoint: String::new(),
+            api_key: String::new(),
+            model: "whisper-1".to_string(),
+            language: "zh".to_string(),
+        }
+    }
+}
+
+impl Default for LlmCfg {
+    fn default() -> Self {
+        LlmCfg {
+            endpoint: String::new(),
+            api_key: String::new(),
+            model: "gpt-4o-mini".to_string(),
+            system_prompt: "你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。"
+                .to_string(),
+            max_tokens: 300,
+            temperature: 0.6,
+        }
+    }
+}
+
+impl Default for TtsCfg {
+    fn default() -> Self {
+        TtsCfg {
+            engine: "system".to_string(),
+            endpoint: String::new(),
+            api_key: String::new(),
+            model: "tts-1".to_string(),
+            voice: "alloy".to_string(),
+            speed: 1.0,
+            rate: 0.5,
+        }
+    }
+}
+
+impl Default for WeatherCfg {
+    fn default() -> Self {
+        WeatherCfg {
+            city: "北京".to_string(),
+            lat: 39.9042,
+            lon: 116.4074,
+            refresh_min: 30,
+            unit: "c".to_string(),
+        }
+    }
+}
+
+impl Default for UiCfg {
+    fn default() -> Self {
+        UiCfg {
+            subtitles: true,
+            caption_lines: 3,
+            clock24h: true,
+            brightness: 0.85,
+            night_dim: true,
+            screen_off_min: 0,
+            clock_style: "hero".to_string(),
+        }
+    }
+}
+
+impl Default for AlbumCfg {
+    fn default() -> Self {
+        AlbumCfg {
+            enabled: true,
+            folder: String::new(),
+            interval_sec: 20,
+            shuffle: true,
+            ken_burns: true,
+            dim: 0.35,
+        }
+    }
+}
+
+impl Config {
+    /// 解析 JSON；任何字段缺失都用默认值补齐（前向/后向兼容）。
+    pub fn from_json(json: &str) -> Config {
+        serde_json::from_str(json).unwrap_or_default()
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// 只覆盖 JSON 里出现的字段（Java 侧改一个开关时不必回传整份）。
+    pub fn apply_json(&mut self, json: &str) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+            let mut base = serde_json::to_value(&*self).unwrap_or(serde_json::Value::Null);
+            merge(&mut base, v);
+            if let Ok(c) = serde_json::from_value::<Config>(base) {
+                *self = c;
+            }
+        }
+    }
+
+    /// 唤醒灵敏度 0..1 → 阈值
+    pub fn wake_threshold(&self) -> f32 {
+        (0.74 - 0.22 * self.wake.sensitivity.clamp(0.0, 1.0)).clamp(0.35, 0.95)
+    }
+
+    /// 是否具备云端语音链路
+    pub fn cloud_ready(&self) -> bool {
+        !self.asr.endpoint.is_empty() && !self.llm.endpoint.is_empty()
+    }
+}
+
+fn merge(base: &mut serde_json::Value, patch: serde_json::Value) {
+    match (base, patch) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(p)) => {
+            for (k, v) in p {
+                merge(b.entry(k).or_insert(serde_json::Value::Null), v);
+            }
+        }
+        (b, p) => *b = p,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_roundtrip() {
+        let c = Config::default();
+        let j = c.to_json();
+        let c2 = Config::from_json(&j);
+        assert_eq!(c2.dialog.barge_in, "keyword");
+        assert_eq!(c2.wake.words.len(), 2);
+    }
+
+    #[test]
+    fn partial_patch_keeps_other_fields() {
+        let mut c = Config::default();
+        c.apply_json(r#"{"dialog":{"bargeIn":"any"}}"#);
+        assert_eq!(c.dialog.barge_in, "any");
+        assert!(c.dialog.continuous);
+        assert_eq!(c.weather.city, "北京");
+    }
+
+    #[test]
+    fn sensitivity_maps_to_threshold() {
+        let mut c = Config::default();
+        c.wake.sensitivity = 0.0;
+        let hi = c.wake_threshold();
+        c.wake.sensitivity = 1.0;
+        let lo = c.wake_threshold();
+        assert!(hi > lo, "sensitivity 越大阈值越低: {} {}", hi, lo);
+    }
+}

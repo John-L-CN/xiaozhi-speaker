@@ -1,0 +1,3 @@
+-keep class com.xiaozhi.speaker.core.CoreBridge { *; }
+-keepclasseswithmembernames class * { native <methods>; }
+-dontwarn org.conscrypt.**

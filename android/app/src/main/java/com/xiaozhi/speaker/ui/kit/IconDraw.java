@@ -1,0 +1,402 @@
+package com.xiaozhi.speaker.ui.kit;
+
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+
+/**
+ * 纯 Canvas 线性图标（24×24 网格），不依赖 vector drawable，4.4 全兼容。
+ * 用法：{@code IconDraw.draw(canvas, IconDraw.MIC, cx, cy, size, color, strokeDp)}。
+ */
+public final class IconDraw {
+
+    public static final int MIC = 1, MIC_OFF = 2, GEAR = 3, CLOCK = 4, ALARM = 5, PHOTO = 6,
+            CLOUD = 7, WIFI = 8, KEY = 9, INFO = 10, CHEVRON_R = 11, CHEVRON_L = 12, CHECK = 13,
+            PLUS = 14, CLOSE = 15, STOP = 16, SUN = 17, MOON = 18, SPEAKER = 19, LIST = 20,
+            VOLUME = 21, WAVE = 22, INTERRUPT = 23, TEXT = 24, FOLDER = 25, BOLT = 26,
+            WEATHER_SUN = 27, WEATHER_CLOUD = 28, WEATHER_RAIN = 29, WEATHER_SNOW = 30,
+            WEATHER_THUNDER = 31, WEATHER_FOG = 32, THERMOMETER = 33, HUMIDITY = 34, BACK = 35,
+            DOTS = 36, HEART = 37, TRASH = 38, BELL = 39;
+
+    private IconDraw() {
+    }
+
+    public static void draw(Canvas c, int icon, float cx, float cy, float sizePx, int color, float strokeDp) {
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setColor(color);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(Theme.dp(strokeDp));
+        p.setStrokeCap(Paint.Cap.ROUND);
+        p.setStrokeJoin(Paint.Join.ROUND);
+        float s = sizePx / 24f;
+        c.save();
+        c.translate(cx - sizePx / 2f, cy - sizePx / 2f);
+        c.scale(s, s);
+        drawPath(c, p, icon);
+        c.restore();
+    }
+
+    public static void draw(Canvas c, int icon, float cx, float cy, float sizePx, int color) {
+        draw(c, icon, cx, cy, sizePx, color, 1.7f);
+    }
+
+    private static void drawPath(Canvas c, Paint p, int icon) {
+        Path path = new Path();
+        switch (icon) {
+            case MIC:
+                roundRect(c, p, 9, 3, 15, 13, 3);
+                path.reset();
+                path.moveTo(5, 11);
+                path.quadTo(5, 17, 12, 17);
+                path.quadTo(19, 17, 19, 11);
+                c.drawPath(path, p);
+                line(c, p, 12, 17, 12, 21);
+                line(c, p, 8.5f, 21, 15.5f, 21);
+                break;
+            case MIC_OFF:
+                roundRect(c, p, 9, 3, 15, 13, 3);
+                path.reset();
+                path.moveTo(5, 11);
+                path.quadTo(5, 17, 12, 17);
+                path.quadTo(19, 17, 19, 11);
+                c.drawPath(path, p);
+                line(c, p, 12, 17, 12, 21);
+                line(c, p, 4, 4, 20, 20);
+                break;
+            case GEAR:
+                circle(c, p, 12, 12, 3.2f);
+                circle(c, p, 12, 12, 7.2f);
+                for (int i = 0; i < 8; i++) {
+                    double a = Math.PI / 4 * i;
+                    line(c, p, 12 + (float) Math.cos(a) * 7.2f, 12 + (float) Math.sin(a) * 7.2f,
+                            12 + (float) Math.cos(a) * 9.6f, 12 + (float) Math.sin(a) * 9.6f);
+                }
+                break;
+            case CLOCK:
+                circle(c, p, 12, 12, 8.6f);
+                line(c, p, 12, 7.5f, 12, 12.4f);
+                line(c, p, 12, 12.4f, 15.4f, 14.2f);
+                break;
+            case ALARM:
+                circle(c, p, 12, 13, 7.4f);
+                line(c, p, 12, 9.4f, 12, 13.2f);
+                line(c, p, 12, 13.2f, 14.6f, 14.8f);
+                path.reset();
+                path.moveTo(4.2f, 5.2f);
+                path.lineTo(7.4f, 2.6f);
+                c.drawPath(path, p);
+                path.reset();
+                path.moveTo(19.8f, 5.2f);
+                path.lineTo(16.6f, 2.6f);
+                c.drawPath(path, p);
+                line(c, p, 6.6f, 21.4f, 9.2f, 19.4f);
+                line(c, p, 17.4f, 21.4f, 14.8f, 19.4f);
+                break;
+            case PHOTO:
+                roundRect(c, p, 3, 4.6f, 21, 19.4f, 3);
+                circle(c, p, 8.6f, 9.6f, 1.7f);
+                path.reset();
+                path.moveTo(4.4f, 17.6f);
+                path.lineTo(9.8f, 12.4f);
+                path.lineTo(13.4f, 15.8f);
+                path.lineTo(16.6f, 12.8f);
+                path.lineTo(20, 16.2f);
+                c.drawPath(path, p);
+                break;
+            case CLOUD:
+                path.reset();
+                path.moveTo(7.4f, 18);
+                path.quadTo(3.4f, 18, 3.4f, 14.6f);
+                path.quadTo(3.4f, 11.4f, 6.8f, 11.2f);
+                path.quadTo(7.6f, 6.8f, 12.2f, 6.8f);
+                path.quadTo(16.6f, 6.8f, 17.4f, 11);
+                path.quadTo(20.8f, 11.4f, 20.8f, 14.6f);
+                path.quadTo(20.8f, 18, 16.8f, 18);
+                path.close();
+                c.drawPath(path, p);
+                break;
+            case WIFI:
+                path.reset();
+                path.moveTo(3.4f, 9.4f);
+                path.quadTo(12, 2.6f, 20.6f, 9.4f);
+                c.drawPath(path, p);
+                path.reset();
+                path.moveTo(6.6f, 13);
+                path.quadTo(12, 8.6f, 17.4f, 13);
+                c.drawPath(path, p);
+                path.reset();
+                path.moveTo(9.8f, 16.6f);
+                path.quadTo(12, 14.8f, 14.2f, 16.6f);
+                c.drawPath(path, p);
+                filled(c, p, 12, 19.6f, 1.5f);
+                break;
+            case KEY:
+                circle(c, p, 8, 8, 4.2f);
+                line(c, p, 11, 11, 19.6f, 19.6f);
+                line(c, p, 16.4f, 16.4f, 18.4f, 14.4f);
+                line(c, p, 18.8f, 18.8f, 20.6f, 17);
+                break;
+            case INFO:
+                circle(c, p, 12, 12, 8.6f);
+                filled(c, p, 12, 8, 1.15f);
+                line(c, p, 12, 11.4f, 12, 16.2f);
+                break;
+            case CHEVRON_R:
+            case BACK:
+                path.reset();
+                path.moveTo(9.6f, 5.6f);
+                path.lineTo(16, 12);
+                path.lineTo(9.6f, 18.4f);
+                c.drawPath(path, p);
+                break;
+            case CHEVRON_L:
+                path.reset();
+                path.moveTo(14.4f, 5.6f);
+                path.lineTo(8, 12);
+                path.lineTo(14.4f, 18.4f);
+                c.drawPath(path, p);
+                break;
+            case CHECK:
+                path.reset();
+                path.moveTo(4.6f, 12.6f);
+                path.lineTo(9.6f, 17.6f);
+                path.lineTo(19.6f, 6.4f);
+                c.drawPath(path, p);
+                break;
+            case PLUS:
+                line(c, p, 12, 5, 12, 19);
+                line(c, p, 5, 12, 19, 12);
+                break;
+            case CLOSE:
+                line(c, p, 6, 6, 18, 18);
+                line(c, p, 18, 6, 6, 18);
+                break;
+            case STOP:
+                roundRect(c, p, 7, 7, 17, 17, 2.4f);
+                break;
+            case SUN:
+                circle(c, p, 12, 12, 4.2f);
+                for (int i = 0; i < 8; i++) {
+                    double a = Math.PI / 4 * i;
+                    line(c, p, 12 + (float) Math.cos(a) * 6.6f, 12 + (float) Math.sin(a) * 6.6f,
+                            12 + (float) Math.cos(a) * 9.2f, 12 + (float) Math.sin(a) * 9.2f);
+                }
+                break;
+            case MOON:
+                path.reset();
+                path.addArc(new RectF(4.4f, 3.2f, 18.4f, 20.4f), -70, 250);
+                path.quadTo(11, 17, 8.6f, 8.6f);
+                c.drawPath(path, p);
+                break;
+            case SPEAKER:
+                path.reset();
+                path.moveTo(4.6f, 9.4f);
+                path.lineTo(8.6f, 9.4f);
+                path.lineTo(13, 5.2f);
+                path.lineTo(13, 18.8f);
+                path.lineTo(8.6f, 14.6f);
+                path.lineTo(4.6f, 14.6f);
+                path.close();
+                c.drawPath(path, p);
+                path.reset();
+                path.moveTo(16, 9.4f);
+                path.quadTo(18.4f, 12, 16, 14.6f);
+                c.drawPath(path, p);
+                break;
+            case LIST:
+                line(c, p, 4, 7, 20, 7);
+                line(c, p, 4, 12, 20, 12);
+                line(c, p, 4, 17, 20, 17);
+                break;
+            case VOLUME:
+                path.reset();
+                path.moveTo(4.6f, 9.4f);
+                path.lineTo(8.6f, 9.4f);
+                path.lineTo(13, 5.2f);
+                path.lineTo(13, 18.8f);
+                path.lineTo(8.6f, 14.6f);
+                path.lineTo(4.6f, 14.6f);
+                path.close();
+                c.drawPath(path, p);
+                path.reset();
+                path.moveTo(16, 8.4f);
+                path.quadTo(19.4f, 12, 16, 15.6f);
+                c.drawPath(path, p);
+                path.reset();
+                path.moveTo(18, 5.6f);
+                path.quadTo(23, 12, 18, 18.4f);
+                c.drawPath(path, p);
+                break;
+            case WAVE:
+                for (int i = 0; i < 5; i++) {
+                    float h = 3f + (i % 2 == 0 ? 5.4f : 2.6f);
+                    line(c, p, 5 + i * 3.5f, 12 - h, 5 + i * 3.5f, 12 + h);
+                }
+                break;
+            case INTERRUPT:
+                path.reset();
+                path.moveTo(12, 3.4f);
+                path.lineTo(20.4f, 20.6f);
+                path.lineTo(3.6f, 20.6f);
+                path.close();
+                c.drawPath(path, p);
+                line(c, p, 12, 9.4f, 12, 14.4f);
+                filled(c, p, 12, 17.2f, 1.1f);
+                break;
+            case TEXT:
+                line(c, p, 4, 6.4f, 20, 6.4f);
+                line(c, p, 12, 6.4f, 12, 19);
+                line(c, p, 8.4f, 19, 15.6f, 19);
+                break;
+            case FOLDER:
+                path.reset();
+                path.moveTo(3.4f, 7.4f);
+                path.lineTo(10, 7.4f);
+                path.lineTo(11.8f, 9.6f);
+                path.lineTo(20.6f, 9.6f);
+                path.lineTo(20.6f, 18.4f);
+                path.lineTo(3.4f, 18.4f);
+                path.close();
+                c.drawPath(path, p);
+                break;
+            case BOLT:
+                path.reset();
+                path.moveTo(13.4f, 3.4f);
+                path.lineTo(7, 13.4f);
+                path.lineTo(11.6f, 13.4f);
+                path.lineTo(10.2f, 20.6f);
+                path.lineTo(17, 10.2f);
+                path.lineTo(12.2f, 10.2f);
+                path.close();
+                c.drawPath(path, p);
+                break;
+            case WEATHER_SUN:
+                circle(c, p, 12, 12, 4.6f);
+                for (int i = 0; i < 8; i++) {
+                    double a = Math.PI / 4 * i;
+                    line(c, p, 12 + (float) Math.cos(a) * 6.8f, 12 + (float) Math.sin(a) * 6.8f,
+                            12 + (float) Math.cos(a) * 9.4f, 12 + (float) Math.sin(a) * 9.4f);
+                }
+                break;
+            case WEATHER_CLOUD:
+                drawPath(c, p, CLOUD);
+                break;
+            case WEATHER_RAIN:
+                path.reset();
+                path.moveTo(6.4f, 13.4f);
+                path.quadTo(3, 13.4f, 3, 10.6f);
+                path.quadTo(3, 7.8f, 6, 7.6f);
+                path.quadTo(6.8f, 3.8f, 11.4f, 3.8f);
+                path.quadTo(15.6f, 3.8f, 16.4f, 7.4f);
+                path.quadTo(19.6f, 7.8f, 19.6f, 10.6f);
+                path.quadTo(19.6f, 13.4f, 16, 13.4f);
+                c.drawPath(path, p);
+                line(c, p, 8, 16.4f, 7, 20);
+                line(c, p, 12.4f, 16.4f, 11.4f, 20);
+                line(c, p, 16.8f, 16.4f, 15.8f, 20);
+                break;
+            case WEATHER_SNOW:
+                for (int i = 0; i < 3; i++) {
+                    float x = 7.4f + i * 4.6f;
+                    line(c, p, x - 1.8f, 16.4f, x + 1.8f, 20);
+                    line(c, p, x + 1.8f, 16.4f, x - 1.8f, 20);
+                }
+                drawPath(c, p, CLOUD);
+                break;
+            case WEATHER_THUNDER:
+                drawPath(c, p, CLOUD);
+                path.reset();
+                path.moveTo(13, 12.4f);
+                path.lineTo(9.6f, 17.4f);
+                path.lineTo(12.4f, 17.4f);
+                path.lineTo(11.4f, 21.6f);
+                path.lineTo(15.6f, 16);
+                path.lineTo(12.8f, 16);
+                path.close();
+                c.drawPath(path, p);
+                break;
+            case WEATHER_FOG:
+                line(c, p, 4.6f, 9, 19.4f, 9);
+                line(c, p, 3, 13, 17.8f, 13);
+                line(c, p, 6.4f, 17, 21, 17);
+                break;
+            case THERMOMETER:
+                roundRect(c, p, 9.6f, 3, 14.4f, 15, 2.4f);
+                circle(c, p, 12, 17.4f, 3.2f);
+                line(c, p, 12, 17.4f, 12, 10.4f);
+                break;
+            case HUMIDITY:
+                path.reset();
+                path.moveTo(12, 3.4f);
+                path.quadTo(19.4f, 12.4f, 12, 20.4f);
+                path.quadTo(4.6f, 12.4f, 12, 3.4f);
+                path.close();
+                c.drawPath(path, p);
+                break;
+            case DOTS:
+                filled(c, p, 6, 12, 1.4f);
+                filled(c, p, 12, 12, 1.4f);
+                filled(c, p, 18, 12, 1.4f);
+                break;
+            case HEART:
+                path.reset();
+                path.moveTo(12, 20.4f);
+                path.quadTo(3, 14.4f, 3, 9.4f);
+                path.quadTo(3, 4.4f, 8, 4.4f);
+                path.quadTo(12, 4.4f, 12, 8.4f);
+                path.quadTo(12, 4.4f, 16, 4.4f);
+                path.quadTo(21, 4.4f, 21, 9.4f);
+                path.quadTo(21, 14.4f, 12, 20.4f);
+                c.drawPath(path, p);
+                break;
+            case TRASH:
+                line(c, p, 4, 6.6f, 20, 6.6f);
+                roundRect(c, p, 6.4f, 6.6f, 17.6f, 20.4f, 2);
+                line(c, p, 9.6f, 6.6f, 9.6f, 4);
+                line(c, p, 14.4f, 6.6f, 14.4f, 4);
+                line(c, p, 9.6f, 4, 14.4f, 4);
+                break;
+            case BELL:
+                path.reset();
+                path.moveTo(5.4f, 17.4f);
+                path.lineTo(6.6f, 15.6f);
+                path.lineTo(6.6f, 10.4f);
+                path.quadTo(6.6f, 4.6f, 12, 4.6f);
+                path.quadTo(17.4f, 4.6f, 17.4f, 10.4f);
+                path.lineTo(17.4f, 15.6f);
+                path.lineTo(18.6f, 17.4f);
+                path.close();
+                c.drawPath(path, p);
+                path.reset();
+                path.moveTo(9.6f, 17.4f);
+                path.quadTo(12, 21.4f, 14.4f, 17.4f);
+                c.drawPath(path, p);
+                break;
+            default:
+                circle(c, p, 12, 12, 8.6f);
+                break;
+        }
+    }
+
+    private static void line(Canvas c, Paint p, float x1, float y1, float x2, float y2) {
+        c.drawLine(x1, y1, x2, y2, p);
+    }
+
+    private static void circle(Canvas c, Paint p, float x, float y, float r) {
+        p.setStyle(Paint.Style.STROKE);
+        c.drawCircle(x, y, r, p);
+    }
+
+    private static void filled(Canvas c, Paint p, float x, float y, float r) {
+        Paint.Style old = p.getStyle();
+        p.setStyle(Paint.Style.FILL);
+        c.drawCircle(x, y, r, p);
+        p.setStyle(old);
+    }
+
+    private static void roundRect(Canvas c, Paint p, float l, float t, float r, float b, float rad) {
+        p.setStyle(Paint.Style.STROKE);
+        c.drawRoundRect(new RectF(l, t, r, b), rad, rad, p);
+    }
+}

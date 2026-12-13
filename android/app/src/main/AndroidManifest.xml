@@ -1,0 +1,146 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.SET_ALARM" />
+    <uses-permission android:name="android.permission.DISABLE_KEYGUARD" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <!-- 天气「用当前定位」按钮：仅取最后已知位置，不做持续定位 -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- 闹钟必须准点：12+ 需要精确闹钟权限，闹钟类应用可用 USE_EXACT_ALARM 自动授予 -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+
+    <uses-feature android:name="android.hardware.microphone" android:required="true" />
+
+    <application
+        android:allowBackup="true"
+        android:hardwareAccelerated="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="false"
+        android:usesCleartextTraffic="true"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".ui.HomeActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|smallestScreenSize|screenLayout"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".ui.settings.SettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="@string/settings" />
+
+        <activity
+            android:name=".ui.settings.VoiceSettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="@string/settings_voice" />
+
+        <activity
+            android:name=".ui.settings.InterruptSettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="@string/settings_interrupt" />
+
+        <activity
+            android:name=".ui.settings.DisplaySettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="@string/settings_display" />
+
+        <activity
+            android:name=".ui.settings.AlbumSettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="@string/settings_album" />
+
+        <activity
+            android:name=".ui.settings.WeatherSettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="@string/settings_weather" />
+
+        <activity
+            android:name=".ui.settings.MusicSettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="音乐与技能" />
+
+        <activity
+            android:name=".ui.settings.XiaozhiSettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="小智 AI" />
+
+        <activity
+            android:name=".ui.settings.FolderPickerActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="@string/settings_album" />
+
+        <activity
+            android:name=".ui.settings.AboutActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="@string/settings_about" />
+
+        <activity
+            android:name=".ui.alarm.AlarmListActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="@string/alarm" />
+
+        <activity
+            android:name=".ui.alarm.AlarmEditActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="@string/alarm_edit" />
+
+        <activity
+            android:name=".ui.alarm.RingActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape"
+            android:showOnLockScreen="true"
+            android:theme="@style/RingTheme"
+            android:turnScreenOn="true" />
+
+        <service
+            android:name=".service.SpeakerService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+        <service
+            android:name=".service.AlarmSoundService"
+            android:exported="false" />
+
+        <receiver
+            android:name=".service.AlarmReceiver"
+            android:exported="false" />
+
+        <!-- 倒计时到点：由 SkillRouter 排 PendingIntent（类名字符串形式），label 走 extra -->
+        <receiver
+            android:name=".service.TimerReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".service.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

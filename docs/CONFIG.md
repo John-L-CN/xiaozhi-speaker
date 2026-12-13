@@ -1,0 +1,122 @@
+# 配置模型（Java 与 Rust 共享，唯一真相）
+
+存储：`SharedPreferences("xiaozhi")` 里键 `config_json` 保存整份 JSON；Rust 通过
+`nativeSetConfig(json)` 拿到同一份内容。**任何新增字段必须同时改 Java 默认值与 Rust 结构体**。
+
+```json
+{
+  "wake": {
+    "enabled": true,
+    "threshold": 0.62,
+    "sensitivity": 0.5,
+    "cooldownMs": 1200,
+    "words": ["小智小智", "你好小智"]
+  },
+  "dialog": {
+    "continuous": true,
+    "followupMs": 6000,
+    "maxTurns": 12,
+    "bargeIn": "keyword",
+    "bargeRatio": 1.45,
+    "bargeMinMs": 320,
+    "bargeGraceMs": 260
+  },
+  "audio": {
+    "inputGain": 1.0,
+    "aec": true,
+    "sampleRate": 16000
+  },
+  "asr": { "endpoint": "", "apiKey": "", "model": "whisper-1", "language": "zh" },
+  "llm": {
+    "endpoint": "", "apiKey": "", "model": "gpt-4o-mini",
+    "systemPrompt": "你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。",
+    "maxTokens": 300, "temperature": 0.6
+  },
+  "tts": {
+    "engine": "system", "endpoint": "", "apiKey": "", "model": "tts-1",
+    "voice": "alloy", "speed": 1.0, "rate": 0.5
+  },
+  "weather": { "city": "北京", "lat": 39.9042, "lon": 116.4074, "refreshMin": 30, "unit": "c" },
+  "ui": {
+    "subtitles": true, "captionLines": 3, "clock24h": true,
+    "brightness": 0.85, "nightDim": true, "screenOffMin": 0,
+    "clockStyle": "hero"
+  },
+  "album": { "enabled": true, "folder": "", "intervalSec": 20, "shuffle": true, "kenBurns": true, "dim": 0.35 },
+  "music": {
+    "base": "", "searchPath": "/search?keyword={keyword}&page=1&limit={limit}",
+    "urlPath": "/url?id={id}", "directUrl": "", "timeoutMs": 15000, "limit": 8
+  },
+  "skills": { "enabled": true, "announceTrack": true }
+}
+```
+
+### 音乐源（`music`）
+
+兼容洛雪音乐生态的 HTTP 服务：`{base}` + `searchPath`（`{keyword}`/`{limit}` 占位）+ `urlPath`（`{id}` 占位）。
+解析时兼容多种返回结构（`data[]` / `data.list[]` / `songs[]`，字段 `name|songname|title`、
+`singer|artist|artists`、`id|songmid|hash`），取流兼容 `data:"url"` / `data.url` / `url`。
+`directUrl` 非空时直接播这个地址（调试/单曲循环用）。
+
+### 本地技能（`skills`）
+
+`enabled` 打开后，识别文本先过本地意图解析（`rust/core/src/skills.rs`），命中就直接执行、
+不走云端，零延迟且断网可用：倒计时/取消倒计时/设闹钟/播放暂停切歌/音量增减与静音/报时/日期/天气/停止。
+未命中才交给云端对话。
+
+字段语义要点：
+
+- `dialog.bargeIn`: `"off" | "keyword" | "any"`
+  - `off`：播报时完全不响应打断，只能点屏幕上的「停止」。
+  - `keyword`：播报时必须再次命中唤醒词才打断（抗噪最强，适合无 AEC 设备）。
+  - `any`：播报时任何人声（超过自适应回声门）持续 `bargeMinMs` 即打断。
+- `bargeRatio`：回声门倍数。播报期间用实测回声电平做基线，输入能量必须超过
+  `回声基线 * bargeRatio` 才可能触发，`1.2` 很敏感、`2.0` 很保守。
+- `bargeGraceMs`：每次播报开始后的静默期（防 TTS 起播爆音）。
+- `wake.sensitivity` 0..1：UI 滑块，映射为 `threshold = 0.74 - 0.22 * sensitivity`。
+- `wake.words`：模板名。模板本体存 `files/wake/<hash>.json`（Rust 管理），
+  词表为空时唤醒功能不可用（UI 引导录制）。
+- `tts.engine`: `"system"`（安卓自带 TTS，离线可用）或 `"cloud"`（OpenAI 兼容 `/audio/speech`）。
+- `tts.rate`：系统 TTS 语速 0..1，映射 `setSpeechRate(0.6 + 0.8*rate)`。
+- `weather.lat/lon` 为 0 时由 `geocode(city)` 自动补全。
+- `album.folder`：绝对路径，空 = 使用内置渐变背景。
+
+## 闹钟规则（`Alarm.rules`，多选 OR）
+
+规则由 Rust 解释（`rust/core/src/alarm.rs`），Java 只存 JSON。一条闹钟可以挂多条规则，
+任意命中即响；同一天命中多条时取最早的时间。
+
+```json
+{"kind":"once","date":"2026-12-25"}
+{"kind":"daily"}
+{"kind":"weekdays","days":[1,3,5]}
+{"kind":"legalWorkday"}
+{"kind":"legalRestDay"}
+{"kind":"interval","days":3,"anchor":"2026-12-01"}
+{"kind":"monthlyDay","day":31}
+{"kind":"monthlyDay","day":-1}
+{"kind":"specificDates","dates":["1225","2026-05-01"]}
+{"kind":"shift","anchor":"2026-12-14","cycle":["day","night","off","off"],
+ "dayHour":7,"dayMinute":30,"nightHour":19,"nightMinute":30}
+{"kind":"bigSmallWeek","big":true,"anchorMonday":"2026-12-07"}
+```
+
+- `legalWorkday` / `legalRestDay` 查节假日日历（`files/holidays/{year}.json`，来源
+  [NateScarlet/holiday-cn](https://github.com/NateScarlet/holiday-cn)，CC0），能正确处理
+  春节/国庆与**调休补班**；没有数据时退回「周一~周五」并在设置页标 `stale`。
+- `shift` 的 `cycle` 元素只能是 `"day"`（白班）/`"night"`（夜班）/`"off"`（休息），
+  周期长度任意（上二休二、白夜休休、四班三倒都能描述），白/夜班可以不同时间。
+- `bigSmallWeek`：`anchorMonday` 所在的周按 `big` 解释，之后一周隔一周交替；大周六天班、小周五天班。
+
+## 闹钟数据（独立文件 `files/alarms.json`）
+
+```json
+{ "alarms": [ {
+  "id": "a1712", "hour": 7, "minute": 30, "enabled": true,
+  "label": "起床", "repeat": [1,2,3,4,5],   // 1=周一 … 7=周日，空数组=仅一次
+  "ringtone": "system", "vibrate": true, "fadeSec": 20, "snoozeMin": 9,
+  "speakWeather": true, "nextAtMs": 0
+} ] }
+```
+
+`nextAtMs` 由 Rust `alarm::next_trigger` 计算，Java 用它去 `AlarmManager.setExact`。

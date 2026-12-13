@@ -1,0 +1,1558 @@
+//! 流水线编排：麦克风 PCM → VAD/KWS → 状态机 → ASR/LLM/TTS → 事件队列 + PCM 环形缓冲。
+//!
+//! 线程模型：
+//! - **音频线程**：Java 每 20ms 调一次 `push_pcm`，只做 DSP 与入队，绝不阻塞网络；
+//! - **工作线程**：串行处理「识别 → 思考 → 合成」，所有网络都在这里；
+//! - **播放线程**：Java 通过 `tts_pcm_read` 拉取云端 TTS 的 PCM。
+//!
+//! 打断仲裁在音频线程内完成（延迟最低），通过 `Shared::interrupt` 让工作线程尽快放弃。
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::alarm::{Alarm, Ctx as AlarmCtx};
+use crate::civil;
+use crate::holiday::{self, Holidays};
+use crate::config::Config;
+use crate::dsp::kws::{self, Kws, KwsConfig, Template};
+use crate::dsp::resample;
+use crate::dsp::vad::{Vad, VadConfig};
+use crate::event::Event;
+use crate::music;
+use crate::net::{asr, llm, tts, weather};
+use crate::skills;
+use crate::state::{now_ms, BargeMode, EchoGate, Session, State};
+use crate::xiaozhi::session::{Cmd as XzCmd, XzSession};
+
+const FRAME: usize = 320; // 20ms @16k
+const HOP: usize = 160; // 10ms @16k
+const SR: u32 = 16000;
+const PRE_ROLL_FRAMES: usize = 15; // 300ms
+const MAX_UTTERANCE_MS: u32 = 12_000;
+const END_SILENCE_MS: u32 = 900;
+const LISTEN_TIMEOUT_MS: u64 = 6000;
+const ENROLL_TAKE_MAX_MS: u32 = 3000;
+const ENROLL_TAKE_END_SILENCE_MS: u32 = 600;
+const ENROLL_TAKES: usize = 3;
+
+// ───────────────────────── 共享状态 ─────────────────────────
+
+pub struct Shared {
+    /// 法定节假日日历（供闹钟规则与 UI 查询）
+    holidays: Mutex<Holidays>,
+    events: Mutex<VecDeque<Event>>,
+    tts_pcm: Mutex<VecDeque<i16>>,
+    tts_rate: Mutex<u32>,
+    /// 工作线程需要尽快放弃当前回合
+    interrupt: AtomicBool,
+    pub playing: AtomicBool,
+    /// 小智下行 Opus 包（每个 Vec 是一个完整 60ms 包）
+    tts_opus: Mutex<VecDeque<Vec<u8>>>,
+    /// 小智下行采样率
+    down_rate: AtomicU32,
+}
+
+impl Shared {
+    fn new() -> Shared {
+        Shared {
+            holidays: Mutex::new(Holidays::new(std::env::temp_dir().join("xz-holidays-tmp"))),
+            events: Mutex::new(VecDeque::new()),
+            tts_pcm: Mutex::new(VecDeque::new()),
+            tts_rate: Mutex::new(24000),
+            interrupt: AtomicBool::new(false),
+            playing: AtomicBool::new(false),
+            tts_opus: Mutex::new(VecDeque::new()),
+            down_rate: AtomicU32::new(24_000),
+        }
+    }
+
+    pub fn push_event(&self, e: Event) {
+        let mut q = self.events.lock().unwrap();
+        if q.len() >= 512 {
+            q.drain(0..256);
+        }
+        q.push_back(e);
+    }
+
+    pub fn poll_event(&self) -> Option<Event> {
+        self.events.lock().unwrap().pop_front()
+    }
+
+    pub fn tts_available(&self) -> usize {
+        self.tts_pcm.lock().unwrap().len() * 2
+    }
+
+    pub fn tts_read(&self, out: &mut [u8]) -> usize {
+        let mut q = self.tts_pcm.lock().unwrap();
+        let max = out.len() / 2;
+        let n = max.min(q.len());
+        for i in 0..n {
+            let s = q[i];
+            out[i * 2] = (s & 0xff) as u8;
+            out[i * 2 + 1] = ((s >> 8) & 0xff) as u8;
+        }
+        q.drain(0..n);
+        n * 2
+    }
+
+    pub fn tts_clear(&self) {
+        self.tts_pcm.lock().unwrap().clear();
+    }
+
+    fn tts_push(&self, pcm: &[i16], rate: u32) {
+        *self.tts_rate.lock().unwrap() = rate;
+        let mut q = self.tts_pcm.lock().unwrap();
+        q.extend(pcm.iter().copied());
+        // 上限 60 秒，防止异常数据撑爆内存
+        let cap = (rate as usize) * 60;
+        while q.len() > cap {
+            q.pop_front();
+        }
+    }
+
+    pub fn tts_rate(&self) -> u32 {
+        *self.tts_rate.lock().unwrap()
+    }
+
+    // ---- 小智 Opus ----
+
+    pub fn push_tts_opus(&self, pkt: Vec<u8>) {
+        let mut q = self.tts_opus.lock().unwrap();
+        q.push_back(pkt);
+        // 60ms 一包，600 包 ≈ 36 秒，够长又不至于吃光内存
+        while q.len() > 600 {
+            q.pop_front();
+        }
+    }
+
+    /// 取一个完整 Opus 包到 dst；返回字节数（0 = 没有）。
+    pub fn tts_opus_next(&self, dst: &mut [u8]) -> usize {
+        let mut q = self.tts_opus.lock().unwrap();
+        match q.pop_front() {
+            Some(pkt) => {
+                let n = pkt.len().min(dst.len());
+                dst[..n].copy_from_slice(&pkt[..n]);
+                n
+            }
+            None => 0,
+        }
+    }
+
+    pub fn tts_opus_available(&self) -> usize {
+        self.tts_opus.lock().unwrap().len()
+    }
+
+    pub fn clear_tts_opus(&self) {
+        self.tts_opus.lock().unwrap().clear();
+    }
+
+    pub fn set_down_rate(&self, r: u32) {
+        self.down_rate.store(r.max(8000), Ordering::Relaxed);
+    }
+
+    pub fn down_rate(&self) -> u32 {
+        self.down_rate.load(Ordering::Relaxed)
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Relaxed)
+    }
+}
+
+// ───────────────────────── 重采样（带状态） ─────────────────────────
+
+struct Stream {
+    sr_in: u32,
+    pos: f32,
+    prev: f32,
+}
+
+impl Stream {
+    fn new(sr_in: u32) -> Stream {
+        Stream { sr_in: if sr_in == 0 { SR } else { sr_in }, pos: 0.0, prev: 0.0 }
+    }
+
+    fn push(&mut self, pcm: &[i16], gain: f32) -> Vec<f32> {
+        let g = gain.clamp(0.1, 4.0);
+        let mut buf: Vec<f32> = Vec::with_capacity(pcm.len() + 1);
+        buf.push(self.prev);
+        for s in pcm {
+            buf.push((*s as f32 / 32768.0) * g);
+        }
+        if self.sr_in == SR {
+            self.prev = *buf.last().unwrap();
+            return buf[1..].to_vec();
+        }
+        let step = self.sr_in as f32 / SR as f32;
+        let mut out = Vec::with_capacity((buf.len() as f32 / step) as usize + 2);
+        let mut pos = self.pos;
+        while (pos as usize) + 1 < buf.len() {
+            let i = pos as usize;
+            let frac = pos - i as f32;
+            out.push(buf[i] * (1.0 - frac) + buf[i + 1] * frac);
+            pos += step;
+        }
+        self.pos = (pos - (buf.len() - 1) as f32).max(0.0);
+        self.prev = *buf.last().unwrap();
+        out
+    }
+}
+
+// ───────────────────────── 音频路径状态 ─────────────────────────
+
+pub struct AudioPath {
+    pub cfg: Config,
+    vad: Vad,
+    kws: Kws,
+    stream: Stream,
+    pending: Vec<f32>,
+    pub rec: Vec<f32>,
+    preroll: VecDeque<f32>,
+    pub had_speech: bool,
+    listen_deadline: u64,
+    pub followup_deadline: u64,
+    last_wake_ms: u64,
+    gate: EchoGate,
+    state: State,
+    level_db: f32,
+    pub session: Session,
+    /// 小智会话（云端 ASR 模式下由音频线程直接控制 uplink）
+    pub xz: Option<Arc<XzSession>>,
+    /// 端侧 ASR：本轮录音留在这里等 Java 取走识别
+    pub pending_utterance: Option<(u64, Vec<f32>)>,
+    /// 端侧 ASR 引擎是否可用（Java 上报）
+    pub asr_local_ready: bool,
+    // 录制
+    enrolling: bool,
+    enroll_name: String,
+    enroll_buf: Vec<f32>,
+    enroll_takes: usize,
+    enroll_speech: bool,
+    enroll_silent_ms: u32,
+    templates: Vec<Template>,
+    wake_dir: PathBuf,
+    last_weather_ms: u64,
+}
+
+impl AudioPath {
+    fn new(cfg: Config, wake_dir: PathBuf) -> AudioPath {
+        let kcfg = KwsConfig { threshold: cfg.wake_threshold(), cooldown_ms: cfg.wake.cooldown_ms, ..KwsConfig::default() };
+        let templates = load_templates(&wake_dir);
+        let mut kws = Kws::new(kcfg);
+        kws.set_templates(templates.clone());
+        AudioPath {
+            stream: Stream::new(cfg.audio.sample_rate),
+            vad: Vad::new(VadConfig::default()),
+            kws,
+            cfg,
+            pending: Vec::new(),
+            rec: Vec::new(),
+            preroll: VecDeque::new(),
+            had_speech: false,
+            listen_deadline: 0,
+            followup_deadline: 0,
+            last_wake_ms: 0,
+            gate: EchoGate::new(1.45, 320, 260),
+            state: State::Sleep,
+            level_db: -90.0,
+            session: Session::default(),
+            xz: None,
+            pending_utterance: None,
+            asr_local_ready: false,
+            enrolling: false,
+            enroll_name: String::new(),
+            enroll_buf: Vec::new(),
+            enroll_takes: 0,
+            enroll_speech: false,
+            enroll_silent_ms: 0,
+            templates,
+            wake_dir,
+            last_weather_ms: 0,
+        }
+    }
+
+    pub fn set_state(&mut self, shared: &Shared, s: State) {
+        if self.state != s {
+            self.state = s;
+            shared.push_event(Event::State { state: s.as_str().to_string(), since_ms: now_ms() });
+        }
+    }
+
+    fn apply_cfg(&mut self, cfg: Config) {
+        let kcfg = KwsConfig { threshold: cfg.wake_threshold(), cooldown_ms: cfg.wake.cooldown_ms, ..KwsConfig::default() };
+        self.kws = Kws::new(kcfg);
+        self.kws.set_templates(self.templates.clone());
+        self.gate.configure(cfg.dialog.barge_ratio, cfg.dialog.barge_min_ms, cfg.dialog.barge_grace_ms);
+        if cfg.audio.sample_rate != self.stream.sr_in {
+            self.stream = Stream::new(cfg.audio.sample_rate);
+        }
+        self.cfg = cfg;
+    }
+
+    fn pcm_in(&mut self, pcm: &[i16], shared: &Shared, tx: &Sender<Job>) {
+        let gain = self.cfg.audio.input_gain;
+        let samples = self.stream.push(pcm, gain);
+        self.pending.extend_from_slice(&samples);
+        let now = now_ms();
+        while self.pending.len() >= FRAME {
+            let frame: Vec<f32> = self.pending.drain(0..FRAME).collect();
+            self.on_frame(&frame, now, shared, tx);
+        }
+    }
+
+    fn on_frame(&mut self, frame: &[f32], now: u64, shared: &Shared, tx: &Sender<Job>) {
+        let vf = self.vad.push(frame);
+        self.level_db = vf.rms_db;
+
+        if self.enrolling {
+            // 自动分段：说完一句（600ms 静音）或单次超过 3s 就收一次样，
+            // 连续收满 3 次自动完成——用户只需要按提示把唤醒词说三遍。
+            self.enroll_buf.extend_from_slice(frame);
+            // 用「相对噪声底 6dB」判断安静，而不是 vf.is_speech：
+            // is_speech 带 500ms hangover，会把收尾拖到 1.1s 之后，导致取样窗口过长。
+            let quiet = vf.rms_db < self.vad.noise_db() + 6.0;
+            if !quiet {
+                self.enroll_speech = true;
+                self.enroll_silent_ms = 0;
+            } else if self.enroll_speech {
+                self.enroll_silent_ms += 20;
+            }
+            let too_long = self.enroll_buf.len() * 1000 / SR as usize >= ENROLL_TAKE_MAX_MS as usize;
+            let ended = self.enroll_speech && self.enroll_silent_ms >= ENROLL_TAKE_END_SILENCE_MS;
+            if too_long || ended {
+                self.finish_take(shared);
+            }
+            return;
+        }
+
+        match self.state {
+            State::Sleep => {
+                self.preroll.push_back(vf.rms_db);
+                while self.preroll.len() > PRE_ROLL_FRAMES {
+                    self.preroll.pop_front();
+                }
+                if !self.cfg.wake.enabled {
+                    return;
+                }
+                for chunk in frame.chunks(HOP) {
+                    if let Some(hit) = self.kws.push(chunk) {
+                        if now.saturating_sub(self.last_wake_ms) < self.cfg.wake.cooldown_ms as u64 {
+                            continue;
+                        }
+                        self.last_wake_ms = now;
+                        shared.push_event(Event::Wake { word: hit.name, score: hit.score });
+                        self.begin_listen(shared, now, true);
+                        if let Some(xz) = &self.xz {
+                            if self.use_cloud_asr() {
+                                xz.send(XzCmd::ListenStart);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            State::Waked | State::Listening => {
+                if self.rec.is_empty() {
+                    self.flush_preroll();
+                }
+                self.rec.extend_from_slice(frame);
+                if vf.is_speech {
+                    self.had_speech = true;
+                }
+                let elapsed_ms = (self.rec.len() * 1000 / SR as usize) as u32;
+                let end_by_silence = self.had_speech && vf.silent_ms >= END_SILENCE_MS && elapsed_ms > 500;
+                if end_by_silence || elapsed_ms >= MAX_UTTERANCE_MS {
+                    self.finalize_utterance(shared, tx, now);
+                } else if !self.had_speech && now > self.listen_deadline {
+                    // 唤醒后没人说话
+                    shared.push_event(Event::Log {
+                        level: "info".into(),
+                        msg: "唤醒后未检测到语音，回到待机".into(),
+                    });
+                    self.rec.clear();
+                    self.set_state(shared, State::Sleep);
+                }
+            }
+            State::Followup => {
+                if vf.is_speech && vf.speech_ms >= 120 {
+                    self.begin_listen(shared, now, false);
+                    self.rec.extend_from_slice(frame);
+                    self.had_speech = true;
+                } else if now > self.followup_deadline {
+                    self.set_state(shared, State::Sleep);
+                }
+            }
+            State::Speaking => {
+                if self.handle_barge_in(frame, &vf, now, shared) {
+                    return;
+                }
+            }
+            State::Thinking => {
+                // 端侧识别等太久（>10s）就放弃这一轮，别一直卡在思考中
+                if let Some((id, _)) = &self.pending_utterance {
+                    if now.saturating_sub(*id) > 10_000 {
+                        self.pending_utterance = None;
+                        shared.push_event(Event::error("asr", "端侧识别超时，请再说一次"));
+                        self.set_state(shared, State::Sleep);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 是否走云端 ASR（上行 Opus）：云端模式，或端侧模式但引擎/模型没就绪。
+    fn use_cloud_asr(&self) -> bool {
+        if !self.cfg.xiaozhi.enabled {
+            return false;
+        }
+        self.cfg.xiaozhi.asr_mode == "cloud" || !self.asr_local_ready
+    }
+
+    /// 播报期间的人声打断仲裁；返回 true 表示已触发打断。
+    fn handle_barge_in(&mut self, frame: &[f32], vf: &crate::dsp::vad::VadFrame, now: u64, shared: &Shared) -> bool {
+        let mode = BargeMode::parse(&self.cfg.dialog.barge_in);
+        if mode == BargeMode::Off {
+            return false;
+        }
+        // 回声门始终在跑：既是判据，也用于标定回声基线
+        let gate_hit = self.gate.feed(vf.rms_db, now);
+
+        match mode {
+            BargeMode::Any => {
+                if gate_hit {
+                    self.interrupt(shared, "any", 1.0, now);
+                    return true;
+                }
+            }
+            BargeMode::Keyword => {
+                // 关键词打断：既要命中唤醒词，又要明显高于回声基线，
+                // 避免外放被自己的 TTS 触发（无 AEC 设备的关键防线）。
+                let over_echo = vf.rms_db > self.gate.baseline_db() + 6.0;
+                if over_echo {
+                    for chunk in frame.chunks(HOP) {
+                        if let Some(hit) = self.kws.push(chunk) {
+                            self.interrupt(shared, "keyword", hit.score, now);
+                            return true;
+                        }
+                    }
+                }
+                let _ = gate_hit;
+            }
+            BargeMode::Off => {}
+        }
+        false
+    }
+
+    fn interrupt(&mut self, shared: &Shared, mode: &str, score: f32, now: u64) {
+        if let Some(xz) = &self.xz {
+            xz.send(XzCmd::Abort);
+        }
+        shared.interrupt.store(true, Ordering::SeqCst);
+        shared.tts_clear();
+        shared.playing.store(false, Ordering::SeqCst);
+        self.gate.end();
+        shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
+        shared.push_event(Event::SpeakEnd { interrupted: true });
+        self.begin_listen(shared, now, false);
+    }
+
+    fn begin_listen(&mut self, shared: &Shared, now: u64, from_wake: bool) {
+        self.rec.clear();
+        self.had_speech = false;
+        self.listen_deadline = now + LISTEN_TIMEOUT_MS;
+        self.kws.reset();
+        if from_wake {
+            // 唤醒后把唤醒词本身的尾巴丢掉，从当前时刻开始录
+            self.preroll.clear();
+        } else {
+            self.flush_preroll();
+        }
+        self.set_state(shared, State::Listening);
+    }
+
+    /// 只改内部状态（状态事件由调用方自行发送，避免重复）。
+    fn set_state_state_only(&mut self, s: State) {
+        self.state = s;
+    }
+
+    fn flush_preroll(&mut self) {
+        // preroll 里存的是电平，不是采样：这里用 0 填充会破坏音频，
+        // 因此只在 rec 为空时用最近的真实样本。为简化，preroll 只用于
+        // 判定，不参与拼接（丢 300ms 静音对识别无影响）。
+        self.preroll.clear();
+    }
+
+    fn finalize_utterance(&mut self, shared: &Shared, tx: &Sender<Job>, _now: u64) {
+        let pcm = std::mem::take(&mut self.rec);
+        let ms = pcm.len() * 1000 / SR as usize;
+        if ms < 250 || !self.had_speech {
+            self.set_state(shared, State::Sleep);
+            return;
+        }
+        self.had_speech = false;
+        shared.interrupt.store(false, Ordering::SeqCst);
+        // 端侧识别：把录音留给 Java 取走，等 asr_result 回来
+        if self.cfg.xiaozhi.asr_mode == "local" && self.asr_local_ready {
+            let id = _now;
+            self.pending_utterance = Some((id, pcm));
+            self.set_state(shared, State::Thinking);
+            shared.push_event(Event::Utterance {
+                id,
+                samples: (ms as u64) * 16,
+                sample_rate: 16_000,
+            });
+            shared.push_event(Event::Log {
+                level: "debug".into(),
+                msg: format!("录音 {} ms 交给端侧识别", ms),
+            });
+            return;
+        }
+
+        if self.use_cloud_asr() {
+            if let Some(xz) = &self.xz {
+                xz.send(XzCmd::ListenStop);
+                self.set_state(shared, State::Thinking);
+                shared.push_event(Event::Log {
+                    level: "debug".into(),
+                    msg: format!("录音 {} ms 已上行，等小智识别", ms),
+                });
+                return;
+            }
+        }
+        self.set_state(shared, State::Thinking);
+        shared.push_event(Event::Log {
+            level: "debug".into(),
+            msg: format!("录音 {} ms，送去识别", ms),
+        });
+        let _ = tx.send(Job::Utterance(pcm));
+    }
+
+    fn on_playback_start(&mut self) {
+        self.gate.begin(now_ms());
+    }
+
+    fn on_playback_end(&mut self, shared: &Shared) {
+        self.gate.end();
+        if self.state != State::Speaking {
+            return;
+        }
+        shared.playing.store(false, Ordering::SeqCst);
+        shared.push_event(Event::SpeakEnd { interrupted: false });
+        let continuous = self.cfg.dialog.continuous && self.session.turns < self.cfg.dialog.max_turns.max(1);
+        if continuous {
+            self.followup_deadline = now_ms() + self.cfg.dialog.followup_ms as u64;
+            self.rec.clear();
+            self.had_speech = false;
+            self.set_state(shared, State::Followup);
+        } else {
+            self.set_state(shared, State::Sleep);
+        }
+    }
+
+    // ── 唤醒词模板 ──
+
+    fn enroll_start(&mut self, shared: &Shared, name: &str) {
+        self.enrolling = true;
+        self.enroll_name = name.to_string();
+        self.enroll_buf.clear();
+        self.enroll_takes = 0;
+        self.enroll_speech = false;
+        self.enroll_silent_ms = 0;
+        shared.push_event(Event::Enroll {
+            stage: "start".into(),
+            ok: true,
+            msg: format!("请说：{}（第 1/{} 次）", name, ENROLL_TAKES),
+        });
+    }
+
+    /// 收一次样：抽模板 → 落盘 → 提示下一遍；满 3 次即完成。
+    fn finish_take(&mut self, shared: &Shared) {
+        let buf = std::mem::take(&mut self.enroll_buf);
+        self.enroll_speech = false;
+        self.enroll_silent_ms = 0;
+        let kcfg = KwsConfig { threshold: self.cfg.wake_threshold(), ..KwsConfig::default() };
+        match kws::extract_template(&self.enroll_name, &buf, &kcfg) {
+            Some(t) => {
+                self.templates.push(t);
+                self.enroll_takes += 1;
+                let _ = save_templates(&self.wake_dir, &self.templates);
+                self.kws.set_templates(self.templates.clone());
+                if self.enroll_takes >= ENROLL_TAKES {
+                    self.enrolling = false;
+                    shared.push_event(Event::Enroll {
+                        stage: "ok".into(),
+                        ok: true,
+                        msg: format!("已记住「{}」，共 {} 遍", self.enroll_name, self.enroll_takes),
+                    });
+                } else {
+                    shared.push_event(Event::Enroll {
+                        stage: "sampling".into(),
+                        ok: true,
+                        msg: format!(
+                            "第 {} 遍已记录，请再说一次（第 {}/{} 次）",
+                            self.enroll_takes,
+                            self.enroll_takes + 1,
+                            ENROLL_TAKES
+                        ),
+                    });
+                }
+            }
+            None => {
+                shared.push_event(Event::Enroll {
+                    stage: "fail".into(),
+                    ok: false,
+                    msg: "这一遍没听清，请靠近一点再说一次".into(),
+                });
+            }
+        }
+    }
+
+    /// 用户点「完成」：把手里这一遍收掉，只要至少有一遍就成功。
+    fn enroll_stop(&mut self, shared: &Shared) -> bool {
+        if !self.enrolling {
+            return !self.templates.is_empty();
+        }
+        if self.enroll_speech && !self.enroll_buf.is_empty() {
+            self.finish_take(shared);
+        }
+        self.enrolling = false;
+        let ok = self.enroll_takes > 0;
+        if ok {
+            shared.push_event(Event::Enroll {
+                stage: "ok".into(),
+                ok: true,
+                msg: format!("已记住「{}」，共 {} 遍", self.enroll_name, self.enroll_takes),
+            });
+        } else {
+            shared.push_event(Event::Enroll {
+                stage: "fail".into(),
+                ok: false,
+                msg: "没有捕捉到清晰语音，请重试".into(),
+            });
+        }
+        ok
+    }
+
+    fn delete_template(&mut self, name: &str) -> bool {
+        let before = self.templates.len();
+        self.templates.retain(|t| t.name != name);
+        let removed = self.templates.len() != before;
+        if removed {
+            let _ = save_templates(&self.wake_dir, &self.templates);
+            self.kws.set_templates(self.templates.clone());
+        }
+        removed
+    }
+
+    fn word_list(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for t in &self.templates {
+            if !v.contains(&t.name) {
+                v.push(t.name.clone());
+            }
+        }
+        v
+    }
+}
+
+// ───────────────────────── 模板持久化 ─────────────────────────
+
+fn safe_name(name: &str) -> String {
+    let mut s = String::new();
+    for b in name.as_bytes() {
+        s.push_str(&format!("{:02x}", b));
+    }
+    if s.is_empty() {
+        "word".to_string()
+    } else {
+        s
+    }
+}
+
+fn load_templates(dir: &Path) -> Vec<Template> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x == "json").unwrap_or(false) {
+                if let Ok(s) = fs::read_to_string(&p) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("唤醒词").to_string();
+                        if let Some(takes) = v.get("takes").and_then(|x| x.as_array()) {
+                            for tk in takes {
+                                if let Ok(frames) =
+                                    serde_json::from_value::<Vec<Vec<f32>>>(tk.clone())
+                                {
+                                    out.push(Template { name: name.clone(), frames });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn save_templates(dir: &Path, all: &[Template]) -> std::io::Result<()> {
+    let _ = fs::create_dir_all(dir);
+    // 按名字分组
+    let mut names: Vec<String> = Vec::new();
+    for t in all {
+        if !names.contains(&t.name) {
+            names.push(t.name.clone());
+        }
+    }
+    for n in &names {
+        let takes: Vec<Value> = all
+            .iter()
+            .filter(|t| &t.name == n)
+            .map(|t| json!(t.frames))
+            .collect();
+        let doc = json!({ "name": n, "takes": takes });
+        let path = dir.join(format!("{}.json", safe_name(n)));
+        fs::write(path, serde_json::to_string(&doc).unwrap_or_default())?;
+    }
+    Ok(())
+}
+
+// ───────────────────────── 工作线程 ─────────────────────────
+
+pub enum Job {
+    Utterance(Vec<f32>),
+    /// 端侧识别出来的文本
+    AsrText(String),
+    Cmd(String, Value),
+    Shutdown,
+}
+
+struct Brain {
+    shared: Arc<Shared>,
+    audio: Arc<Mutex<AudioPath>>,
+    xz: Arc<XzSession>,
+}
+
+impl Brain {
+    fn cfg(&self) -> Config {
+        self.audio.lock().unwrap().cfg.clone()
+    }
+
+    fn handle(&self, job: Job) {
+        match job {
+            Job::Utterance(pcm) => self.utterance(pcm),
+            Job::AsrText(text) => self.handle_text(text),
+            Job::Cmd(cmd, args) => self.command(&cmd, args),
+            Job::Shutdown => {}
+        }
+    }
+
+    fn utterance(&self, pcm: Vec<f32>) {
+        let cfg = self.cfg();
+        self.shared.interrupt.store(false, Ordering::SeqCst);
+
+        if cfg.asr.endpoint.is_empty() {
+            self.shared.push_event(Event::error(
+                "config",
+                "未配置语音识别服务，请到「语音服务」里填写 ASR 地址",
+            ));
+            self.to_sleep();
+            return;
+        }
+
+        let pcm16 = resample::to_i16(&pcm);
+        let text = match asr::transcribe(&asr::AsrConfig {
+            endpoint: cfg.asr.endpoint.clone(),
+            api_key: cfg.asr.api_key.clone(),
+            model: cfg.asr.model.clone(),
+            language: cfg.asr.language.clone(),
+            timeout_ms: 60_000,
+        }, &pcm16, SR) {
+            Ok(t) => t.trim().to_string(),
+            Err(e) => {
+                self.shared.push_event(Event::error("asr", e));
+                self.to_sleep();
+                return;
+            }
+        };
+
+        if text.is_empty() {
+            self.shared.push_event(Event::error("asr", "没听清，请再说一次"));
+            self.to_sleep();
+            return;
+        }
+        self.handle_text(text);
+    }
+
+    /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 小智。
+    fn handle_text(&self, text: String) {
+        let cfg = self.cfg();
+        self.shared.push_event(Event::AsrFinal { text: text.clone() });
+
+        // 本地技能优先：倒计时/音量/音乐/报时这类操作要求零延迟、断网可用，
+        // 命中就直接交给 Java 执行，不再走云端大模型。
+        if cfg.skills.enabled {
+            let intent = skills::parse(&text);
+            if intent.is_local() {
+                self.shared.push_event(Event::Skill {
+                    intent: serde_json::to_value(&intent).unwrap_or(json!({})),
+                });
+                // 播一句确认语由 Java 用系统 TTS 完成；这里只把状态收回到等待追问
+                self.after_turn(&cfg);
+                return;
+            }
+        }
+
+        // 小智 AI：端侧识别出文本后直接 detect 给云端，由它跑 LLM + TTS
+        if cfg.xiaozhi.enabled {
+            self.xz.send(XzCmd::Connect);
+            self.xz.send(XzCmd::SendText(text));
+            self.shared.push_event(Event::Log {
+                level: "info".into(),
+                msg: "已交给小智处理".into(),
+            });
+            return;
+        }
+
+        if cfg.llm.endpoint.is_empty() {
+            self.shared.push_event(Event::error(
+                "config",
+                "未配置对话模型，请到「语音服务」里填写 LLM 地址",
+            ));
+            self.to_sleep();
+            return;
+        }
+
+        let history: Vec<(String, String)> = self.audio.lock().unwrap().session.history.clone();
+        let lcfg = llm::LlmConfig {
+            endpoint: cfg.llm.endpoint.clone(),
+            api_key: cfg.llm.api_key.clone(),
+            model: cfg.llm.model.clone(),
+            system_prompt: cfg.llm.system_prompt.clone(),
+            max_tokens: cfg.llm.max_tokens,
+            temperature: cfg.llm.temperature,
+            timeout_ms: 60_000,
+        };
+        let shared = self.shared.clone();
+        let mut sink = |delta: &str| -> bool {
+            if shared.interrupt.load(Ordering::SeqCst) {
+                return false;
+            }
+            shared.push_event(Event::ReplyDelta { text: delta.to_string() });
+            true
+        };
+        let reply = match llm::stream_chat(&lcfg, &history, &text, &mut sink) {
+            Ok(r) => r,
+            Err(e) => {
+                if !self.shared.interrupt.load(Ordering::SeqCst) {
+                    self.shared.push_event(Event::error("llm", e));
+                }
+                self.to_sleep();
+                return;
+            }
+        };
+        if self.shared.interrupt.load(Ordering::SeqCst) {
+            return;
+        }
+        let reply = reply.trim().to_string();
+        if reply.is_empty() {
+            self.shared.push_event(Event::error("llm", "模型没有返回内容"));
+            self.to_sleep();
+            return;
+        }
+        self.shared.push_event(Event::ReplyFinal { text: reply.clone() });
+
+        {
+            let mut a = self.audio.lock().unwrap();
+            a.session.push("user", &text);
+            a.session.push("assistant", &reply);
+            a.session.turns += 1;
+        }
+
+        self.speak(&cfg, &reply);
+    }
+
+    /// 播报：云端 TTS 直接推 PCM；否则交给 Java 的系统 TTS。
+    fn speak(&self, cfg: &Config, text: &str) {
+        let mut cloud_ok = false;
+        if cfg.tts.engine == "cloud" && !cfg.tts.endpoint.is_empty() {
+            match tts::synthesize(&tts::TtsConfig {
+                endpoint: cfg.tts.endpoint.clone(),
+                api_key: cfg.tts.api_key.clone(),
+                model: cfg.tts.model.clone(),
+                voice: cfg.tts.voice.clone(),
+                speed: cfg.tts.speed,
+                timeout_ms: 60_000,
+            }, text) {
+                Ok(out) if !out.pcm.is_empty() => {
+                    self.shared.tts_push(&out.pcm, out.sample_rate);
+                    cloud_ok = true;
+                    self.shared.push_event(Event::SpeakStart {
+                        engine: "cloud".into(),
+                        sample_rate: out.sample_rate,
+                        text: String::new(),
+                        rate: 0.0,
+                    });
+                }
+                Ok(_) => {
+                    self.shared.push_event(Event::error("tts", "云端语音合成返回空音频，改用系统语音"));
+                }
+                Err(e) => {
+                    self.shared.push_event(Event::error("tts", format!("云端合成失败（{}），改用系统语音", e)));
+                }
+            }
+        }
+        if !cloud_ok {
+            self.shared.push_event(Event::SpeakStart {
+                engine: "system".into(),
+                sample_rate: 0,
+                text: text.to_string(),
+                rate: cfg.tts.rate,
+            });
+        }
+        {
+            let mut a = self.audio.lock().unwrap();
+            a.set_state_state_only(State::Speaking);
+            a.on_playback_start();
+        }
+        self.shared.playing.store(true, Ordering::SeqCst);
+        self.shared.push_event(Event::State {
+            state: State::Speaking.as_str().to_string(),
+            since_ms: now_ms(),
+        });
+    }
+
+    /// 一轮结束：连续对话开着就进 Followup 窗口，否则回 Sleep。
+    fn after_turn(&self, cfg: &Config) {
+        let mut a = self.audio.lock().unwrap();
+        a.rec.clear();
+        a.had_speech = false;
+        let shared = self.shared.clone();
+        if cfg.dialog.continuous && a.session.turns < cfg.dialog.max_turns.max(1) {
+            a.followup_deadline = now_ms() + cfg.dialog.followup_ms as u64;
+            a.set_state(&shared, State::Followup);
+        } else {
+            a.set_state(&shared, State::Sleep);
+        }
+    }
+
+    fn to_sleep(&self) {
+        let mut a = self.audio.lock().unwrap();
+        a.rec.clear();
+        a.had_speech = false;
+        let shared = self.shared.clone();
+        a.set_state(&shared, State::Sleep);
+    }
+
+    fn command(&self, cmd: &str, args: Value) {
+        match cmd {
+            "weather_refresh" => self.weather_refresh(true),
+            "holiday_refresh" => {
+                let years: Vec<i32> = args
+                    .get("years")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|y| y.as_i64()).map(|y| y as i32).collect())
+                    .unwrap_or_else(|| vec![2025, 2026, 2027]);
+                let mut h = self.shared.holidays.lock().unwrap();
+                match h.refresh(&years, 15_000) {
+                    Ok(ok) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({ "years": ok, "reply": format!("已更新 {} 年节假日", ok.len()) }),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": e }),
+                    }),
+                }
+            }
+            "test_llm" => {
+                let cfg = self.cfg();
+                if cfg.llm.endpoint.is_empty() {
+                    self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": "未配置 LLM 地址" }),
+                    });
+                    return;
+                }
+                let lcfg = llm::LlmConfig {
+                    endpoint: cfg.llm.endpoint.clone(),
+                    api_key: cfg.llm.api_key.clone(),
+                    model: cfg.llm.model.clone(),
+                    system_prompt: "你是小智，用一句话回答。".into(),
+                    max_tokens: 64,
+                    temperature: 0.6,
+                    timeout_ms: 30_000,
+                };
+                let mut sink = |_d: &str| true;
+                let r = llm::stream_chat(&lcfg, &[], "你好，简单介绍一下你自己", &mut sink);
+                match r {
+                    Ok(t) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({ "reply": t.trim() }),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": e }),
+                    }),
+                }
+            }
+            "music_search" => {
+                let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if kw.is_empty() {
+                    self.shared.push_event(Event::MusicResult {
+                        keyword: String::new(),
+                        tracks: json!([]),
+                    });
+                    return;
+                }
+                let cfg = self.cfg();
+                match music::search(&cfg.music, &kw) {
+                    Ok(tracks) => self.shared.push_event(Event::MusicResult {
+                        keyword: kw,
+                        tracks: serde_json::to_value(&tracks).unwrap_or(json!([])),
+                    }),
+                    Err(e) => {
+                        self.shared.push_event(Event::MusicResult {
+                            keyword: kw,
+                            tracks: json!([]),
+                        });
+                        self.shared.push_event(Event::error("music", e));
+                    }
+                }
+            }
+            "music_resolve" => {
+                let cfg = self.cfg();
+                let track: music::Track = serde_json::from_value(
+                    args.get("track").cloned().unwrap_or(json!({})),
+                )
+                .unwrap_or_default();
+                match music::resolve(&cfg.music, &track) {
+                    Ok(url) => self.shared.push_event(Event::MusicUrl {
+                        ok: true,
+                        url,
+                        name: track.name,
+                        artist: track.artist,
+                        msg: String::new(),
+                    }),
+                    Err(e) => self.shared.push_event(Event::MusicUrl {
+                        ok: false,
+                        url: String::new(),
+                        name: track.name,
+                        artist: track.artist,
+                        msg: e,
+                    }),
+                }
+            }
+            "test_tts" => {
+                let cfg = self.cfg();
+                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("你好，我是小智").to_string();
+                if cfg.tts.engine == "cloud" && !cfg.tts.endpoint.is_empty() {
+                    match tts::synthesize(&tts::TtsConfig {
+                        endpoint: cfg.tts.endpoint.clone(),
+                        api_key: cfg.tts.api_key.clone(),
+                        model: cfg.tts.model.clone(),
+                        voice: cfg.tts.voice.clone(),
+                        speed: cfg.tts.speed,
+                        timeout_ms: 60_000,
+                    }, &text) {
+                        Ok(out) => {
+                            let n = out.pcm.len();
+                            self.shared.tts_push(&out.pcm, out.sample_rate);
+                            self.shared.push_event(Event::SpeakStart {
+                                engine: "cloud".into(),
+                                sample_rate: out.sample_rate,
+                                text: String::new(),
+                                rate: 0.0,
+                            });
+                            {
+                                let mut a = self.audio.lock().unwrap();
+                                a.set_state_state_only(State::Speaking);
+                                a.on_playback_start();
+                            }
+                            self.shared.push_event(Event::CmdResult {
+                                cmd: cmd.into(),
+                                ok: true,
+                                data: json!({ "reply": format!("已合成 {} 个采样点", n) }),
+                            });
+                        }
+                        Err(e) => self.shared.push_event(Event::CmdResult {
+                            cmd: cmd.into(),
+                            ok: false,
+                            data: json!({ "reply": e }),
+                        }),
+                    }
+                } else {
+                    self.shared.push_event(Event::SpeakStart {
+                        engine: "system".into(),
+                        sample_rate: 0,
+                        text: text.clone(),
+                        rate: cfg.tts.rate,
+                    });
+                    self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({ "reply": "已交给系统语音播报" }),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn weather_refresh(&self, force: bool) {
+        let cfg = self.cfg();
+        let due = force
+            || now_ms().saturating_sub(self.audio.lock().unwrap().last_weather_ms)
+                > (cfg.weather.refresh_min.max(5) as u64) * 60_000;
+        if !due {
+            return;
+        }
+        let (mut lat, mut lon, mut city) = (cfg.weather.lat, cfg.weather.lon, cfg.weather.city.clone());
+        if lat.abs() < 0.01 && lon.abs() < 0.01 {
+            match weather::geocode(&cfg.weather.city) {
+                Ok((a, b, n)) => {
+                    lat = a;
+                    lon = b;
+                    city = n;
+                }
+                Err(e) => {
+                    self.shared.push_event(Event::error("weather", e));
+                    return;
+                }
+            }
+        }
+        match weather::fetch(lat, lon, &city) {
+            Ok(w) => {
+                self.shared.push_event(Event::Weather {
+                    city: w.city,
+                    temp: w.temp_c,
+                    code: w.code,
+                    high: w.high,
+                    low: w.low,
+                    desc: w.desc,
+                });
+                self.audio.lock().unwrap().last_weather_ms = now_ms();
+            }
+            Err(e) => self.shared.push_event(Event::error("weather", e)),
+        }
+    }
+}
+
+fn worker_loop(rx: Receiver<Job>, brain: Brain) {
+    loop {
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Job::Shutdown) => break,
+            Ok(job) => brain.handle(job),
+            Err(RecvTimeoutError::Timeout) => {
+                brain.weather_refresh(false);
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+// ───────────────────────── Engine ─────────────────────────
+
+pub struct Engine {
+    shared: Arc<Shared>,
+    audio: Arc<Mutex<AudioPath>>,
+    tx: Sender<Job>,
+    worker: Option<JoinHandle<()>>,
+    running: bool,
+    pub cfg: Config,
+    files_dir: PathBuf,
+    pub xz: Arc<XzSession>,
+}
+
+impl Engine {
+    pub fn new(cfg: Config, files_dir: PathBuf) -> Engine {
+        let wake_dir = files_dir.join("wake");
+        let _ = fs::create_dir_all(&wake_dir);
+        let shared = Arc::new(Shared::new());
+        *shared.holidays.lock().unwrap() = Holidays::new(holiday::dir_of(&files_dir));
+        let audio = Arc::new(Mutex::new(AudioPath::new(cfg.clone(), wake_dir)));
+        let xz = Arc::new(XzSession::spawn(shared.clone(), audio.clone()));
+        audio.lock().unwrap().xz = Some(xz.clone());
+        let (tx, rx) = channel();
+        let brain = Brain { shared: shared.clone(), audio: audio.clone(), xz: xz.clone() };
+        let worker = thread::Builder::new()
+            .name("xz-brain".into())
+            .spawn(move || worker_loop(rx, brain))
+            .ok();
+        Engine { shared, audio, tx, worker, running: false, cfg, files_dir, xz }
+    }
+
+    pub fn start(&mut self) -> bool {
+        if self.running {
+            return true;
+        }
+        self.running = true;
+        let shared = self.shared.clone();
+        let mut a = self.audio.lock().unwrap();
+        a.set_state(&shared, State::Sleep);
+        drop(a);
+        self.shared.push_event(Event::Log {
+            level: "info".into(),
+            msg: format!("核心已启动 v{}", crate::VERSION),
+        });
+        true
+    }
+
+    pub fn stop(&mut self) {
+        self.running = false;
+        self.shared.interrupt.store(true, Ordering::SeqCst);
+        self.shared.tts_clear();
+        let shared = self.shared.clone();
+        let mut a = self.audio.lock().unwrap();
+        a.set_state(&shared, State::Sleep);
+    }
+
+    pub fn set_config(&mut self, cfg: Config) {
+        self.cfg = cfg.clone();
+        self.audio.lock().unwrap().apply_cfg(cfg);
+    }
+
+    pub fn push_pcm(&mut self, pcm: &[i16]) {
+        if !self.running {
+            return;
+        }
+        let mut a = self.audio.lock().unwrap();
+        a.pcm_in(pcm, &self.shared, &self.tx);
+    }
+
+    pub fn poll_event(&self) -> Option<Event> {
+        self.shared.poll_event()
+    }
+
+    pub fn tts_pcm_available(&self) -> usize {
+        self.shared.tts_available()
+    }
+
+    pub fn tts_pcm_read(&self, out: &mut [u8]) -> usize {
+        self.shared.tts_read(out)
+    }
+
+    pub fn tts_opus_next(&self, dst: &mut [u8]) -> usize {
+        self.shared.tts_opus_next(dst)
+    }
+
+    pub fn tts_opus_available(&self) -> usize {
+        self.shared.tts_opus_available()
+    }
+
+    /// Java 取走端侧识别的录音（i16）。返回实际采样数。
+    pub fn take_utterance(&mut self, dst: &mut [i16]) -> usize {
+        let a = self.audio.lock().unwrap();
+        match &a.pending_utterance {
+            Some((_, pcm)) => {
+                let n = pcm.len().min(dst.len());
+                for i in 0..n {
+                    let v = (pcm[i] * 32767.0).clamp(-32768.0, 32767.0) as i32;
+                    dst[i] = v as i16;
+                }
+                n
+            }
+            None => 0,
+        }
+    }
+
+    pub fn push_mic_opus(&mut self, pkt: &[u8]) {
+        let cloud = self.audio.lock().unwrap().use_cloud_asr();
+        if cloud {
+            self.xz.send(XzCmd::SendAudio(pkt.to_vec()));
+        }
+    }
+
+    pub fn tts_pcm_clear(&self) {
+        self.shared.tts_clear();
+    }
+
+    /// Java 通知播放开始/结束。结束即视为一轮播报完成。
+    pub fn notify_playback(&mut self, playing: bool) {
+        if playing {
+            self.shared.playing.store(true, Ordering::SeqCst);
+            self.audio.lock().unwrap().on_playback_start();
+        } else {
+            self.shared.playing.store(false, Ordering::SeqCst);
+            let shared = self.shared.clone();
+            let mut a = self.audio.lock().unwrap();
+            a.on_playback_end(&shared);
+        }
+    }
+
+    pub fn level_db(&self) -> f32 {
+        self.audio.lock().unwrap().level_db
+    }
+
+    /// 同步命令（必须快速返回；网络类命令走工作线程）。
+    pub fn request(&mut self, raw: &str) -> String {
+        let v: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+        let cmd = v.get("cmd").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        match cmd.as_str() {
+            "templates" => {
+                let a = self.audio.lock().unwrap();
+                let words = a.word_list();
+                json!({ "ok": true, "words": words, "ready": !a.templates.is_empty() }).to_string()
+            }
+            "enroll_start" => {
+                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("小智小智").to_string();
+                let shared = self.shared.clone();
+                self.audio.lock().unwrap().enroll_start(&shared, &name);
+                json!({ "ok": true }).to_string()
+            }
+            "enroll_stop" => {
+                let shared = self.shared.clone();
+                let ok = self.audio.lock().unwrap().enroll_stop(&shared);
+                json!({ "ok": true, "saved": ok }).to_string()
+            }
+            "enroll_cancel" => {
+                let mut a = self.audio.lock().unwrap();
+                a.enrolling = false;
+                a.enroll_buf.clear();
+                a.enroll_speech = false;
+                a.enroll_silent_ms = 0;
+                json!({ "ok": true }).to_string()
+            }
+            "delete_template" => {
+                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let removed = self.audio.lock().unwrap().delete_template(&name);
+                json!({ "ok": removed }).to_string()
+            }
+            "alarm_next" => {
+                let a = v.get("alarm").cloned().unwrap_or(json!({}));
+                let now = v
+                    .get("nowMs")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or_else(|| civil::to_ms(civil::Date::new(2026, 1, 1), 0, 0, 480));
+                let tz = v.get("tzMin").and_then(|x| x.as_i64()).unwrap_or(480) as i32;
+                match serde_json::from_value::<Alarm>(a) {
+                    Ok(mut al) => {
+                        al.normalize();
+                        let h = self.shared.holidays.lock().unwrap();
+                        let ctx = AlarmCtx { holidays: &h, tz_min: tz };
+                        let desc = al.describe();
+                        match al.next_trigger(now, &ctx) {
+                            Some(f) => json!({
+                                "ok": true,
+                                "nextAtMs": f.at_ms,
+                                "date": f.date.iso(),
+                                "time": format!("{:02}:{:02}", f.hour, f.minute),
+                                "weekday": f.date.weekday_cn(),
+                                "rule": f.rule,
+                                "desc": desc,
+                            })
+                            .to_string(),
+                            None => json!({ "ok": true, "nextAtMs": 0, "desc": desc }).to_string(),
+                        }
+                    }
+                    Err(e) => json!({ "ok": false, "msg": e.to_string() }).to_string(),
+                }
+            }
+            "alarm_rules" => json!({
+                "ok": true,
+                "kinds": ["once", "daily", "weekdays", "legalWorkday", "legalRestDay",
+                          "interval", "monthlyDay", "specificDates", "shift", "bigSmallWeek"],
+            })
+            .to_string(),
+            "holiday_status" => self.shared.holidays.lock().unwrap().status_json(),
+            "xz_connect" => {
+                self.xz.send(XzCmd::Connect);
+                json!({ "ok": true, "connected": self.xz.is_connected() }).to_string()
+            }
+            "xz_disconnect" => {
+                self.xz.send(XzCmd::Disconnect);
+                json!({ "ok": true }).to_string()
+            }
+            "xz_status" => json!({
+                "ok": true,
+                "enabled": self.cfg.xiaozhi.enabled,
+                "connected": self.xz.is_connected(),
+                "activation": self.xz.activation(),
+                "wsUrl": self.cfg.xiaozhi.ws_url,
+                "asrMode": self.cfg.xiaozhi.asr_mode,
+            })
+            .to_string(),
+            "xz_send_text" => {
+                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if text.is_empty() {
+                    return json!({ "ok": false, "msg": "text 为空" }).to_string();
+                }
+                self.xz.send(XzCmd::Connect);
+                self.xz.send(XzCmd::SendText(text.clone()));
+                self.shared.push_event(Event::AsrFinal { text: text.clone() });
+                {
+                    let shared = self.shared.clone();
+                    let mut a = self.audio.lock().unwrap();
+                    a.set_state(&shared, State::Thinking);
+                }
+                json!({ "ok": true }).to_string()
+            }
+            "asr_ready" => {
+                let ready = v.get("ready").and_then(|x| x.as_bool()).unwrap_or(false);
+                self.audio.lock().unwrap().asr_local_ready = ready;
+                json!({ "ok": true, "ready": ready }).to_string()
+            }
+            "asr_result" => {
+                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                let id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0) as u64;
+                let mut a = self.audio.lock().unwrap();
+                let ok = match &a.pending_utterance {
+                    Some((pid, _)) => id == 0 || *pid == id,
+                    None => false,
+                };
+                if ok {
+                    a.pending_utterance = None;
+                }
+                drop(a);
+                if !ok {
+                    return json!({ "ok": false, "msg": "没有待识别的录音" }).to_string();
+                }
+                if text.is_empty() {
+                    self.shared.push_event(Event::error("asr", "没听清，请再说一次"));
+                    let shared = self.shared.clone();
+                    let mut a = self.audio.lock().unwrap();
+                    a.set_state(&shared, State::Sleep);
+                    return json!({ "ok": false }).to_string();
+                }
+                let _ = self.tx.send(Job::AsrText(text));
+                json!({ "ok": true }).to_string()
+            }
+            "asr_failed" => {
+                let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("端侧识别失败");
+                {
+                    let mut a = self.audio.lock().unwrap();
+                    a.pending_utterance = None;
+                }
+                self.shared.push_event(Event::error("asr", reason.to_string()));
+                let shared = self.shared.clone();
+                let mut a = self.audio.lock().unwrap();
+                a.set_state(&shared, State::Sleep);
+                json!({ "ok": true }).to_string()
+            }
+            "asr_status" => {
+                let a = self.audio.lock().unwrap();
+                json!({
+                    "ok": true,
+                    "ready": a.asr_local_ready,
+                    "pending": a.pending_utterance.is_some(),
+                    "mode": self.cfg.xiaozhi.asr_mode,
+                })
+                .to_string()
+            }
+            "xz_listen" => {
+                self.xz.send(XzCmd::ListenStart);
+                json!({ "ok": true }).to_string()
+            }
+            "holiday_refresh" => {
+                let years: Vec<i32> = v
+                    .get("years")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|y| y.as_i64()).map(|y| y as i32).collect())
+                    .unwrap_or_else(|| vec![2025, 2026, 2027]);
+                let _ = self.tx.send(Job::Cmd("holiday_refresh".into(), json!({ "years": years })));
+                json!({ "ok": true, "queued": true }).to_string()
+            }
+            "stop_speak" => {
+                self.shared.interrupt.store(true, Ordering::SeqCst);
+                self.shared.tts_clear();
+                let shared = self.shared.clone();
+                let mut a = self.audio.lock().unwrap();
+                a.gate.end();
+                shared.push_event(Event::SpeakEnd { interrupted: true });
+                a.rec.clear();
+                a.had_speech = false;
+                a.set_state(&shared, State::Sleep);
+                json!({ "ok": true }).to_string()
+            }
+            "start_listen" => {
+                let shared = self.shared.clone();
+                let mut a = self.audio.lock().unwrap();
+                let now = now_ms();
+                a.begin_listen(&shared, now, true);
+                json!({ "ok": true }).to_string()
+            }
+            "skill_parse" => {
+                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                let intent = skills::parse(text);
+                json!({
+                    "ok": true,
+                    "intent": serde_json::to_value(&intent).unwrap_or(json!({})),
+                    "local": intent.is_local(),
+                })
+                .to_string()
+            }
+            "simulate_text" => {
+                // 调试/文字指令入口：跳过 ASR，直接把文本喂给技能解析，
+                // 命中就发 skill 事件，未命中就发 chat 事件（不真的去请求云端）。
+                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if text.is_empty() {
+                    return json!({ "ok": false, "msg": "text 为空" }).to_string();
+                }
+                let intent = skills::parse(&text);
+                if intent.is_local() {
+                    self.shared.push_event(Event::Skill {
+                        intent: serde_json::to_value(&intent).unwrap_or(json!({})),
+                    });
+                } else {
+                    self.shared.push_event(Event::AsrFinal { text: text.clone() });
+                    self.shared.push_event(Event::Log {
+                        level: "info".into(),
+                        msg: format!("非本地技能，交给云端：{}", text),
+                    });
+                }
+                json!({ "ok": true, "local": intent.is_local() }).to_string()
+            }
+            "diag" => {
+                let a = self.audio.lock().unwrap();
+                json!({
+                    "ok": true,
+                    "version": crate::VERSION,
+                    "vad_db": (a.level_db * 10.0).round() / 10.0,
+                    "templates": a.templates.len(),
+                    "state": a.state.as_str(),
+                    "running": self.running,
+                })
+                .to_string()
+            }
+            "set_config" => {
+                if let Some(c) = v.get("json") {
+                    let mut cfg = self.cfg.clone();
+                    cfg.apply_json(&c.to_string());
+                    self.set_config(cfg);
+                }
+                json!({ "ok": true }).to_string()
+            }
+            "weather_refresh" | "test_llm" | "test_tts" | "music_search" | "music_resolve" => {
+                let _ = self.tx.send(Job::Cmd(cmd.clone(), v.clone()));
+                json!({ "ok": true, "queued": true }).to_string()
+            }
+            _ => json!({ "ok": false, "msg": format!("unknown command: {}", cmd) }).to_string(),
+        }
+    }
+
+    pub fn files_dir(&self) -> &Path {
+        &self.files_dir
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Job::Shutdown);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}

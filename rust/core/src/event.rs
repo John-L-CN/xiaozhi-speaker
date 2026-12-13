@@ -1,0 +1,102 @@
+//! 核心 → Java 的事件协议（JSON），字段名与 docs/UI_CONTRACT.md §2 对齐。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// 状态机变化
+    State { state: String, since_ms: u64 },
+    /// 唤醒命中
+    Wake { word: String, score: f32 },
+    AsrPartial { text: String },
+    AsrFinal { text: String },
+    ReplyDelta { text: String },
+    ReplyFinal { text: String },
+    /// 播报控制：cloud → Java 拉 PCM；system → Java 调系统 TTS
+    SpeakStart {
+        engine: String,
+        sample_rate: u32,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        rate: f32,
+    },
+    SpeakEnd { interrupted: bool },
+    BargeIn { mode: String, score: f32 },
+    Enroll { stage: String, ok: bool, msg: String },
+    Weather {
+        city: String,
+        temp: f32,
+        code: u32,
+        high: f32,
+        low: f32,
+        desc: String,
+    },
+    Error { code: String, msg: String },
+    Log { level: String, msg: String },
+    /// 本地技能命中（Java 执行：倒计时/音量/音乐/报时）
+    Skill {
+        #[serde(flatten)]
+        intent: Value,
+    },
+    /// 音乐搜索结果
+    MusicResult {
+        keyword: String,
+        #[serde(default)]
+        tracks: Value,
+    },
+    /// 音乐播放地址解析结果
+    MusicUrl {
+        ok: bool,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        artist: String,
+        #[serde(default)]
+        msg: String,
+    },
+    /// 端侧识别：把这一轮录音交给 Java（Java 用 nativeTakeUtterance 取走）
+    Utterance {
+        #[serde(default)]
+        id: u64,
+        samples: u64,
+        sample_rate: u32,
+    },
+    /// 小智连接状态（connecting/handshake/activating/connected/disconnected/error）
+    XiaozhiStatus {
+        state: String,
+        #[serde(default)]
+        msg: String,
+        #[serde(default)]
+        activation: String,
+    },
+    /// 小智握手完成（session/下行采样率）
+    XiaozhiHello {
+        #[serde(default)]
+        session_id: String,
+        sample_rate: u32,
+    },
+    /// 是否要让 Java 把麦克风编码成 Opus 上行
+    XiaozhiUplink { on: bool },
+    /// 异步命令结果（test_llm / test_tts / weather_refresh …），data 字段展开到顶层
+    CmdResult {
+        cmd: String,
+        ok: bool,
+        #[serde(flatten)]
+        data: Value,
+    },
+}
+
+impl Event {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn error(code: &str, msg: impl Into<String>) -> Event {
+        Event::Error { code: code.to_string(), msg: msg.into() }
+    }
+}

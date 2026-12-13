@@ -1,0 +1,129 @@
+//! 极简阻塞式 WebSocket 客户端（wss 走 rustls，证书用内置 webpki 根）。
+//!
+//! 之所以要自己包一层：小智协议的连接需要「可中断的阻塞读」——用 socket 读超时
+//! 把 read 变成「最多等 N 毫秒」，上层就能在等待间隙检查退出/打断标志，
+//! 不用把整个会话写成 async。
+
+use std::net::TcpStream;
+use std::time::Duration;
+
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+#[derive(Debug)]
+pub enum WsEvent {
+    Text(String),
+    Binary(Vec<u8>),
+    Closed(String),
+}
+
+pub struct WsConn {
+    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    closed: bool,
+}
+
+impl WsConn {
+    pub fn connect(
+        url: &str,
+        headers: &[(&str, String)],
+        timeout_ms: u64,
+    ) -> Result<WsConn, String> {
+        use tungstenite::client::IntoClientRequest;
+        let mut req = url
+            .into_client_request()
+            .map_err(|e| format!("连接地址无效：{}", e))?;
+        {
+            let h = req.headers_mut();
+            for (k, v) in headers {
+                let name = tungstenite::http::HeaderName::try_from(*k)
+                    .map_err(|e| format!("请求头 {} 非法：{}", k, e))?;
+                let val = tungstenite::http::HeaderValue::try_from(v.as_str())
+                    .map_err(|e| format!("请求头 {} 的值非法：{}", k, e))?;
+                h.insert(name, val);
+            }
+        }
+        let (ws, _resp) =
+            tungstenite::connect(req).map_err(|e| format!("WebSocket 连接失败：{}", e))?;
+        let mut c = WsConn { ws, closed: false };
+        c.set_read_timeout(timeout_ms);
+        Ok(c)
+    }
+
+    /// 设置底层 TCP 读超时：read 最多阻塞这么久，超时返回 Ok(None)。
+    pub fn set_read_timeout(&mut self, ms: u64) {
+        let d = Some(Duration::from_millis(ms.max(1)));
+        match self.ws.get_ref() {
+            MaybeTlsStream::Plain(s) => {
+                let _ = s.set_read_timeout(d);
+            }
+            MaybeTlsStream::Rustls(s) => {
+                let _ = s.get_ref().set_read_timeout(d);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn send_text(&mut self, s: &str) -> Result<(), String> {
+        self.ws
+            .send(Message::Text(s.to_string()))
+            .map_err(|e| format!("发送失败：{}", e))
+    }
+
+    pub fn send_binary(&mut self, b: &[u8]) -> Result<(), String> {
+        self.ws
+            .send(Message::Binary(b.to_vec()))
+            .map_err(|e| format!("发送音频失败：{}", e))
+    }
+
+    /// 读一帧。超时返回 Ok(None)，对端关闭返回 Ok(Some(Closed))。
+    pub fn read(&mut self) -> Result<Option<WsEvent>, String> {
+        if self.closed {
+            return Ok(Some(WsEvent::Closed("已关闭".into())));
+        }
+        loop {
+            match self.ws.read() {
+                Ok(Message::Text(t)) => return Ok(Some(WsEvent::Text(t.to_string()))),
+                Ok(Message::Binary(b)) => return Ok(Some(WsEvent::Binary(b))),
+                Ok(Message::Ping(p)) => {
+                    let _ = self.ws.send(Message::Pong(p));
+                }
+                Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
+                Ok(Message::Close(frame)) => {
+                    self.closed = true;
+                    let why = frame.map(|f| f.reason.to_string()).unwrap_or_default();
+                    return Ok(Some(WsEvent::Closed(if why.is_empty() {
+                        "对端关闭".into()
+                    } else {
+                        why
+                    })));
+                }
+                Err(tungstenite::Error::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None)
+                }
+                Err(tungstenite::Error::ConnectionClosed)
+                | Err(tungstenite::Error::AlreadyClosed) => {
+                    self.closed = true;
+                    return Ok(Some(WsEvent::Closed("连接已断开".into())));
+                }
+                Err(e) => {
+                    self.closed = true;
+                    return Err(format!("WebSocket 读取失败：{}", e));
+                }
+            }
+        }
+    }
+
+    pub fn close(&mut self) {
+        if !self.closed {
+            let _ = self.ws.close(None);
+            self.closed = true;
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+}

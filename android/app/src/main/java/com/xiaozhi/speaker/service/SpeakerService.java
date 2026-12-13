@@ -1,0 +1,688 @@
+package com.xiaozhi.speaker.service;
+
+import android.app.Notification;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.util.Log;
+
+import com.xiaozhi.speaker.core.CoreBridge;
+import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.Perms;
+
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+
+/**
+ * 常驻聆听前台服务：把「麦克风采集 → Rust 核心 → 事件广播 / 播报」串成一条链路。
+ *
+ * <p>生命周期：onCreate 只做轻量登记与监听注册；耗时的核心初始化放在
+ * {@code xz-core-init} 线程，onStartCommand 里只抢时间调 startForeground。
+ */
+public class SpeakerService extends Service {
+
+    private static final String TAG = "XZSpeaker";
+
+    /** 任意事件广播：extras "type"（事件类型）、"json"（完整 JSON）。 */
+    public static final String ACTION_EVENT = "com.xiaozhi.speaker.EVENT";
+    /** 状态事件广播：extras "state"（sleep/waked/listening/thinking/speaking/followup）。 */
+    public static final String ACTION_STATE = "com.xiaozhi.speaker.STATE";
+    /** 自检结果广播：extras "json"。 */
+    public static final String ACTION_DIAG = "com.xiaozhi.speaker.DIAG";
+    /** 内部命令投递：extra "cmd"。 */
+    public static final String ACTION_CMD = "com.xiaozhi.speaker.CMD";
+    /** 内部：开始/恢复。 */
+    public static final String ACTION_START = "com.xiaozhi.speaker.START";
+    /** 内部：停止服务（通知「停止」按钮）。 */
+    public static final String ACTION_STOP = "com.xiaozhi.speaker.STOP";
+
+    private static final String EXTRA_TYPE = "type";
+    private static final String EXTRA_JSON = "json";
+    private static final String EXTRA_STATE = "state";
+    private static final String EXTRA_CMD = "cmd";
+
+    private static volatile SpeakerService INSTANCE;
+    private static volatile boolean RUNNING;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final List<String> pendingCmds = new ArrayList<>();
+
+    private AudioInput audio;
+    private TtsPlayer tts;
+    /** 小智 AI 云端音频通路（Opus 下行解码播放 + 麦克风上行编码）。 */
+    private XiaozhiAudio xz;
+    private PowerManager.WakeLock wake;
+    private ExecutorService cmdExec;
+
+    private volatile boolean coreReady;
+    private volatile boolean coreInitStarted;
+    private volatile boolean speaking;
+
+    private final CoreBridge.Listener coreListener = new CoreBridge.Listener() {
+        @Override
+        public void onEvent(String type, JSONObject json) {
+            handleEvent(type, json);
+        }
+    };
+
+    private final Prefs.Listener prefsListener = new Prefs.Listener() {
+        @Override
+        public void onConfigChanged(JSONObject cfg) {
+            if (cfg == null) {
+                return;
+            }
+            CoreBridge.get().setConfig(cfg.toString());
+            AudioInput a = audio;
+            if (a != null) {
+                a.setGain(Prefs.getFloat(SpeakerService.this, "audio.inputGain", 1f));
+                a.setAec(Prefs.getBool(SpeakerService.this, "audio.aec", true));
+            }
+        }
+    };
+
+    // ---- 静态入口 ----
+
+    /** 启动常驻聆听（已启动则忽略；内部会 startForeground）。 */
+    public static void start(Context c) {
+        startInternal(c, true);
+    }
+
+    /**
+     * @param persist 是否把「用户希望常驻」写进 Prefs（一次性 command 投递不应打开开机自启）
+     */
+    private static void startInternal(Context c, boolean persist) {
+        if (c == null) {
+            return;
+        }
+        Context app = c.getApplicationContext();
+        if (persist) {
+            Prefs.setServiceOn(app, true);
+        }
+        Intent i = new Intent(app, SpeakerService.class).setAction(ACTION_START);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                Api26.startForegroundService(app, i);
+            } else {
+                app.startService(i);
+            }
+        } catch (Throwable t) {
+            // Android 12+ 从后台启动前台服务会被拒（ForegroundServiceStartNotAllowedException），
+            // 或 ROM 限制后台服务；此时只能等用户回到前台再启动
+            Log.w(TAG, "start rejected", t);
+        }
+    }
+
+    /** 停止常驻聆听（通知栏「停止」按钮与 UI 开关都走这里）。 */
+    public static void stop(Context c) {
+        if (c == null) {
+            return;
+        }
+        Context app = c.getApplicationContext();
+        Prefs.setServiceOn(app, false);
+        try {
+            app.stopService(new Intent(app, SpeakerService.class));
+        } catch (Throwable t) {
+            Log.w(TAG, "stopService failed", t);
+        }
+    }
+
+    /** 服务是否在前台运行。 */
+    public static boolean isRunning() {
+        return RUNNING && INSTANCE != null;
+    }
+
+    /**
+     * 把一条 {@code CoreBridge.request} 命令转发给服务（服务未运行时会先自启）。
+     *
+     * <p>结果通过 {@link #ACTION_EVENT}（type="cmd_result"）广播回来。
+     */
+    public static void command(Context c, String cmdJson) {
+        if (c == null || cmdJson == null || cmdJson.length() == 0) {
+            return;
+        }
+        Context app = c.getApplicationContext();
+        Intent i = new Intent(app, SpeakerService.class)
+                .setAction(ACTION_CMD)
+                .putExtra(EXTRA_CMD, cmdJson);
+        try {
+            if (!isRunning()) {
+                // 先拉起前台服务；服务会把命令排队，等核心就绪后补发，不会丢。
+                // 注意 persist=false：只是投递一条命令，不代表用户打开了常驻聆听
+                startInternal(app, false);
+            }
+            app.startService(i);
+        } catch (Throwable t) {
+            // Android 8+ 后台 startService 会抛 IllegalStateException；静默放弃，UI 侧有超时处理
+            Log.w(TAG, "command dispatch failed", t);
+        }
+    }
+
+    // ---- 生命周期 ----
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        INSTANCE = this;
+        RUNNING = true;
+        Notifier.createChannel(this);
+        // 本地技能执行器（单例）：持有音乐播放器，并顺手缓存最近一次天气事件
+        SkillRouter.get(this);
+        acquireWakeLock();
+        tts = new TtsPlayer(this);
+        tts.setOnSpoken(new TtsPlayer.OnSpoken() {
+            @Override
+            public void onSpoken(String engine) {
+                // 系统 TTS 播完 / 云端 PCM 拉空：由 Java 侧收口，保证回声门一定被关掉
+                finishSpeaking(null, false);
+            }
+        });
+        xz = new XiaozhiAudio(this);
+        audio = new AudioInput(this, new AudioInput.Callback() {
+            @Override
+            public void onError(String msg) {
+                broadcastError("mic", msg);
+            }
+        });
+        // 上行：同一帧 PCM 在 uplink 打开时也喂给小智编码（关闭时它自己立刻返回）
+        audio.setXiaozhi(xz);
+        CoreBridge.get().addListener(coreListener);
+        Prefs.addListener(prefsListener);
+        ThreadFactory tf = new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "xz-cmd");
+                t.setDaemon(true);
+                return t;
+            }
+        };
+        cmdExec = Executors.newSingleThreadExecutor(tf);
+        Log.i(TAG, "created");
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            // 通知栏「停止」：先把用户意图记下来（下次开机不再自启），再自杀
+            Prefs.setServiceOn(this, false);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        // 必须第一时间进前台，否则 5s 内会被系统回收
+        boolean fg = enterForeground();
+        if (!fg) {
+            Log.w(TAG, "foreground rejected, service will be short lived");
+        }
+        if (intent != null && ACTION_CMD.equals(intent.getAction())) {
+            enqueueCmd(intent.getStringExtra(EXTRA_CMD));
+        }
+        ensureCore();
+        // START_STICKY：被系统杀掉后尽量拉起（麦克风前台服务被杀通常是系统资源紧张）
+        return START_STICKY;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public void onDestroy() {
+        Log.i(TAG, "destroy");
+        RUNNING = false;
+        // 1) 反注册监听，避免销毁过程中还收到事件
+        CoreBridge.get().removeListener(coreListener);
+        Prefs.removeListener(prefsListener);
+        // 2) 停采集与播报（先关麦克风，再关核心）
+        AudioInput a = audio;
+        audio = null;
+        if (a != null) {
+            try {
+                a.stop();
+            } catch (Throwable t) {
+                Log.w(TAG, "audio stop failed", t);
+            }
+        }
+        TtsPlayer p = tts;
+        tts = null;
+        if (p != null) {
+            try {
+                p.release();
+            } catch (Throwable t) {
+                Log.w(TAG, "tts release failed", t);
+            }
+        }
+        XiaozhiAudio z = xz;
+        xz = null;
+        if (z != null) {
+            try {
+                z.release();
+            } catch (Throwable t) {
+                Log.w(TAG, "xiaozhi audio release failed", t);
+            }
+        }
+        speaking = false;
+        // 3) 关核心与事件泵
+        try {
+            CoreBridge.get().notifyPlayback(false);
+        } catch (Throwable ignored) {
+            // native 已卸载（只有进程退出时才可能）
+        }
+        CoreBridge.get().stop();
+        CoreBridge.get().stopEventPump();
+        // 4) 命令线程
+        ExecutorService ex = cmdExec;
+        cmdExec = null;
+        if (ex != null) {
+            ex.shutdownNow();
+        }
+        // 5) wake lock 与前台通知
+        releaseWakeLock();
+        // 6) 技能执行器：停音乐、放掉技能 TTS、反注册天气缓存
+        try {
+            SkillRouter.get(this).release();
+        } catch (Throwable t) {
+            Log.w(TAG, "skill router release failed", t);
+        }
+        try {
+            stopForeground(true);
+        } catch (Throwable ignored) {
+            // 未成功进前台时 stopForeground 会抛异常
+        }
+        INSTANCE = null;
+        super.onDestroy();
+    }
+
+    // ---- 初始化 ----
+
+    private void ensureCore() {
+        if (coreInitStarted) {
+            return;
+        }
+        coreInitStarted = true;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                initCore();
+            }
+        }, "xz-core-init");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 工作线程：初始化 Rust 核心、起事件泵、开采集、补发排队命令。 */
+    private void initCore() {
+        boolean ok;
+        try {
+            String json = Prefs.configJson(this);
+            ok = CoreBridge.get().init(this, json);
+            if (!ok) {
+                broadcastError("core", "语音核心初始化失败（native 库可能未打包）");
+            }
+            CoreBridge.get().startEventPump();
+            if (ok && !CoreBridge.get().start()) {
+                broadcastError("core", "语音核心启动失败");
+            }
+        } catch (Throwable t) {
+            // native 库加载失败 / 内存不足 / 唤醒词模板损坏
+            Log.e(TAG, "core init crash", t);
+            broadcastError("core", "语音核心初始化异常：" + t.getClass().getSimpleName());
+        }
+        if (INSTANCE != this) {
+            // 初始化期间服务已被停止（用户快速开关）：把刚起的核心收回，不残留采集
+            CoreBridge.get().stop();
+            CoreBridge.get().stopEventPump();
+            return;
+        }
+        coreReady = true;
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                startAudio();
+                flushPendingCmds();
+            }
+        });
+    }
+
+    private void startAudio() {
+        AudioInput a = audio;
+        if (a == null) {
+            return;
+        }
+        if (!Perms.hasMic(this)) {
+            broadcastError("mic", "缺少录音权限，无法聆听");
+            return;
+        }
+        try {
+            a.setGain(Prefs.getFloat(this, "audio.inputGain", 1f));
+            a.setAec(Prefs.getBool(this, "audio.aec", true));
+            a.start();
+        } catch (Throwable t) {
+            // AudioRecord 构造/线程创建失败（设备无麦克风、被占用）
+            Log.e(TAG, "start audio failed", t);
+            broadcastError("mic", "麦克风启动失败");
+        }
+    }
+
+    // ---- 事件派发 ----
+
+    private void handleEvent(String type, JSONObject json) {
+        if (type == null) {
+            return;
+        }
+        if ("state".equals(type)) {
+            try {
+                Intent i = new Intent(ACTION_STATE).setPackage(getPackageName());
+                i.putExtra(EXTRA_STATE, json.optString("state", ""));
+                i.putExtra(EXTRA_JSON, json.toString());
+                sendBroadcast(i);
+            } catch (Throwable t) {
+                Log.w(TAG, "broadcast state failed", t);
+            }
+            return;
+        }
+        if ("xiaozhi_status".equals(type)) {
+            String st = json.optString("state", "");
+            if ("disconnected".equals(st) || "error".equals(st)) {
+                // 断了就别再编码上行：否则包只会在通道里堆积，重连后一次灌给服务端
+                XiaozhiAudio a = xz;
+                if (a != null) {
+                    a.setUplink(false);
+                }
+            }
+            // 状态行照常广播给设置页（含 activating 的激活码与错误文案）
+            broadcastEvent(type, json.toString(), null);
+            return;
+        }
+        if ("xiaozhi_hello".equals(type)) {
+            XiaozhiAudio a = xz;
+            if (a != null) {
+                a.setDownRate(json.optInt("sample_rate", 24000));
+            }
+            broadcastEvent(type, json.toString(), null);
+            return;
+        }
+        if ("xiaozhi_uplink".equals(type)) {
+            XiaozhiAudio a = xz;
+            if (a != null) {
+                a.setUplink(json.optBoolean("on", false));
+            }
+            broadcastEvent(type, json.toString(), null);
+            return;
+        }
+        if ("speak_start".equals(type)) {
+            onSpeakStart(json);
+            return;
+        }
+        if ("speak_end".equals(type)) {
+            finishSpeaking(json, false);
+            return;
+        }
+        if ("diag".equals(type)) {
+            try {
+                Intent i = new Intent(ACTION_DIAG).setPackage(getPackageName());
+                i.putExtra(EXTRA_JSON, json.toString());
+                sendBroadcast(i);
+            } catch (Throwable t) {
+                Log.w(TAG, "broadcast diag failed", t);
+            }
+        }
+        // 本地技能 / 音乐：交给 SkillRouter 执行（倒计时、闹钟、音量、报时、播放）。
+        // 不 return：广播照旧发给 UI，设置页与主页还要看这些事件。
+        if ("skill".equals(type) || "musicResult".equals(type) || "music_result".equals(type)
+                || "musicUrl".equals(type) || "music_url".equals(type)) {
+            SkillRouter.get(this).onEvent(type, json);
+        }
+        broadcastEvent(type, json.toString(), null);
+    }
+
+    private void onSpeakStart(JSONObject json) {
+        String engine = json.optString("engine", "cloud");
+        int sampleRate = json.optInt("sample_rate", 24000);
+        float rate = (float) json.optDouble("rate", 0.5);
+        String text = json.optString("text", "");
+        // 先转发给 UI（字幕要立刻出现），再做播放侧动作
+        broadcastEvent("speak_start", json.toString(), null);
+        speaking = true;
+        // 先把「正在播报」告诉 Rust（回声门标定），再出声：
+        // 这样无 AEC 设备第一帧回声就被当作参考，不会被自己的声音打断
+        CoreBridge.get().notifyPlayback(true);
+        if ("opus".equals(engine)) {
+            // 小智云端 Opus 下行：TtsPlayer 不参与（不建 AudioTrack），由 XiaozhiAudio 解码播放
+            XiaozhiAudio a = xz;
+            if (a == null || !a.startPlayback(sampleRate)) {
+                Log.w(TAG, "opus playback unavailable");
+                finishSpeaking(null, true);
+            }
+            return;
+        }
+        TtsPlayer p = tts;
+        if (p == null) {
+            finishSpeaking(null, true);
+            return;
+        }
+        try {
+            if ("system".equals(engine)) {
+                p.speakSystem(text, rate);
+            } else {
+                p.playCloud(sampleRate, engine);
+            }
+        } catch (Throwable t) {
+            // TTS/AudioTrack 构造失败：立刻收口，别让回声门一直开着
+            Log.w(TAG, "speak start failed", t);
+            finishSpeaking(null, true);
+        }
+    }
+
+    /**
+     * 结束一次播报（幂等）：停播 → notifyPlayback(false) → 广播 speak_end。
+     *
+     * @param origin Rust 发来的原始 speak_end JSON，Java 侧合成时传 null
+     */
+    private void finishSpeaking(JSONObject origin, boolean interrupted) {
+        if (!speaking) {
+            // Rust 与 TtsPlayer 都会报「播完」，只认第一次，避免重复广播
+            return;
+        }
+        speaking = false;
+        XiaozhiAudio a = xz;
+        if (a != null) {
+            // speak_end / 打断 / stop_speak：暂停并丢弃残余帧
+            a.stopPlayback();
+        }
+        TtsPlayer p = tts;
+        if (p != null) {
+            try {
+                p.stop();
+            } catch (Throwable t) {
+                Log.w(TAG, "tts stop failed", t);
+            }
+        }
+        // 停完才关回声门：flush 之后才没有残余声音，避免尾音被当成用户说话
+        CoreBridge.get().notifyPlayback(false);
+        JSONObject j;
+        try {
+            j = origin != null ? new JSONObject(origin.toString()) : new JSONObject();
+            j.put("type", "speak_end");
+            // 保留 Rust 自己的 interrupted 判定（用户打断），Java 合成的按参数填
+            boolean itr = origin != null ? origin.optBoolean("interrupted", interrupted) : interrupted;
+            j.put("interrupted", itr);
+        } catch (Throwable t) {
+            j = new JSONObject();
+        }
+        broadcastEvent("speak_end", j.toString(), null);
+    }
+
+    // ---- 命令 ----
+
+    private void enqueueCmd(String cmd) {
+        if (cmd == null || cmd.length() == 0) {
+            return;
+        }
+        synchronized (pendingCmds) {
+            if (!coreReady) {
+                pendingCmds.add(cmd);
+                return;
+            }
+        }
+        runCmd(cmd);
+    }
+
+    private void flushPendingCmds() {
+        List<String> copy;
+        synchronized (pendingCmds) {
+            copy = new ArrayList<>(pendingCmds);
+            pendingCmds.clear();
+        }
+        for (String c : copy) {
+            runCmd(c);
+        }
+    }
+
+    /** 命令在单线程池里跑：request 可能阻塞几秒（LLM/TTS 测试），绝不能占主线程。 */
+    private void runCmd(final String cmd) {
+        ExecutorService ex = cmdExec;
+        if (ex == null || ex.isShutdown()) {
+            return;
+        }
+        try {
+            ex.execute(new Runnable() {
+                @Override
+                public void run() {
+                    String result;
+                    try {
+                        result = CoreBridge.get().requestSync(cmd);
+                    } catch (Throwable t) {
+                        // native 崩溃/未初始化
+                        Log.w(TAG, "request failed", t);
+                        result = "{\"ok\":false,\"msg\":\"core error\"}";
+                    }
+                    final String r = result;
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            broadcastEvent("cmd_result", r, cmd);
+                            if (cmd.contains("\"diag\"")) {
+                                try {
+                                    Intent i = new Intent(ACTION_DIAG).setPackage(getPackageName());
+                                    i.putExtra(EXTRA_JSON, r);
+                                    sendBroadcast(i);
+                                } catch (Throwable ignored) {
+                                    // 广播被系统限制（后台广播队列满）
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        } catch (Throwable t) {
+            // 线程池已关闭（服务正在销毁）
+            Log.w(TAG, "cmd dispatch failed", t);
+        }
+    }
+
+    // ---- 广播 ----
+
+    private void broadcastEvent(String type, String json, String cmd) {
+        try {
+            Intent i = new Intent(ACTION_EVENT).setPackage(getPackageName());
+            i.putExtra(EXTRA_TYPE, type);
+            i.putExtra(EXTRA_JSON, json == null ? "{}" : json);
+            if (cmd != null) {
+                i.putExtra(EXTRA_CMD, cmd);
+            }
+            sendBroadcast(i);
+        } catch (Throwable t) {
+            // 广播队列溢出或应用被冻结
+            Log.w(TAG, "broadcast event failed", t);
+        }
+    }
+
+    private void broadcastError(String code, String msg) {
+        try {
+            JSONObject j = new JSONObject();
+            j.put("type", "error");
+            j.put("code", code == null ? "unknown" : code);
+            j.put("msg", msg == null ? "" : msg);
+            broadcastEvent("error", j.toString(), null);
+        } catch (Throwable t) {
+            Log.w(TAG, "broadcast error failed", t);
+        }
+    }
+
+    // ---- 前台通知 / 唤醒锁 ----
+
+    /** 进前台；失败返回 false（Android 12+ 后台启动受限时会发生）。 */
+    private boolean enterForeground() {
+        try {
+            Notification n = Notifier.build(this, "正在聆听…");
+            if (Build.VERSION.SDK_INT >= 34) {
+                // Android 14 要求显式声明前台类型（麦克风）
+                Api29.startWithType(this, n);
+            } else {
+                // 29~33 与更早版本用两参版本即可（类型由 manifest 声明）
+                startForeground(Notifier.ID_LISTEN, n);
+            }
+            return true;
+        } catch (Throwable t) {
+            // 后台启动前台服务被拒 / 通知权限被永久关闭（部分 ROM 会抛）
+            Log.w(TAG, "startForeground failed", t);
+            return false;
+        }
+    }
+
+    private void acquireWakeLock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) {
+                return;
+            }
+            PowerManager.WakeLock w = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "xiaozhi:listen");
+            w.setReferenceCounted(false);
+            w.acquire();
+            wake = w;
+        } catch (Throwable t) {
+            // 没有 WAKE_LOCK 权限（ROM 裁剪）或系统拒绝
+            Log.w(TAG, "wake lock failed", t);
+        }
+    }
+
+    private void releaseWakeLock() {
+        PowerManager.WakeLock w = wake;
+        wake = null;
+        if (w == null) {
+            return;
+        }
+        try {
+            if (w.isHeld()) {
+                w.release();
+            }
+        } catch (Throwable ignored) {
+            // 已被系统自动释放
+        }
+    }
+
+    /** API 26+ 的 startForegroundService（隔离在内部类，避免旧 Dalvik 校验失败）。 */
+    private static final class Api26 {
+        static void startForegroundService(Context c, Intent i) {
+            c.startForegroundService(i);
+        }
+    }
+
+    /** API 29+ 的三参 startForeground（34+ 才真正需要）。 */
+    private static final class Api29 {
+        static void startWithType(SpeakerService s, Notification n) {
+            s.startForeground(Notifier.ID_LISTEN, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+        }
+    }
+}

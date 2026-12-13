@@ -1,0 +1,512 @@
+package com.xiaozhi.speaker.service;
+
+import android.content.Context;
+import android.content.Intent;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+import com.xiaozhi.speaker.data.Prefs;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 音乐播放器（进程内单例，由 {@link SkillRouter} / 服务持有）。
+ *
+ * <p>它只是「执行层」：搜索与取流都由 Rust 完成（{@code music_search} / {@code music_resolve}），
+ * 这里只负责等待事件、拿 MediaPlayer 放音频、维护队列索引与播放状态，
+ * 并把状态通过 {@link SpeakerService#ACTION_EVENT} 广播给 UI。
+ *
+ * <p>为什么命令走 {@link SpeakerService#command}：那个入口在服务没起来时会先把服务拉起来，
+ * 并把命令排队到核心初始化完成之后（服务里 {@code flushPendingCmds}），
+ * 于是「设置页点播放 → 服务还没启动」也不会丢请求，也不会踩到「核心未初始化」。
+ *
+ * <p>状态机（{@link #state}）：
+ * <pre>
+ *   IDLE ──playByQuery──▶ SEARCHING ──musicResult──▶ RESOLVING ──musicUrl──▶ PREPARING
+ *        ──playTrack────────────────────────────────▶ RESOLVING
+ *   PREPARING ──onPrepared──▶ PLAYING ──pause──▶ PAUSED ──resume──▶ PLAYING
+ *   PLAYING ──onCompletion──▶ RESOLVING(next) / IDLE(队列空)
+ *   任意状态 ──stop──▶ IDLE
+ * </pre>
+ */
+public final class MusicPlayer {
+
+    private static final String TAG = "XZMusic";
+
+    /** 空闲（也没在放）。 */
+    public static final int S_IDLE = 0;
+    /** 已发搜索命令，等 musicResult。 */
+    public static final int S_SEARCHING = 1;
+    /** 已发取流命令，等 musicUrl。 */
+    public static final int S_RESOLVING = 2;
+    /** 有 URL，MediaPlayer 正在 prepareAsync。 */
+    public static final int S_PREPARING = 3;
+    public static final int S_PLAYING = 4;
+    public static final int S_PAUSED = 5;
+
+    private static volatile MusicPlayer INSTANCE;
+
+    /** 进程内单例：服务与 UI（设置页「播放」按钮）拿到的是同一个实例。 */
+    public static MusicPlayer get(Context c) {
+        MusicPlayer m = INSTANCE;
+        if (m != null) {
+            return m;
+        }
+        synchronized (MusicPlayer.class) {
+            if (INSTANCE == null) {
+                INSTANCE = new MusicPlayer(c.getApplicationContext());
+            }
+            return INSTANCE;
+        }
+    }
+
+    private final Context app;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    /** 搜索结果队列（元素是 track 的 JSON 对象）。 */
+    private final List<JSONObject> queue = new ArrayList<>();
+
+    private MediaPlayer player;
+    private int index;
+    private int state = S_IDLE;
+    /** 代次：每次换歌/停止 +1，旧播放器的回调一律丢弃。 */
+    private int gen;
+    private String keyword = "";
+    private String trackName = "";
+    private String trackArtist = "";
+
+    private MusicPlayer(Context app) {
+        this.app = app;
+    }
+
+    // ---------------------------------------------------------------- 查询
+
+    public boolean isPlaying() {
+        return state == S_PLAYING || state == S_PREPARING;
+    }
+
+    public int state() {
+        return state;
+    }
+
+    public String currentName() {
+        return trackName;
+    }
+
+    public String currentArtist() {
+        return trackArtist;
+    }
+
+    /** 状态的中文描述（UI 直接用）。 */
+    public String stateText() {
+        switch (state) {
+            case S_SEARCHING:
+                return keyword.length() == 0 ? "正在搜索…" : "正在搜索「" + keyword + "」…";
+            case S_RESOLVING:
+                return "正在获取播放地址…";
+            case S_PREPARING:
+                return "正在缓冲…";
+            case S_PLAYING:
+                return "正在播放";
+            case S_PAUSED:
+                return "已暂停";
+            default:
+                return "未播放";
+        }
+    }
+
+    // ---------------------------------------------------------------- 播放控制
+
+    /**
+     * 按关键词播放：搜索 → 取第一首 → 取流 → 播放。
+     *
+     * <p>若「直链」已配置且关键词为空，直接播直链（单曲循环/调试模式）。
+     */
+    public void playByQuery(String query) {
+        String q = query == null ? "" : query.trim();
+        String direct = Prefs.getString(app, "music.directUrl", "");
+        if (q.length() == 0) {
+            if (direct.length() > 0) {
+                // 没给关键词但配了直链：直接放直链
+                queue.clear();
+                index = 0;
+                playUrl(direct, "直链播放", "");
+                return;
+            }
+            fail("没听清要放什么，可以说「放周杰伦的晴天」");
+            return;
+        }
+        keyword = q;
+        queue.clear();
+        index = 0;
+        state = S_SEARCHING;
+        broadcast();
+        try {
+            JSONObject req = new JSONObject();
+            req.put("cmd", "music_search");
+            req.put("keyword", q);
+            SpeakerService.command(app, req.toString());
+        } catch (Throwable t) {
+            // JSON 组装失败/服务调度失败
+            Log.w(TAG, "search dispatch failed", t);
+            fail("搜索请求发送失败");
+        }
+    }
+
+    /** 直接播放搜索结果里的一首（设置页「播放」按钮走这里）。 */
+    public void playTrack(JSONObject track) {
+        if (track == null) {
+            return;
+        }
+        queue.clear();
+        queue.add(track);
+        index = 0;
+        resolveCurrent();
+    }
+
+    /** 下一首（循环；队列空时若是直链模式则重放直链）。 */
+    public void next() {
+        String direct = Prefs.getString(app, "music.directUrl", "");
+        if (queue.isEmpty()) {
+            if (direct.length() > 0) {
+                playUrl(direct, "直链播放", "");
+            } else {
+                stop();
+            }
+            return;
+        }
+        index = (index + 1) % queue.size();
+        resolveCurrent();
+    }
+
+    /** 暂停（没有在放就忽略）。 */
+    public void pause() {
+        MediaPlayer p = player;
+        if (p == null) {
+            return;
+        }
+        if (state != S_PLAYING) {
+            return;
+        }
+        try {
+            p.pause();
+            state = S_PAUSED;
+            broadcast();
+        } catch (Throwable t) {
+            // 播放器已被系统回收
+            Log.w(TAG, "pause failed", t);
+            fail("暂停失败");
+        }
+    }
+
+    /** 继续播放（暂停中才有意义）。 */
+    public void resume() {
+        MediaPlayer p = player;
+        if (p == null) {
+            return;
+        }
+        if (state != S_PAUSED) {
+            return;
+        }
+        try {
+            p.start();
+            state = S_PLAYING;
+            broadcast();
+        } catch (Throwable t) {
+            Log.w(TAG, "resume failed", t);
+            fail("继续播放失败");
+        }
+    }
+
+    /** 停止并释放 MediaPlayer（队列保留，方便「下一首」还能接着放）。 */
+    public void stop() {
+        gen++;
+        state = S_IDLE;
+        releasePlayer();
+        broadcast();
+    }
+
+    /** 服务销毁时调用：停播并清空队列。 */
+    public void release() {
+        gen++;
+        state = S_IDLE;
+        releasePlayer();
+        queue.clear();
+        index = 0;
+        keyword = "";
+        trackName = "";
+        trackArtist = "";
+    }
+
+    // ---------------------------------------------------------------- 事件
+
+    /** 搜索结果（Rust {@code musicResult} 事件转发过来）。 */
+    void onMusicResult(JSONObject json) {
+        if (json == null) {
+            return;
+        }
+        if (state != S_SEARCHING) {
+            // 设置页的「测试搜索」也会发 music_search，但那时队列由用户点「播放」决定，
+            // 这里只处理「用户让我放歌」的那一路
+            return;
+        }
+        JSONArray tracks = json.optJSONArray("tracks");
+        if (tracks == null || tracks.length() == 0) {
+            fail("没有搜到「" + keyword + "」，换个说法试试");
+            return;
+        }
+        queue.clear();
+        for (int i = 0; i < tracks.length(); i++) {
+            JSONObject t = tracks.optJSONObject(i);
+            if (t != null) {
+                queue.add(t);
+            }
+        }
+        if (queue.isEmpty()) {
+            fail("搜索结果里没有可播放的曲目");
+            return;
+        }
+        index = 0;
+        resolveCurrent();
+    }
+
+    /** 取流结果（Rust {@code musicUrl} 事件转发过来）。 */
+    void onMusicUrl(JSONObject json) {
+        if (json == null || state != S_RESOLVING) {
+            return;
+        }
+        if (!json.optBoolean("ok", false)) {
+            String msg = json.optString("msg", "");
+            fail(msg.length() > 0 ? msg : "取不到播放地址，可能是音乐源没返回链接");
+            return;
+        }
+        String url = json.optString("url", "");
+        String name = json.optString("name", "");
+        String artist = json.optString("artist", "");
+        if (name.length() == 0 && !queue.isEmpty()) {
+            name = queue.get(Math.min(index, queue.size() - 1)).optString("name", "");
+        }
+        if (artist.length() == 0 && !queue.isEmpty()) {
+            artist = queue.get(Math.min(index, queue.size() - 1)).optString("artist", "");
+        }
+        playUrl(url, name, artist);
+    }
+
+    // ---------------------------------------------------------------- 内部
+
+    /** 把当前索引那一首丢给核心取流。 */
+    private void resolveCurrent() {
+        if (queue.isEmpty()) {
+            stop();
+            return;
+        }
+        if (index < 0 || index >= queue.size()) {
+            index = 0;
+        }
+        JSONObject t = queue.get(index);
+        trackName = t.optString("name", "");
+        trackArtist = t.optString("artist", "");
+        state = S_RESOLVING;
+        broadcast();
+        try {
+            JSONObject req = new JSONObject();
+            req.put("cmd", "music_resolve");
+            req.put("track", t);
+            SpeakerService.command(app, req.toString());
+        } catch (Throwable e) {
+            Log.w(TAG, "resolve dispatch failed", e);
+            fail("取流请求发送失败");
+        }
+    }
+
+    /** 网络流播放：setDataSource → prepareAsync → onPrepared 里 start。 */
+    private void playUrl(String url, String name, String artist) {
+        if (url == null || url.length() == 0) {
+            fail("播放地址是空的");
+            return;
+        }
+        trackName = name == null ? "" : name;
+        trackArtist = artist == null ? "" : artist;
+        gen++;
+        final int g = gen;
+        releasePlayer();
+        state = S_PREPARING;
+        broadcast();
+
+        if (Prefs.getBool(app, "skills.announceTrack", true) && trackName.length() > 0) {
+            // 播报歌名：走媒体流的系统 TTS，念完紧接着出声
+            String say = "播放" + (trackArtist.length() > 0 ? trackArtist + "的" : "") + trackName;
+            SkillTts.get(app).speak(say);
+        }
+
+        MediaPlayer p = new MediaPlayer();
+        try {
+            if (Build.VERSION.SDK_INT >= 21) {
+                Api21.mediaAttributes(p);
+            } else {
+                // API 19/20 没有 setAudioAttributes，只能指定流类型（媒体流，受媒体音量键控制）
+                p.setAudioStreamType(AudioManager.STREAM_MUSIC);
+            }
+            p.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override
+                public void onPrepared(MediaPlayer mp) {
+                    if (g != gen) {
+                        return;
+                    }
+                    try {
+                        mp.start();
+                        state = S_PLAYING;
+                        broadcast();
+                    } catch (Throwable t) {
+                        // 音频焦点被抢（通话中）/ 设备无输出
+                        Log.w(TAG, "start failed", t);
+                        fail("开始播放失败");
+                    }
+                }
+            });
+            p.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override
+                public void onCompletion(MediaPlayer mp) {
+                    if (g != gen) {
+                        return;
+                    }
+                    // 放完自动下一首（队列循环）
+                    next();
+                }
+            });
+            p.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override
+                public boolean onError(MediaPlayer mp, int what, int extra) {
+                    if (g != gen) {
+                        return true;
+                    }
+                    Log.w(TAG, "media error what=" + what + " extra=" + extra);
+                    fail("播放出错（网络或解码失败）");
+                    return true;
+                }
+            });
+            // 网络流：setDataSource 只记录地址，真正的连接在 prepareAsync 里异步发生
+            p.setDataSource(url);
+            player = p;
+            p.prepareAsync();
+        } catch (Throwable t) {
+            // URL 非法 / 媒体框架忙 / 播放器数量耗尽
+            Log.w(TAG, "setDataSource failed", t);
+            try {
+                p.release();
+            } catch (Throwable ignored) {
+                // 忽略
+            }
+            player = null;
+            fail("无法播放这个地址");
+        }
+    }
+
+    private void releasePlayer() {
+        MediaPlayer p = player;
+        player = null;
+        if (p == null) {
+            return;
+        }
+        try {
+            if (p.isPlaying()) {
+                p.stop();
+            }
+        } catch (Throwable ignored) {
+            // 已出错停止
+        }
+        try {
+            p.reset();
+        } catch (Throwable ignored) {
+            // 忽略
+        }
+        try {
+            p.release();
+        } catch (Throwable ignored) {
+            // 重复 release
+        }
+    }
+
+    /** 失败收口：广播 error(code=music) 并回到空闲，不崩。 */
+    private void fail(String msg) {
+        JSONObject j = new JSONObject();
+        try {
+            j.put("type", "error");
+            j.put("code", "music");
+            j.put("msg", msg == null ? "" : msg);
+        } catch (Throwable ignored) {
+            // 忽略
+        }
+        sendEvent("error", j.toString());
+        gen++;
+        state = S_IDLE;
+        releasePlayer();
+        broadcast();
+    }
+
+    /** 广播播放状态（UI 靠它刷新「正在播放 xxx」）。 */
+    private void broadcast() {
+        JSONObject j = new JSONObject();
+        try {
+            j.put("type", "music_state");
+            j.put("playing", state == S_PLAYING || state == S_PREPARING);
+            j.put("paused", state == S_PAUSED);
+            j.put("state", stateName());
+            j.put("name", trackName);
+            j.put("artist", trackArtist);
+            j.put("index", queue.isEmpty() ? 0 : index + 1);
+            j.put("total", queue.size());
+            j.put("text", stateText());
+        } catch (Throwable ignored) {
+            // 忽略
+        }
+        sendEvent("music_state", j.toString());
+    }
+
+    private String stateName() {
+        switch (state) {
+            case S_SEARCHING:
+                return "searching";
+            case S_RESOLVING:
+                return "resolving";
+            case S_PREPARING:
+                return "preparing";
+            case S_PLAYING:
+                return "playing";
+            case S_PAUSED:
+                return "paused";
+            default:
+                return "idle";
+        }
+    }
+
+    private void sendEvent(String type, String json) {
+        try {
+            Intent i = new Intent(SpeakerService.ACTION_EVENT).setPackage(app.getPackageName());
+            i.putExtra("type", type);
+            i.putExtra("json", json == null ? "{}" : json);
+            app.sendBroadcast(i);
+        } catch (Throwable t) {
+            // 广播队列满 / 应用被冻结
+            Log.w(TAG, "broadcast failed", t);
+        }
+    }
+
+    /** API 21+：媒体音频属性（等价于 STREAM_MUSIC，但带用途信息）。 */
+    private static final class Api21 {
+        static void mediaAttributes(MediaPlayer p) {
+            android.media.AudioAttributes attrs = new android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build();
+            p.setAudioAttributes(attrs);
+        }
+    }
+}

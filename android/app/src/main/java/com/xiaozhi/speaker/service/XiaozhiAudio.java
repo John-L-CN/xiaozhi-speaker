@@ -1,0 +1,412 @@
+package com.xiaozhi.speaker.service;
+
+import android.content.Context;
+import android.content.Intent;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioTrack;
+import android.os.Process;
+import android.util.Log;
+
+import com.xiaozhi.speaker.core.CoreBridge;
+
+import org.json.JSONObject;
+
+/**
+ * 小智音频通路：下行把 Rust 队列里的 Opus 包解码成 PCM 写 AudioTrack，上行把麦克风 PCM 编成 Opus 交给核心。
+ *
+ * <p>线程模型：一条 {@code xz-xz-audio} 线程只做「取包 → 解码 → write」，空闲 15 ms 轮询；
+ * 上行编码跑在采集线程里（{@link #feedMic} 由 {@link AudioInput} 调用），攒满 960 采样才编一包。
+ * 全类只有 {@link #lock}（下行）/ {@link #micLock}（上行）两把锁，互不嵌套。
+ */
+public final class XiaozhiAudio {
+
+    private static final String TAG = "XZXzAudio";
+
+    /** 单个 Opus 包最大字节数（60 ms 语音远小于此）。 */
+    private static final int PKT_MAX = 1500;
+    /** 上行包字节缓冲（32 kbps / 60 ms ≈ 240 字节，留足余量）。 */
+    private static final int UP_PKT_MAX = 640;
+
+    /** 当前实例（设置页读统计用；服务销毁后为 null）。 */
+    private static volatile XiaozhiAudio active;
+
+    private final Context app;
+    private final OpusCodec codec = new OpusCodec();
+
+    // ---- 下行 ----
+    private final Object lock = new Object();
+    private final byte[] pkt = new byte[PKT_MAX];
+    private final short[] pcmOut = new short[OpusCodec.DOWN_MAX];
+    private AudioTrack track;
+    private int trackRate;
+    private volatile boolean playing;
+    private Thread thread;
+    private volatile boolean run;
+    /** 播放线程的唤醒监视器：没在播时报 0 唤醒，开播/退出时 notify 叫醒它。 */
+    private final Object wake = new Object();
+
+    // ---- 上行 ----
+    private final Object micLock = new Object();
+    private final short[] micAcc = new short[OpusCodec.UP_FRAME];
+    private final byte[] upPkt = new byte[UP_PKT_MAX];
+    private int micFill;
+    private volatile boolean uplink;
+
+    private volatile int downPackets;
+    private volatile int downDropped;
+    private volatile int upPackets;
+    private volatile boolean reported;
+
+    /** @param c 任意 Context（只用来发一条错误广播）。 */
+    public XiaozhiAudio(Context c) {
+        this.app = c == null ? null : c.getApplicationContext();
+        active = this;
+    }
+
+    /** 当前活着的实例（服务未运行时为 null）。 */
+    public static XiaozhiAudio activeInstance() {
+        return active;
+    }
+
+    /** 下行成功写出的包数（设置页显示）。 */
+    public int downPackets() {
+        return downPackets;
+    }
+
+    /** 上行成功推给核心的包数（设置页显示）。 */
+    public int upPackets() {
+        return upPackets;
+    }
+
+    /** 解码/编码累计失败次数。 */
+    public int codecFailures() {
+        return codec.failures();
+    }
+
+    /** 上行开关（Rust 的 {@code xiaozhi_uplink}）；关闭时清空半截缓冲。 */
+    public void setUplink(boolean on) {
+        uplink = on;
+        if (!on) {
+            synchronized (micLock) {
+                micFill = 0;
+            }
+        }
+    }
+
+    /** 下行采样率变化（{@code xiaozhi_hello.sample_rate}），下次开播生效。 */
+    public void setDownRate(int sampleRate) {
+        if (sampleRate >= 8000 && sampleRate <= 48000) {
+            codec.setDownRate(sampleRate);
+        }
+    }
+
+    /**
+     * 开始一次 Opus 下行播放：按事件采样率建/复用 AudioTrack，并拉起播放线程。
+     *
+     * @param sampleRate {@code speak_start.sample_rate}，非法时回落 24 kHz
+     * @return AudioTrack 是否可用（false 时调用方应当立刻收口）
+     */
+    public boolean startPlayback(int sampleRate) {
+        synchronized (lock) {
+            if (!openTrack(sampleRate)) {
+                noteCodecFailure();
+                return false;
+            }
+            codec.setDownRate(trackRate);
+            playing = true;
+            try {
+                track.play();
+            } catch (Throwable t) {
+                // 上一次 flush 后 track 状态异常 / 被系统回收
+                Log.w(TAG, "track.play failed", t);
+                playing = false;
+                return false;
+            }
+            ensureThreadLocked();
+            synchronized (wake) {
+                wake.notifyAll();
+            }
+            return true;
+        }
+    }
+
+    /** 结束本次播放（{@code speak_end} / 打断）：暂停并丢弃残余数据。 */
+    public void stopPlayback() {
+        synchronized (lock) {
+            playing = false;
+            AudioTrack t = track;
+            if (t == null) {
+                return;
+            }
+            try {
+                t.pause();
+            } catch (Throwable ignored) {
+                // 未 play 过的实例 pause 会抛 IllegalStateException
+            }
+            try {
+                t.flush();
+            } catch (Throwable ignored) {
+                // 同上
+            }
+        }
+    }
+
+    /**
+     * 喂一帧麦克风 PCM（采集线程调用，320 采样）。
+     *
+     * <p>上行关闭时立刻返回；攒满 960 采样（60 ms）才编码一次，不满的留在缓冲里等下一帧。
+     */
+    public void feedMic(short[] pcm, int len) {
+        if (!uplink || pcm == null || len <= 0) {
+            return;
+        }
+        synchronized (micLock) {
+            int off = 0;
+            while (off < len) {
+                if (!uplink) {
+                    micFill = 0;
+                    return;
+                }
+                int room = OpusCodec.UP_FRAME - micFill;
+                int take = Math.min(room, len - off);
+                System.arraycopy(pcm, off, micAcc, micFill, take);
+                micFill += take;
+                off += take;
+                if (micFill < OpusCodec.UP_FRAME) {
+                    break;
+                }
+                micFill = 0;
+                int n = codec.encode(micAcc, 0, OpusCodec.UP_FRAME, upPkt);
+                if (n > 0) {
+                    CoreBridge.pushMicOpus(upPkt, n);
+                    upPackets++;
+                } else {
+                    noteCodecFailure();
+                }
+            }
+        }
+    }
+
+    /** 释放播放线程、AudioTrack 与编解码器（服务 onDestroy 调用，之后不可再用）。 */
+    public void release() {
+        uplink = false;
+        run = false;
+        synchronized (wake) {
+            wake.notifyAll();
+        }
+        synchronized (micLock) {
+            micFill = 0;
+        }
+        Thread t;
+        synchronized (lock) {
+            playing = false;
+            t = thread;
+            thread = null;
+        }
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+            try {
+                t.join(400);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        synchronized (lock) {
+            releaseTrackLocked();
+        }
+        codec.release();
+        if (active == this) {
+            active = null;
+        }
+    }
+
+    // ---- 播放线程 ----
+
+    private void ensureThreadLocked() {
+        if (thread != null) {
+            return;
+        }
+        run = true;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                loop();
+            }
+        }, "xz-xz-audio");
+        t.setDaemon(true);
+        thread = t;
+        t.start();
+    }
+
+    private void loop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+        } catch (Throwable ignored) {
+            // 少数 ROM 限制 setpriority，失败只影响调度及时性
+        }
+        while (run) {
+            if (!playing) {
+                // 没有播报就进入等待：常驻服务里不能靠 15 ms 空转耗电
+                synchronized (wake) {
+                    if (run && !playing) {
+                        try {
+                            wake.wait(1000);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+                continue;
+            }
+            int n;
+            try {
+                n = CoreBridge.ttsOpusNext(pkt);
+            } catch (Throwable t) {
+                n = 0;
+            }
+            if (n <= 0) {
+                sleepQuiet(15);
+                continue;
+            }
+            int samples = codec.decode(pkt, 0, n, pcmOut);
+            if (samples <= 0) {
+                downDropped++;
+                noteCodecFailure();
+                continue;
+            }
+            synchronized (lock) {
+                AudioTrack t = track;
+                if (!playing || t == null) {
+                    continue;
+                }
+                try {
+                    // write 是阻塞的，天然按 60 ms 一包节流；stopPlayback 的 pause/flush 会让它立刻返回
+                    t.write(pcmOut, 0, samples);
+                } catch (Throwable e) {
+                    Log.w(TAG, "track.write failed", e);
+                    playing = false;
+                    break;
+                }
+            }
+            downPackets++;
+        }
+        synchronized (lock) {
+            if (thread == Thread.currentThread()) {
+                thread = null;
+            }
+        }
+    }
+
+    private static void sleepQuiet(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    // ---- AudioTrack ----
+
+    private boolean openTrack(int sampleRate) {
+        int want = sampleRate > 0 ? sampleRate : OpusCodec.DOWN_RATE;
+        if (track != null && trackRate == want) {
+            return true;
+        }
+        releaseTrackLocked();
+        // 极少数设备不支持目标采样率直接输出：依次退 24k / 16k（解码器跟着换，音调才不会跑）
+        int[] cands = new int[]{want, OpusCodec.DOWN_RATE, 16000};
+        for (int i = 0; i < cands.length; i++) {
+            int sr = cands[i];
+            if (sr <= 0) {
+                continue;
+            }
+            if (buildTrack(sr)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean buildTrack(int sr) {
+        int min = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT);
+        if (min <= 0) {
+            return false;
+        }
+        int bytes = Math.max(min * 2, 8192);
+        try {
+            AudioTrack t = new AudioTrack(AudioManager.STREAM_MUSIC, sr, AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, bytes, AudioTrack.MODE_STREAM);
+            if (t.getState() != AudioTrack.STATE_INITIALIZED) {
+                try {
+                    t.release();
+                } catch (Throwable ignored) {
+                    // 未初始化实例 release 一般安全
+                }
+                return false;
+            }
+            track = t;
+            trackRate = sr;
+            return true;
+        } catch (Throwable t) {
+            // AudioTrack 数量耗尽 / 参数不被 HAL 支持
+            Log.w(TAG, "new AudioTrack(" + sr + ") failed", t);
+            return false;
+        }
+    }
+
+    private void releaseTrackLocked() {
+        AudioTrack t = track;
+        track = null;
+        trackRate = 0;
+        if (t == null) {
+            return;
+        }
+        try {
+            t.pause();
+        } catch (Throwable ignored) {
+            // 忽略
+        }
+        try {
+            t.flush();
+        } catch (Throwable ignored) {
+            // 忽略
+        }
+        try {
+            t.release();
+        } catch (Throwable ignored) {
+            // 忽略
+        }
+    }
+
+    // ---- 上报 ----
+
+    /** 编解码第一次失败时广播一条 error（只报一次，避免刷屏）。 */
+    private void noteCodecFailure() {
+        if (reported) {
+            return;
+        }
+        int f = codec.failures();
+        if (f <= 0) {
+            return;
+        }
+        reported = true;
+        Log.w(TAG, "opus codec failed " + f + " time(s), keep running");
+        if (app == null) {
+            return;
+        }
+        try {
+            JSONObject j = new JSONObject();
+            j.put("type", "error");
+            j.put("code", "opus");
+            j.put("msg", "Opus 编解码异常（已跳过坏包继续运行）");
+            Intent i = new Intent(SpeakerService.ACTION_EVENT).setPackage(app.getPackageName());
+            i.putExtra("type", "error");
+            i.putExtra("json", j.toString());
+            app.sendBroadcast(i);
+        } catch (Throwable ignored) {
+            // 广播被系统限制（后台队列满）时放弃，日志里已经有记录
+        }
+    }
+}

@@ -1,0 +1,808 @@
+package com.xiaozhi.speaker.ui.settings;
+
+import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import com.xiaozhi.speaker.core.CoreBridge;
+import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.service.SpeakerService;
+import com.xiaozhi.speaker.service.XiaozhiAudio;
+import com.xiaozhi.speaker.ui.kit.IOSSwitch;
+import com.xiaozhi.speaker.ui.kit.IconDraw;
+import com.xiaozhi.speaker.ui.kit.SegmentedControl;
+import com.xiaozhi.speaker.ui.kit.SettingsPage;
+import com.xiaozhi.speaker.ui.kit.SettingsSection;
+import com.xiaozhi.speaker.ui.kit.Theme;
+import com.xiaozhi.speaker.ui.kit.Toast2;
+import com.xiaozhi.speaker.ui.kit.Ui;
+
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * 小智 AI 官方云端接入页：连接开关与状态、激活码、设备参数（OTA/MAC/客户端 ID/WS/Token）、
+ * 识别方式（云端/端侧）、发一句测试与上下行包统计。所有改动即时落盘。
+ */
+public class XiaozhiSettingsActivity extends Activity {
+
+    private static final String TAG = "XZXzSet";
+    /** 状态行里允许显示的最大字符数（错误文案可能很长）。 */
+    private static final int MSG_MAX = 120;
+
+    private SettingsPage page;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService bg = Executors.newSingleThreadExecutor();
+    /** 输入框防抖落盘：path → 待执行写入。 */
+    private final Map<String, Runnable> pendingWrites = new HashMap<>();
+
+    private BroadcastReceiver evReceiver;
+
+    private View stateDot;
+    private TextView stateText;
+    private TextView actCode;
+    private TextView actHint;
+    private TextView copyBtn;
+    private TextView statsText;
+    private TextView testResult;
+    private EditText testInput;
+
+    /** 最近一次状态（"connecting"…"error"）与文案。 */
+    private String state = "";
+    private String stateMsg = "";
+    /** 最近一次激活码（空 = 没有）。 */
+    private String activation = "";
+    /** 本页是否已经收到过实时事件（决定 onResume 快照是否覆盖状态行）。 */
+    private boolean sawEvent;
+    /** 测试句已交给后台服务，等 cmd_result 回来填结果。 */
+    private boolean awaitingTest;
+
+    private final Runnable statsTick = new Runnable() {
+        @Override
+        public void run() {
+            refreshStats();
+            ui.postDelayed(this, 1000);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Ui.immersive(this);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        page = new SettingsPage(this, "小智 AI");
+        setContentView(page);
+
+        ensureIdentity();
+        buildConnect();
+        buildActivation();
+        buildDevice();
+        buildAsr();
+        buildTest();
+
+        page.note("隐私：只有在你唤醒「小智小智」或点了「连接」开始聆听之后，音频才会编码上传到官方云端；"
+                + "平时麦克风数据只留在本机做唤醒判断。");
+        page.note("激活：第一次连接会拿到 6 位激活码，登录 xiaozhi.me 输入即可绑定这台设备；"
+                + "绑定成功后 OTA 会下发 WebSocket 地址与 Token，不再需要激活码。");
+        page.note("连不上时先看「连接状态」里的错误文案：显示「小智未启用」说明上面开关没开；"
+                + "「等待服务端 hello 超时」通常是到 api.tenclass.net 的网络不通。");
+
+        registerEvents();
+        ui.post(statsTick);
+        refreshStatusAsync();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 统计只在页面可见时刷新：离开页面就停，回来再起
+        ui.removeCallbacks(statsTick);
+        refreshStats();
+        ui.postDelayed(statsTick, 1000);
+        refreshStatusAsync();
+    }
+
+    @Override
+    protected void onPause() {
+        ui.removeCallbacks(statsTick);
+        flushWrites();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        flushWrites();
+        ui.removeCallbacksAndMessages(null);
+        unregisterEvents();
+        bg.shutdownNow();
+        super.onDestroy();
+    }
+
+    // ---------------------------------------------------------------- 连接
+
+    private void buildConnect() {
+        SettingsSection sec = page.section("连接");
+        sec.switchRow(IconDraw.WAVE, "启用小智 AI", "官方云端识别与播报（需要联网）",
+                Prefs.getBool(this, "xiaozhi.enabled", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(XiaozhiSettingsActivity.this, "xiaozhi.enabled", checked);
+                        if (!checked) {
+                            // 关掉就断开，避免后台还挂着一条 WS
+                            SpeakerService.command(XiaozhiSettingsActivity.this,
+                                    "{\"cmd\":\"xz_disconnect\"}");
+                        }
+                        Toast2.show(XiaozhiSettingsActivity.this,
+                                checked ? "已启用小智 AI" : "已停用小智 AI");
+                    }
+                });
+
+        LinearLayout st = Ui.row(this);
+        st.setMinimumHeight(Ui.dp(44));
+        st.setPadding(Ui.dp(16), Ui.dp(14), Ui.dp(16), Ui.dp(14));
+        stateDot = new View(this);
+        LinearLayout.LayoutParams dp = Ui.llp(Ui.dp(10), Ui.dp(10));
+        dp.rightMargin = Ui.dp(12);
+        Ui.bg(stateDot, Ui.round(Theme.TEXT_FAINT, 5));
+        st.addView(stateDot, dp);
+        stateText = Ui.text(this, "未连接", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
+        stateText.setLineSpacing(Ui.dp(2), 1f);
+        st.addView(stateText, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        sec.addFull(st);
+
+        LinearLayout btns = Ui.row(this);
+        btns.setPadding(Ui.dp(16), Ui.dp(2), Ui.dp(16), Ui.dp(14));
+        TextView on = actionButton("连接");
+        TextView off = actionButton("断开");
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        olp.rightMargin = Ui.dp(10);
+        btns.addView(on, olp);
+        btns.addView(off, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        sec.addFull(btns);
+
+        Ui.clickable(on, new Runnable() {
+            @Override
+            public void run() {
+                if (!Prefs.getBool(XiaozhiSettingsActivity.this, "xiaozhi.enabled", true)) {
+                    Toast2.show(XiaozhiSettingsActivity.this, "先打开「启用小智 AI」");
+                    return;
+                }
+                SpeakerService.command(XiaozhiSettingsActivity.this, "{\"cmd\":\"xz_connect\"}");
+                state = "connecting";
+                stateMsg = "";
+                setStateView();
+                Toast2.show(XiaozhiSettingsActivity.this, "正在连接小智服务…");
+            }
+        });
+        Ui.clickable(off, new Runnable() {
+            @Override
+            public void run() {
+                SpeakerService.command(XiaozhiSettingsActivity.this, "{\"cmd\":\"xz_disconnect\"}");
+                state = "disconnected";
+                stateMsg = "";
+                setStateView();
+                Toast2.show(XiaozhiSettingsActivity.this, "已断开小智");
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- 激活码
+
+    private void buildActivation() {
+        SettingsSection sec = page.section("激活码");
+        LinearLayout col = Ui.column(this);
+        col.setPadding(Ui.dp(16), Ui.dp(18), Ui.dp(16), Ui.dp(16));
+
+        actCode = Ui.text(this, "", 44f, Theme.TEXT_FAINT, Theme.medium());
+        actCode.setGravity(Gravity.CENTER);
+        actCode.setSingleLine(true);
+        if (Build.VERSION.SDK_INT >= 21) {
+            // 字距加大，6 位码更好念、更好抄
+            actCode.setLetterSpacing(0.22f);
+        }
+        col.addView(actCode, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        actHint = Ui.text(this, "不需要激活码时这里会是空的", Theme.T_SUB, Theme.TEXT_FAINT,
+                Theme.regular());
+        actHint.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = Ui.dp(8);
+        actHint.setLineSpacing(Ui.dp(2), 1f);
+        col.addView(actHint, hlp);
+
+        LinearLayout copyRow = Ui.row(this);
+        copyRow.setGravity(Gravity.CENTER);
+        copyBtn = actionButton("复制激活码");
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Ui.dp(168),
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = Ui.dp(14);
+        copyRow.addView(copyBtn, clp);
+        col.addView(copyRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        sec.addFull(col);
+
+        Ui.clickable(copyBtn, new Runnable() {
+            @Override
+            public void run() {
+                copyActivation();
+            }
+        });
+        // 先摆好空态：占位码 + 灰字说明 + 按钮变淡
+        setActivation("");
+    }
+
+    private void setActivation(String code) {
+        activation = code == null ? "" : code.trim();
+        boolean has = activation.length() > 0;
+        actCode.setText(has ? activation : "— — —");
+        actCode.setTextColor(has ? Theme.TEXT : Theme.TEXT_FAINT);
+        actHint.setText(has ? "在 xiaozhi.me 输入这个码绑定设备" : "不需要激活码时这里会是空的");
+        actHint.setTextColor(has ? Theme.TEXT_DIM : Theme.TEXT_FAINT);
+        copyBtn.setAlpha(has ? 1f : 0.5f);
+    }
+
+    private void copyActivation() {
+        if (activation.length() == 0) {
+            Toast2.show(this, "现在还没有激活码");
+            return;
+        }
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) {
+                Toast2.show(this, "这台设备没有剪贴板服务");
+                return;
+            }
+            cm.setPrimaryClip(ClipData.newPlainText("小智激活码", activation));
+            Toast2.show(this, "已复制 " + activation);
+        } catch (Throwable t) {
+            Log.w(TAG, "clipboard failed", t);
+            Toast2.show(this, "复制失败：" + t.getClass().getSimpleName());
+        }
+    }
+
+    // ---------------------------------------------------------------- 设备
+
+    private void buildDevice() {
+        SettingsSection sec = page.section("设备");
+        EditText ota = input(Prefs.getString(this, "xiaozhi.otaUrl",
+                "https://api.tenclass.net/xiaozhi/ota/"), false);
+        EditText mac = input(Prefs.getString(this, "xiaozhi.deviceMac", ""), false);
+        EditText cid = input(Prefs.getString(this, "xiaozhi.clientId", ""), false);
+        bind(ota, "xiaozhi.otaUrl");
+        bind(mac, "xiaozhi.deviceMac");
+        bind(cid, "xiaozhi.clientId");
+        sec.addFull(field("OTA 地址", ota, "留空则用官方地址"));
+        sec.addFull(field("设备 MAC", mac, "设备标识，必须是 02:xx:xx:xx:xx:xx 形式"));
+        sec.addFull(field("客户端 ID", cid, "UUID，首次打开已自动生成"));
+
+        TextView adv = Ui.text(this, "高级：直接指定连接地址", Theme.T_SUB, Theme.TEXT_FAINT,
+                Theme.regular());
+        adv.setPadding(Ui.dp(16), Ui.dp(18), Ui.dp(16), Ui.dp(2));
+        sec.addFull(adv);
+
+        EditText ws = input(Prefs.getString(this, "xiaozhi.wsUrl", ""), false);
+        EditText token = input(Prefs.getString(this, "xiaozhi.token", ""), true);
+        bind(ws, "xiaozhi.wsUrl");
+        bind(token, "xiaozhi.token");
+        sec.addFull(field("WebSocket 地址", ws, "留空走 OTA 自动获取"));
+        sec.addFull(field("Token", token, "留空走 OTA / 激活流程"));
+    }
+
+    /** 首次进页面补齐设备身份：MAC（02:xx…，小写冒号）与客户端 UUID。 */
+    private void ensureIdentity() {
+        String mac = Prefs.getString(this, "xiaozhi.deviceMac", "");
+        if (mac == null || mac.length() == 0) {
+            StringBuilder sb = new StringBuilder("02");
+            java.util.Random r = new java.util.Random();
+            for (int i = 0; i < 5; i++) {
+                sb.append(':').append(String.format(Locale.US, "%02x", r.nextInt(256)));
+            }
+            Prefs.setString(this, "xiaozhi.deviceMac", sb.toString());
+        }
+        String cid = Prefs.getString(this, "xiaozhi.clientId", "");
+        if (cid == null || cid.length() == 0) {
+            Prefs.setString(this, "xiaozhi.clientId", UUID.randomUUID().toString());
+        }
+    }
+
+    // ---------------------------------------------------------------- 语音识别
+
+    private void buildAsr() {
+        SettingsSection sec = page.section("语音识别");
+        String mode = Prefs.getString(this, "xiaozhi.asrMode", "cloud");
+        sec.segmentRow(IconDraw.INTERRUPT, "识别方式", new String[]{"云端识别", "端侧识别"},
+                "local".equals(mode) ? 1 : 0, new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int index) {
+                        String v = index == 1 ? "local" : "cloud";
+                        Prefs.setString(XiaozhiSettingsActivity.this, "xiaozhi.asrMode", v);
+                        Toast2.show(XiaozhiSettingsActivity.this, index == 1
+                                ? "端侧识别：需要本机 ASR 模型（暂未内置）"
+                                : "云端识别：麦克风 Opus 上行，开箱即用");
+                    }
+                });
+        page.note("云端识别：麦克风音频按 60 ms 一包编码成 Opus 上行，由小智转写，开箱即用。");
+        page.note("端侧识别：本机先出文字再发 detect，需要端侧 ASR 模型（暂未内置），"
+                + "现在切过去只会识别不到内容。");
+    }
+
+    // ---------------------------------------------------------------- 测试
+
+    private void buildTest() {
+        SettingsSection sec = page.section("测试");
+        testInput = input("", false);
+        testInput.setHint("比如：今天天气怎么样");
+        sec.addFull(field("发一句话试试（跳过麦克风）", testInput, "发出去会真的走小智回复，注意消耗额度"));
+
+        LinearLayout row = Ui.row(this);
+        row.setPadding(Ui.dp(16), Ui.dp(4), Ui.dp(16), Ui.dp(12));
+        TextView send = actionButton("发送");
+        row.addView(send, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        sec.addFull(row);
+
+        testResult = Ui.text(this, "还没发送。", Theme.T_SUB, Theme.TEXT_FAINT, Theme.regular());
+        testResult.setLineSpacing(Ui.dp(3), 1f);
+        LinearLayout wrap = Ui.column(this);
+        wrap.setPadding(Ui.dp(16), Ui.dp(4), Ui.dp(16), Ui.dp(14));
+        wrap.addView(testResult);
+        sec.addFull(wrap);
+
+        TextView statHead = Ui.text(this, "音频包统计", Theme.T_SUB, Theme.TEXT_FAINT,
+                Theme.regular());
+        statsText = Ui.text(this, "服务未运行", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
+        LinearLayout st = Ui.column(this);
+        st.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(14));
+        st.addView(statHead);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dp(4);
+        st.addView(statsText, slp);
+        sec.addFull(st);
+
+        Ui.clickable(send, new Runnable() {
+            @Override
+            public void run() {
+                sendTest();
+            }
+        });
+
+        page.note("包统计每秒刷新：上行 = 编码后推给小智的 Opus 包，下行 = 解码后写进 AudioTrack 的包；"
+                + "60 ms 一包，60 包约 3.6 秒音频。");
+    }
+
+    private void sendTest() {
+        final String t = testInput == null ? "" : testInput.getText().toString().trim();
+        if (t.length() == 0) {
+            Toast2.show(this, "先输入一句话");
+            return;
+        }
+        final String text = t;
+        final String cmd;
+        try {
+            cmd = "{\"cmd\":\"xz_send_text\",\"text\":" + JSONObject.quote(text) + "}";
+        } catch (Throwable e) {
+            Toast2.show(this, "这句话发不出去（编码失败）");
+            return;
+        }
+        if (testResult != null) {
+            testResult.setTextColor(Theme.TEXT_DIM);
+            testResult.setText("正在发送…");
+        }
+        if (!CoreBridge.get().isInited()) {
+            // 核心还没起来：投给前台服务，服务初始化完会补发，结果走 cmd_result 广播
+            awaitingTest = true;
+            SpeakerService.command(this, cmd);
+            if (testResult != null) {
+                testResult.setText("已交给后台服务（「" + text + "」），等它初始化完再发…");
+            }
+            return;
+        }
+        bg.execute(new Runnable() {
+            @Override
+            public void run() {
+                String raw;
+                try {
+                    raw = CoreBridge.request(cmd);
+                } catch (Throwable e) {
+                    raw = "{\"ok\":false,\"msg\":\"核心未就绪\"}";
+                }
+                boolean ok = false;
+                String msg = "";
+                try {
+                    JSONObject o = new JSONObject(raw);
+                    ok = o.optBoolean("ok", false);
+                    msg = o.optString("msg", "");
+                } catch (Exception ignored) {
+                    // 返回不是 JSON：保持失败文案
+                }
+                final boolean fok = ok;
+                final String fmsg = msg;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (testResult == null) {
+                            return;
+                        }
+                        if (fok) {
+                            testResult.setTextColor(Theme.TEXT_DIM);
+                            testResult.setText("已发送「" + text + "」，回复会以字幕/语音返回。");
+                        } else {
+                            testResult.setTextColor(Theme.RED);
+                            testResult.setText("发送失败：" + (fmsg.length() == 0 ? "核心拒绝" : fmsg));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void refreshStats() {
+        if (statsText == null) {
+            return;
+        }
+        XiaozhiAudio a = XiaozhiAudio.activeInstance();
+        if (a == null) {
+            statsText.setText("服务未运行 · 点「连接」会拉起后台服务");
+            statsText.setTextColor(Theme.TEXT_FAINT);
+            return;
+        }
+        int up = a.upPackets();
+        int down = a.downPackets();
+        int fail = a.codecFailures();
+        String s = "上行 " + up + " 包 · 下行 " + down + " 包";
+        if (fail > 0) {
+            s = s + " · 编解码失败 " + fail + " 次";
+        }
+        statsText.setText(s);
+        statsText.setTextColor(fail > 0 ? Theme.ORANGE : Theme.TEXT_DIM);
+    }
+
+    // ---------------------------------------------------------------- 状态
+
+    private void refreshStatusAsync() {
+        bg.execute(new Runnable() {
+            @Override
+            public void run() {
+                String raw;
+                try {
+                    raw = CoreBridge.xzStatus();
+                } catch (Throwable t) {
+                    raw = "{\"ok\":false}";
+                }
+                final String snapshot = raw;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        applySnapshot(snapshot);
+                    }
+                });
+            }
+        });
+    }
+
+    private void applySnapshot(String raw) {
+        if (sawEvent) {
+            return;
+        }
+        try {
+            JSONObject o = new JSONObject(raw);
+            if (!o.optBoolean("ok", false)) {
+                return;
+            }
+            String act = o.optString("activation", "");
+            if (act.length() > 0) {
+                setActivation(act);
+            }
+            state = o.optBoolean("connected", false) ? "connected" : "";
+            stateMsg = "";
+            setStateView();
+        } catch (Exception ignored) {
+            // 快照不可解析：保留「未连接」
+        }
+    }
+
+    private void applyStatus(String raw) {
+        try {
+            JSONObject o = new JSONObject(raw);
+            state = o.optString("state", state);
+            stateMsg = o.optString("msg", "");
+            String act = o.optString("activation", "");
+            if (act.length() > 0) {
+                setActivation(act);
+            }
+        } catch (Exception ignored) {
+            return;
+        }
+        sawEvent = true;
+        setStateView();
+    }
+
+    private void setStateView() {
+        if (stateText == null) {
+            return;
+        }
+        String label = stateLabel(state);
+        String msg = stateMsg == null ? "" : stateMsg;
+        if (msg.length() > MSG_MAX) {
+            msg = msg.substring(0, MSG_MAX) + "…";
+        }
+        stateText.setText(msg.length() == 0 ? label : label + " · " + msg);
+        int dot;
+        int text;
+        if ("connected".equals(state)) {
+            dot = Theme.GREEN;
+            text = Theme.GREEN;
+        } else if ("error".equals(state)) {
+            dot = Theme.RED;
+            text = Theme.RED;
+        } else if ("connecting".equals(state) || "handshake".equals(state)
+                || "activating".equals(state)) {
+            dot = Theme.ORANGE;
+            text = Theme.TEXT_DIM;
+        } else {
+            dot = Theme.TEXT_FAINT;
+            text = Theme.TEXT_DIM;
+        }
+        stateText.setTextColor(text);
+        Ui.bg(stateDot, Ui.round(dot, 5));
+        if (activation.length() == 0) {
+            // activating 期间服务端可能还没回码：给个「正在申请」的交代，别让大字区像坏了
+            boolean waiting = "activating".equals(state);
+            actHint.setText(waiting ? "正在向服务端申请激活码…" : "不需要激活码时这里会是空的");
+            actHint.setTextColor(waiting ? Theme.ORANGE : Theme.TEXT_FAINT);
+        }
+    }
+
+    private static String stateLabel(String s) {
+        if ("connecting".equals(s)) {
+            return "连接中";
+        }
+        if ("handshake".equals(s)) {
+            return "握手中";
+        }
+        if ("activating".equals(s)) {
+            return "等待激活";
+        }
+        if ("connected".equals(s)) {
+            return "已连接";
+        }
+        if ("disconnected".equals(s)) {
+            return "已断开";
+        }
+        if ("error".equals(s)) {
+            return "出错";
+        }
+        return "未连接";
+    }
+
+    // ---------------------------------------------------------------- 广播
+
+    private void registerEvents() {
+        evReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent i) {
+                if (i == null || !SpeakerService.ACTION_EVENT.equals(i.getAction())) {
+                    return;
+                }
+                String type = i.getStringExtra("type");
+                final String raw = i.getStringExtra("json");
+                if ("xiaozhi_status".equals(type)) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            applyStatus(raw == null ? "{}" : raw);
+                        }
+                    });
+                } else if ("cmd_result".equals(type)) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            onCmdResult(raw);
+                        }
+                    });
+                } else if ("xiaozhi_hello".equals(type)) {
+                    final int rate = rateOf(raw);
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            sawEvent = true;
+                            state = "connected";
+                            stateMsg = rate > 0 ? "下行 " + rate + " Hz" : "";
+                            setStateView();
+                        }
+                    });
+                }
+            }
+        };
+        IntentFilter f = new IntentFilter(SpeakerService.ACTION_EVENT);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(evReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(evReceiver, f);
+            }
+        } catch (Throwable t) {
+            // 注册被系统拒绝时页面仍可用（状态靠 onResume 快照）
+            Log.w(TAG, "registerReceiver failed", t);
+            evReceiver = null;
+        }
+    }
+
+    private void unregisterEvents() {
+        if (evReceiver != null) {
+            try {
+                unregisterReceiver(evReceiver);
+            } catch (Throwable ignored) {
+                // 已反注册
+            }
+            evReceiver = null;
+        }
+    }
+
+    /** 后台服务回来的命令结果：只认「测试句」那一条。 */
+    private void onCmdResult(String raw) {
+        if (!awaitingTest || raw == null) {
+            return;
+        }
+        boolean ok = false;
+        String msg = "";
+        try {
+            JSONObject o = new JSONObject(raw);
+            ok = o.optBoolean("ok", false);
+            msg = o.optString("msg", "");
+        } catch (Exception ignored) {
+            // 解析不出来就按失败显示原始串
+        }
+        awaitingTest = false;
+        if (testResult == null) {
+            return;
+        }
+        if (ok) {
+            testResult.setTextColor(Theme.TEXT_DIM);
+            testResult.setText("已发送，回复会以字幕/语音返回。");
+        } else {
+            testResult.setTextColor(Theme.RED);
+            testResult.setText("发送失败：" + (msg.length() == 0 ? "后台服务未连接" : msg));
+        }
+    }
+
+    private static int rateOf(String raw) {
+        if (raw == null) {
+            return 0;
+        }
+        try {
+            return new JSONObject(raw).optInt("sample_rate", 0);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    // ---------------------------------------------------------------- 控件
+
+    private TextView actionButton(String text) {
+        TextView b = Ui.text(this, text, Theme.T_BODY, 0xFFFFFFFF, Theme.medium());
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(Ui.dp(10), Ui.dp(14), Ui.dp(10), Ui.dp(14));
+        b.setMinHeight(Ui.dp(44));
+        Ui.pressable(b, 12, 0x2AFFFFFF, 0x3DFFFFFF);
+        return b;
+    }
+
+    private EditText input(String value, boolean secret) {
+        EditText e = new EditText(this);
+        e.setSingleLine(true);
+        e.setText(value == null ? "" : value);
+        e.setTextColor(Theme.TEXT);
+        e.setHintTextColor(Theme.TEXT_FAINT);
+        e.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(Theme.T_BODY));
+        e.setBackground(Ui.round(0x14FFFFFF, 12));
+        e.setPadding(Ui.dp(12), Ui.dp(10), Ui.dp(12), Ui.dp(10));
+        if (secret) {
+            e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        }
+        return e;
+    }
+
+    /** 一行字段：小标签 + 输入框 + 说明。 */
+    private View field(String label, EditText e, String hint) {
+        LinearLayout col = Ui.column(this);
+        col.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(10));
+        col.addView(Ui.text(this, label, Theme.T_SUB, Theme.TEXT_DIM, Theme.regular()));
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        elp.topMargin = Ui.dp(6);
+        col.addView(e, elp);
+        if (hint != null && hint.length() > 0) {
+            TextView h = Ui.text(this, hint, Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
+            h.setLineSpacing(Ui.dp(2), 1f);
+            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            hlp.topMargin = Ui.dp(4);
+            col.addView(h, hlp);
+        }
+        return col;
+    }
+
+    // ---------------------------------------------------------------- 即时落盘（防抖）
+
+    private void bind(final EditText e, final String path) {
+        e.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                scheduleWrite(path, s == null ? "" : s.toString().trim());
+            }
+        });
+    }
+
+    private void scheduleWrite(final String path, final String value) {
+        Runnable prev = pendingWrites.remove(path);
+        if (prev != null) {
+            ui.removeCallbacks(prev);
+        }
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                pendingWrites.remove(path);
+                Prefs.setString(XiaozhiSettingsActivity.this, path, value);
+            }
+        };
+        pendingWrites.put(path, r);
+        ui.postDelayed(r, 350);
+    }
+
+    private void flushWrites() {
+        List<Runnable> rs = new ArrayList<>(pendingWrites.values());
+        pendingWrites.clear();
+        for (int i = 0; i < rs.size(); i++) {
+            Runnable r = rs.get(i);
+            ui.removeCallbacks(r);
+            try {
+                r.run();
+            } catch (Throwable t) {
+                Log.w(TAG, "flush write failed", t);
+            }
+        }
+    }
+}

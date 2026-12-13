@@ -1,0 +1,55 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.xiaozhi.speaker'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.xiaozhi.speaker'
+        minSdk 19
+        targetSdk 34
+        versionCode 3
+        versionName '1.2.0'
+        resConfigs 'zh', 'en'
+        ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64' }
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs = ['src/main/jniLibs']
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+            applicationIdSuffix '.debug'
+        }
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // 无签名需求时使用 debug 签名，方便直接安装
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+
+    packagingOptions {
+        jniLibs { useLegacyPackaging true }
+    }
+}
+
+// 只有一个 Java 依赖：Concentus（纯 Java Opus 编解码，无 NDK，4.4 可用）
+dependencies {
+    implementation 'io.github.jaredmdobson:concentus:1.0.2'
+}

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">小智音响</string>
+    <string name="settings">设置</string>
+    <string name="settings_voice">唤醒与语音</string>
+    <string name="settings_interrupt">打断与对话</string>
+    <string name="settings_display">显示与字幕</string>
+    <string name="settings_album">相册背景</string>
+    <string name="settings_weather">天气</string>
+    <string name="settings_network">语音服务</string>
+    <string name="settings_about">关于</string>
+    <string name="alarm">闹钟</string>
+    <string name="alarm_edit">编辑闹钟</string>
+    <string name="done">完成</string>
+    <string name="cancel">取消</string>
+    <string name="save">保存</string>
+    <string name="delete">删除</string>
+    <string name="back">返回</string>
+    <string name="listening">正在聆听…</string>
+    <string name="thinking">正在思考…</string>
+    <string name="speaking">正在播报…</string>
+    <string name="sleeping">说“小智小智”唤醒</string>
+</resources>

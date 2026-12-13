@@ -1,0 +1,25 @@
+# ── 构建产物 ──
+android/build/
+android/app/build/
+android/.gradle/
+android/local.properties
+rust/core/target/
+tools/
+*.apk
+*.aab
+
+# 本机工具链（不是项目内容）
+# Rust 交叉编译产物按 ABI 生成，只有它会被忽略；jniLibs 里 vendored 的第三方 .so 要入库
+android/app/src/main/jniLibs/**/libxiaozhi_core.so
+
+# 模型（体积大，首次使用时下载）
+android/app/src/main/assets/asr/
+*.onnx
+*.part
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+*.iml
+.DS_Store
+*.log

@@ -1,0 +1,90 @@
+# 小智音响 · XiaoZhi Speaker
+
+一台“自己造”的智能音箱：把闲置的 Android 手机/平板变成 **语音唤醒 + 连续对话 + 可打断 + 字幕 + 横屏时钟 + 天气 + 电子相册 + 闹钟** 的桌面音响。
+
+- **Rust 核心**（`rust/core`，~4.5k 行）：唤醒词检测、VAD、回声门/打断仲裁、对话状态机、ASR/LLM/TTS 编排、天气、闹钟时间计算。
+- **Java 壳**（`android/`，纯 framework，零第三方依赖）：苹果风格 UI、音频采集/播放、前台服务、闹钟调度、相册。
+- **兼容 Android 4.4（API 19）及以上**，四个 ABI（armeabi-v7a / arm64-v8a / x86 / x86_64）。
+
+## 功能
+
+| 能力 | 说明 |
+|---|---|
+| 语音唤醒 | 唤醒词「小智小智」「你好小智」，支持自己录制任意唤醒词；纯本地 MFCC+DTW 匹配，**不联网、不上传** |
+| 连续对话 | 播报结束后自动进入 6s 等待窗口，可关；可设 2~12s、最多 12 轮 |
+| 打断 | 三档：关闭 / **关键词打断** / **任意打断**；内置**自适应回声门**，无硬件降噪的设备也不会被自己的外放打断 |
+| 字幕 | 识别结果 + 回复逐字流式显示，最多 5 行，可关 |
+| 横屏时钟 | 超大细体时钟 + 日期星期，hero/minimal 两种样式，夜间自动变暗、防烧屏 |
+| 天气 | Open-Meteo（免密钥），城市搜索/定位，30 分钟自动刷新，中文描述 |
+| 电子相册 | 指定文件夹轮播，交叉淡入 + Ken Burns 缓慢推拉，可调间隔/随机/暗化 |
+| 闹钟 | **10 种规则可组合**：仅一次 / 每天 / 每周几 / **法定工作日（含调休补班）** / 法定休息日 / 大小周 / **倒班轮转（白-夜-休-休…）** / 每隔 N 天 / 每月某日（含月末）/ 指定日期；渐强、贪睡、跳过下一次、响铃时语音播报天气 |
+| 倒计时 | 「倒计时十分钟」「十分钟后提醒我关火」，到点全屏提醒 + 响铃 |
+| 音乐 | 兼容**洛雪音乐**生态的 HTTP 源：搜索 → 取流 → 流式播放 → 自动下一首；也可直接填音频直链 |
+| 本地技能 | 音量增减/静音、报时/日期/天气、停止播报——全部本地解析，零延迟、断网可用 |
+| 语音服务 | **小智 AI 官方云端**（OTA → WebSocket → Opus）：激活码绑定、云端/端侧 ASR 两种模式、字幕取自 `tts.sentence_start`；未配置小智时退回自定义 LLM/TTS 端点 |
+
+## 界面
+
+| 主页（横屏常驻） | 首次引导 | 设置 |
+|---|---|---|
+| ![home](docs/screenshots/02-home-configured.png) | ![first-run](docs/screenshots/01-home.png) | ![settings](docs/screenshots/04-settings.png) |
+
+| 唤醒与语音 | 打断与对话 | 闹钟编辑 |
+|---|---|---|
+| ![voice](docs/screenshots/05-voice.png) | ![interrupt](docs/screenshots/06-interrupt.png) | ![alarm](docs/screenshots/08-alarm-edit.png) |
+
+| 响铃 | 语音服务 | 显示与字幕 |
+|---|---|---|
+| ![ring](docs/screenshots/10-ring.png) | ![network](docs/screenshots/12-network.png) | ![display](docs/screenshots/13-display.png) |
+
+更多见 [`docs/screenshots/`](docs/screenshots/)，验证过程与实测结论见 [`docs/QA.md`](docs/QA.md)。
+
+## 目录
+
+```
+android/                     Android 工程（Gradle 8.9 + AGP 8.7.3，minSdk 19）
+  app/src/main/java/com/xiaozhi/speaker/
+    core/CoreBridge.java     JNI 门面（事件泵 / PCM 桥）
+    ui/                      主页、时钟、天气、相册、字幕、状态球
+    ui/kit/                  苹果风组件库（卡片/开关/滑块/分段/滚轮/图标）
+    ui/settings/             8 个设置页 + 文件夹选择器
+    ui/alarm/                闹钟列表 / 编辑 / 响铃
+    service/                 前台服务、音频采集与播放、闹钟调度
+    data/                    配置、闹钟、相册
+rust/core/src/
+  dsp/                       FFT、重采样、MFCC、VAD、DTW、唤醒词
+  net/                       HTTP/SSE/WAV、ASR、LLM、TTS、天气
+  state.rs                   状态机 + 回声门
+  engine.rs                  流水线编排
+  jni_api.rs                 JNI 导出
+docs/                        设计、构建、接口契约
+scripts/                     工具链安装、Rust 构建、图标生成
+```
+
+## 快速开始
+
+```bash
+# 1) 一次性安装工具链（Android SDK/NDK、Gradle、Rust Android target、cargo-ndk）
+bash scripts/install-toolchain.sh
+
+# 2) 编译 Rust 核心 → jniLibs
+bash scripts/build-rust.sh
+
+# 3) 打 APK
+cd android && gradle :app:assembleDebug
+# 产物：android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+首次启动 → 「设置 → 语音服务 → 小智 AI」点「连接」（未绑定会显示 6 位激活码，去 xiaozhi.me 输入）
+→ 「语音与唤醒」录制唤醒词 → 回主页说「小智小智」。
+
+细节见 [`docs/BUILD.md`](docs/BUILD.md)、[`docs/DESIGN.md`](docs/DESIGN.md)。
+
+## 隐私
+
+唤醒判断（VAD + 唤醒词匹配）100% 在设备本地完成，麦克风数据不出设备。
+只有**命中唤醒词之后**的那一轮录音才会送到你配置的 ASR/LLM 服务。密钥只存本机 `SharedPreferences`。
+
+## 许可
+
+MIT
