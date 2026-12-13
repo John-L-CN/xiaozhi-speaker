@@ -18,7 +18,9 @@ echo "== 3/4 APK 构建 =="
 (cd "$ROOT/android" && gradle --no-daemon :app:assembleDebug :app:assembleRelease 2>&1 | grep -E "BUILD|error:") || fail=1
 
 echo "== 4/4 APK 产物检查 =="
-APK="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
+# 现在按 ABI 拆包了：取 arm64 那个做产物检查（arm 主力机型）
+APK="$(ls -1 "$ROOT"/android/app/build/outputs/apk/release/app-arm64-v8a-release.apk \
+  "$ROOT"/android/app/build/outputs/apk/release/app-*-release.apk 2>/dev/null | head -1)"
 if [ -f "$APK" ]; then
   "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "$APK" | head -3
   unzip -l "$APK" | grep -c "lib/.*/libxiaozhi_core.so" | xargs -I{} echo "打包 .so 数量: {}"
