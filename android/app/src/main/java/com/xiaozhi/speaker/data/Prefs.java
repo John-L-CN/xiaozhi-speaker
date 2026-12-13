@@ -55,6 +55,12 @@ public final class Prefs {
     private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();
     private static JSONObject cache;
 
+    /**
+     * 配置迁移版本。每次「老用户必须跟着改」的升级就 +1：
+     * 2 = 识别方式统一改成端侧（老版本默认存的是 cloud，用户升级后必须走端侧）
+     */
+    private static final int MIG_VERSION = 2;
+
     private Prefs() {
     }
 
@@ -79,12 +85,50 @@ public final class Prefs {
             } catch (JSONException ignored) {
             }
         }
+        migrate(c, base);
         cache = base;
         return cache;
     }
 
     public static String configJson(Context c) {
         return config(c).toString();
+    }
+
+    /** 一次性迁移：补齐/纠正老版本留下的配置（只跑一次，之后尊重用户的选择）。 */
+    private static void migrate(Context c, JSONObject cfg) {
+        int mig;
+        try {
+            mig = sp(c).getInt("mig_version", 0);
+        } catch (Throwable t) {
+            mig = 0;
+        }
+        if (mig >= MIG_VERSION) {
+            return;
+        }
+        try {
+            JSONObject x = cfg.optJSONObject("xiaozhi");
+            if (x != null) {
+                // 老版本默认/历史选择是 cloud：识别必须在端侧跑，这里统一纠正一次
+                x.put("asrMode", "local");
+            }
+            JSONObject w = cfg.optJSONObject("wake");
+            if (w != null) {
+                JSONArray words = w.optJSONArray("words");
+                if (words == null || words.length() == 0) {
+                    JSONArray def = new JSONArray();
+                    def.put("小智小智");
+                    def.put("你好小智");
+                    w.put("words", def);
+                }
+            }
+        } catch (Throwable ignored) {
+            // 迁移失败不阻塞启动：默认值本来也是端侧
+        }
+        try {
+            sp(c).edit().putInt("mig_version", MIG_VERSION)
+                    .putString(KEY, cfg.toString()).apply();
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 深度合并补丁并广播。 */

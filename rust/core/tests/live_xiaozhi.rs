@@ -24,6 +24,9 @@ fn live_session_hello_and_reply() {
         OtaOutcome::NeedActivation { code, message, .. } => {
             panic!("需要激活：code={} msg={}", code, message)
         }
+        OtaOutcome::Activated { device_id, message } => {
+            panic!("设备已激活但没下发配置：id={} msg={}", device_id, message)
+        }
         OtaOutcome::Failed(e) => panic!("OTA 失败：{}", e),
     };
     println!("OTA ok ws={} token_len={}", ws_url, token.len());

@@ -46,6 +46,10 @@ public final class AudioInput {
     private volatile boolean aecWanted = true;
     private volatile float levelDb = -120f; // 最近一帧 dBFS，UI 自检用
     private volatile XiaozhiAudio xz;      // 小智上行（uplink 关闭时它自己立刻返回）
+    /** 端侧唤醒词引擎（sherpa KWS）：开着才喂帧，模型没就绪时内部直接返回。 */
+    private volatile boolean kwsOn = true;
+    /** 调试用：暂停投递（不暂停读取，节拍不变）。 */
+    private volatile boolean paused;
     private Thread thread;
 
     public AudioInput(Context c, Callback cb) {
@@ -61,6 +65,7 @@ public final class AudioInput {
         want = true;
         gain = clampGain(Prefs.getFloat(app, "audio.inputGain", 1f));
         aecWanted = Prefs.getBool(app, "audio.aec", true);
+        kwsOn = Prefs.getBool(app, "wake.enabled", true);
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -121,6 +126,19 @@ public final class AudioInput {
         xz = z;
     }
 
+    /** 是否喂端侧唤醒词引擎（「语音唤醒」开关）。 */
+    public void setKws(boolean on) {
+        kwsOn = on;
+    }
+
+    /**
+     * 调试用：暂停「把麦克风帧喂给核心 / KWS」（采集线程照常读，只是不投递）。
+     * 用于无麦克风环境下用一段 WAV 替换麦克风做端到端验证。
+     */
+    public void setPaused(boolean p) {
+        paused = p;
+    }
+
     // ---- 线程主体 ----
 
     private void loop() {
@@ -169,11 +187,18 @@ public final class AudioInput {
                     }
                     filled = 0;
                     applyGain(FRAME);
+                    if (paused) {
+                        continue;
+                    }
                     bridge.pushPcm(frame, FRAME);
                     // 小智云端 ASR：同一帧（已应用增益）也走 Opus 上行；未开 uplink 时内部直接返回
                     XiaozhiAudio z = xz;
                     if (z != null) {
                         z.feedMic(frame, FRAME);
+                    }
+                    // 端侧唤醒词：同一帧喂 sherpa KWS；命中后由核心决定唤醒还是唤醒词打断
+                    if (kwsOn) {
+                        LocalKws.get().feedAndDispatch(frame, FRAME);
                     }
                     updateLevel(FRAME);
                     // 连续读满 ~1 秒视为链路稳定，清零重试计数

@@ -27,7 +27,7 @@ public class InterruptSettingsActivity extends Activity {
 
     /** 打断模式的配置值，顺序与分段控件一致。 */
     private static final String[] MODES = {"off", "keyword", "any"};
-    private static final String[] MODE_LABELS = {"关闭", "关键词", "任意"};
+    private static final String[] MODE_LABELS = {"关闭", "唤醒词", "实时"};
 
     /** bargeRatio 的可调区间（CONFIG.md：1.2 很敏感、2.0 很保守）。 */
     private static final float RATIO_MIN = 1.15f;
@@ -52,7 +52,9 @@ public class InterruptSettingsActivity extends Activity {
         buildDialogSection();
         buildBargeSection();
 
-        page.note("没有硬件降噪的音箱，建议用「关键词打断」：播报时需要再喊一次唤醒词才打断，几乎不会误触。");
+        page.note("这里的三个档位与「小智 AI」页的「实时打断 / 唤醒词打断」开关是同一份配置："
+                + "实时 = 任意说话都打断，唤醒词 = 喊「小智小智」才打断，关闭 = 播报时不理人声。");
+        page.note("没有硬件降噪的音箱，建议用「唤醒词」：播报时需要再喊一次唤醒词才打断，几乎不会误触。");
         page.note("「任意打断」内置自适应回声门（播报时按实测回声基线抬高门限）；外放音量过大仍可能被自己的声音触发，"
                 + "这时把「打断灵敏度」往「较保守」一侧调。");
     }

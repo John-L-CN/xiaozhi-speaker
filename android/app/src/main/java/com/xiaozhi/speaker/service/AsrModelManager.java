@@ -29,6 +29,9 @@ public final class AsrModelManager {
     /** 本地目录名（files/asr/ 下面那一层）。 */
     public static final String MODEL_NAME = "icefall-asr-zipformer-wenetspeech-small";
 
+    /** APK 内置模型目录（构建时由 scripts/fetch-models.sh 拉好；缺了就走下载）。 */
+    public static final String ASSET_DIR = "models/asr";
+
     /** 上游仓库（k2-fsa 官方组织的离线中文 zipformer transducer，int8 量化约 41 MB）。 */
     public static final String REPO = "k2-fsa/icefall-asr-zipformer-wenetspeech-small";
 
@@ -41,7 +44,7 @@ public final class AsrModelManager {
     public static final String BASE = BASES[0];
 
     public static final String FILE_ENCODER = "encoder.int8.onnx";
-    public static final String FILE_DECODER = "decoder.int8.onnx";
+    public static final String FILE_DECODER = "decoder.onnx";
     public static final String FILE_JOINER = "joiner.int8.onnx";
     public static final String FILE_TOKENS = "tokens.txt";
 
@@ -167,6 +170,103 @@ public final class AsrModelManager {
             return String.format(java.util.Locale.US, "%.1f MB", mb);
         }
         return String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0);
+    }
+
+    /** APK 里有没有内置模型（构建期拉的；没有就返回 false → 走下载）。 */
+    public boolean assetsAvailable() {
+        Context c = app;
+        if (c == null) {
+            return false;
+        }
+        try {
+            String[] names = c.getAssets().list(ASSET_DIR);
+            return names != null && names.length > 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * 从 APK 内置资源安装模型（不联网，秒级）。
+     *
+     * <p>装完 {@link LocalAsr} 需要重新加载：调用方随后调
+     * {@link LocalAsr#invalidate(boolean)}。
+     *
+     * @return true = 已装好（含本来就装好的情况）；false = 内置资源缺失/拷贝失败
+     */
+    public boolean installFromAssets() {
+        Context c = app;
+        if (c == null) {
+            return false;
+        }
+        if (isInstalled()) {
+            return true;
+        }
+        File d = dir();
+        if (!d.isDirectory() && !d.mkdirs()) {
+            Log.w(TAG, "无法创建模型目录：" + d);
+            return false;
+        }
+        try {
+            for (int i = 0; i < FILES.length; i++) {
+                String name = FILES[i][1];
+                File out = new File(d, name);
+                long want = expected(i);
+                if (out.isFile() && (want <= 0 || out.length() == want)) {
+                    continue;
+                }
+                if (!copyAsset(c, ASSET_DIR + "/" + name, out)) {
+                    Log.w(TAG, "内置模型缺少 " + name);
+                    return false;
+                }
+                if (want > 0 && out.length() != want) {
+                    Log.w(TAG, "内置模型大小不符： " + name + " " + out.length() + " != " + want);
+                    return false;
+                }
+            }
+            Log.i(TAG, "端侧模型已从 APK 内置资源安装：" + d);
+            return isInstalled();
+        } catch (Throwable t) {
+            Log.w(TAG, "install from assets failed", t);
+            return false;
+        }
+    }
+
+    private static boolean copyAsset(Context c, String asset, File out) throws IOException {
+        InputStream in = null;
+        FileOutputStream os = null;
+        File tmp = new File(out.getParentFile(), out.getName() + ".part");
+        try {
+            in = c.getAssets().open(asset);
+        } catch (IOException e) {
+            // 内置资源没有这个文件
+            return false;
+        }
+        try {
+            os = new FileOutputStream(tmp);
+            byte[] buf = new byte[32 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                os.write(buf, 0, n);
+            }
+            os.flush();
+        } finally {
+            if (os != null) {
+                try {
+                    os.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                in.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        deleteQuiet(out);
+        if (!tmp.renameTo(out)) {
+            throw new IOException("重命名失败：" + tmp.getName());
+        }
+        return true;
     }
 
     // ---------------------------------------------------------------- 下载

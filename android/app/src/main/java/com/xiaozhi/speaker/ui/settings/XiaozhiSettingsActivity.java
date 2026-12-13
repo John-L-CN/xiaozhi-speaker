@@ -27,8 +27,10 @@ import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.service.AsrModelManager;
 import com.xiaozhi.speaker.service.LocalAsr;
+import com.xiaozhi.speaker.service.LocalKws;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.service.XiaozhiAudio;
+import com.xiaozhi.speaker.ui.kit.IOSSlider;
 import com.xiaozhi.speaker.ui.kit.IOSSwitch;
 import com.xiaozhi.speaker.ui.kit.IconDraw;
 import com.xiaozhi.speaker.ui.kit.SegmentedControl;
@@ -78,6 +80,11 @@ public class XiaozhiSettingsActivity extends Activity {
     private EditText testInput;
     /** 「端侧语音识别」入口行（显示引擎/模型状态）。 */
     private SettingsRow asrLocalRow;
+    /** 连续对话等待时长行 / 打断开关行（配置变化时要改副标题）。 */
+    private SettingsRow followupRow;
+    private SettingsRow bargeWakeRow;
+    private boolean bargeRealtime;
+    private boolean bargeWake;
 
     /** 最近一次状态（"connecting"…"error"）与文案。 */
     private String state = "";
@@ -108,6 +115,8 @@ public class XiaozhiSettingsActivity extends Activity {
         ensureIdentity();
         buildConnect();
         buildActivation();
+        buildDialog();
+        buildBarge();
         buildDevice();
         buildAsr();
         buildTest();
@@ -299,6 +308,120 @@ public class XiaozhiSettingsActivity extends Activity {
         }
     }
 
+    // ---------------------------------------------------------------- 对话 / 打断
+
+    /** 连续对话：回答结束后继续等你追问，不用每次喊唤醒词。 */
+    private void buildDialog() {
+        SettingsSection sec = page.section("对话");
+        final SettingsSection dialogSec = sec;
+        dialogSec.switchRow(IconDraw.INTERRUPT, "连续对话", "回答结束后继续等你追问，不用每次喊唤醒词",
+                Prefs.getBool(this, "dialog.continuous", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(XiaozhiSettingsActivity.this, "dialog.continuous", checked);
+                        Toast2.show(XiaozhiSettingsActivity.this,
+                                checked ? "连续对话已开启" : "连续对话已关闭");
+                    }
+                });
+
+        int ms = Prefs.getInt(this, "dialog.followupMs", 6000);
+        ms = Math.max(2000, Math.min(12000, ms));
+        followupRow = sec.sliderRow(IconDraw.CLOCK, "追问等待时长", (ms - 2000) / 10000f,
+                new IOSSlider.OnValueChange() {
+                    @Override
+                    public void onChanged(final float value, boolean fromUser) {
+                        final int v = 2000 + Math.round(value * 10000f / 250f) * 250;
+                        followupRow.subtitle(secs(v) + "内可以接着问");
+                        schedulePatch("dialog.followupMs", v);
+                    }
+                });
+        followupRow.subtitle(secs(ms) + "内可以接着问");
+    }
+
+    /**
+     * 打断：一个「实时打断」总开关，后面跟「唤醒词打断」。
+     *
+     * <p>映射：实时打断开 → {@code bargeIn=any}；实时打断关、唤醒词打断开 →
+     * {@code bargeIn=keyword}；两个都关 → {@code off}（播报期间不响应人声）。
+     */
+    private void buildBarge() {
+        SettingsSection sec = page.section("打断");
+        String mode = Prefs.getString(this, "dialog.bargeIn", "keyword");
+        bargeRealtime = "any".equals(mode);
+        bargeWake = "keyword".equals(mode) || bargeRealtime;
+
+        sec.switchRow(IconDraw.BOLT, "实时打断", "播报中直接开口就打断（全双工，内置回声门防自激）",
+                bargeRealtime, new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        bargeRealtime = checked;
+                        applyBarge();
+                    }
+                });
+        bargeWakeRow = sec.switchRow(IconDraw.WAVE, "唤醒词打断",
+                bargeWakeSubtitle(), bargeWake, new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        bargeWake = checked;
+                        applyBarge();
+                    }
+                });
+
+        page.note("实时打断 = 播报时任何说话都会打断；唤醒词打断 = 只有喊「小智小智」才打断，"
+                + "外放音量大的设备建议用后者。");
+    }
+
+    private String bargeWakeSubtitle() {
+        if (bargeRealtime) {
+            return "已包含在实时打断里（播报中任何说话都会打断）";
+        }
+        String words = LocalKws.get().activeWords();
+        if (words.length() == 0) {
+            words = "小智小智";
+        }
+        return "播报中喊「" + words + "」才打断（防外放自激）";
+    }
+
+    private void applyBarge() {
+        String v = bargeRealtime ? "any" : (bargeWake ? "keyword" : "off");
+        Prefs.setString(this, "dialog.bargeIn", v);
+        if (bargeWakeRow != null) {
+            bargeWakeRow.subtitle(bargeWakeSubtitle());
+        }
+        Toast2.show(this, "off".equals(v) ? "打断已关闭"
+                : ("keyword".equals(v) ? "打断：唤醒词打断" : "打断：实时打断"));
+    }
+
+    /** 拖动/拨动开关时的低优先级写入：合并成一次 patch，别每帧都落盘。 */
+    private void schedulePatch(final String path, final int value) {
+        final String key = "patch:" + path;
+        Runnable prev = pendingWrites.remove(key);
+        if (prev != null) {
+            ui.removeCallbacks(prev);
+        }
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                pendingWrites.remove(key);
+                try {
+                    JSONObject patch = new JSONObject();
+                    patch.put("dialog", new JSONObject().put(path.substring(path.indexOf('.') + 1), value));
+                    Prefs.patch(XiaozhiSettingsActivity.this, patch);
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        pendingWrites.put(key, r);
+        ui.postDelayed(r, 250);
+    }
+
+    private static String secs(int ms) {
+        if (ms % 1000 == 0) {
+            return (ms / 1000) + " 秒";
+        }
+        return String.format(Locale.US, "%.1f 秒", ms / 1000f);
+    }
+
     // ---------------------------------------------------------------- 设备
 
     private void buildDevice() {
@@ -348,18 +471,19 @@ public class XiaozhiSettingsActivity extends Activity {
 
     private void buildAsr() {
         SettingsSection sec = page.section("语音识别");
-        String mode = Prefs.getString(this, "xiaozhi.asrMode", "cloud");
-        sec.segmentRow(IconDraw.INTERRUPT, "识别方式", new String[]{"云端识别", "端侧识别"},
-                "local".equals(mode) ? 1 : 0, new SegmentedControl.OnSelect() {
+        String mode = Prefs.getString(this, "xiaozhi.asrMode", "local");
+        boolean local = !"cloud".equals(mode);
+        sec.segmentRow(IconDraw.INTERRUPT, "识别方式", new String[]{"端侧识别（默认）", "云端识别"},
+                local ? 0 : 1, new SegmentedControl.OnSelect() {
                     @Override
                     public void onSelect(int index) {
-                        String v = index == 1 ? "local" : "cloud";
+                        String v = index == 0 ? "local" : "cloud";
                         Prefs.setString(XiaozhiSettingsActivity.this, "xiaozhi.asrMode", v);
-                        if (index == 1) {
+                        if (index == 0) {
                             promptLocalAsr();
                         } else {
                             Toast2.show(XiaozhiSettingsActivity.this,
-                                    "云端识别：麦克风 Opus 上行，开箱即用");
+                                    "云端识别：麦克风 Opus 上行，由小智转写");
                         }
                         refreshLocalAsrRow();
                     }
@@ -375,9 +499,9 @@ public class XiaozhiSettingsActivity extends Activity {
         });
         refreshLocalAsrRow();
 
-        page.note("云端识别：麦克风音频按 60 ms 一包编码成 Opus 上行，由小智转写，开箱即用。");
-        page.note("端侧识别：本机先把整句话转成文字（离线模型，录音不出设备），只把文字发给小智；"
-                + "模型没装、或老系统加载不了时自动回落云端识别。");
+        page.note("端侧识别（默认）：本机先把整句话转成文字（离线模型随 APK 内置，录音不出设备），"
+                + "只把文字发给小智；老系统（Android 5.0 以下）加载不了时才会回落云端识别。");
+        page.note("云端识别：麦克风音频按 60 ms 一包编码成 Opus 上行，由小智转写。");
     }
 
     /** 选中「端侧识别」时的提示：模型没装/引擎不可用就引导去下载。 */
@@ -406,9 +530,9 @@ public class XiaozhiSettingsActivity extends Activity {
         boolean installed = AsrModelManager.get(this).isInstalled();
         boolean ready = LocalAsr.get().isReady();
         String state = ready ? "引擎可用" : (installed ? "引擎未就绪" : "未装模型");
-        boolean local = "local".equals(Prefs.getString(this, "xiaozhi.asrMode", "cloud"));
+        boolean local = !"cloud".equals(Prefs.getString(this, "xiaozhi.asrMode", "local"));
         asrLocalRow.value(state);
-        asrLocalRow.subtitle(local ? "已选端侧识别 · 模型与状态在这里" : "离线转文字 · 录音不出设备");
+        asrLocalRow.subtitle(local ? "已选端侧识别 · 模型与状态在这里" : "端侧模型与状态在这里");
     }
 
     // ---------------------------------------------------------------- 测试

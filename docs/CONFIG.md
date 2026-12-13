@@ -47,9 +47,51 @@
     "base": "", "searchPath": "/search?keyword={keyword}&page=1&limit={limit}",
     "urlPath": "/url?id={id}", "directUrl": "", "timeoutMs": 15000, "limit": 8
   },
-  "skills": { "enabled": true, "announceTrack": true }
+  "skills": { "enabled": true, "announceTrack": true },
+  "xiaozhi": {
+    "enabled": true,
+    "otaUrl": "https://api.tenclass.net/xiaozhi/ota/",
+    "wsUrl": "", "token": "",
+    "deviceMac": "02:xx:xx:xx:xx:xx", "clientId": "<uuid>",
+    "mode": "auto",
+    "asrMode": "local"
+  }
 }
 ```
+
+### 小智（`xiaozhi`）
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| `asrMode` | `local`（默认）/ `cloud` | `local` = 端侧离线识别整句，只把文字发给云端；`cloud` = 麦克风 Opus 上行由小智转写 |
+| `mode` | `auto` / `manual` / `realtime` | 预留：`realtime` 全双工，当前由 `dialog.bargeIn` 决定行为 |
+| `deviceMac` / `clientId` | MAC / UUID | OTA 认设备用；`clientId` 必须是 UUID，否则 400 `Invalid client ID` |
+| `wsUrl` / `token` | 空 = 走 OTA | 手填可跳过 OTA（调试/自建服务） |
+
+**迁移**：`mig_version < 2` 的老配置会被一次性把 `asrMode` 纠成 `local`（1.4.0 起默认端侧）。
+
+### 唤醒词（`wake.words` + `wake.sensitivity`）
+
+`wake.words` 是唤醒词数组，每项可以是内置名或一行拼音音素：
+
+| 写法 | 例子 | 说明 |
+|---|---|---|
+| 内置名 | `小智小智`、`你好小智`、`小智同学`、`你好小咩`、`嗨小智` | 免录音，直接生效 |
+| 自定义 | `x iǎo zh ì @小智` | 空格分隔声母/带调韵母，`@` 后是显示名；未知音素会被跳过并回退默认 |
+
+`sensitivity`（0~1）映射到 KWS 命中门限：`percent = clamp(round(50 - 50*s), 10, 50)`，
+默认 0.5 → 25%。录音模板（MFCC+DTW）只在 KWS 不可用时兜底。
+
+### 打断（`dialog.bargeIn`）
+
+| 值 | 界面 | 行为 |
+|---|---|---|
+| `any` | 实时打断 = 开 | 播报中任何说话都打断（回声门防自激） |
+| `keyword` | 实时打断 = 关、唤醒词打断 = 开 | 播报中喊唤醒词才打断 |
+| `off` | 两个都关 | 播报时不理人声 |
+
+界面上「实时打断 / 唤醒词打断」两个开关就是这三个值的快捷映射（`小智 AI` 页与
+`打断与对话` 页共用同一份配置）。
 
 ### 音乐源（`music`）
 
