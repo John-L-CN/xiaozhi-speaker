@@ -67,11 +67,10 @@ public class LocalAsrSettingsActivity extends Activity {
         long total = AsrModelManager.get(this).totalBytes();
         page.note("隐私：端侧识别在你自己的手机上跑（sherpa-onnx + ONNX Runtime），"
                 + "录音不会离开设备；只有识别出来的文字会发给小智云端去做回答。");
-        page.note("回落：系统低于 Android 5.0、缺对应 CPU 架构的库、或模型没装时，"
-                + "「端侧识别」会自动回落到小智云端识别，不影响正常使用。");
+        page.note("模型随 APK 内置（构建期打好包），首次启动自动拷到应用目录，"
+                + "不需要联网下载；下面只在内置资源缺失或想重装时才用。");
         page.note("模型：" + AsrModelManager.MODEL_NAME + "（离线中文 zipformer，约 "
-                + AsrModelManager.sizeText(total) + "）。装好后到「小智 AI → 语音识别」"
-                + "选「端侧识别」并试一句。");
+                + AsrModelManager.sizeText(total) + "）。");
 
         refresh();
     }
@@ -147,6 +146,10 @@ public class LocalAsrSettingsActivity extends Activity {
         }
         if (downloadBtn != null) {
             downloadBtn.setAlpha(downloading ? 0.45f : 1f);
+            if (!downloading) {
+                boolean assets = mgr.assetsAvailable();
+                downloadBtn.setText(installed ? "重新安装" : (assets ? "安装内置模型" : "下载模型"));
+            }
         }
         if (deleteBtn != null) {
             deleteBtn.setAlpha(bytes > 0 && !downloading ? 1f : 0.45f);
@@ -178,7 +181,7 @@ public class LocalAsrSettingsActivity extends Activity {
         LinearLayout btns = Ui.row(this);
         btns.setPadding(Ui.dp(14), Ui.dp(10), Ui.dp(14), Ui.dp(10));
 
-        downloadBtn = actionButton("下载模型", Theme.ACCENT, 0xFFFFFFFF);
+        downloadBtn = actionButton("安装模型", Theme.ACCENT, 0xFFFFFFFF);
         cancelBtn = actionButton("取消", Theme.CARD_HI, Theme.TEXT);
         deleteBtn = actionButton("删除模型", Theme.CARD_HI, Theme.TEXT_DIM);
 
@@ -199,7 +202,7 @@ public class LocalAsrSettingsActivity extends Activity {
         Ui.clickable(downloadBtn, new Runnable() {
             @Override
             public void run() {
-                startDownload();
+                startInstall();
             }
         });
         Ui.clickable(cancelBtn, new Runnable() {
@@ -224,6 +227,50 @@ public class LocalAsrSettingsActivity extends Activity {
         b.setMinHeight(Ui.dp(44));
         Ui.pressable(b, 12, bg, Theme.mix(bg, 0xFFFFFFFF, 0.12f));
         return b;
+    }
+
+    /** 点「安装模型」：先试 APK 内置资源（秒级、不联网），内置资源缺失才走下载。 */
+    private void startInstall() {
+        if (downloading) {
+            return;
+        }
+        final AsrModelManager mgr = AsrModelManager.get(this);
+        if (mgr.isInstalled() && LocalAsr.get().isReady()) {
+            Toast2.show(this, "模型已经装好了");
+            return;
+        }
+        if (!mgr.isInstalled() && mgr.assetsAvailable()) {
+            downloading = true;
+            refresh();
+            progressText.setText("正在安装 APK 内置模型…");
+            bar.setProgress(0.5f);
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final boolean ok = mgr.installFromAssets();
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            downloading = false;
+                            if (bar != null) {
+                                bar.setProgress(ok ? 1f : 0f);
+                            }
+                            if (ok) {
+                                Toast2.show(LocalAsrSettingsActivity.this, "内置模型已安装，正在加载引擎…");
+                                LocalAsr asr = LocalAsr.get();
+                                asr.invalidate(false);
+                                asr.init(LocalAsrSettingsActivity.this);
+                            } else {
+                                Toast2.show(LocalAsrSettingsActivity.this, "内置模型安装失败，可尝试下载");
+                            }
+                            refresh();
+                        }
+                    });
+                }
+            }, "xz-asr-install-ui").start();
+            return;
+        }
+        startDownload();
     }
 
     private void startDownload() {
