@@ -49,7 +49,7 @@ public final class Prefs {
             + "\"skills\":{\"enabled\":true,\"announceTrack\":true},"
             + "\"xiaozhi\":{\"enabled\":true,\"otaUrl\":\"https://api.tenclass.net/xiaozhi/ota/\","
             + "\"wsUrl\":\"\",\"token\":\"\",\"deviceMac\":\"\",\"clientId\":\"\","
-            + "\"mode\":\"auto\",\"asrMode\":\"cloud\"}"
+            + "\"mode\":\"auto\",\"asrMode\":\"local\"}"
             + "}";
 
     private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();

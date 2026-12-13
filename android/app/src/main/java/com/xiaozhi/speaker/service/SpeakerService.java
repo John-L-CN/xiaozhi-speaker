@@ -18,7 +18,9 @@ import com.xiaozhi.speaker.util.Perms;
 
 import org.json.JSONObject;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -64,6 +66,11 @@ public class SpeakerService extends Service {
     private XiaozhiAudio xz;
     private PowerManager.WakeLock wake;
     private ExecutorService cmdExec;
+    /** 端侧识别专用单线程：一次只跑一句话，别和命令线程抢（识别可能占几秒 CPU）。 */
+    private ExecutorService asrExec;
+
+    /** 反射缓存：CoreBridge.nativeTakeUtterance(short[]) 由 Rust 侧并行实现。 */
+    private static volatile Method takeUtteranceMethod;
 
     private volatile boolean coreReady;
     private volatile boolean coreInitStarted;
@@ -207,6 +214,16 @@ public class SpeakerService extends Service {
             }
         };
         cmdExec = Executors.newSingleThreadExecutor(tf);
+        // 端侧识别线程：和命令线程分开，识别时不会卡住 cmd_result
+        ThreadFactory atf = new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "xz-asr");
+                t.setDaemon(true);
+                return t;
+            }
+        };
+        asrExec = Executors.newSingleThreadExecutor(atf);
         Log.i(TAG, "created");
     }
 
@@ -286,6 +303,17 @@ public class SpeakerService extends Service {
         if (ex != null) {
             ex.shutdownNow();
         }
+        // 4.1) 端侧识别线程 + 释放 ASR 引擎（40 MB 级内存，别留着）
+        ExecutorService ax = asrExec;
+        asrExec = null;
+        if (ax != null) {
+            ax.shutdownNow();
+        }
+        try {
+            LocalAsr.get().release();
+        } catch (Throwable t) {
+            Log.w(TAG, "local asr release failed", t);
+        }
         // 5) wake lock 与前台通知
         releaseWakeLock();
         // 6) 技能执行器：停音乐、放掉技能 TTS、反注册天气缓存
@@ -333,6 +361,11 @@ public class SpeakerService extends Service {
             if (ok && !CoreBridge.get().start()) {
                 broadcastError("core", "语音核心启动失败");
             }
+            if (ok) {
+                // 端侧（离线）ASR 引擎：内部自起 xz-asr-init 线程加载模型，
+                // 加载结果经 asr_ready 回报核心（失败也只是回落云端，不弹错）
+                LocalAsr.get().init(this);
+            }
         } catch (Throwable t) {
             // native 库加载失败 / 内存不足 / 唤醒词模板损坏
             Log.e(TAG, "core init crash", t);
@@ -378,6 +411,11 @@ public class SpeakerService extends Service {
 
     private void handleEvent(String type, JSONObject json) {
         if (type == null) {
+            return;
+        }
+        if ("utterance".equals(type)) {
+            // 端侧模式：Rust 录完一句话，把采样数交过来，Java 取走 PCM 做离线识别
+            onUtterance(json);
             return;
         }
         if ("state".equals(type)) {
@@ -588,6 +626,143 @@ public class SpeakerService extends Service {
         } catch (Throwable t) {
             // 线程池已关闭（服务正在销毁）
             Log.w(TAG, "cmd dispatch failed", t);
+        }
+    }
+
+    // ---- 端侧识别（utterance → asr_result / asr_failed）----
+
+    /**
+     * 握手协议第 2 步：Rust 说「这句话有 samples 个 16 kHz 采样」，Java 取走 n 个。
+     *
+     * <p>事件形如 {@code {"type":"utterance","samples":24000,"sample_rate":16000,"id":7}}。
+     * 识别在 {@code xz-asr} 线程串行跑，结果用 {@code asr_result}/{@code asr_failed} 回给核心。
+     */
+    private void onUtterance(JSONObject json) {
+        if (json == null) {
+            return;
+        }
+        final int samples = json.optInt("samples", 0);
+        final int rate = json.optInt("sample_rate", 16000);
+        final int id = json.optInt("id", 0);
+        if (samples <= 0) {
+            sendAsrFailed(id, "这句话没有采样");
+            return;
+        }
+        ExecutorService ex = asrExec;
+        if (ex == null || ex.isShutdown()) {
+            sendAsrFailed(id, "识别线程未就绪");
+            return;
+        }
+        if (!LocalAsr.get().isReady()) {
+            String why = LocalAsr.get().reason();
+            sendAsrFailed(id, why.length() == 0 ? "端侧引擎不可用" : why);
+            return;
+        }
+        try {
+            ex.execute(new Runnable() {
+                @Override
+                public void run() {
+                    runUtterance(samples, rate, id);
+                }
+            });
+        } catch (Throwable t) {
+            // 线程池已关闭（服务正在销毁）
+            Log.w(TAG, "asr dispatch failed", t);
+            sendAsrFailed(id, "识别线程已关闭");
+        }
+    }
+
+    /** 工作线程：取 PCM → 端侧识别 → 回报。 */
+    private void runUtterance(int samples, int sampleRate, int id) {
+        long t0 = System.currentTimeMillis();
+        short[] buf = new short[samples];
+        int n;
+        try {
+            n = takeUtterance(buf);
+        } catch (Throwable t) {
+            Log.w(TAG, "take utterance failed", t);
+            n = 0;
+        }
+        if (n <= 0) {
+            sendAsrFailed(id, "没取到音频数据");
+            return;
+        }
+        short[] pcm = n == samples ? buf : Arrays.copyOf(buf, n);
+        String text;
+        try {
+            text = LocalAsr.get().recognize(pcm, sampleRate);
+        } catch (Throwable t) {
+            Log.e(TAG, "local asr crashed", t);
+            sendAsrFailed(id, "识别异常：" + t.getClass().getSimpleName());
+            return;
+        }
+        long ms = System.currentTimeMillis() - t0;
+        if (text == null) {
+            String why = LocalAsr.get().reason();
+            sendAsrFailed(id, why.length() == 0 ? "端侧引擎不可用" : why);
+            return;
+        }
+        if (text.length() == 0) {
+            sendAsrFailed(id, "没听清");
+            return;
+        }
+        Log.i(TAG, "asr#" + id + " ok in " + ms + "ms: " + text);
+        sendAsrResult(id, text);
+    }
+
+    /**
+     * 从核心取走这句话的 PCM（返回实际采样数）。
+     *
+     * <p>{@code CoreBridge.nativeTakeUtterance(short[])} 由 Rust/核心侧并行实现，
+     * 这里用反射调用，免得两边改动互相等编译；方法不存在时返回 0（= 失败，回落云端）。
+     */
+    private static int takeUtterance(short[] dst) {
+        // 直调优先（Rust 侧已实现 nativeTakeUtterance），失败再退回反射
+        try {
+            return com.xiaozhi.speaker.core.CoreBridge.takeUtterance(dst);
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method m = takeUtteranceMethod;
+            if (m == null) {
+                Class<?> c = CoreBridge.class;
+                try {
+                    m = c.getMethod("nativeTakeUtterance", short[].class);
+                } catch (NoSuchMethodException e) {
+                    m = c.getDeclaredMethod("nativeTakeUtterance", short[].class);
+                    m.setAccessible(true);
+                }
+                takeUtteranceMethod = m;
+            }
+            Object r = m.invoke(CoreBridge.get(), new Object[]{dst});
+            return r instanceof Integer ? ((Integer) r).intValue() : 0;
+        } catch (Throwable t) {
+            Log.w(TAG, "nativeTakeUtterance unavailable", t);
+            return 0;
+        }
+    }
+
+    private void sendAsrResult(int id, String text) {
+        try {
+            JSONObject j = new JSONObject();
+            j.put("cmd", "asr_result");
+            j.put("id", id);
+            j.put("text", text);
+            CoreBridge.request(j.toString());
+        } catch (Throwable t) {
+            Log.w(TAG, "report asr_result failed", t);
+        }
+    }
+
+    private void sendAsrFailed(int id, String reason) {
+        try {
+            JSONObject j = new JSONObject();
+            j.put("cmd", "asr_failed");
+            j.put("id", id);
+            j.put("reason", reason == null ? "" : reason);
+            CoreBridge.request(j.toString());
+        } catch (Throwable t) {
+            Log.w(TAG, "report asr_failed failed", t);
         }
     }
 

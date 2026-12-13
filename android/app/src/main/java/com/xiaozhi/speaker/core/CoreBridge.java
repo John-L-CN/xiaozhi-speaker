@@ -174,6 +174,17 @@ public final class CoreBridge {
 
     public native String nativePollEvent();
 
+    /** 端侧 ASR：把这一轮录音取走（16k 单声道 i16），返回实际采样数。 */
+    public static int takeUtterance(short[] dst) {
+        try {
+            return INSTANCE.nativeTakeUtterance(dst);
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    public native int nativeTakeUtterance(short[] dst);
+
     public native int nativeTtsPcmRead(byte[] dst);
 
     public native int nativeTtsPcmAvailable();

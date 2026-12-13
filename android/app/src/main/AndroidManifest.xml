@@ -86,6 +86,12 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:label="小智 AI" />
 
+        <!-- 端侧（离线）语音识别：引擎状态 + 模型下载/删除 -->
+        <activity
+            android:name=".ui.settings.LocalAsrSettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="端侧语音识别" />
+
         <activity
             android:name=".ui.settings.FolderPickerActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
