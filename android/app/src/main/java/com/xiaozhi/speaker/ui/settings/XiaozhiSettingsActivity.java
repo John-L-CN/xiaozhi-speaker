@@ -25,12 +25,15 @@ import android.widget.TextView;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.service.AsrModelManager;
+import com.xiaozhi.speaker.service.LocalAsr;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.service.XiaozhiAudio;
 import com.xiaozhi.speaker.ui.kit.IOSSwitch;
 import com.xiaozhi.speaker.ui.kit.IconDraw;
 import com.xiaozhi.speaker.ui.kit.SegmentedControl;
 import com.xiaozhi.speaker.ui.kit.SettingsPage;
+import com.xiaozhi.speaker.ui.kit.SettingsRow;
 import com.xiaozhi.speaker.ui.kit.SettingsSection;
 import com.xiaozhi.speaker.ui.kit.Theme;
 import com.xiaozhi.speaker.ui.kit.Toast2;
@@ -73,6 +76,8 @@ public class XiaozhiSettingsActivity extends Activity {
     private TextView statsText;
     private TextView testResult;
     private EditText testInput;
+    /** 「端侧语音识别」入口行（显示引擎/模型状态）。 */
+    private SettingsRow asrLocalRow;
 
     /** 最近一次状态（"connecting"…"error"）与文案。 */
     private String state = "";
@@ -127,6 +132,7 @@ public class XiaozhiSettingsActivity extends Activity {
         refreshStats();
         ui.postDelayed(statsTick, 1000);
         refreshStatusAsync();
+        refreshLocalAsrRow();
     }
 
     @Override
@@ -349,14 +355,60 @@ public class XiaozhiSettingsActivity extends Activity {
                     public void onSelect(int index) {
                         String v = index == 1 ? "local" : "cloud";
                         Prefs.setString(XiaozhiSettingsActivity.this, "xiaozhi.asrMode", v);
-                        Toast2.show(XiaozhiSettingsActivity.this, index == 1
-                                ? "端侧识别：需要本机 ASR 模型（暂未内置）"
-                                : "云端识别：麦克风 Opus 上行，开箱即用");
+                        if (index == 1) {
+                            promptLocalAsr();
+                        } else {
+                            Toast2.show(XiaozhiSettingsActivity.this,
+                                    "云端识别：麦克风 Opus 上行，开箱即用");
+                        }
+                        refreshLocalAsrRow();
                     }
                 });
+
+        // 「去装模型」入口：端侧识别页（模型下载 / 状态 / 删除）
+        asrLocalRow = sec.valueRow(IconDraw.MIC, "端侧语音识别", "", new Runnable() {
+            @Override
+            public void run() {
+                startActivity(new Intent(XiaozhiSettingsActivity.this,
+                        LocalAsrSettingsActivity.class));
+            }
+        });
+        refreshLocalAsrRow();
+
         page.note("云端识别：麦克风音频按 60 ms 一包编码成 Opus 上行，由小智转写，开箱即用。");
-        page.note("端侧识别：本机先出文字再发 detect，需要端侧 ASR 模型（暂未内置），"
-                + "现在切过去只会识别不到内容。");
+        page.note("端侧识别：本机先把整句话转成文字（离线模型，录音不出设备），只把文字发给小智；"
+                + "模型没装、或老系统加载不了时自动回落云端识别。");
+    }
+
+    /** 选中「端侧识别」时的提示：模型没装/引擎不可用就引导去下载。 */
+    private void promptLocalAsr() {
+        boolean installed = AsrModelManager.get(this).isInstalled();
+        boolean ready = LocalAsr.get().isReady();
+        if (installed && ready) {
+            Toast2.show(this, "端侧识别已启用：本机转文字后发给小智");
+            return;
+        }
+        String why;
+        if (!installed) {
+            why = "端侧模型还没下载";
+        } else {
+            String r = LocalAsr.get().reason();
+            why = r.length() == 0 ? "端侧引擎尚未就绪" : r;
+        }
+        Toast2.show(this, why + " · 点「端侧语音识别」去装模型");
+    }
+
+    /** 刷新「端侧语音识别」右值：引擎可用 / 未就绪 / 未装模型。 */
+    private void refreshLocalAsrRow() {
+        if (asrLocalRow == null) {
+            return;
+        }
+        boolean installed = AsrModelManager.get(this).isInstalled();
+        boolean ready = LocalAsr.get().isReady();
+        String state = ready ? "引擎可用" : (installed ? "引擎未就绪" : "未装模型");
+        boolean local = "local".equals(Prefs.getString(this, "xiaozhi.asrMode", "cloud"));
+        asrLocalRow.value(state);
+        asrLocalRow.subtitle(local ? "已选端侧识别 · 模型与状态在这里" : "离线转文字 · 录音不出设备");
     }
 
     // ---------------------------------------------------------------- 测试

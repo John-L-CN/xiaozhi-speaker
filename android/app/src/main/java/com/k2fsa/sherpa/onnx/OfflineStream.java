@@ -85,7 +85,12 @@ public class OfflineStream {
     private native void delete(long ptr);
 
     static {
-        // Kotlin 里是 companion object 的 init；换成静态块，类加载失败由调用方 catch Throwable
-        System.loadLibrary("sherpa-onnx-jni");
+        // Kotlin 里是 companion object 的 init。这里 try/catch：类初始化抛异常会连累调用方，
+        // 而端侧引擎「加载不了」属于预期情况（API<21 / 缺本 ABI 的 .so），要静默降级
+        try {
+            System.loadLibrary("sherpa-onnx-jni");
+        } catch (Throwable t) {
+            Log.e(TAG, "loadLibrary(sherpa-onnx-jni) failed", t);
+        }
     }
 }

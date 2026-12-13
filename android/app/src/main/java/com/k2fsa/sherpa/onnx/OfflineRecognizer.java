@@ -37,6 +37,10 @@ public class OfflineRecognizer {
         if (config == null) {
             throw new IllegalArgumentException("config is null");
         }
+        if (!LIB_LOADED) {
+            // JNI 库没起来（API 太低 / 缺本 ABI 的 .so / 解压失败）→ 交给调用方静默降级
+            throw new IllegalStateException("jni");
+        }
         this.config = config;
         long p = assetManager != null ? newFromAsset(assetManager, config) : newFromFile(config);
         if (p == 0L) {
@@ -136,8 +140,18 @@ public class OfflineRecognizer {
     /** 仅 QNN 后端用；CPU 推理不会调用。 */
     public static native void prependAdspLibraryPath(String newPath);
 
+    /** JNI 库是否加载成功（API 19 兼容：loadLibrary 必须 try/catch，不能让它抛到类初始化之外）。 */
+    public static final boolean LIB_LOADED;
+
     static {
         // Kotlin: companion object { init { System.loadLibrary("sherpa-onnx-jni") } }
-        System.loadLibrary("sherpa-onnx-jni");
+        boolean ok = false;
+        try {
+            System.loadLibrary("sherpa-onnx-jni");
+            ok = true;
+        } catch (Throwable t) {
+            Log.e(TAG, "loadLibrary(sherpa-onnx-jni) failed", t);
+        }
+        LIB_LOADED = ok;
     }
 }
