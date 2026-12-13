@@ -1,6 +1,6 @@
 [package]
 name = "xiaozhi_core"
-version = "1.0.0"
+version = "1.4.0"
 edition = "2021"
 description = "小智音响 Rust 核心：唤醒词 / VAD / 打断仲裁 / 语音服务编排"
 license = "MIT"

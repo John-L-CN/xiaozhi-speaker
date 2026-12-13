@@ -34,6 +34,19 @@ cargo ndk -t armeabi-v7a -t arm64-v8a -t x86 -t x86_64 \
 
 产物：`android/app/src/main/jniLibs/<abi>/libxiaozhi_core.so`（release 配置开了 `lto`、`strip`、`panic=abort`）。
 
+## 1.5 端侧模型（构建期拉取，产物自带）
+
+```bash
+bash scripts/fetch-models.sh          # 幂等；--force 重下
+```
+
+- `assets/models/kws/`：KWS 唤醒词模型（encoder int8 4.8 MB + decoder 0.7 MB + joiner 65 KB + tokens）
+- `assets/models/asr/`：离线识别模型（int8 zipformer，40 MB，4 文件，HF + hf-mirror 双源）
+
+Gradle 的 `preBuild` 挂了 `fetchXiaozhiModels`：缺模型时自动跑脚本，已有则跳过。
+模型不进 git（`.gitignore` 里 `assets/models/`），所以**新克隆第一次构建需要联网**；
+装进 APK 后，设备端不再下载（`AsrModelManager.installFromAssets()` 直接拷）。
+
 ## 2. 打 APK
 
 ```bash

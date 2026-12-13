@@ -199,3 +199,26 @@ TTS stop（收到 233 个音频包）
 | 模型（41 MB，4 文件） | ✅ 下载器支持 HF + hf-mirror 双源、Range 续传、长度校验 |
 | 默认识别方式 | ✅ `asrMode=local`；引擎/模型未就绪自动回落云端（`use_cloud_asr`） |
 | 按 ABI 拆包 | ✅ arm64 15.0 MB / armv7 13.6 MB / x86_64 16.6 MB（原 67 MB） |
+
+
+---
+
+# 第五轮（OTA 成功态 + 端侧 KWS 唤醒 + 端侧 ASR 默认 + 三个开关）
+
+环境：Android 11 (API 30) x86_64 模拟器（KVM），sherpa-onnx 2.0.4，模型与 `.so` 与实际 APK 完全一致。
+
+| 项 | 结果 |
+|---|---|
+| OTA 激活成功应答 | ✅ `/activate` 回 `200 {"message":"Device activated","device_id":3223992}` 不再报错；Rust 单测 `interpret_device_activated_is_not_error` 覆盖，随后继续轮询 OTA 取 token |
+| 激活等待应答 | ✅ `202 {"message":"Device activation timeout"}` 仍显示激活码（单测 + 线上 curl 实测） |
+| 端侧唤醒词（免录音） | ✅ `kws ready: 小智小智 threshold=0.25`；配置自定义音素 `zh ōu w àng j ūn @周望军` 后 `raw hit=周望军` → `wake hit` → 核心 `state=listening` |
+| 端侧 ASR（默认 local） | ✅ 模型从 APK 内置资源安装（`XZAsrModel: 端侧模型已从 APK 内置资源安装`），`local asr ready`；喂 5.6 s 语音后 `asr#… ok in 296ms: 落实控物价` |
+| 老配置迁移 | ✅ `mig_version<2` 把历史 `asrMode=cloud` 纠成 `local`（模拟器上原配置是 cloud，升级后 `asr_status.mode=local`） |
+| 小智设置新增开关 | ✅ 「对话 → 连续对话 + 追问等待时长」「打断 → 实时打断 + 唤醒词打断」（截图 `docs/screenshots/24-xiaozhi-dialog-interrupt.png`） |
+| 唤醒词设置 | ✅ 「唤醒与语音 → 离线唤醒词（不用录音）」显示引擎状态、生效词、门限，输入框即时落盘并热重载（`docs/screenshots/25-voice-kws.png`） |
+| Rust 单测 | ✅ `cargo test` 171 passed（含 OTA 新增 5 个用例） |
+| Java 单测 | ✅ `WakeWordsTest` 7 passed（tokens.txt 真实校验、门限映射、非法音素回退） |
+| APK | ✅ arm64 56 MB / armv7 54 MB / x86_64 58 MB（内置 45 MB 模型，debug 包） |
+
+复现命令（调试包）：`adb shell am broadcast -n <pkg>/.debug.DebugReceiver -a com.xiaozhi.speaker.DEBUG --es b64 <base64(json)>`
+可读 `diag` / `asr_status`；`--es wav /sdcard/x.wav --ez kwspause true` 用一段 WAV 替换麦克风跑完整链路。

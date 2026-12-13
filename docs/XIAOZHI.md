@@ -43,8 +43,16 @@ User-Agent: generic/1.0
 {"activation":{"code":"123456","message":"请在 xiaozhi.me 输入验证码","challenge":"..."}}
 ```
 
-未绑定时轮询 `POST .../ota/activate/`（**body 不能带 code**，否则服务端无条件回 200 假成功）；
-HTTP 202 = 还在等用户输入，200 = 已绑定。绑定成功后再请求 OTA 就会拿到 token。
+未绑定时轮询 `POST .../ota/activate`（**body 不能带 code**，否则服务端无条件回 200 假成功）。
+激活端点有三种应答，必须分开处理（1.4.0 修的正是这里）：
+
+| 应答 | 含义 | 正确动作 |
+|---|---|---|
+| `202 {"message":"Device activation timeout"}` | 用户还没在网页输码 | 继续显示激活码、3 s 后再问 |
+| `200 {"message":"Device activated","device_id":3223992}` | **用户已绑定成功** | 继续问 OTA 取 token（1.4.0 前被当成「OTA 返回无法识别」直接报错） |
+| `200 {"websocket":{...}}` | 已下发连接配置 | 直接连 |
+
+`websocket.token` 为空或 `test-token` 时视为「还没绑定」，不拿它去握 WS。
 
 ## 3. WebSocket
 
@@ -108,16 +116,45 @@ Client-Id: <uuid>
   参考项目也用这个），Java 侧负责 PCM↔Opus，Rust 只搬运二进制包。
 - 这样 4.4（Dalvik）也能跑，APK 只多 400 KB。
 
-## 6. 端侧 ASR（"轻量化端侧"）
+## 6. 端侧唤醒词（KWS，不用录音）
+
+- 模型：`sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01`（encoder int8 4.8 MB +
+  decoder 0.7 MB + joiner int8 65 KB + tokens.txt），随 APK 内置（`assets/models/kws/`）。
+- 引擎：`KeywordSpotter`（v2.0.4 JNI）+ `WakeWords` 生成 `keywords.txt`。
+  关键词是**音素序列**而不是人声模板：`x iǎo zh ì @小智小智`，
+  所以「换唤醒词」只需要改一行配置，**不需要录三遍**。
+- 门限：灵敏度 0.5 → 25%（与参考项目一致）；范围 10%~50%。
+- 命中后 Java 发 `{"cmd":"wake_hit","word":"…"}` 给 Rust：待机时正常唤醒，
+  播报/思考时按 `dialog.bargeIn` 当「唤醒词打断」。KWS 不可用（Android 5.0 以下、
+  模型缺失）时自动退回「录制模板 + MFCC/DTW」的老路径，界面有状态提示。
+
+## 6.1 端侧 ASR（离线整句识别，默认）
 
 - 引擎：**sherpa-onnx**（`libsherpa-onnx-c-api.so` + `libonnxruntime.so`），
   参考项目用它做唤醒词（KWS 模型 20 MB 级）。
 - 注意：官方 sherpa .so 的 `NT_VERSION` 标的是 **API 21**，4.4 上加载会失败。
   所以设计成**能力降级**：`System.loadLibrary` 失败 → 自动退回小智云端 ASR，并在设置页明确显示。
-- 模型按需下载（不塞进 APK）：默认给一个中文小模型（SenseVoice-small / Paraformer-small 量级），
-  下载到 `files/asr/`，界面上能看到大小与进度。
+- 模型随 APK 内置：`icefall-asr-zipformer-wenetspeech-small`（int8，40 MB，4 文件），
+  构建期由 `scripts/fetch-models.sh` 拉进 `assets/models/asr/`；装机首次启动拷到
+  `files/asr/...`（秒级、不联网），内置资源缺失时才退回下载（HF + hf-mirror 双源、Range 续传）。
+- 老配置迁移：1.4.0 起 `config mig_version=2` 会把历史遗留的 `xiaozhi.asrMode=cloud`
+  一次性改成 `local`，之后尊重用户在「小智 AI → 语音识别」里的选择。
 
-## 6.5 真机链路实测（官方云端，2026-12-14）
+## 6.2 模拟器实测（端侧链路，2026-12-14）
+
+Android 11 x86_64 模拟器、`sherpa-onnx 2.0.4` 同一份 `.so`/模型，跑了完整链路：
+
+```
+XZAsrModel: 端侧模型已从 APK 内置资源安装：…/files/asr/icefall-asr-zipformer-wenetspeech-small
+XZKws: kws ready: 小智小智 threshold=0.25
+XZLocalAsr: local asr ready, model=icefall-asr-zipformer-wenetspeech-small
+XZKws: raw hit=周望军          ← KWS 命中（喂的是官方 test_wavs/5.wav）
+XZKws: wake hit: 周望军        ← 发给核心
+diag: {"state":"listening","kwsExternal":true,...}
+XZSpeaker: asr#… ok in 296ms: 落实控物价   ← 端侧 ASR 出文字（296 ms，录音没出设备）
+```
+
+## 6.3 真机链路实测（官方云端，2026-12-14）
 
 用 `cargo test --test live_xiaozhi -- --ignored` 直连 `api.tenclass.net`，结果：
 
@@ -157,7 +194,8 @@ TTS stop（收到 233 个音频包）
 | 节假日日历（含调休） | ✅ 已完成（`holiday.rs`，3 个单测） |
 | 小智 OTA / WebSocket / 协议帧 | ✅ 已实现并真连官方云端跑通（`xiaozhi/`，11 个单测 + 1 个 live 测试） |
 | 小智会话（连接/握手/上行/下行/打断/激活） | ✅ `session.rs`，Opus 包经环形缓冲交给 Java |
-| 端侧 ASR（sherpa-onnx） | 🚧 依赖已确认可用；先用云端 ASR 兜底（`asrMode=cloud`） |
+| 端侧 ASR（sherpa-onnx 离线识别） | ✅ 模型内置 + JNI 封装 + 自动安装；模拟器实测 296 ms 出字，默认走端侧 |
+| 端侧唤醒词（sherpa-onnx KWS，免录制） | ✅ 模型内置（5 MB）、关键词文本生成、命中→`wake_hit`→唤醒/唤醒词打断，模拟器实测命中 |
 
 ## 8. 参考项目里值得学、但不要照抄的点
 
