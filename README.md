@@ -61,6 +61,23 @@ docs/                        设计、构建、接口契约
 scripts/                     工具链安装、Rust 构建、图标生成
 ```
 
+## 开发流程（GitHub Flow）
+
+```
+git switch main && git pull --ff-only
+git switch -c feat/<topic>
+# 改代码 → 本地验证（bash scripts/verify.sh）
+git commit -m "feat(scope): 做了什么"
+git push -u origin HEAD
+gh pr create --fill            # 目标恒为 main
+gh pr review --comment --body "<五项自检>"
+gh pr merge --squash --delete-branch
+```
+
+- `main` 永远可发布；仓库自带 `pre-push` 钩子，**直推 main 会被拒绝**（初始化推送用 `DSH_ALLOW_INIT_PUSH=1` 例外）。
+- 提交信息用 Conventional Commits（`feat/fix/docs/refactor/chore/hotfix`）。
+- PR 自审五项：单一职责、commit 规范、无密钥泄漏、边界与失败路径、验证证据（`cargo test` / `verify.sh` 输出）。
+
 ## 快速开始
 
 ```bash
