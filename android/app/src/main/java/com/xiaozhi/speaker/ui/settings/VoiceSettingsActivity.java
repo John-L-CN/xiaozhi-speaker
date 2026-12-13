@@ -30,7 +30,9 @@ import android.widget.TextView;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.service.LocalKws;
 import com.xiaozhi.speaker.service.SpeakerService;
+import com.xiaozhi.speaker.service.WakeWords;
 import com.xiaozhi.speaker.ui.kit.IOSSlider;
 import com.xiaozhi.speaker.ui.kit.IOSSwitch;
 import com.xiaozhi.speaker.ui.kit.IconDraw;
@@ -64,6 +66,11 @@ public class VoiceSettingsActivity extends Activity {
     private final ExecutorService bg = Executors.newSingleThreadExecutor();
 
     private LinearLayout wordsBox;
+    /** 离线唤醒词（KWS）输入框与状态行。 */
+    private EditText kwsInput;
+    private com.xiaozhi.speaker.ui.kit.SettingsRow kwsRow;
+    private final Handler debounce = new Handler(Looper.getMainLooper());
+    private Runnable pendingWords;
     private SettingsRow sensRow;
     private SettingsRow gainRow;
     private final Throttle sensThrottle = new Throttle();
@@ -92,10 +99,11 @@ public class VoiceSettingsActivity extends Activity {
         setContentView(page);
 
         buildWakeSection();
+        buildKwsSection();
         wordsBox = Ui.column(this);
         page.custom(wordsBox);
         renderWords(null, false);
-        page.primaryButton("录制唤醒词", new Runnable() {
+        page.primaryButton("录制唤醒词（备用方案）", new Runnable() {
             @Override
             public void run() {
                 showEnrollDialog(defaultWord());
@@ -104,7 +112,8 @@ public class VoiceSettingsActivity extends Activity {
         buildMicSection();
         buildMeterSection();
         page.note("灵敏度越高越容易被叫醒，但嘈杂环境更容易误唤醒；调到刚好能叫醒就行。");
-        page.note("唤醒判断全在本机完成，这段录音不会上传。");
+        page.note("唤醒判断全在本机完成，麦克风数据不出设备："
+                + "默认走离线唤醒模型（不用录音），录制模板只作老系统/特殊口音的备用。");
 
         registerEvents();
     }
@@ -112,6 +121,7 @@ public class VoiceSettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        refreshKwsRow();
         loadWords();
     }
 
@@ -132,6 +142,8 @@ public class VoiceSettingsActivity extends Activity {
     protected void onDestroy() {
         sensThrottle.stop();
         gainThrottle.stop();
+        debounce.removeCallbacksAndMessages(null);
+        pendingWords = null;
         unregisterEvents();
         bg.shutdownNow();
         super.onDestroy();
@@ -202,6 +214,133 @@ public class VoiceSettingsActivity extends Activity {
         return out;
     }
 
+    // ---------------------------------------------------------------- 离线唤醒词（KWS）
+
+    /** 免录制的唤醒词：填词 → 引擎直接把拼音音素喂给 KWS 模型。 */
+    private void buildKwsSection() {
+        SettingsSection sec = page.section("离线唤醒词（不用录音）");
+        kwsRow = sec.row(IconDraw.MIC, "唤醒引擎", "", false);
+        refreshKwsRow();
+
+        LinearLayout col = Ui.column(this);
+        col.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(12));
+        col.addView(Ui.text(this, "唤醒词（逗号分隔）", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular()));
+
+        kwsInput = new EditText(this);
+        kwsInput.setSingleLine(true);
+        kwsInput.setText(joinWords(Prefs.words(this)));
+        kwsInput.setHint("小智小智,你好小智");
+        kwsInput.setTextColor(Theme.TEXT);
+        kwsInput.setHintTextColor(Theme.TEXT_FAINT);
+        kwsInput.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(Theme.T_BODY));
+        kwsInput.setBackground(Ui.round(0x1FFFFFFF, 12));
+        kwsInput.setPadding(Ui.dp(12), Ui.dp(10), Ui.dp(12), Ui.dp(10));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ilp.topMargin = Ui.dp(6);
+        col.addView(kwsInput, ilp);
+
+        TextView hint = Ui.text(this,
+                "内置：小智小智 / 你好小智 / 小智同学 / 你好小咩 / 嗨小智。"
+                        + "自定义按拼音写音素，如 x iǎo zh ì @小智（@ 后面是显示名）。",
+                Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
+        hint.setLineSpacing(Ui.dp(2), 1f);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = Ui.dp(6);
+        col.addView(hint, hlp);
+        sec.addFull(col);
+
+        kwsInput.addTextChangedListener(new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void afterTextChanged(android.text.Editable e) {
+                scheduleWords(e == null ? "" : e.toString());
+            }
+        });
+    }
+
+    private void refreshKwsRow() {
+        if (kwsRow == null) {
+            return;
+        }
+        boolean ready = LocalKws.get().isReady();
+        kwsRow.value(ready ? "已加载" : "未就绪");
+        if (ready) {
+            kwsRow.subtitle("生效：" + LocalKws.get().activeWords()
+                    + " · 门限 " + Math.round(LocalKws.get().threshold() * 100f) + "%");
+        } else {
+            String why = LocalKws.get().reason();
+            kwsRow.subtitle(why.length() == 0 ? "正在加载唤醒引擎…" : why);
+        }
+    }
+
+    private void scheduleWords(final String raw) {
+        if (pendingWords != null) {
+            debounce.removeCallbacks(pendingWords);
+        }
+        pendingWords = new Runnable() {
+            @Override
+            public void run() {
+                pendingWords = null;
+                commitWords(raw);
+            }
+        };
+        debounce.postDelayed(pendingWords, 400);
+    }
+
+    private void commitWords(String raw) {
+        JSONArray arr = new JSONArray();
+        String[] parts = raw == null ? new String[0] : raw.split("[,\n，;；]");
+        for (String p : parts) {
+            String t = p == null ? "" : p.trim();
+            if (t.length() > 0) {
+                arr.put(t);
+            }
+        }
+        if (arr.length() == 0) {
+            arr.put("小智小智");
+        }
+        try {
+            JSONObject patch = new JSONObject();
+            patch.put("wake", new JSONObject().put("words", arr));
+            Prefs.patch(this, patch);
+        } catch (Throwable t) {
+            Toast2.show(this, "保存唤醒词失败");
+            return;
+        }
+        // 配置变化会通知常驻服务重载 KWS；这里稍等再刷新状态
+        debounce.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                refreshKwsRow();
+            }
+        }, 600);
+    }
+
+    private static String joinWords(JSONArray a) {
+        StringBuilder sb = new StringBuilder();
+        int n = a == null ? 0 : a.length();
+        for (int i = 0; i < n; i++) {
+            String w = a.optString(i, "").trim();
+            if (w.length() == 0) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(w);
+        }
+        return sb.length() == 0 ? WakeWords.DEFAULT_WAKE_WORDS : sb.toString();
+    }
+
     // ---------------------------------------------------------------- 唤醒词列表
 
     private void loadWords() {
@@ -244,7 +383,7 @@ public class VoiceSettingsActivity extends Activity {
         if (names == null) {
             sec.row(IconDraw.INFO, "正在读取唤醒词…", null, false);
         } else if (names.length == 0) {
-            sec.row(IconDraw.INFO, "还没有唤醒词", "点下面「录制唤醒词」录一个", false);
+            sec.row(IconDraw.INFO, "还没有录制模板", "上面填唤醒词就能用，这栏只是老系统/特殊口音的备用方案", false);
         } else {
             for (final String n : names) {
                 SettingsRow r = sec.row(IconDraw.SPEAKER, n,
