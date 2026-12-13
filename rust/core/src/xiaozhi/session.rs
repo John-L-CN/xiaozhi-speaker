@@ -203,59 +203,9 @@ fn connect(ctx: &Ctx, rx: &Receiver<Cmd>) -> Result<WsConn, String> {
     let mut token = x.token.clone();
 
     if ws_url.is_empty() || token.is_empty() {
-        let mut outcome = ota::fetch(&ota_url, &info, 15_000);
-        let mut attempts = 0;
-        loop {
-            if *ctx.quit.lock().unwrap() {
-                return Err("已取消".into());
-            }
-            match outcome {
-                OtaOutcome::Ok { ws_url: u, token: t } => {
-                    ws_url = u;
-                    token = t;
-                    break;
-                }
-                OtaOutcome::NeedActivation { code, message, challenge: _ } => {
-                    if !code.is_empty() {
-                        *ctx.activation.lock().unwrap() = code.clone();
-                    }
-                    push_status(
-                        ctx,
-                        "activating",
-                        if message.is_empty() {
-                            "请在 xiaozhi.me 输入设备激活码"
-                        } else {
-                            &message
-                        },
-                    );
-                    attempts += 1;
-                    if attempts > 40 {
-                        return Err("等待设备激活超时".into());
-                    }
-                    // 等 3 秒再问一次（期间处理退出/命令）
-                    let deadline = now_ms() + 3000;
-                    while now_ms() < deadline {
-                        if *ctx.quit.lock().unwrap() {
-                            return Err("已取消".into());
-                        }
-                        match rx.recv_timeout(Duration::from_millis(200)) {
-                            Ok(Cmd::Disconnect) => return Err("已取消".into()),
-                            Ok(_) => {}
-                            Err(RecvTimeoutError::Timeout) => {}
-                            Err(RecvTimeoutError::Disconnected) => return Err("已取消".into()),
-                        }
-                    }
-                    // 先问 OTA（绑定生效会直接给 token），再问 activate
-                    outcome = ota::fetch(&ota_url, &info, 15_000);
-                    if matches!(outcome, OtaOutcome::Failed(_)) {
-                        outcome = ota::activate(&ota_url, &info, 15_000);
-                    } else if matches!(outcome, OtaOutcome::NeedActivation { .. }) {
-                        outcome = ota::activate(&ota_url, &info, 15_000);
-                    }
-                }
-                OtaOutcome::Failed(e) => return Err(e),
-            }
-        }
+        let (u, t) = resolve_endpoint(ctx, rx, &ota_url, &info)?;
+        ws_url = u;
+        token = t;
     }
 
     if ws_url.is_empty() {
@@ -303,6 +253,101 @@ fn connect(ctx: &Ctx, rx: &Receiver<Cmd>) -> Result<WsConn, String> {
         }
     }
     Err("等待服务端 hello 超时".into())
+}
+
+/// 等一小会儿，同时保持响应 Disconnect / 退出。
+fn idle_wait(ctx: &Ctx, rx: &Receiver<Cmd>, ms: u64) -> Result<(), String> {
+    let deadline = now_ms() + ms;
+    while now_ms() < deadline {
+        if *ctx.quit.lock().unwrap() {
+            return Err("已取消".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Cmd::Disconnect) => return Err("已取消".into()),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("已取消".into()),
+        }
+    }
+    Ok(())
+}
+
+/// OTA → 激活 → OTA … 直到拿到可用的 WebSocket 地址与 token。
+///
+/// 四种应答分别怎么走（对齐官方 `ota.cc`）：
+/// - `websocket{url,token}` → 直接连；
+/// - `activation{code}` → 显示激活码，3 秒后先问 OTA（绑定生效会给 token）再问 `/activate`；
+/// - `/activate` 回 `202 {"message":"Device activation timeout"}` → 用户还没输码，继续等；
+/// - `/activate` 回 `200 {"message":"Device activated","device_id":…}` → **用户已经绑定成功**，
+///   1.5 秒一轮问 OTA 直到服务端下发配置（旧实现把这段当「无法识别」直接失败）。
+fn resolve_endpoint(
+    ctx: &Ctx,
+    rx: &Receiver<Cmd>,
+    ota_url: &str,
+    info: &DeviceInfo,
+) -> Result<(String, String), String> {
+    let mut outcome = ota::fetch(ota_url, info, 15_000);
+    let mut activation_rounds = 0u32;
+    let mut activated_rounds = 0u32;
+    loop {
+        if *ctx.quit.lock().unwrap() {
+            return Err("已取消".into());
+        }
+        match outcome {
+            OtaOutcome::Ok { ws_url, token } => return Ok((ws_url, token)),
+            OtaOutcome::Failed(e) => return Err(e),
+            OtaOutcome::NeedActivation { code, message, challenge: _ } => {
+                if !code.is_empty() {
+                    *ctx.activation.lock().unwrap() = code.clone();
+                }
+                push_status(
+                    ctx,
+                    "activating",
+                    if message.is_empty() {
+                        "请在 xiaozhi.me 输入设备激活码"
+                    } else {
+                        &message
+                    },
+                );
+                activation_rounds += 1;
+                if activation_rounds > 40 {
+                    return Err("等待设备激活超时：请到 xiaozhi.me 输入激活码后再点「连接」".into());
+                }
+                idle_wait(ctx, rx, 3000)?;
+                let fetched = ota::fetch(ota_url, info, 15_000);
+                outcome = match fetched {
+                    OtaOutcome::Ok { .. } | OtaOutcome::Activated { .. } => fetched,
+                    other => {
+                        // 还没下发配置：问一次激活端点，200 = 用户刚输完码
+                        let act = ota::activate(ota_url, info, 15_000);
+                        match act {
+                            OtaOutcome::Ok { .. } | OtaOutcome::Activated { .. } => act,
+                            _ => other,
+                        }
+                    }
+                };
+            }
+            OtaOutcome::Activated { device_id, message } => {
+                activated_rounds += 1;
+                if activated_rounds > 20 {
+                    return Err(
+                        "设备已激活，但服务端还没下发连接配置：请稍后在设置页点「连接」重试".into(),
+                    );
+                }
+                let mut hint = String::from("设备已激活，正在等待服务端下发配置");
+                if !device_id.is_empty() {
+                    hint = format!("设备已激活（id {}），正在等待服务端下发配置", device_id);
+                } else if !message.is_empty() {
+                    hint = format!("{}，正在等待服务端下发配置", message);
+                }
+                // 已经绑定成功，激活码不再有用：清掉免得用户重复输入
+                ctx.activation.lock().unwrap().clear();
+                push_status(ctx, "activated", &hint);
+                idle_wait(ctx, rx, 1500)?;
+                outcome = ota::fetch(ota_url, info, 15_000);
+            }
+        }
+    }
 }
 
 fn pump(ctx: &Ctx, rx: &Receiver<Cmd>, mut conn: WsConn) {
