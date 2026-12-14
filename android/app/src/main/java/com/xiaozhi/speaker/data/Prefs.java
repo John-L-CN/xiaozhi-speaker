@@ -29,6 +29,7 @@ public final class Prefs {
     /** 与 rust/core/src/config.rs 的 Default 实现保持一致。 */
     private static final String DEFAULTS = "{"
             + "\"wake\":{\"enabled\":true,\"threshold\":0.604,\"sensitivity\":0.62,\"cooldownMs\":1200,"
+            + "\"kwsThreshold\":0.15,\"kwsScore\":2.5,"
             + "\"words\":[\"小智小智\",\"小智同学\",\"你好小智\"]},"
             + "\"dialog\":{\"continuous\":true,\"followupMs\":6000,\"maxTurns\":12,\"bargeIn\":\"keyword\","
             + "\"bargeRatio\":1.55,\"bargeMinMs\":200,\"bargeGraceMs\":350,\"bargeAutoFallback\":true},"
@@ -68,7 +69,7 @@ public final class Prefs {
      * 5 = 提升默认麦克风增益至 ×2.2 与更容易打断、开启 Siri 动效/增大字幕、默认开启星月夜 HTML 背景
      * 6 = 开启远场自适应 AGC、默认屏幕常亮、壁纸缩放/切换/画面特效字段、提高默认唤醒灵敏度至 0.62
      */
-    private static final int MIG_VERSION = 6;
+    private static final int MIG_VERSION = 7;
 
     private Prefs() {
     }
@@ -325,6 +326,18 @@ public final class Prefs {
                     }
                     if (!alb.has("motion")) {
                         alb.put("motion", alb.optBoolean("kenBurns", true) ? "ken_burns" : "none");
+                    }
+                }
+            }
+            if (mig < 7) {
+                // 1.9.0：唤醒门限改成可手调（sherpa #）+ 关键词加权（:），并补上短词「小智」
+                JSONObject wk7 = cfg.optJSONObject("wake");
+                if (wk7 != null) {
+                    if (!wk7.has("kwsThreshold")) {
+                        wk7.put("kwsThreshold", 0.15);
+                    }
+                    if (!wk7.has("kwsScore")) {
+                        wk7.put("kwsScore", 2.5);
                     }
                 }
             }

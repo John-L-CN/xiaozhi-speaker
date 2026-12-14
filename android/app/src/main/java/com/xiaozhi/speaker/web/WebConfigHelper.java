@@ -29,6 +29,14 @@ public final class WebConfigHelper {
                 wake.put("sensitivity", round(s, 4));
                 wake.put("threshold", round(0.74 - 0.22 * s, 3));
             }
+            if (wake.has("kwsThreshold")) {
+                // 0 = 自动（跟随灵敏度）；其余钳到 0.05~0.6，和端侧引擎接受的 # 范围一致
+                double kt = clamp(wake.optDouble("kwsThreshold", 0.15), 0.0, 0.6);
+                wake.put("kwsThreshold", round(kt, 3));
+            }
+            if (wake.has("kwsScore")) {
+                wake.put("kwsScore", round(clamp(wake.optDouble("kwsScore", 2.5), 1.0, 4.0), 2));
+            }
             if (wake.has("cooldownMs")) {
                 wake.put("cooldownMs", clampInt(wake.optInt("cooldownMs", 1200), 200, 10000));
             }

@@ -104,9 +104,18 @@ public class SpeakerService extends Service {
                 a.setKws(wakeOn);
                 String words = LocalKws.wordsInput(SpeakerService.this);
                 float sens = Prefs.getFloat(SpeakerService.this, "wake.sensitivity", 0.62f);
+                float kwsThr = Prefs.getFloat(SpeakerService.this, "wake.kwsThreshold",
+                        WakeWords.DEFAULT_KWS_THRESHOLD);
+                float kwsBoost = Prefs.getFloat(SpeakerService.this, "wake.kwsScore",
+                        WakeWords.DEFAULT_KWS_BOOST);
+                boolean thrChanged = Math.abs(WakeWords.clampKwsThreshold(kwsThr)
+                        - LocalKws.get().inputManualThreshold()) > 1e-4f;
+                boolean boostChanged = Math.abs(WakeWords.clampKwsBoost(kwsBoost)
+                        - LocalKws.get().inputBoost()) > 1e-4f;
                 if (!words.equals(LocalKws.get().inputWords())
-                        || Math.abs(sens - LocalKws.get().inputSensitivity()) > 1e-4f) {
-                    // 唤醒词/灵敏度改过：重载关键词（模型不重下），不用重启服务
+                        || Math.abs(sens - LocalKws.get().inputSensitivity()) > 1e-4f
+                        || thrChanged || boostChanged) {
+                    // 唤醒词/灵敏度/门限/加权改过：重载关键词（模型不重下），不用重启服务
                     LocalKws.get().reload(SpeakerService.this);
                 }
             }

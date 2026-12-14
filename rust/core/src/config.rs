@@ -67,6 +67,11 @@ pub struct WakeCfg {
     pub threshold: f32,
     pub sensitivity: f32,
     pub cooldown_ms: u32,
+    /// 端侧 sherpa KWS 触发门限（keywords.txt 的 `#`，0 = 按灵敏度自动换算）。
+    /// 只给端侧 KWS 用；下面的 DTW 兜底仍走 `threshold`。
+    pub kws_threshold: f32,
+    /// 端侧 sherpa KWS 关键词加权（keywords.txt 的 `:`，越大越容易叫醒）。
+    pub kws_score: f32,
     pub words: Vec<String>,
 }
 
@@ -188,7 +193,10 @@ impl Default for XiaozhiCfg {
 
 impl Default for SkillsCfg {
     fn default() -> Self {
-        SkillsCfg { enabled: true, announce_track: true }
+        SkillsCfg {
+            enabled: true,
+            announce_track: true,
+        }
     }
 }
 
@@ -231,6 +239,8 @@ impl Default for WakeCfg {
             threshold: 0.604,
             sensitivity: 0.62,
             cooldown_ms: 1200,
+            kws_threshold: 0.15,
+            kws_score: 2.5,
             words: vec![
                 "小智小智".to_string(),
                 "小智同学".to_string(),
@@ -283,8 +293,9 @@ impl Default for LlmCfg {
             endpoint: String::new(),
             api_key: String::new(),
             model: "gpt-4o-mini".to_string(),
-            system_prompt: "你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。"
-                .to_string(),
+            system_prompt:
+                "你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。"
+                    .to_string(),
             max_tokens: 300,
             temperature: 0.6,
         }
@@ -438,6 +449,19 @@ mod tests {
         assert_eq!(c.web.port, 9090);
         assert_eq!(c.web.pin, "1234");
         assert!(c.web.enabled);
+    }
+
+    #[test]
+    fn wake_kws_tuning_round_trip() {
+        let mut c = Config::default();
+        assert!((c.wake.kws_threshold - 0.15).abs() < 1e-6);
+        assert!((c.wake.kws_score - 2.5).abs() < 1e-6);
+        c.apply_json(r#"{"wake":{"kwsThreshold":0.12,"kwsScore":3.0}}"#);
+        assert!((c.wake.kws_threshold - 0.12).abs() < 1e-6);
+        assert!((c.wake.kws_score - 3.0).abs() < 1e-6);
+        // 老配置没有这两个字段时不能被清成 0
+        c.apply_json(r#"{"wake":{"enabled":false}}"#);
+        assert!((c.wake.kws_threshold - 0.12).abs() < 1e-6);
     }
 
     #[test]

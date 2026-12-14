@@ -53,8 +53,11 @@ public class VoiceSettingsActivity extends Activity {
     private final IOSSwitch[] wordSwitches = new IOSSwitch[WakeWords.BUILTIN_WORDS.length];
     private final boolean[] wordEnabled = new boolean[WakeWords.BUILTIN_WORDS.length];
     private SettingsRow sensRow;
+    private SettingsRow thrRow;
+    private SettingsRow boostRow;
     private SettingsRow gainRow;
     private final Throttle sensThrottle = new Throttle();
+    private final Throttle kwsThrottle = new Throttle();
     private final Throttle gainThrottle = new Throttle();
 
     private LevelBar meter;
@@ -75,8 +78,9 @@ public class VoiceSettingsActivity extends Activity {
         buildKwsSection();
         buildMicSection();
         buildMeterSection();
-        page.note("端侧仅运行轻量唤醒词识别，支持固定三组中文唤醒词：小智小智、小智同学、你好小智；唤醒后再走云端对话。");
-        page.note("灵敏度越高越容易叫醒，嘈杂环境下可适当调低以减少误触发。");
+        page.note("端侧仅运行轻量唤醒词识别，内置三组中文唤醒词：小智小智、小智同学、你好小智；唤醒后再走云端对话。");
+        page.note("「唤醒门限」越小、关键词增益越大 → 越容易被叫醒；远场/正常音量建议门限 0.10~0.18、增益 2.5。"
+                + "叫不太醒就先把门限降到 0.12；误唤醒多再往上调回 0.20 以上。");
 
         registerEvents();
     }
@@ -101,6 +105,7 @@ public class VoiceSettingsActivity extends Activity {
     @Override
     protected void onDestroy() {
         sensThrottle.stop();
+        kwsThrottle.stop();
         gainThrottle.stop();
         ui.removeCallbacksAndMessages(null);
         unregisterEvents();
@@ -137,6 +142,111 @@ public class VoiceSettingsActivity extends Activity {
             }
         });
         sensRow.subtitle(sensitivityLabel(s));
+
+        // 端侧门限：0 = 自动（跟随灵敏度），手调后按绝对值写进 keywords.txt 的 # 位
+        float kthr = WakeWords.clampKwsThreshold(
+                Prefs.getFloat(this, "wake.kwsThreshold", WakeWords.DEFAULT_KWS_THRESHOLD));
+        thrRow = wake.sliderRow(IconDraw.WAVE, "唤醒门限", normThreshold(kthr),
+                new IOSSlider.OnValueChange() {
+                    @Override
+                    public void onChanged(float value, boolean fromUser) {
+                        final float v = denormThreshold(value);
+                        thrRow.subtitle(kwsThresholdLabel(v));
+                        kwsThrottle.submit(new Runnable() {
+                            @Override
+                            public void run() {
+                                commitKwsThreshold(v);
+                            }
+                        });
+                    }
+                });
+        thrRow.subtitle(kwsThresholdLabel(kthr));
+
+        float boost = WakeWords.clampKwsBoost(
+                Prefs.getFloat(this, "wake.kwsScore", WakeWords.DEFAULT_KWS_BOOST));
+        boostRow = wake.sliderRow(IconDraw.SPEAKER, "关键词增益", normBoost(boost),
+                new IOSSlider.OnValueChange() {
+                    @Override
+                    public void onChanged(float value, boolean fromUser) {
+                        final float v = denormBoost(value);
+                        boostRow.subtitle(kwsBoostLabel(v));
+                        kwsThrottle.submit(new Runnable() {
+                            @Override
+                            public void run() {
+                                commitKwsBoost(v);
+                            }
+                        });
+                    }
+                });
+        boostRow.subtitle(kwsBoostLabel(boost));
+    }
+
+    private static float normThreshold(float t) {
+        if (!(t > 0.001f)) {
+            return 1f; // 0 = 自动，滑块拉到最右
+        }
+        float v = (t - WakeWords.MIN_KWS_THRESHOLD) / (WakeWords.MAX_KWS_THRESHOLD - WakeWords.MIN_KWS_THRESHOLD);
+        return Math.max(0f, Math.min(1f, v));
+    }
+
+    private static float denormThreshold(float v) {
+        float x = Math.max(0f, Math.min(1f, v));
+        if (x >= 0.999f) {
+            return 0f; // 自动档
+        }
+        return Math.round((WakeWords.MIN_KWS_THRESHOLD
+                + (WakeWords.MAX_KWS_THRESHOLD - WakeWords.MIN_KWS_THRESHOLD) * x) * 1000f) / 1000f;
+    }
+
+    private static float normBoost(float b) {
+        float v = (WakeWords.clampKwsBoost(b) - WakeWords.MIN_KWS_BOOST)
+                / (WakeWords.MAX_KWS_BOOST - WakeWords.MIN_KWS_BOOST);
+        return Math.max(0f, Math.min(1f, v));
+    }
+
+    private static float denormBoost(float v) {
+        float x = Math.max(0f, Math.min(1f, v));
+        return Math.round((WakeWords.MIN_KWS_BOOST
+                + (WakeWords.MAX_KWS_BOOST - WakeWords.MIN_KWS_BOOST) * x) * 100f) / 100f;
+    }
+
+    private String kwsThresholdLabel(float t) {
+        if (!(t > 0.001f)) {
+            return "自动 · 跟随灵敏度换算";
+        }
+        String hint = t <= 0.12f ? " · 很容易叫醒（安静环境）"
+                : (t <= 0.20f ? " · 推荐（远场/正常音量）"
+                : (t <= 0.32f ? " · 抗误唤醒" : " · 只认很近很清楚的发音"));
+        return String.format(Locale.US, "%.3f (%d%%)", t, Math.round(t * 100)) + hint;
+    }
+
+    private String kwsBoostLabel(float b) {
+        String hint = b >= 3.0f ? " · 极灵敏" : (b >= 2.0f ? " · 推荐" : " · 保守");
+        return String.format(Locale.US, ":%.2f", b) + hint;
+    }
+
+    private void commitKwsThreshold(float t) {
+        String tj = String.format(Locale.US, "%.3f", t);
+        Prefs.patch(this, "{\"wake\":{\"kwsThreshold\":" + tj + "}}");
+        LocalKws.get().reload(this);
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                refreshKwsRow();
+            }
+        }, 700);
+    }
+
+    private void commitKwsBoost(float b) {
+        String bj = String.format(Locale.US, "%.2f", b);
+        Prefs.patch(this, "{\"wake\":{\"kwsScore\":" + bj + "}}");
+        LocalKws.get().reload(this);
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                refreshKwsRow();
+            }
+        }, 700);
     }
 
     private static float thresholdOf(float s) {
@@ -144,15 +254,20 @@ public class VoiceSettingsActivity extends Activity {
     }
 
     private String sensitivityLabel(float s) {
-        float t = thresholdOf(s);
-        return "命中阈值 " + String.format(Locale.US, "%.3f", t)
-                + (s >= 0.7f ? " · 容易叫醒" : (s <= 0.3f ? " · 抗误唤醒" : " · 均衡"));
+        int pct = WakeWords.thresholdPercent(s);
+        String mode = WakeWords.clampKwsThreshold(
+                Prefs.getFloat(this, "wake.kwsThreshold", WakeWords.DEFAULT_KWS_THRESHOLD)) > 0f
+                ? "（当前被手调门限覆盖）" : "";
+        return "映射门限 " + pct + "%"
+                + (s >= 0.7f ? " · 容易叫醒" : (s <= 0.3f ? " · 抗误唤醒" : " · 均衡")) + mode;
     }
 
     private void commitSensitivity(float s) {
         String sj = String.format(Locale.US, "%.4f", s);
         String tj = String.format(Locale.US, "%.3f", thresholdOf(s));
-        Prefs.patch(this, "{\"wake\":{\"sensitivity\":" + sj + ",\"threshold\":" + tj + "}}");
+        // 动灵敏度 = 回到「自动门限」（0），让灵敏度重新接管；想锁死就用「唤醒门限」滑块。
+        Prefs.patch(this, "{\"wake\":{\"sensitivity\":" + sj + ",\"threshold\":" + tj
+                + ",\"kwsThreshold\":0}}");
     }
 
     // ---------------------------------------------------------------- 三组本地唤醒词
@@ -261,7 +376,8 @@ public class VoiceSettingsActivity extends Activity {
         kwsRow.value(ready ? "已加载" : "未就绪");
         if (ready) {
             kwsRow.subtitle("生效：" + LocalKws.get().activeWords()
-                    + " · 门限 " + Math.round(LocalKws.get().threshold() * 100f) + "%");
+                    + " · 门限 " + Math.round(LocalKws.get().threshold() * 100f) + "%"
+                    + " · 增益 :" + String.format(Locale.US, "%.2f", LocalKws.get().boost()));
         } else {
             String why = LocalKws.get().reason();
             kwsRow.subtitle(why.length() == 0 ? "正在加载唤醒引擎…" : why);

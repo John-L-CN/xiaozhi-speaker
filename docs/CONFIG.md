@@ -9,8 +9,10 @@
     "enabled": true,
     "threshold": 0.62,
     "sensitivity": 0.5,
+    "kwsThreshold": 0.15,
+    "kwsScore": 2.5,
     "cooldownMs": 1200,
-    "words": ["小智小智", "你好小智"]
+    "words": ["小智小智", "小智同学", "你好小智"]
   },
   "dialog": {
     "continuous": true,
@@ -76,17 +78,28 @@
 
 **迁移**：`mig_version < 2` 的老配置会被一次性把 `asrMode` 纠成 `local`（1.4.0 起默认端侧）。
 
-### 唤醒词（`wake.words` + `wake.sensitivity`）
+### 唤醒词与门限（`wake.words` / `wake.kwsThreshold` / `wake.kwsScore` / `wake.sensitivity`）
 
 `wake.words` 是唤醒词数组，每项可以是内置名或一行拼音音素：
 
 | 写法 | 例子 | 说明 |
 |---|---|---|
-| 内置名 | `小智小智`、`你好小智`、`小智同学`、`你好小咩`、`嗨小智` | 免录音，直接生效 |
+| 内置名 | `小智小智`、`小智同学`、`你好小智` | 免录音，直接生效（「小智」单字词故意不做：误唤醒太高） |
 | 自定义 | `x iǎo zh ì @小智` | 空格分隔声母/带调韵母，`@` 后是显示名；未知音素会被跳过并回退默认 |
+| 自定义带调参 | `x iǎo zh ì :3.0 #0.12 @小智` | 自带 `:` 加权 / `#` 门限，此时不再被全局配置覆盖 |
 
-`sensitivity`（0~1）映射到 KWS 命中门限：`percent = clamp(round(50 - 50*s), 10, 50)`，
-默认 0.5 → 25%。录音模板（MFCC+DTW）只在 KWS 不可用时兜底。
+端侧唤醒跑的是 sherpa-onnx KWS（keywords.txt）。每一行会按全局配置补上两个字段：
+
+| 字段 | 含义 | 调法 |
+|---|---|---|
+| `wake.kwsThreshold`（`#`） | 触发门限，0~1，**越小越容易被叫醒** | 默认 **0.15**；远场/正常音量建议 0.10~0.18；叫不醒先降到 0.12；误唤醒多再升到 0.22+；`0` = 自动跟随 `sensitivity` |
+| `wake.kwsScore`（`:`） | 关键词加权（boosting），**越大越容易被叫醒** | 默认 **2.5**；范围 1.0~4.0；3.0 以上很灵敏 |
+
+`sensitivity`（0~1）是旧的粗调旋钮，映射 `percent = clamp(round(50 - 50*s), 5, 60)`：
+默认 0.62 → 19%。**界面上一动灵敏度就会把 `kwsThreshold` 写回 0（自动）**，让灵敏度重新接管；
+想要固定值就用「唤醒门限」滑块（写入非 0 的 `kwsThreshold`）。
+
+录音模板（MFCC+DTW）只在 KWS 不可用时兜底，仍用 `wake.threshold`（0.35~0.95，越大越严）。
 
 ### 打断（`dialog.bargeIn`）
 
@@ -133,7 +146,9 @@
 - `bargeAutoFallback`（默认 `true`）：标定后若回声峰值比环境噪声底高 24dB 以上
   （基本可断定没有可用的硬件 AEC），`any` 自动降级为 `keyword`，主页提示一次。
   关掉后强行保留 `any`，但无 AEC 设备仍可能被自己的外放触发。
-- `wake.sensitivity` 0..1：UI 滑块，映射为 `threshold = 0.74 - 0.22 * sensitivity`。
+- `wake.sensitivity` 0..1：UI 滑块，映射为 DTW 兜底用的 `threshold = 0.74 - 0.22 * sensitivity`
+  （同时把 `wake.kwsThreshold` 置 0，让端侧 KWS 重新按灵敏度自动换算）。
+- `wake.kwsThreshold` / `wake.kwsScore`：端侧 sherpa KWS 的 `#门限` / `:加权`，见上文唤醒词小节。
 - `wake.words`：模板名。模板本体存 `files/wake/<hash>.json`（Rust 管理），
   词表为空时唤醒功能不可用（UI 引导录制）。
 - `tts.engine`: `"system"`（安卓自带 TTS，离线可用）或 `"cloud"`（OpenAI 兼容 `/audio/speech`）。

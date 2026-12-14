@@ -79,8 +79,11 @@ public final class LocalKws {
     private volatile OnlineStream stream;
 
     private volatile float threshold = 0.25f;
+    private volatile float boost = WakeWords.DEFAULT_KWS_BOOST;
     private volatile String loadedWordsInput = "";
     private volatile float loadedThreshold = -1f;
+    private volatile float loadedManualThr = -1f;
+    private volatile float loadedBoost = -1f;
     private volatile float loadedSensitivity = -1f;
     private volatile long lastHitAtMs;
     private volatile int reported = -1;
@@ -129,6 +132,26 @@ public final class LocalKws {
     /** 已加载的唤醒灵敏度（配置变化比对用）。 */
     public float inputSensitivity() {
         return loadedSensitivity;
+    }
+
+    /** 已加载的端侧门限（实际生效值，含灵敏度自动换算）。 */
+    public float inputThreshold() {
+        return loadedThreshold;
+    }
+
+    /** 已加载的手调门限原值（0 = 自动），用于判断配置是否变过。 */
+    public float inputManualThreshold() {
+        return loadedManualThr;
+    }
+
+    /** 已加载的关键词加权（配置变化比对用）。 */
+    public float inputBoost() {
+        return loadedBoost;
+    }
+
+    /** 当前生效的关键词加权（0 号 path 的 boosting score）。 */
+    public float boost() {
+        return boost;
     }
 
     public void init(Context ctx) {
@@ -341,6 +364,7 @@ public final class LocalKws {
     private void load() {
         boolean ok = false;
         String why = "";
+        String thrNote = "";
         try {
             Context c = app;
             if (c == null) {
@@ -354,16 +378,23 @@ public final class LocalKws {
             Set<String> tokens = WakeWords.parseTokenSet(tokensTxt);
 
             float sens = Prefs.getFloat(c, "wake.sensitivity", 0.62f);
-            float thr = WakeWords.thresholdFloat(sens);
+            // 门限优先级：用户手调 wake.kwsThreshold（>0）直接用；为 0 时才按灵敏度自动换算。
+            float manualThr = WakeWords.clampKwsThreshold(
+                    Prefs.getFloat(c, "wake.kwsThreshold", WakeWords.DEFAULT_KWS_THRESHOLD));
+            float thr = manualThr > 0f ? manualThr : WakeWords.thresholdFloat(sens);
+            float boost = WakeWords.clampKwsBoost(
+                    Prefs.getFloat(c, "wake.kwsScore", WakeWords.DEFAULT_KWS_BOOST));
+            thrNote = manualThr > 0f ? "(手调)" : "(灵敏度 " + sens + ")";
             String wordsInput = wordsInput(c);
-            WakeWords.Built built = WakeWords.build(wordsInput, tokens);
+            WakeWords.Built built = WakeWords.build(wordsInput, tokens, manualThr, boost);
             for (String w : built.warnings) {
                 Logs.i(TAG, w);
             }
 
             boolean sameModel = spotter != null && stream != null;
             if (sameModel && wordsInput.equals(loadedWordsInput)
-                    && Math.abs(thr - loadedThreshold) < 1e-4f) {
+                    && Math.abs(thr - loadedThreshold) < 1e-4f
+                    && Math.abs(boost - loadedBoost) < 1e-4f) {
                 ok = true;
             } else {
                 release();
@@ -386,7 +417,7 @@ public final class LocalKws {
                 cfg.modelConfig = mc;
                 cfg.maxActivePaths = 4;
                 cfg.keywordsFile = keywordsFile.getAbsolutePath();
-                cfg.keywordsScore = 1.0f;
+                cfg.keywordsScore = boost;
                 cfg.keywordsThreshold = thr;
                 cfg.numTrailingBlanks = 2;
 
@@ -396,8 +427,11 @@ public final class LocalKws {
                 stream = s;
                 loadedWordsInput = wordsInput;
                 loadedThreshold = thr;
+                loadedManualThr = manualThr;
+                loadedBoost = boost;
                 loadedSensitivity = sens;
                 threshold = thr;
+                this.boost = boost;
                 activeWords = join(built.labels);
                 ok = true;
             }
@@ -412,7 +446,8 @@ public final class LocalKws {
             if (ok) {
                 ready = true;
                 reason = "";
-                Logs.i(TAG, "kws ready: " + activeWords + " threshold=" + threshold);
+                Logs.i(TAG, "kws ready: " + activeWords + " threshold=" + threshold
+                        + thrNote + " boost=" + boost);
             } else {
                 ready = false;
                 if (spotter == null) {
