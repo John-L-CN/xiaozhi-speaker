@@ -24,9 +24,24 @@ public final class WakeWords {
 
     public static final String DEFAULT_WAKE_WORDS = "小智小智,小智同学,你好小智";
     public static final String[] BUILTIN_WORDS = {"小智小智", "小智同学", "你好小智"};
-    public static final int DEFAULT_THRESHOLD_PERCENT = 25;
-    public static final int MIN_THRESHOLD_PERCENT = 10;
-    public static final int MAX_THRESHOLD_PERCENT = 50;
+    public static final int DEFAULT_THRESHOLD_PERCENT = 15;
+    public static final int MIN_THRESHOLD_PERCENT = 5;
+    public static final int MAX_THRESHOLD_PERCENT = 60;
+
+    /**
+     * 端侧唤醒门限（写进 keywords.txt 的 {@code #}，0~1，越小越容易被叫醒）。
+     *
+     * <p>0 表示「不写 #，交给全局 keywordsThreshold」——UI 上等于「自动，跟随灵敏度」。
+     * 默认 0.15 比旧的自动值（灵敏度 0.62 → 19%）更低，远场/正常音量更容易命中。
+     */
+    public static final float DEFAULT_KWS_THRESHOLD = 0.15f;
+    public static final float MIN_KWS_THRESHOLD = 0.05f;
+    public static final float MAX_KWS_THRESHOLD = 0.60f;
+
+    /** 端侧关键词加权（写进 keywords.txt 的 {@code :} boosting score，越大越容易被叫醒）。 */
+    public static final float DEFAULT_KWS_BOOST = 2.5f;
+    public static final float MIN_KWS_BOOST = 1.0f;
+    public static final float MAX_KWS_BOOST = 4.0f;
 
     private WakeWords() {
     }
@@ -56,6 +71,69 @@ public final class WakeWords {
 
     public static int clampThreshold(int percent) {
         return Math.max(MIN_THRESHOLD_PERCENT, Math.min(MAX_THRESHOLD_PERCENT, percent));
+    }
+
+    /** 端侧门限钳制；0（或负）表示「自动」，原样保留。 */
+    public static float clampKwsThreshold(float t) {
+        if (!(t > 0.001f)) {
+            return 0f;
+        }
+        return Math.max(MIN_KWS_THRESHOLD, Math.min(MAX_KWS_THRESHOLD, t));
+    }
+
+    public static float clampKwsBoost(float b) {
+        if (!(b > 0.001f)) {
+            return DEFAULT_KWS_BOOST;
+        }
+        return Math.max(MIN_KWS_BOOST, Math.min(MAX_KWS_BOOST, b));
+    }
+
+    /** 端侧门限 → 人话（0 = 自动）。 */
+    public static String kwsThresholdText(float t) {
+        if (!(t > 0.001f)) {
+            return "自动";
+        }
+        return String.format(Locale.US, "%.0f%%", clampKwsThreshold(t) * 100f);
+    }
+
+    /**
+     * 给一行关键词补上 sherpa 的 {@code :加权} 与 {@code #门限}（用户自己写了就不覆盖）。
+     *
+     * <p>keywords.txt 每行格式：{@code 音素… :boosting #threshold @显示名}。
+     * boosting 越大、threshold 越小 → 越容易被叫醒；两者都缺省时走全局 keywordsScore /
+     * keywordsThreshold（旧行为）。
+     */
+    static String tune(String line, float threshold, float boost) {
+        String s = line == null ? "" : line.trim();
+        if (s.length() == 0) {
+            return s;
+        }
+        boolean hasScore = false;
+        boolean hasThr = false;
+        String[] parts = s.split("\\s+");
+        for (String part : parts) {
+            if (part.startsWith(":")) {
+                hasScore = true;
+            } else if (part.startsWith("#")) {
+                hasThr = true;
+            }
+        }
+        StringBuilder extra = new StringBuilder();
+        if (!hasScore) {
+            extra.append(String.format(Locale.US, " :%.2f", clampKwsBoost(boost)));
+        }
+        float thr = clampKwsThreshold(threshold);
+        if (!hasThr && thr > 0f) {
+            extra.append(String.format(Locale.US, " #%.3f", thr));
+        }
+        if (extra.length() == 0) {
+            return s;
+        }
+        int at = s.indexOf('@');
+        if (at >= 0) {
+            return s.substring(0, at).trim() + extra + " " + s.substring(at);
+        }
+        return s + extra;
     }
 
     /**
@@ -105,6 +183,16 @@ public final class WakeWords {
      * @param validTokens tokens.txt 里的合法 token；null = 不校验
      */
     public static Built build(String rawInput, Set<String> validTokens) {
+        return build(rawInput, validTokens, DEFAULT_KWS_THRESHOLD, DEFAULT_KWS_BOOST);
+    }
+
+    /**
+     * @param threshold sherpa 触发门限（{@code #}，0 = 不写，回落到全局 keywordsThreshold）
+     * @param boost     sherpa 关键词加权（{@code :}）
+     */
+    public static Built build(String rawInput, Set<String> validTokens, float threshold, float boost) {
+        final float thr = clampKwsThreshold(threshold);
+        final float bst = clampKwsBoost(boost);
         LinkedHashSet<String> lines = new LinkedHashSet<String>();
         LinkedHashSet<String> labels = new LinkedHashSet<String>();
         List<String> warnings = new ArrayList<String>();
@@ -123,7 +211,7 @@ public final class WakeWords {
                 for (String line : preset.split("\n")) {
                     String why = validateLine(line, validTokens);
                     if (why == null) {
-                        lines.add(normalizeLine(line));
+                        lines.add(tune(normalizeLine(line), thr, bst));
                     } else {
                         warnings.add("内置唤醒词「" + label + "」的一行被跳过：" + why);
                     }
@@ -139,7 +227,7 @@ public final class WakeWords {
                 String why = validateLine(entry, validTokens);
                 if (why == null) {
                     String line = normalizeLine(entry);
-                    lines.add(line);
+                    lines.add(tune(line, thr, bst));
                     labels.add(labelOf(line));
                 } else {
                     warnings.add("忽略无效唤醒词「" + entry + "」：" + why);
@@ -154,7 +242,7 @@ public final class WakeWords {
             for (String[] p : PRESETS) {
                 for (String line : p[1].split("\n")) {
                     if (validateLine(line, validTokens) == null) {
-                        lines.add(normalizeLine(line));
+                        lines.add(tune(normalizeLine(line), thr, bst));
                     }
                 }
                 labels.add(p[0]);

@@ -55,6 +55,9 @@ public class WakeWordsTest {
         assertTrue(b.keywordsText.contains("@小智小智"));
         assertTrue(b.keywordsText.contains("@小智同学"));
         assertTrue(b.keywordsText.contains("@你好小智"));
+        // 默认就应该带上加权与门限（默认更灵敏：:2.50 / #0.150）
+        assertTrue(b.keywordsText.contains(":2.50"));
+        assertTrue(b.keywordsText.contains("#0.150"));
         assertTrue(b.keywordsText.endsWith("\n"));
     }
 
@@ -101,7 +104,7 @@ public class WakeWordsTest {
     }
 
     @Test
-    public void onlyThreeBuiltInKeywordsArePresets() {
+    public void onlyBuiltInKeywordsArePresets() {
         WakeWords.Built b = WakeWords.build("你好小咩,嗨小智", null);
         assertEquals(3, b.labels.size());
         assertFalse(b.labels.contains("你好小咩"));
@@ -119,12 +122,50 @@ public class WakeWordsTest {
     @Test
     public void thresholdPercentMapping() {
         assertEquals(25, WakeWords.thresholdPercent(0.5f));
-        assertEquals(10, WakeWords.thresholdPercent(1f));
+        assertEquals(5, WakeWords.thresholdPercent(1f));
         assertEquals(50, WakeWords.thresholdPercent(0f));
         assertEquals(0.25f, WakeWords.thresholdFloat(0.5f), 1e-6);
-        // 越界 clamp
-        assertEquals(10, WakeWords.thresholdPercent(2f));
+        // 越界 clamp（门限下限放到 5%，给「叫不醒」留出更灵敏的档位）
+        assertEquals(5, WakeWords.thresholdPercent(2f));
         assertEquals(50, WakeWords.thresholdPercent(-1f));
+    }
+
+    @Test
+    public void tunedLinesCarryBoostAndThreshold() {
+        WakeWords.Built b = WakeWords.build("小智小智", null, 0.12f, 3.0f);
+        assertEquals(1, b.labels.size());
+        for (String line : b.keywordsText.split("\n")) {
+            if (line.trim().length() == 0) {
+                continue;
+            }
+            assertTrue("应有加权： " + line, line.contains(":3.00"));
+            assertTrue("应有门限： " + line, line.contains("#0.120"));
+            assertEquals(null, WakeWords.validateLine(line, null));
+        }
+    }
+
+    @Test
+    public void tuneKeepsUserWrittenTuning() {
+        String line = "x iǎo zh ì x iǎo zh ì :1.5 #0.4 @小智小智";
+        assertEquals(line, WakeWords.tune(line, 0.1f, 3.0f));
+    }
+
+    @Test
+    public void autoThresholdWritesNoHash() {
+        WakeWords.Built b = WakeWords.build("小智同学", null, 0f, 2.0f);
+        assertTrue(b.keywordsText.contains(":2.00"));
+        assertFalse("门限=0（自动）时不应写 #", b.keywordsText.contains("#"));
+    }
+
+    @Test
+    public void kwsTuningIsClamped() {
+        assertEquals(0f, WakeWords.clampKwsThreshold(0f), 1e-6);
+        assertEquals(0.05f, WakeWords.clampKwsThreshold(0.01f), 1e-6);
+        assertEquals(0.6f, WakeWords.clampKwsThreshold(9f), 1e-6);
+        assertEquals(1.0f, WakeWords.clampKwsBoost(0.2f), 1e-6);
+        assertEquals(4.0f, WakeWords.clampKwsBoost(9f), 1e-6);
+        assertEquals("自动", WakeWords.kwsThresholdText(0f));
+        assertEquals("15%", WakeWords.kwsThresholdText(0.15f));
     }
 
     @Test
