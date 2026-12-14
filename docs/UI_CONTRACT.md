@@ -59,6 +59,7 @@
 {"type":"weather","city":"北京","temp":12.0,"code":1,"high":22.0,"low":12.0,"desc":"大部晴朗"}
 {"type":"error","code":"asr","msg":"网络连接失败"}
 {"type":"log","level":"info","msg":"..."}
+{"type":"notice","level":"warn","msg":"本机没有硬件 AEC，实时打断已自动降级为唤醒词打断"}
 ```
 - `speak_start.engine=="cloud"`：Java 用 `CoreBridge.readTtsPcm(byte[])` 循环拉 PCM 写 AudioTrack（采样率 = sample_rate，16bit 单声道）。
 - `speak_start.engine=="system"`：Java 用 `android.speech.tts.TextToSpeech` 播 `text`，语速 `0.6+0.8*rate`，播完调 `CoreBridge.notifyPlayback(false)`；开播前 `notifyPlayback(true)`。
@@ -209,6 +210,7 @@ public final class Perms {
 - 打断模式分段控件：关闭 / 关键词打断 / 任意打断（`dialog.bargeIn`）；
 - 打断灵敏度滑块（`dialog.bargeRatio` 1.15..2.6，反向显示：越靠右越不容易被打断）；
 - 打断确认时长滑块（`dialog.bargeMinMs` 160..800）；
+- 「无 AEC 自动降级」开关（`dialog.bargeAutoFallback`，默认开）；
 - 说明脚注：无硬件降噪时建议「关键词打断」；「任意打断」已内置自适应回声门，仍可能被外放误触发。
 
 ### DisplaySettingsActivity（E）

@@ -56,8 +56,9 @@ public class InterruptSettingsActivity extends Activity {
         page.note("这里的三个档位与「小智 AI」页的「实时打断 / 唤醒词打断」开关是同一份配置："
                 + "实时 = 任意说话都打断，唤醒词 = 喊「小智小智」才打断，关闭 = 播报时不理人声。");
         page.note("没有硬件降噪的音箱，建议用「唤醒词」：播报时需要再喊一次唤醒词才打断，几乎不会误触。");
-        page.note("「任意打断」内置自适应回声门（播报时按实测回声基线抬高门限）；外放音量过大仍可能被自己的声音触发，"
-                + "这时把「打断灵敏度」往「较保守」一侧调。");
+        page.note("「任意打断」内置自适应回声门（播报时按实测回声包络抬高门限）。手机有硬件 AEC 时回声残留低、打断灵敏；"
+                + "平板/廉价音箱没有 AEC 时外放声会直接进麦克风，单靠音量无法和真人区分——"
+                + "所以默认开着「无 AEC 自动降级」，检测到强回声就临时改成唤醒词打断，宁可不打断也不自激。");
     }
 
     // ---------------------------------------------------------------- 连续对话
@@ -109,6 +110,16 @@ public class InterruptSettingsActivity extends Activity {
                     @Override
                     public void onSelect(int index) {
                         Prefs.setString(InterruptSettingsActivity.this, "dialog.bargeIn", MODES[index]);
+                    }
+                });
+
+        sec.switchRow(IconDraw.INFO, "无 AEC 自动降级",
+                "检测到外放回声很强（平板/廉价音箱没有硬件回声消除）时，实时打断临时改为唤醒词打断",
+                Prefs.getBool(this, "dialog.bargeAutoFallback", true),
+                new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(InterruptSettingsActivity.this, "dialog.bargeAutoFallback", checked);
                     }
                 });
 

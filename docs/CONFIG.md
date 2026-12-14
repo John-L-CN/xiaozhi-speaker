@@ -130,6 +130,9 @@
 - `bargeRatio`：回声门倍数。播报期间用实测回声电平做基线，输入能量必须超过
   `回声基线 * bargeRatio` 才可能触发，`1.2` 很敏感、`2.0` 很保守。
 - `bargeGraceMs`：每次播报开始后的静默期（防 TTS 起播爆音）。
+- `bargeAutoFallback`（默认 `true`）：标定后若回声峰值比环境噪声底高 24dB 以上
+  （基本可断定没有可用的硬件 AEC），`any` 自动降级为 `keyword`，主页提示一次。
+  关掉后强行保留 `any`，但无 AEC 设备仍可能被自己的外放触发。
 - `wake.sensitivity` 0..1：UI 滑块，映射为 `threshold = 0.74 - 0.22 * sensitivity`。
 - `wake.words`：模板名。模板本体存 `files/wake/<hash>.json`（Rust 管理），
   词表为空时唤醒功能不可用（UI 引导录制）。

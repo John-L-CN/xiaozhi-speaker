@@ -67,6 +67,9 @@ public final class WebConfigHelper {
             if (dialog.has("bargeRatio")) {
                 dialog.put("bargeRatio", round(clamp(dialog.optDouble("bargeRatio", 1.55), 1.15, 2.60), 3));
             }
+            if (dialog.has("bargeAutoFallback")) {
+                dialog.put("bargeAutoFallback", dialog.optBoolean("bargeAutoFallback", true));
+            }
             if (dialog.has("bargeMinMs")) {
                 dialog.put("bargeMinMs", clampInt(dialog.optInt("bargeMinMs", 200), 100, 800));
             }

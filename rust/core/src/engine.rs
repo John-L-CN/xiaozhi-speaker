@@ -40,7 +40,10 @@ const PRE_ROLL_FRAMES: usize = 15; // 300ms
 const MAX_UTTERANCE_MS: u32 = 12_000;
 const END_SILENCE_MS: u32 = 1100;
 const LISTEN_TIMEOUT_MS: u64 = 8000;
-const THINKING_TIMEOUT_MS: u64 = 18_000;
+/// 打断后等播放器真正停下来的缓冲：这段时间的麦克风帧一律丢弃，
+/// 否则 AudioTrack 尾音会被 VAD 当成「用户说话」，上行一段噪声后卡在思考中。
+const BARGE_RESUME_GUARD_MS: u64 = 250;
+const THINKING_TIMEOUT_MS: u64 = 12_000;
 const ENROLL_TAKE_MAX_MS: u32 = 3000;
 const ENROLL_TAKE_END_SILENCE_MS: u32 = 600;
 const ENROLL_TAKES: usize = 3;
@@ -226,6 +229,21 @@ pub struct AudioPath {
     gate: EchoGate,
     pub(crate) state: State,
     thinking_since_ms: u64,
+    /// 打断后到真正开始录音之间的屏蔽截止时间
+    listen_guard_until_ms: u64,
+    /// 本次打断发生在播报中：等 Java 回调 notify_playback(false) 后再延长屏蔽
+    pending_barge_listen: bool,
+    /// 打断后 listen_start 推迟到屏蔽窗口结束才发（否则 Java 会把 TTS 尾音编码上行）
+    listen_start_pending: bool,
+    /// 本次会话已因「无硬件 AEC」把实时打断降级为唤醒词打断
+    force_keyword_barge: bool,
+    /// 实时打断后的观察窗口：窗口内没有有效识别结果就记一次「疑似回声误打断」
+    barge_suspect_until_ms: u64,
+    /// 连续疑似回声误打断次数（60s 内）
+    false_barge_count: u32,
+    last_false_barge_ms: u64,
+    /// 实时打断后这一轮录到的语音时长（0 = 没录到人声）
+    barge_last_utterance_ms: u32,
     pub server_ended_turn: bool,
     pub end_after_playback: bool,
     level_db: f32,
@@ -274,6 +292,14 @@ impl AudioPath {
             gate,
             state: State::Sleep,
             thinking_since_ms: 0,
+            listen_guard_until_ms: 0,
+            pending_barge_listen: false,
+            listen_start_pending: false,
+            force_keyword_barge: false,
+            barge_suspect_until_ms: 0,
+            false_barge_count: 0,
+            last_false_barge_ms: 0,
+            barge_last_utterance_ms: 0,
             server_ended_turn: false,
             end_after_playback: false,
             level_db: -90.0,
@@ -313,7 +339,18 @@ impl AudioPath {
         let kcfg = KwsConfig { threshold: cfg.wake_threshold(), cooldown_ms: cfg.wake.cooldown_ms, ..KwsConfig::default() };
         self.kws = Kws::new(kcfg);
         self.kws.set_templates(self.templates.clone());
+        let barge_changed = self.cfg.dialog.barge_in != cfg.dialog.barge_in
+            || (self.cfg.dialog.barge_ratio - cfg.dialog.barge_ratio).abs() > 1e-4
+            || self.cfg.dialog.barge_min_ms != cfg.dialog.barge_min_ms
+            || self.cfg.dialog.barge_auto_fallback != cfg.dialog.barge_auto_fallback;
         self.gate.configure(cfg.dialog.barge_ratio, cfg.dialog.barge_min_ms, cfg.dialog.barge_grace_ms);
+        // 只有用户改了打断设置才重新给这台设备一次机会；音量/界面等无关配置不要清降级状态
+        if barge_changed {
+            self.force_keyword_barge = false;
+            self.false_barge_count = 0;
+            self.barge_suspect_until_ms = 0;
+            self.barge_last_utterance_ms = 0;
+        }
         if cfg.audio.sample_rate != self.stream.sr_in {
             self.stream = Stream::new(cfg.audio.sample_rate);
         }
@@ -338,6 +375,15 @@ impl AudioPath {
     fn on_frame(&mut self, frame: &[f32], now: u64, shared: &Shared, tx: &Sender<Job>) {
         let vf = self.vad.push(frame);
         self.level_db = vf.rms_db;
+
+        // Java 没回调 notify_playback(false) 时（没有真正出声 / 播放器已释放）不会
+        // 永远挂着 pending：1.2s 后自行放弃，避免下一轮播完被误当成打断收口。
+        if self.pending_barge_listen
+            && now > self.listen_guard_until_ms.saturating_add(1200)
+        {
+            self.pending_barge_listen = false;
+        }
+        self.check_barge_suspect(shared, now);
 
         if self.enrolling {
             // 自动分段：说完一句（600ms 静音）或单次超过 3s 就收一次样，
@@ -377,12 +423,25 @@ impl AudioPath {
                         }
                         self.last_wake_ms = now;
                         shared.push_event(Event::Wake { word: hit.name, score: hit.score });
-                        self.begin_listen(shared, now, true);
+                        self.begin_listen(shared, now, true, 0);
                         return;
                     }
                 }
             }
             State::Waked | State::Listening => {
+                // 打断后的播放器尾音/硬件缓冲：直接丢掉，不录也不让 VAD 记住
+                if now < self.listen_guard_until_ms {
+                    self.vad.clear_speech();
+                    self.rec.clear();
+                    self.had_speech = false;
+                    return;
+                }
+                if self.listen_start_pending {
+                    self.listen_start_pending = false;
+                    if let Some(xz) = &self.xz {
+                        xz.send(XzCmd::ListenStart);
+                    }
+                }
                 if self.rec.is_empty() {
                     self.flush_preroll();
                 }
@@ -414,7 +473,7 @@ impl AudioPath {
                     return;
                 }
                 if vf.is_speech && vf.speech_ms >= 200 {
-                    self.begin_listen(shared, now, false);
+                    self.begin_listen(shared, now, false, 0);
                     self.rec.extend_from_slice(frame);
                     self.had_speech = true;
                 } else if now > self.followup_deadline {
@@ -439,6 +498,12 @@ impl AudioPath {
                 {
                     // 云端或弱网长时间无响应：兜底恢复到待机，防止 UI/状态机卡死在思考中
                     self.thinking_since_ms = 0;
+                    if let Some(xz) = &self.xz {
+                        xz.send(XzCmd::Abort);
+                    }
+                    shared.tts_clear();
+                    shared.clear_tts_opus();
+                    shared.playing.store(false, Ordering::SeqCst);
                     shared.push_event(Event::XiaozhiUplink { on: false });
                     shared.push_event(Event::error("xiaozhi", "回复超时，请再说一次"));
                     self.set_state(shared, State::Sleep);
@@ -457,15 +522,37 @@ impl AudioPath {
 
     /// 播报期间的人声打断仲裁；返回 true 表示已触发打断。
     fn handle_barge_in(&mut self, frame: &[f32], vf: &crate::dsp::vad::VadFrame, now: u64, shared: &Shared) -> bool {
-        let mode = BargeMode::parse(&self.cfg.dialog.barge_in);
-        if mode == BargeMode::Off {
+        let configured = BargeMode::parse(&self.cfg.dialog.barge_in);
+        if configured == BargeMode::Off {
             return false;
         }
+        // 已因无 AEC 降级：按唤醒词模式继续走（KWS 可用时由 Java 的 wake_hit 触发，
+        // 不可用时走下面的 MFCC/DTW 关键词路径），而不是直接放弃打断。
+        let mode = if self.force_keyword_barge && configured == BargeMode::Any {
+            BargeMode::Keyword
+        } else {
+            configured
+        };
         // 回声门始终在跑：既是判据，也用于标定回声基线
         let gate_hit = self.gate.feed(vf.rms_db, now);
 
         match mode {
             BargeMode::Any => {
+                // 没有硬件 AEC 的设备：外放回声和真人说话在能量上无法可靠区分。
+                // 这里自动降级成「唤醒词打断」，宁可少打断，也不要反复被自己打断。
+                if !self.force_keyword_barge
+                    && self.cfg.dialog.barge_auto_fallback
+                    && self.gate.echo_is_strong()
+                {
+                    self.force_keyword_barge = true;
+                    let msg = format!(
+                        "本机回声比环境底高 {:.0}dB（没有可用的硬件 AEC），实时打断已自动降级为唤醒词打断",
+                        self.gate.baseline_db() - self.vad.noise_db()
+                    );
+                    shared.push_event(Event::Log { level: "warn".into(), msg: msg.clone() });
+                    shared.push_event(Event::Notice { level: "warn".into(), msg });
+                    return false;
+                }
                 if gate_hit {
                     self.interrupt(shared, "any", 1.0, now);
                     return true;
@@ -498,6 +585,7 @@ impl AudioPath {
     fn interrupt(&mut self, shared: &Shared, mode: &str, score: f32, now: u64) {
         let baseline = self.gate.baseline_db();
         let thr = self.gate.threshold_db();
+        let was_speaking = self.state == State::Speaking;
         if let Some(xz) = &self.xz {
             xz.send(XzCmd::Abort);
         }
@@ -515,7 +603,58 @@ impl AudioPath {
         });
         shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
         shared.push_event(Event::SpeakEnd { interrupted: true });
-        self.begin_listen(shared, now, false);
+        // 关键：播放器的 flush 是异步的。先把接下来 250ms 的麦克风帧丢掉，
+        // 等 Java 回调 notify_playback(false) 后再补 150ms，避免把 TTS 尾音录进新一轮；
+        // listen_start 也推迟到屏蔽结束，否则 uplink 一开，Java 就把尾音编码上去了。
+        let guard = if was_speaking { BARGE_RESUME_GUARD_MS } else { 0 };
+        self.begin_listen(shared, now, false, guard);
+        self.pending_barge_listen = was_speaking;
+        if mode == "any" {
+            // 实时打断后 4.5s 内没有任何有效识别：大概率是外放回声误触发
+            self.barge_suspect_until_ms = now + 4500;
+        }
+    }
+
+    /// 收到有效识别结果：本次打断是真人说话，撤销「疑似回声」观察。
+    pub fn clear_barge_suspect(&mut self) {
+        self.barge_suspect_until_ms = 0;
+        self.barge_last_utterance_ms = 0;
+    }
+
+    /// 实时打断后迟迟没有识别结果：累计误打断次数，连续两次就降级为唤醒词打断。
+    fn check_barge_suspect(&mut self, shared: &Shared, now: u64) {
+        if self.barge_suspect_until_ms == 0 || now <= self.barge_suspect_until_ms {
+            return;
+        }
+        self.barge_suspect_until_ms = 0;
+        let heard_ms = self.barge_last_utterance_ms;
+        self.barge_last_utterance_ms = 0;
+        // 用户只是打断让它闭嘴、并没有说话：这是正常用法，不算误触发。
+        // 只有「录到一小段声音但没有识别出文字」才像外放回声。
+        if heard_ms == 0 || heard_ms >= 600 {
+            return;
+        }
+        if now.saturating_sub(self.last_false_barge_ms) > 60_000 {
+            self.false_barge_count = 0;
+        }
+        self.false_barge_count = self.false_barge_count.saturating_add(1);
+        self.last_false_barge_ms = now;
+        shared.push_event(Event::Log {
+            level: "warn".into(),
+            msg: format!(
+                "实时打断后 4.5s 内没有识别结果（第 {} 次），疑似外放回声自激",
+                self.false_barge_count
+            ),
+        });
+        if self.false_barge_count >= 2
+            && !self.force_keyword_barge
+            && self.cfg.dialog.barge_auto_fallback
+        {
+            self.force_keyword_barge = true;
+            let msg = "连续两次打断后没有识别到人声，已自动把实时打断降级为唤醒词打断".to_string();
+            shared.push_event(Event::Log { level: "warn".into(), msg: msg.clone() });
+            shared.push_event(Event::Notice { level: "warn".into(), msg });
+        }
     }
 
     /// 端侧 KWS 命中唤醒词（Java 发来的 `wake_hit`）。
@@ -534,7 +673,7 @@ impl AudioPath {
                 }
                 self.last_wake_ms = now;
                 shared.push_event(Event::Wake { word: word.to_string(), score });
-                self.begin_listen(shared, now, true);
+                self.begin_listen(shared, now, true, 0);
             }
             State::Speaking | State::Thinking => {
                 if BargeMode::parse(&self.cfg.dialog.barge_in) == BargeMode::Off {
@@ -550,13 +689,16 @@ impl AudioPath {
         }
     }
 
-    fn begin_listen(&mut self, shared: &Shared, now: u64, from_wake: bool) {
+    fn begin_listen(&mut self, shared: &Shared, now: u64, from_wake: bool, guard_ms: u64) {
         self.rec.clear();
         self.had_speech = false;
         self.server_ended_turn = false;
         self.end_after_playback = false;
         self.vad.clear_speech();
         self.listen_deadline = now + LISTEN_TIMEOUT_MS;
+        self.listen_guard_until_ms = now + guard_ms;
+        self.listen_start_pending = guard_ms > 0 && self.use_cloud_asr();
+        self.barge_last_utterance_ms = 0;
         self.kws.reset();
         if from_wake {
             // 唤醒后把唤醒词本身的尾巴丢掉，从当前时刻开始录
@@ -565,7 +707,7 @@ impl AudioPath {
             self.flush_preroll();
         }
         self.set_state(shared, State::Listening);
-        if self.use_cloud_asr() {
+        if self.use_cloud_asr() && !self.listen_start_pending {
             if let Some(xz) = &self.xz {
                 xz.send(XzCmd::ListenStart);
             }
@@ -592,6 +734,9 @@ impl AudioPath {
             return;
         }
         self.had_speech = false;
+        if self.barge_suspect_until_ms > 0 {
+            self.barge_last_utterance_ms = ms as u32;
+        }
         shared.interrupt.store(false, Ordering::SeqCst);
         // 端侧识别：把录音留给 Java 取走，等 asr_result 回来
         if self.cfg.xiaozhi.asr_mode == "local" && self.asr_local_ready {
@@ -650,11 +795,29 @@ impl AudioPath {
     }
 
     fn on_playback_start(&mut self) {
-        self.gate.begin(now_ms());
+        // 用播报前的环境噪声底判断这台设备有没有可用的硬件 AEC
+        self.gate.begin(now_ms(), self.vad.noise_db());
     }
 
     fn on_playback_end(&mut self, shared: &Shared) {
         self.gate.end();
+        // 打断后播放器真正停了：把屏蔽窗口再延长 150ms，然后继续聆听
+        if self.pending_barge_listen && self.state == State::Listening {
+            self.pending_barge_listen = false;
+            let now = now_ms();
+            if now <= self.listen_guard_until_ms.saturating_add(100) {
+                self.listen_guard_until_ms = self.listen_guard_until_ms.max(now + 150);
+                // 如果 listen_start 已经发出去了，先停掉上行，等新的屏蔽窗口结束再开
+                if !self.listen_start_pending && self.use_cloud_asr() {
+                    if let Some(xz) = &self.xz {
+                        xz.send(XzCmd::ListenStop);
+                    }
+                    self.listen_start_pending = true;
+                }
+            }
+            return;
+        }
+        self.pending_barge_listen = false;
         let stop_now = self.server_ended_turn || self.end_after_playback;
         self.server_ended_turn = false;
         self.end_after_playback = false;
@@ -1844,6 +2007,10 @@ impl Engine {
                     a.set_state(&shared, State::Sleep);
                     return json!({ "ok": false }).to_string();
                 }
+                {
+                    let mut a = self.audio.lock().unwrap();
+                    a.clear_barge_suspect();
+                }
                 let _ = self.tx.send(Job::AsrText(text));
                 json!({ "ok": true }).to_string()
             }
@@ -1903,7 +2070,7 @@ impl Engine {
                 let shared = self.shared.clone();
                 let mut a = self.audio.lock().unwrap();
                 let now = now_ms();
-                a.begin_listen(&shared, now, true);
+                a.begin_listen(&shared, now, true, 0);
                 json!({ "ok": true }).to_string()
             }
             "skill_parse" => {
@@ -2104,5 +2271,62 @@ impl Drop for Engine {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod barge_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn amp(db: f32) -> f32 {
+        10f32.powf(db / 20.0)
+    }
+
+    fn frame(db: f32) -> Vec<f32> {
+        vec![amp(db); FRAME]
+    }
+
+    fn collect(shared: &Shared) -> Vec<Event> {
+        let mut out = Vec::new();
+        while let Some(e) = shared.poll_event() {
+            out.push(e);
+        }
+        out
+    }
+
+    #[test]
+    fn tablet_echo_downgrades_instead_of_barging_in() {
+        let mut cfg = Config::default();
+        cfg.dialog.barge_in = "any".to_string();
+        cfg.wake.enabled = false;
+        cfg.xiaozhi.enabled = false;
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xz-barge-test-{}", n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = AudioPath::new_for_test(cfg, dir.clone());
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        let mut now = 0u64;
+
+        // 先说 600ms 环境底噪，让 VAD 的 noise_db 落下来
+        for _ in 0..30 {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        // 进入播报：外放回声 -25dB，比环境高 30dB（平板无 AEC 的典型值）
+        a.state = State::Speaking;
+        a.gate.begin(now, a.vad.noise_db());
+        for _ in 0..150 {
+            a.on_frame(&frame(-25.0), now, &shared, &tx);
+            now += 20;
+        }
+        let ev = collect(&shared);
+        let has_barge = ev.iter().any(|e| matches!(e, Event::BargeIn { .. }));
+        assert!(!has_barge, "平板强回声不应触发打断: {:?}", ev.iter().map(|e| e.to_json()).collect::<Vec<_>>());
+        let has_fallback = ev.iter().any(|e| matches!(e, Event::Notice { .. }));
+        assert!(has_fallback, "应提示已自动降级为唤醒词打断");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
