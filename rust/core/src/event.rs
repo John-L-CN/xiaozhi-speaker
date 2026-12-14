@@ -47,6 +47,8 @@ pub enum Event {
     },
     Error { code: String, msg: String },
     Log { level: String, msg: String },
+    /// 需要让用户看到的一次性提示（主页 toast），与只进日志的 Log 区分
+    Notice { level: String, msg: String },
     /// 本地技能命中（Java 执行：倒计时/音量/音乐/报时）
     Skill {
         #[serde(flatten)]

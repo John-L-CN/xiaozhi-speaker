@@ -397,8 +397,15 @@
             </div>
             <div class="row">
               <div class="row-info">
+                <div class="row-title">无 AEC 自动降级</div>
+                <div class="row-sub">检测到外放回声远高于环境底（平板/廉价音箱没有硬件 AEC）时，实时打断临时改为唤醒词打断</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="dialog.bargeAutoFallback"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
                 <div class="row-title">回声门倍数（bargeRatio）</div>
-                <div class="row-sub" id="dlg-ratio-label">×1.85（平衡）</div>
+                <div class="row-sub" id="dlg-ratio-label">×1.55（平衡）</div>
               </div>
               <input type="range" min="1.15" max="2.60" step="0.05" data-cfg="dialog.bargeRatio">
             </div>

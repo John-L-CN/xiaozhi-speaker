@@ -81,6 +81,9 @@ pub struct DialogCfg {
     pub barge_ratio: f32,
     pub barge_min_ms: u32,
     pub barge_grace_ms: u32,
+    /// 检测到本机没有硬件 AEC（回声远高于环境底）时，自动把「任意人声打断」
+    /// 降级为「唤醒词打断」，避免平板/廉价音箱反复被自己的外放打断。
+    pub barge_auto_fallback: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -247,6 +250,7 @@ impl Default for DialogCfg {
             barge_ratio: 1.55,
             barge_min_ms: 200,
             barge_grace_ms: 350,
+            barge_auto_fallback: true,
         }
     }
 }
@@ -405,6 +409,7 @@ mod tests {
         assert!((c2.dialog.barge_ratio - 1.55).abs() < 1e-4);
         assert_eq!(c2.dialog.barge_min_ms, 200);
         assert_eq!(c2.dialog.barge_grace_ms, 350);
+        assert!(c2.dialog.barge_auto_fallback);
         assert!((c2.audio.input_gain - 2.2).abs() < 1e-4);
         assert!(c2.audio.auto_gain);
         assert_eq!(c2.ui.caption_lines, 6);

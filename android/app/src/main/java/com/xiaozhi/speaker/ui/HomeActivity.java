@@ -1030,6 +1030,11 @@ public class HomeActivity extends Activity {
         } else if ("error".equals(type)) {
             String msg = o == null ? "" : o.optString("msg", "");
             Toast2.show(this, msg.length() > 0 ? msg : "出错了，稍后再试");
+        } else if ("notice".equals(type)) {
+            String msg = o == null ? "" : o.optString("msg", "");
+            if (msg.length() > 0) {
+                Toast2.show(this, msg);
+            }
         }
     }
 

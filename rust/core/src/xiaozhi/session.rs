@@ -561,22 +561,41 @@ fn handle_cmd(ctx: &Ctx, conn: &mut WsConn, c: Cmd) -> Result<(), String> {
 fn handle_text(ctx: &Ctx, raw: &str) -> bool {
     match proto::parse(raw) {
         ServerEvent::Stt(text) => {
+            // 只有正在聆听时才接受 stt。打断后服务端可能把上一轮迟到的 stt 发过来，
+            // 若照单全收就会把状态又拽回「思考中」，用户看到的就是打断后一直转圈。
+            let listening = { ctx.audio.lock().unwrap().state == State::Listening };
+            if !listening {
+                ctx.shared.push_event(Event::Log {
+                    level: "debug".into(),
+                    msg: "忽略迟到的 stt（当前不在聆听）".into(),
+                });
+                return true;
+            }
             let is_bye = crate::skills::is_goodbye_command(&text);
             if !text.trim().is_empty() {
                 ctx.shared.push_event(Event::AsrFinal { text });
             }
             ctx.shared.push_event(Event::XiaozhiUplink { on: false });
             let mut a = ctx.audio.lock().unwrap();
+            a.clear_barge_suspect();
             if is_bye {
                 a.end_after_playback = true;
             }
-            if a.state == State::Listening {
-                a.rec.clear();
-                a.had_speech = false;
-                a.set_state(&ctx.shared, State::Thinking);
-            }
+            a.rec.clear();
+            a.had_speech = false;
+            a.set_state(&ctx.shared, State::Thinking);
         }
         ServerEvent::TtsStart => {
+            // 打断后服务端可能还会把旧一轮的 tts.start 发过来；只有思考中/播报中才接受，
+            // 否则会重新打开播放器，用户会觉得「明明打断了它又说起来」。
+            let st = { ctx.audio.lock().unwrap().state };
+            if !matches!(st, State::Thinking | State::Speaking) {
+                ctx.shared.push_event(Event::Log {
+                    level: "debug".into(),
+                    msg: "忽略迟到的 tts.start（打断后的旧回复）".into(),
+                });
+                return true;
+            }
             ctx.shared.clear_tts_opus();
             ctx.shared.playing.store(true, Ordering::SeqCst);
             let rate = ctx.shared.down_rate();
@@ -591,6 +610,10 @@ fn handle_text(ctx: &Ctx, raw: &str) -> bool {
             a.set_state(&ctx.shared, State::Speaking);
         }
         ServerEvent::TtsSentence(text) => {
+            let st = { ctx.audio.lock().unwrap().state };
+            if !matches!(st, State::Thinking | State::Speaking) {
+                return true;
+            }
             if !text.is_empty() {
                 if text.trim_start().starts_with("% ") {
                     ctx.shared.push_event(Event::Log {
