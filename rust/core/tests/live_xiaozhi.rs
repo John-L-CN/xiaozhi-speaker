@@ -77,7 +77,7 @@ fn live_session_hello_and_reply() {
                     }
                     ServerEvent::Llm { text, emotion } => println!("LLM 情绪={} {}", emotion, text),
                     ServerEvent::Alert { status, message } => println!("ALERT {} {}", status, message),
-                    ServerEvent::Mcp(_) => {}
+                    ServerEvent::Mcp { .. } => {}
                     ServerEvent::Goodbye => {
                         println!("goodbye");
                         break;

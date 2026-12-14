@@ -53,7 +53,7 @@ public final class Ui {
             GradientDrawable content = round(base, radiusDp);
             GradientDrawable mask = round(0xFFFFFFFF, radiusDp);
             v.setBackground(new RippleDrawable(
-                    android.content.res.ColorStateList.valueOf(0x33FFFFFF), content, mask));
+                    android.content.res.ColorStateList.valueOf(Theme.PRESS_OVERLAY), content, mask));
         } else {
             StateListDrawable sl = new StateListDrawable();
             sl.addState(new int[]{android.R.attr.state_pressed}, round(pressed, radiusDp));

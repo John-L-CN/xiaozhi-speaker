@@ -22,6 +22,7 @@ import com.xiaozhi.speaker.service.MusicPlayer;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.ui.kit.IOSSwitch;
 import com.xiaozhi.speaker.ui.kit.IconDraw;
+import com.xiaozhi.speaker.ui.kit.SegmentedControl;
 import com.xiaozhi.speaker.ui.kit.SettingsPage;
 import com.xiaozhi.speaker.ui.kit.SettingsSection;
 import com.xiaozhi.speaker.ui.kit.SoftCard;
@@ -44,10 +45,19 @@ import org.json.JSONObject;
  */
 public class MusicSettingsActivity extends Activity {
 
+    private static final String[] MODES = {"lx_api", "lx_source", "direct"};
+    private static final String[] SOURCES = {"kw", "wy", "tx", "kg", "mg"};
+    private static final String[] QUALITIES = {"128k", "320k", "flac"};
+
     private SettingsPage page;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
+    private String curMode = "lx_api";
+    private String curSource = "kw";
+    private String curQuality = "320k";
+
     private EditText baseInput;
+    private EditText apiKeyInput;
     private EditText searchInput;
     private EditText urlInput;
     private EditText directInput;
@@ -64,7 +74,8 @@ public class MusicSettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Ui.immersive(this);
+        Theme.apply(this);
+        Theme.applySystemBars(this);
         page = new SettingsPage(this, "音乐与技能");
         setContentView(page);
 
@@ -72,10 +83,8 @@ public class MusicSettingsActivity extends Activity {
         buildTest();
         buildSkills();
 
-        page.note("音乐源要兼容洛雪音乐生态的 HTTP 服务：搜索接口 /search、取流接口 /url，"
-                + "返回结构自动兼容 data[] / data.list[] / songs[] 等常见写法。");
-        page.note("\u300c直链\u300d填了就直接播这个地址（调试或单曲循环用），不走搜索与取流。");
-        page.note("不配置音乐源时，音乐功能不可用，但倒计时、闹钟、音量、报时这些本地技能照常工作。");
+        page.note("支持洛雪音乐（LX Music）两种后端：聚合 HTTP 服务（/search + /url）与自定义源取流（/url/{source}/{id}/{quality} + X-Request-Key，自动搭配内置搜索并跨平台回退）。");
+        page.note("对小智说「播放周杰伦的晴天」，会通过 MCP 调用这里配置的洛雪音乐接口搜索并自动播放。");
 
         registerEvents();
         updatePlayerStatus();
@@ -96,34 +105,79 @@ public class MusicSettingsActivity extends Activity {
     // ---------------------------------------------------------------- 音乐源
 
     private void buildSource() {
-        SettingsSection sec = page.section("音乐源");
+        SettingsSection sec = page.section("洛雪音乐源");
+
+        curMode = Prefs.getString(this, "music.mode", "lx_api");
+        curSource = Prefs.getString(this, "music.source", "kw");
+        curQuality = Prefs.getString(this, "music.quality", "320k");
+
+        sec.segmentRow(IconDraw.WAVE, "接口模式",
+                new String[]{"聚合 API", "自定义源", "音频直链"},
+                indexOf(MODES, curMode), new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int idx) {
+                        curMode = MODES[idx];
+                        save(false);
+                    }
+                });
+
+        sec.segmentRow(IconDraw.LIST, "默认平台",
+                new String[]{"酷我", "网易云", "QQ", "酷狗", "咪咕"},
+                indexOf(SOURCES, curSource), new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int idx) {
+                        curSource = SOURCES[idx];
+                        save(false);
+                    }
+                });
+
+        sec.segmentRow(IconDraw.SPEAKER, "音质偏好",
+                new String[]{"128k", "320k", "FLAC"},
+                indexOf(QUALITIES, curQuality), new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int idx) {
+                        curQuality = QUALITIES[idx];
+                        save(false);
+                    }
+                });
 
         baseInput = input("http://192.168.1.9:3000", Prefs.getString(this, "music.base", ""));
-        searchInput = input("/search?keyword={keyword}&page=1&limit={limit}",
+        apiKeyInput = input("X-Request-Key 鉴权密钥（可留空）", Prefs.getString(this, "music.apiKey", ""));
+        searchInput = input("/search?keyword={keyword}&source={source}&page=1&limit={limit}",
                 Prefs.getString(this, "music.searchPath",
-                        "/search?keyword={keyword}&page=1&limit={limit}"));
-        urlInput = input("/url?id={id}",
-                Prefs.getString(this, "music.urlPath", "/url?id={id}"));
-        directInput = input("http://…/song.mp3（可留空）",
+                        "/search?keyword={keyword}&source={source}&page=1&limit={limit}"));
+        urlInput = input("/url?id={id}&source={source}&quality={quality}",
+                Prefs.getString(this, "music.urlPath", "/url?id={id}&source={source}&quality={quality}"));
+        directInput = input("http://…/song.mp3（直链模式必填）",
                 Prefs.getString(this, "music.directUrl", ""));
         timeoutInput = input("15000", String.valueOf(Prefs.getInt(this, "music.timeoutMs", 15000)));
         timeoutInput.setInputType(InputType.TYPE_CLASS_NUMBER);
 
-        sec.addFull(field("服务地址（music.base）", baseInput));
-        sec.addFull(field("搜索路径（music.searchPath）", searchInput));
-        sec.addFull(field("取流路径（music.urlPath）", urlInput));
-        sec.addFull(field("音频直链（music.directUrl，可留空）", directInput));
+        sec.addFull(field("服务根地址（music.base）", baseInput));
+        sec.addFull(field("鉴权密钥（X-Request-Key，自定义源可选）", apiKeyInput));
+        sec.addFull(field("搜索路径模板（聚合 API 模式使用）", searchInput));
+        sec.addFull(field("取流路径模板（自定义源默认走 /url/{source}/{id}/{quality}）", urlInput));
+        sec.addFull(field("音频直链（music.directUrl）", directInput));
         sec.addFull(field("超时毫秒（music.timeoutMs）", timeoutInput));
 
         sec.valueRow(IconDraw.CHECK, "保存音乐源", "写入配置并即时生效", new Runnable() {
             @Override
             public void run() {
-                save();
+                save(true);
             }
         });
     }
 
-    private void save() {
+    private static int indexOf(String[] arr, String target) {
+        for (int i = 0; i < arr.length; i++) {
+            if (arr[i].equals(target)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    private void save(boolean toast) {
         int timeout = parseInt(text(timeoutInput), 15000);
         if (timeout < 1000) {
             timeout = 1000;
@@ -133,16 +187,23 @@ public class MusicSettingsActivity extends Activity {
         }
         try {
             JSONObject music = new JSONObject()
+                    .put("mode", curMode)
+                    .put("source", curSource)
+                    .put("quality", curQuality)
                     .put("base", text(baseInput))
+                    .put("apiKey", text(apiKeyInput))
                     .put("searchPath", orDefault(searchInput,
-                            "/search?keyword={keyword}&page=1&limit={limit}"))
-                    .put("urlPath", orDefault(urlInput, "/url?id={id}"))
+                            "/search?keyword={keyword}&source={source}&page=1&limit={limit}"))
+                    .put("urlPath", orDefault(urlInput,
+                            "/url?id={id}&source={source}&quality={quality}"))
                     .put("directUrl", text(directInput))
                     .put("timeoutMs", timeout);
             JSONObject patch = new JSONObject();
             patch.put("music", music);
             Prefs.patch(this, patch);
-            Toast2.show(this, "已保存音乐源");
+            if (toast) {
+                Toast2.show(this, "已保存洛雪音乐配置");
+            }
         } catch (Throwable t) {
             Toast2.show(this, "保存失败：" + t.getClass().getSimpleName());
         }
@@ -151,21 +212,21 @@ public class MusicSettingsActivity extends Activity {
     // ---------------------------------------------------------------- 测试搜索
 
     private void buildTest() {
-        SettingsSection sec = page.section("测试搜索");
+        SettingsSection sec = page.section("搜索与试播");
 
         LinearLayout box = Ui.column(this);
         box.setPadding(Ui.dp(16), Ui.dp(12), Ui.dp(16), Ui.dp(8));
 
-        TextView label = Ui.text(this, "关键词", Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
+        TextView label = Ui.text(this, "歌名 / 歌手关键词", Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
         box.addView(label);
 
-        keywordInput = input("周杰伦的晴天", "");
+        keywordInput = input("晴天 周杰伦", "");
         LinearLayout.LayoutParams kp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         kp.topMargin = Ui.dp(6);
         box.addView(keywordInput, kp);
 
-        statusText = Ui.text(this, "填好音乐源后输入关键词，点下面的按钮试一次。",
+        statusText = Ui.text(this, "保存音乐源后，输入歌名可搜索或直接试播。",
                 Theme.T_SUB, Theme.TEXT_FAINT, Theme.regular());
         statusText.setLineSpacing(Ui.dp(3), 1f);
         LinearLayout.LayoutParams sp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
@@ -174,10 +235,33 @@ public class MusicSettingsActivity extends Activity {
         box.addView(statusText, sp);
         sec.addFull(box);
 
-        sec.valueRow(IconDraw.LIST, "搜索前 5 首", "走 music_search，结果显示在下方", new Runnable() {
+        sec.valueRow(IconDraw.SPEAKER, "搜索并自动试播", "自动跳过 VIP/失效曲目并开始播放", new Runnable() {
+            @Override
+            public void run() {
+                String kw = text(keywordInput);
+                if (kw.length() == 0) {
+                    Toast2.show(MusicSettingsActivity.this, "先输入歌名");
+                    return;
+                }
+                save(false);
+                MusicPlayer.get(MusicSettingsActivity.this).playByQuery(kw);
+                statusText.setTextColor(Theme.TEXT_DIM);
+                statusText.setText("正在搜索并解析「" + kw + "」…");
+            }
+        });
+
+        sec.valueRow(IconDraw.LIST, "列出前 5 首结果", "走 music_search，手工点选播放", new Runnable() {
             @Override
             public void run() {
                 doSearch();
+            }
+        });
+
+        sec.valueRow(IconDraw.STOP, "停止音乐播放", "暂停并释放当前音乐播放器", new Runnable() {
+            @Override
+            public void run() {
+                MusicPlayer.get(MusicSettingsActivity.this).stop();
+                updatePlayerStatus();
             }
         });
 
@@ -205,7 +289,7 @@ public class MusicSettingsActivity extends Activity {
             Toast2.show(this, "先输入一个关键词");
             return;
         }
-        save();
+        save(false);
         final int gen = ++searchGen;
         statusText.setTextColor(Theme.TEXT_DIM);
         statusText.setText("正在搜索「" + kw + "」…");
@@ -295,7 +379,7 @@ public class MusicSettingsActivity extends Activity {
 
             if (i < n - 1) {
                 View divider = new View(this);
-                divider.setBackgroundColor(Theme.alpha(0xFFFFFFFF, 0.08f));
+                divider.setBackgroundColor(Theme.HAIRLINE);
                 resultsBox.addView(divider, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                         Math.max(1, Ui.dp(0.7f))));
             }
@@ -486,7 +570,7 @@ public class MusicSettingsActivity extends Activity {
         e.setHintTextColor(Theme.TEXT_FAINT);
         e.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(Theme.T_BODY));
         // 透明度叠加用 Theme.alpha，不引入新颜色；最小高度保证触摸目标 ≥44dp
-        e.setBackground(Ui.round(Theme.alpha(0xFFFFFFFF, 0.08f), 12));
+        e.setBackground(Ui.round(Theme.CONTROL_BG, 12));
         e.setPadding(Ui.dp(12), Ui.dp(10), Ui.dp(12), Ui.dp(10));
         e.setMinHeight(Ui.dp(44));
         return e;

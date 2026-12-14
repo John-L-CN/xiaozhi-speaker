@@ -8,8 +8,8 @@ android {
         applicationId 'com.xiaozhi.speaker'
         minSdk 19
         targetSdk 34
-        versionCode 5
-        versionName '1.4.0'
+        versionCode 6
+        versionName '1.5.0'
         resConfigs 'zh', 'en'
     }
 
@@ -43,13 +43,13 @@ android {
         checkReleaseBuilds false
     }
 
-    // 端侧 ASR 的引擎库每个 ABI 十几 MB：按 ABI 拆包，单个 APK 不至于太大
+    // 端侧唤醒模型按 ABI 拆包：同时输出 32 位 / 64 位与全量通用包
     splits {
         abi {
             enable true
             reset()
-            include 'arm64-v8a', 'armeabi-v7a', 'x86_64'
-            universalApk false
+            include 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'
+            universalApk true
         }
     }
 
@@ -58,15 +58,14 @@ android {
     }
 }
 
-// 端侧模型（KWS 唤醒词 + 离线 ASR）在构建期拉进 assets：
+// 端侧唤醒词 KWS 模型在构建期拉进 assets（仅 5.5 MB）：
 // 产物自带模型，装机后不需要联网下载；已存在则跳过（想重下拉 --force 或删目录）。
 def modelsAssets = file('src/main/assets/models')
-def modelsReady = new File(modelsAssets, 'kws/encoder.int8.onnx').isFile() &&
-        new File(modelsAssets, 'asr/encoder.int8.onnx').isFile()
+def modelsReady = new File(modelsAssets, 'kws/encoder.int8.onnx').isFile()
 
 tasks.register('fetchXiaozhiModels', Exec) {
     group = 'xiaozhi'
-    description = '下载端侧 KWS/ASR 模型到 assets（一次即可，之后构建直接复用）'
+    description = '下载端侧 KWS 唤醒词模型到 assets（一次即可，之后构建直接复用）'
     onlyIf { !modelsReady }
     commandLine 'bash', file("${rootDir}/../scripts/fetch-models.sh").absolutePath
 }

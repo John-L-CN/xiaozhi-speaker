@@ -78,6 +78,9 @@ public final class MusicPlayer {
     private int state = S_IDLE;
     /** 代次：每次换歌/停止 +1，旧播放器的回调一律丢弃。 */
     private int gen;
+    /** 连续失败计数：队列里自动跳过不可播曲目，最多连跳 3 首。 */
+    private int consecutiveErrors;
+    private boolean announceNext = true;
     private String keyword = "";
     private String trackName = "";
     private String trackArtist = "";
@@ -132,25 +135,38 @@ public final class MusicPlayer {
     public void playByQuery(String query) {
         String q = query == null ? "" : query.trim();
         String direct = Prefs.getString(app, "music.directUrl", "");
+        String mode = Prefs.getString(app, "music.mode", "lx_api");
         if (q.length() == 0) {
             if (direct.length() > 0) {
                 // 没给关键词但配了直链：直接放直链
                 queue.clear();
                 index = 0;
+                consecutiveErrors = 0;
+                announceNext = true;
                 playUrl(direct, "直链播放", "");
                 return;
             }
             fail("没听清要放什么，可以说「放周杰伦的晴天」");
             return;
         }
+        if ("direct".equals(mode) && direct.length() > 0) {
+            queue.clear();
+            index = 0;
+            consecutiveErrors = 0;
+            announceNext = true;
+            playUrl(direct, q, "");
+            return;
+        }
         keyword = q;
         queue.clear();
         index = 0;
+        consecutiveErrors = 0;
+        announceNext = true;
         state = S_SEARCHING;
         broadcast();
         try {
             JSONObject req = new JSONObject();
-            req.put("cmd", "music_search");
+            req.put("cmd", "music_play_query");
             req.put("keyword", q);
             SpeakerService.command(app, req.toString());
         } catch (Throwable t) {
@@ -158,6 +174,46 @@ public final class MusicPlayer {
             Log.w(TAG, "search dispatch failed", t);
             fail("搜索请求发送失败");
         }
+    }
+
+    /** 直接播放已搜索并取流成功的一首歌（MCP / {@code music_play_query} 统一走这里）。 */
+    public void playResolved(JSONObject json, boolean announce) {
+        if (json == null) {
+            return;
+        }
+        String url = json.optString("url", "");
+        JSONObject track = json.optJSONObject("track");
+        String name = track != null ? track.optString("name", "") : json.optString("name", "");
+        String artist = track != null ? track.optString("artist", "") : json.optString("artist", "");
+        String targetId = track != null ? track.optString("id", "") : "";
+
+        queue.clear();
+        index = 0;
+        JSONArray arr = json.optJSONArray("tracks");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item != null) {
+                    if (targetId.length() > 0 && targetId.equals(item.optString("id", ""))) {
+                        index = queue.size();
+                    }
+                    queue.add(item);
+                }
+            }
+        }
+        if (queue.isEmpty() && track != null) {
+            queue.add(track);
+            index = 0;
+        }
+        if (url.length() == 0) {
+            fail("播放地址是空的");
+            return;
+        }
+        boolean shouldAnnounce = announce || (state == S_SEARCHING && announceNext);
+        consecutiveErrors = 0;
+        announceNext = shouldAnnounce;
+        playUrl(url, name, artist);
+        announceNext = true;
     }
 
     /** 直接播放搜索结果里的一首（设置页「播放」按钮走这里）。 */
@@ -168,6 +224,8 @@ public final class MusicPlayer {
         queue.clear();
         queue.add(track);
         index = 0;
+        consecutiveErrors = 0;
+        announceNext = true;
         resolveCurrent();
     }
 
@@ -279,12 +337,15 @@ public final class MusicPlayer {
 
     /** 取流结果（Rust {@code musicUrl} 事件转发过来）。 */
     void onMusicUrl(JSONObject json) {
-        if (json == null || state != S_RESOLVING) {
+        if (json == null || (state != S_RESOLVING && state != S_SEARCHING)) {
             return;
         }
         if (!json.optBoolean("ok", false)) {
             String msg = json.optString("msg", "");
-            fail(msg.length() > 0 ? msg : "取不到播放地址，可能是音乐源没返回链接");
+            handleTrackFailure(msg.length() > 0 ? msg : "取不到播放地址，可能是音乐源没返回链接");
+            return;
+        }
+        if (state != S_RESOLVING) {
             return;
         }
         String url = json.optString("url", "");
@@ -340,7 +401,7 @@ public final class MusicPlayer {
         state = S_PREPARING;
         broadcast();
 
-        if (Prefs.getBool(app, "skills.announceTrack", true) && trackName.length() > 0) {
+        if (announceNext && Prefs.getBool(app, "skills.announceTrack", true) && trackName.length() > 0) {
             // 播报歌名：走媒体流的系统 TTS，念完紧接着出声
             String say = "播放" + (trackArtist.length() > 0 ? trackArtist + "的" : "") + trackName;
             SkillTts.get(app).speak(say);
@@ -362,6 +423,7 @@ public final class MusicPlayer {
                     }
                     try {
                         mp.start();
+                        consecutiveErrors = 0;
                         state = S_PLAYING;
                         broadcast();
                     } catch (Throwable t) {
@@ -388,7 +450,7 @@ public final class MusicPlayer {
                         return true;
                     }
                     Log.w(TAG, "media error what=" + what + " extra=" + extra);
-                    fail("播放出错（网络或解码失败）");
+                    handleTrackFailure("播放出错（网络或解码失败）");
                     return true;
                 }
             });
@@ -405,8 +467,20 @@ public final class MusicPlayer {
                 // 忽略
             }
             player = null;
-            fail("无法播放这个地址");
+            handleTrackFailure("无法播放这个地址");
         }
+    }
+
+    /** 单曲取流/播放出错时自动尝试下一首（最多连跳 3 首）。 */
+    private void handleTrackFailure(String msg) {
+        if (queue.size() > 1 && consecutiveErrors < 3 && index + 1 < queue.size()) {
+            consecutiveErrors++;
+            index++;
+            Log.i(TAG, "skipping failed track (" + msg + "), retry index=" + index);
+            resolveCurrent();
+            return;
+        }
+        fail(msg);
     }
 
     private void releasePlayer() {

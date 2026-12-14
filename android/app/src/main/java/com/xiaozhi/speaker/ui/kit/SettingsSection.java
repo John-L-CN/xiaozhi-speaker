@@ -26,8 +26,8 @@ public class SettingsSection extends SoftCard {
         View d = new View(getContext()) {
             @Override
             protected void onDraw(Canvas canvas) {
-                Paint p = Ui.paint(0x14FFFFFF, 0.7f, false);
-                canvas.drawRect(Ui.dp(52), 0, getWidth(), Math.max(1, Ui.dp(0.7f)), p);
+                Paint p = Ui.paint(Theme.HAIRLINE, 0.7f, false);
+                canvas.drawRect(Ui.dp(50), 0, getWidth(), Math.max(1, Ui.dp(0.6f)), p);
             }
         };
         d.setWillNotDraw(false);
@@ -79,17 +79,16 @@ public class SettingsSection extends SoftCard {
         return r;
     }
 
-    private IOSSwitch findSwitch(View row) {
-        LinearLayout slot = null;
-        android.view.ViewGroup g = (android.view.ViewGroup) row;
-        for (int i = 0; i < g.getChildCount(); i++) {
-            View ch = g.getChildAt(i);
-            if (ch instanceof LinearLayout) {
-                LinearLayout ll = (LinearLayout) ch;
-                for (int j = 0; j < ll.getChildCount(); j++) {
-                    if (ll.getChildAt(j) instanceof IOSSwitch) {
-                        return (IOSSwitch) ll.getChildAt(j);
-                    }
+    private IOSSwitch findSwitch(View v) {
+        if (v instanceof IOSSwitch) {
+            return (IOSSwitch) v;
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                IOSSwitch found = findSwitch(g.getChildAt(i));
+                if (found != null) {
+                    return found;
                 }
             }
         }

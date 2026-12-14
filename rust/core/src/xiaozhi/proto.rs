@@ -29,7 +29,7 @@ pub fn hello() -> String {
             "channels": 1,
             "frame_duration": FRAME_DURATION_MS
         },
-        "features": { "mcp": false }
+        "features": { "mcp": true }
     })
     .to_string()
 }
@@ -59,6 +59,15 @@ pub fn abort(reason: &str) -> String {
     format!("{{\"type\":\"abort\",\"reason\":{}}}", quote(reason))
 }
 
+pub fn mcp_envelope(session_id: &str, payload: Value) -> String {
+    json!({
+        "session_id": session_id,
+        "type": "mcp",
+        "payload": payload,
+    })
+    .to_string()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerEvent {
     Hello {
@@ -80,7 +89,10 @@ pub enum ServerEvent {
         status: String,
         message: String,
     },
-    Mcp(Value),
+    Mcp {
+        session_id: String,
+        payload: Value,
+    },
     Goodbye,
     Unknown(String),
 }
@@ -139,7 +151,14 @@ pub fn parse(text: &str) -> ServerEvent {
             status: v.get("status").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             message: v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         },
-        "mcp" => ServerEvent::Mcp(v.get("payload").cloned().unwrap_or(Value::Null)),
+        "mcp" => ServerEvent::Mcp {
+            session_id: v
+                .get("session_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            payload: v.get("payload").cloned().unwrap_or(Value::Null),
+        },
         "goodbye" => ServerEvent::Goodbye,
         other => ServerEvent::Unknown(other.to_string()),
     }
@@ -204,7 +223,7 @@ mod tests {
             ServerEvent::Llm { text: "😊".into(), emotion: "happy".into() }
         );
         assert_eq!(parse(r#"{"type":"goodbye"}"#), ServerEvent::Goodbye);
-        assert!(matches!(parse(r#"{"type":"mcp","payload":{"jsonrpc":"2.0"}}"#), ServerEvent::Mcp(_)));
+        assert!(matches!(parse(r#"{"type":"mcp","session_id":"s1","payload":{"jsonrpc":"2.0"}}"#), ServerEvent::Mcp { .. }));
     }
 
     #[test]

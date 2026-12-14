@@ -75,6 +75,9 @@ public class SpeakerService extends Service {
     private volatile boolean coreReady;
     private volatile boolean coreInitStarted;
     private volatile boolean speaking;
+    private volatile String curState = "sleep";
+    private JSONObject pendingMusicPlay;
+    private Runnable pendingMusicFallback;
 
     private final CoreBridge.Listener coreListener = new CoreBridge.Listener() {
         @Override
@@ -212,6 +215,17 @@ public class SpeakerService extends Service {
             }
         });
         xz = new XiaozhiAudio(this);
+        xz.setOnDrained(new XiaozhiAudio.OnDrained() {
+            @Override
+            public void onDrained() {
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        finishSpeaking(null, false);
+                    }
+                });
+            }
+        });
         audio = new AudioInput(this, new AudioInput.Callback() {
             @Override
             public void onError(String msg) {
@@ -384,11 +398,11 @@ public class SpeakerService extends Service {
                 broadcastError("core", "语音核心启动失败");
             }
             if (ok) {
-                // 端侧（离线）ASR 模型：优先从 APK 内置资源安装，失败再按需下载，
-                // 装好后再起识别引擎（asr_ready 回报核心）
-                ensureLocalAsrModel();
-                // 端侧唤醒词引擎（sherpa KWS，不需要录制）：结果经 kws_ready 回报核心
+                // 端侧唤醒词引擎（sherpa KWS，固定 3 组唤醒词）：结果经 kws_ready 回报核心
                 LocalKws.get().init(this);
+                if (Prefs.getBool(this, "xiaozhi.enabled", true)) {
+                    CoreBridge.request("{\"cmd\":\"xz_connect_auto\"}");
+                }
             }
         } catch (Throwable t) {
             // native 库加载失败 / 内存不足 / 唤醒词模板损坏
@@ -411,53 +425,56 @@ public class SpeakerService extends Service {
         });
     }
 
-    /**
-     * 端侧 ASR 模型：没装就先用 APK 内置资源安装（秒级、不联网），
-     * 内置资源缺失时才按需下载（Wi-Fi / 移动网络都会试，失败只是回落云端识别）。
-     */
-    private void ensureLocalAsrModel() {
-        final AsrModelManager m = AsrModelManager.get(this);
-        if (m.isInstalled()) {
-            LocalAsr.get().init(this);
-            return;
-        }
-        Thread t = new Thread(new Runnable() {
+    private void pauseMusicIfPlaying() {
+        main.post(new Runnable() {
             @Override
             public void run() {
-                boolean ok = false;
-                try {
-                    ok = m.installFromAssets();
-                } catch (Throwable e) {
-                    Log.w(TAG, "install asr model from assets failed", e);
+                MusicPlayer mp = MusicPlayer.get(SpeakerService.this);
+                if (mp.isPlaying()) {
+                    mp.pause();
                 }
-                if (!ok) {
-                    // 内置资源没有：退回到下载（回调只记日志，设置页会自己刷新状态）
-                    m.download(new AsrModelManager.Callback() {
-                        @Override
-                        public void onProgress(long done, long total, String file) {
-                        }
-
-                        @Override
-                        public void onDone(boolean success, String error) {
-                            Log.i(TAG, "asr model download " + (success ? "ok" : "failed: " + error));
-                            if (success) {
-                                LocalAsr.get().invalidate(true);
-                            }
-                        }
-
-                        @Override
-                        public void onCancelled() {
-                        }
-                    });
-                    return;
-                }
-                LocalAsr asr = LocalAsr.get();
-                asr.invalidate(false);
-                asr.init(SpeakerService.this);
             }
-        }, "xz-asr-install");
-        t.setDaemon(true);
-        t.start();
+        });
+    }
+
+    private void onMusicPlayEvent(final JSONObject json) {
+        if (json == null) {
+            return;
+        }
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                if (speaking || "speaking".equals(curState) || "thinking".equals(curState)) {
+                    clearPendingMusicPlay();
+                    pendingMusicPlay = json;
+                    pendingMusicFallback = new Runnable() {
+                        @Override
+                        public void run() {
+                            flushPendingMusicPlay();
+                        }
+                    };
+                    main.postDelayed(pendingMusicFallback, 4500L);
+                } else {
+                    MusicPlayer.get(SpeakerService.this).playResolved(json, false);
+                }
+            }
+        });
+    }
+
+    private void flushPendingMusicPlay() {
+        JSONObject j = pendingMusicPlay;
+        clearPendingMusicPlay();
+        if (j != null) {
+            MusicPlayer.get(this).playResolved(j, false);
+        }
+    }
+
+    private void clearPendingMusicPlay() {
+        pendingMusicPlay = null;
+        if (pendingMusicFallback != null) {
+            main.removeCallbacks(pendingMusicFallback);
+            pendingMusicFallback = null;
+        }
     }
 
     private void startAudio() {
@@ -493,15 +510,22 @@ public class SpeakerService extends Service {
             return;
         }
         if ("state".equals(type)) {
+            curState = json.optString("state", "");
+            if ("listening".equals(curState)) {
+                pauseMusicIfPlaying();
+            }
             try {
                 Intent i = new Intent(ACTION_STATE).setPackage(getPackageName());
-                i.putExtra(EXTRA_STATE, json.optString("state", ""));
+                i.putExtra(EXTRA_STATE, curState);
                 i.putExtra(EXTRA_JSON, json.toString());
                 sendBroadcast(i);
             } catch (Throwable t) {
                 Log.w(TAG, "broadcast state failed", t);
             }
             return;
+        }
+        if ("wake".equals(type)) {
+            pauseMusicIfPlaying();
         }
         if ("xiaozhi_status".equals(type)) {
             String st = json.optString("state", "");
@@ -536,8 +560,22 @@ public class SpeakerService extends Service {
             onSpeakStart(json);
             return;
         }
+        if ("speak_stream_end".equals(type)) {
+            XiaozhiAudio a = xz;
+            if (a != null) {
+                a.markStreamEnd();
+            } else {
+                finishSpeaking(null, false);
+            }
+            return;
+        }
         if ("speak_end".equals(type)) {
             finishSpeaking(json, false);
+            return;
+        }
+        if ("music_play".equals(type) || "musicPlay".equals(type)) {
+            onMusicPlayEvent(json);
+            broadcastEvent("music_play", json.toString(), null);
             return;
         }
         if ("diag".equals(type)) {
@@ -633,6 +671,22 @@ public class SpeakerService extends Service {
             j = new JSONObject();
         }
         broadcastEvent("speak_end", j.toString(), null);
+        boolean itr = j.optBoolean("interrupted", interrupted);
+        if (!itr) {
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    flushPendingMusicPlay();
+                }
+            });
+        } else {
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    clearPendingMusicPlay();
+                }
+            });
+        }
     }
 
     // ---- 命令 ----
@@ -663,6 +717,9 @@ public class SpeakerService extends Service {
 
     /** 命令在单线程池里跑：request 可能阻塞几秒（LLM/TTS 测试），绝不能占主线程。 */
     private void runCmd(final String cmd) {
+        if (cmd.contains("\"start_listen\"")) {
+            pauseMusicIfPlaying();
+        }
         ExecutorService ex = cmdExec;
         if (ex == null || ex.isShutdown()) {
             return;
@@ -717,7 +774,7 @@ public class SpeakerService extends Service {
         }
         final int samples = json.optInt("samples", 0);
         final int rate = json.optInt("sample_rate", 16000);
-        final int id = json.optInt("id", 0);
+        final long id = json.optLong("id", 0L);
         if (samples <= 0) {
             sendAsrFailed(id, "这句话没有采样");
             return;
@@ -747,7 +804,7 @@ public class SpeakerService extends Service {
     }
 
     /** 工作线程：取 PCM → 端侧识别 → 回报。 */
-    private void runUtterance(int samples, int sampleRate, int id) {
+    private void runUtterance(int samples, int sampleRate, long id) {
         long t0 = System.currentTimeMillis();
         short[] buf = new short[samples];
         int n;
@@ -816,7 +873,7 @@ public class SpeakerService extends Service {
         }
     }
 
-    private void sendAsrResult(int id, String text) {
+    private void sendAsrResult(long id, String text) {
         try {
             JSONObject j = new JSONObject();
             j.put("cmd", "asr_result");
@@ -828,7 +885,7 @@ public class SpeakerService extends Service {
         }
     }
 
-    private void sendAsrFailed(int id, String reason) {
+    private void sendAsrFailed(long id, String reason) {
         try {
             JSONObject j = new JSONObject();
             j.put("cmd", "asr_failed");

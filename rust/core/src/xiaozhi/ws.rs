@@ -4,11 +4,14 @@
 //! 把 read 变成「最多等 N 毫秒」，上层就能在等待间隙检查退出/打断标志，
 //! 不用把整个会话写成 async。
 
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use tungstenite::stream::MaybeTlsStream;
+use tungstenite::client::IntoClientRequest;
+use tungstenite::stream::{MaybeTlsStream, Mode};
 use tungstenite::{Message, WebSocket};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum WsEvent {
@@ -28,7 +31,6 @@ impl WsConn {
         headers: &[(&str, String)],
         timeout_ms: u64,
     ) -> Result<WsConn, String> {
-        use tungstenite::client::IntoClientRequest;
         let mut req = url
             .into_client_request()
             .map_err(|e| format!("连接地址无效：{}", e))?;
@@ -42,8 +44,46 @@ impl WsConn {
                 h.insert(name, val);
             }
         }
-        let (ws, _resp) =
-            tungstenite::connect(req).map_err(|e| format!("WebSocket 连接失败：{}", e))?;
+        let mode = tungstenite::client::uri_mode(req.uri())
+            .map_err(|e| format!("连接协议无效：{}", e))?;
+        let raw_host = req
+            .uri()
+            .host()
+            .ok_or_else(|| "连接地址缺少主机名".to_string())?;
+        let host = if raw_host.starts_with('[') && raw_host.ends_with(']') {
+            &raw_host[1..raw_host.len() - 1]
+        } else {
+            raw_host
+        };
+        let port = req.uri().port_u16().unwrap_or(match mode {
+            Mode::Plain => 80,
+            Mode::Tls => 443,
+        });
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("域名解析失败：{}", e))?
+            .collect();
+        if addrs.is_empty() {
+            return Err("域名解析无可用地址".into());
+        }
+        let mut tcp = None;
+        let mut last_err = String::new();
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                Ok(s) => {
+                    tcp = Some(s);
+                    break;
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        let stream = tcp.ok_or_else(|| format!("WebSocket TCP 连接超时或失败：{}", last_err))?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+
+        let (ws, _resp) = tungstenite::client_tls_with_config(req, stream, None, None)
+            .map_err(|e| format!("WebSocket 握手失败：{}", e))?;
         let mut c = WsConn { ws, closed: false };
         c.set_read_timeout(timeout_ms);
         Ok(c)
@@ -73,6 +113,12 @@ impl WsConn {
         self.ws
             .send(Message::Binary(b.to_vec()))
             .map_err(|e| format!("发送音频失败：{}", e))
+    }
+
+    pub fn send_ping(&mut self) -> Result<(), String> {
+        self.ws
+            .send(Message::Ping(Vec::new()))
+            .map_err(|e| format!("心跳发送失败：{}", e))
     }
 
     /// 读一帧。超时返回 Ok(None)，对端关闭返回 Ok(Some(Closed))。

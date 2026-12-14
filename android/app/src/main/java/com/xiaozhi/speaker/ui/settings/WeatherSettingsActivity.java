@@ -61,7 +61,8 @@ public class WeatherSettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Ui.immersive(this);
+        Theme.apply(this);
+        Theme.applySystemBars(this);
         page = new SettingsPage(this, "天气");
         setContentView(page);
 
@@ -102,7 +103,7 @@ public class WeatherSettingsActivity extends Activity {
         cityInput.setTextColor(Theme.TEXT);
         cityInput.setHintTextColor(Theme.TEXT_FAINT);
         cityInput.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(Theme.T_BODY));
-        cityInput.setBackground(Ui.round(0x14FFFFFF, 12));
+        cityInput.setBackground(Ui.round(Theme.CONTROL_BG, 12));
         cityInput.setPadding(Ui.dp(12), Ui.dp(10), Ui.dp(12), Ui.dp(10));
         LinearLayout.LayoutParams ip = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);

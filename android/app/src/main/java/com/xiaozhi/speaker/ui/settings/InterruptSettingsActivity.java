@@ -45,7 +45,8 @@ public class InterruptSettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Ui.immersive(this);
+        Theme.apply(this);
+        Theme.applySystemBars(this);
         page = new SettingsPage(this, "打断与对话");
         setContentView(page);
 

@@ -28,7 +28,7 @@ import java.util.Set;
  * 端侧唤醒词引擎（sherpa-onnx KWS，zipformer wenetspeech 3.3M）。
  *
  * <p>定位：<b>不需要录制</b>的唤醒词。模型只吃关键词的音素序列，
- * 内置「你好小智 / 小智小智 / 小智同学 / 你好小咩 / 嗨小智」，
+ * 内置「小智小智 / 小智同学 / 你好小智」，
  * 自定义按 {@code x iǎo zh ì @小智} 的格式写拼音即可（{@link WakeWords}）。
  *
  * <p>线程模型：
@@ -53,7 +53,7 @@ public final class LocalKws {
     public static final String FILE_TOKENS = "tokens.txt";
     private static final String FILE_KEYWORDS = "keywords.txt";
     private static final String MARKER = ".model_version";
-    private static final String MARKER_VALUE = "kws-wenetspeech-3.3M-2024-01-01-v1";
+    private static final String MARKER_VALUE = "kws-wenetspeech-3.3M-2024-01-01-v2";
 
     /** 命中后的冷却（与核心的 wake.cooldownMs 叠加，避免一连串重复命中）。 */
     private static final long HIT_COOLDOWN_MS = 1200;
@@ -323,7 +323,7 @@ public final class LocalKws {
                         new File(dir, FILE_DECODER).getAbsolutePath(),
                         new File(dir, FILE_JOINER).getAbsolutePath());
                 mc.tokens = new File(dir, FILE_TOKENS).getAbsolutePath();
-                mc.numThreads = 2;
+                mc.numThreads = Runtime.getRuntime().availableProcessors() >= 4 ? 2 : 1;
                 mc.provider = "cpu";
                 mc.modelType = "zipformer2";
                 mc.debug = false;

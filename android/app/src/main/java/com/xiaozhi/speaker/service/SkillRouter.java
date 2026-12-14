@@ -120,6 +120,7 @@ public final class SkillRouter {
         if (intent.length() == 0) {
             return;
         }
+        boolean silent = j.optBoolean("silent", false);
         try {
             switch (intent) {
                 case "timer":
@@ -129,40 +130,48 @@ public final class SkillRouter {
                     onTimerCancel();
                     break;
                 case "alarm":
-                    onAlarm(j);
+                    onAlarm(j, silent);
                     break;
                 case "musicPlay": {
                     String q = j.optString("query", "");
                     music.playByQuery(q);
-                    if (q.length() == 0) {
+                    if (!silent && q.length() == 0) {
                         say("好的，放音乐");
                     }
                     break;
                 }
                 case "musicPause":
                     music.pause();
-                    say("已暂停");
+                    if (!silent) {
+                        say("已暂停");
+                    }
                     break;
                 case "musicResume":
                     music.resume();
-                    say("继续播放");
+                    if (!silent) {
+                        say("继续播放");
+                    }
                     break;
                 case "musicNext":
                     music.next();
-                    say("下一首");
+                    if (!silent) {
+                        say("下一首");
+                    }
                     break;
                 case "musicStop":
                     music.stop();
-                    say("已停止播放");
+                    if (!silent) {
+                        say("已停止播放");
+                    }
                     break;
                 case "volumeUp":
-                    onVolume("up", 0);
+                    onVolume("up", 0, silent);
                     break;
                 case "volumeDown":
-                    onVolume("down", 0);
+                    onVolume("down", 0, silent);
                     break;
                 case "volumeSet":
-                    onVolume("set", j.optInt("percent", -1));
+                    onVolume("set", j.optInt("percent", -1), silent);
                     break;
                 case "mute":
                     onMute(j.optBoolean("on", true));
@@ -321,7 +330,7 @@ public final class SkillRouter {
 
     // ---------------------------------------------------------------- 闹钟
 
-    private void onAlarm(JSONObject j) {
+    private void onAlarm(JSONObject j, boolean silent) {
         int hour = clamp(j.optInt("hour", 7), 0, 23);
         int minute = clamp(j.optInt("minute", 0), 0, 59);
         boolean tomorrow = j.optBoolean("tomorrow", false);
@@ -396,7 +405,9 @@ public final class SkillRouter {
             say("闹钟没存上，可能存储不可用");
             return;
         }
-        say("已设好" + when + " 的闹钟");
+        if (!silent) {
+            say("已设好" + when + " 的闹钟");
+        }
     }
 
     private static boolean isWorkdays(int[] rep) {
@@ -432,7 +443,7 @@ public final class SkillRouter {
 
     // ---------------------------------------------------------------- 音量
 
-    private void onVolume(String what, int percent) {
+    private void onVolume(String what, int percent, boolean silent) {
         AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
         if (am == null) {
             say("拿不到音频服务");
@@ -451,7 +462,9 @@ public final class SkillRouter {
                 int vol = Math.round(max * (p / 100f));
                 vol = clamp(vol, 0, max);
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, vol, AudioManager.FLAG_SHOW_UI);
-                say(p == 0 ? "已静音" : "音量已调到 " + p + "%");
+                if (!silent) {
+                    say(p == 0 ? "已静音" : "音量已调到 " + p + "%");
+                }
                 return;
             }
         } catch (Throwable t) {
@@ -462,7 +475,9 @@ public final class SkillRouter {
         }
         int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
         int pct = Math.round(cur * 100f / max);
-        say(pct <= 0 ? "已静音" : "音量 " + pct + "%");
+        if (!silent) {
+            say(pct <= 0 ? "已静音" : "音量 " + pct + "%");
+        }
     }
 
     private void onMute(boolean on) {

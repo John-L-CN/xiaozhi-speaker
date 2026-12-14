@@ -61,7 +61,16 @@ public class KeywordSpotter {
         if (ptr == 0L || stream == null || stream.ptr == 0L) {
             return new KeywordSpotterResult("", new String[0], new float[0]);
         }
-        return getResult(ptr, stream.ptr);
+        Object[] arr = getResult(ptr, stream.ptr);
+        if (arr == null || arr.length == 0) {
+            return new KeywordSpotterResult("", new String[0], new float[0]);
+        }
+        String keyword = arr[0] instanceof String ? (String) arr[0] : "";
+        String[] tokens = arr.length > 1 && arr[1] instanceof String[]
+                ? (String[]) arr[1] : new String[0];
+        float[] timestamps = arr.length > 2 && arr[2] instanceof float[]
+                ? (float[]) arr[2] : new float[0];
+        return new KeywordSpotterResult(keyword, tokens, timestamps);
     }
 
     public synchronized void release() {
@@ -93,7 +102,7 @@ public class KeywordSpotter {
 
     private native void reset(long ptr, long streamPtr);
 
-    private native KeywordSpotterResult getResult(long ptr, long streamPtr);
+    private native Object[] getResult(long ptr, long streamPtr);
 
     private native void delete(long ptr);
 }

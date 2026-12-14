@@ -6,6 +6,7 @@
 //! - [`ws`]：可中断的阻塞 WebSocket（wss 走 rustls）
 //! - [`session`]：把上面三样串成一条会话（连接/握手/上行/下行/打断/重连）
 
+pub mod mcp;
 pub mod ota;
 pub mod proto;
 pub mod session;

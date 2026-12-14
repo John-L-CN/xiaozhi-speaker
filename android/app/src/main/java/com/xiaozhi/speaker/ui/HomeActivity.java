@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.view.GestureDetector;
 import android.view.Gravity;
@@ -22,29 +23,26 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.service.MusicPlayer;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.ui.alarm.AlarmListActivity;
 import com.xiaozhi.speaker.ui.kit.SoftCard;
 import com.xiaozhi.speaker.ui.kit.Theme;
 import com.xiaozhi.speaker.ui.kit.Toast2;
 import com.xiaozhi.speaker.ui.kit.Ui;
-import com.xiaozhi.speaker.ui.settings.AlbumSettingsActivity;
-import com.xiaozhi.speaker.ui.settings.XiaozhiSettingsActivity;
+import com.xiaozhi.speaker.ui.settings.MusicSettingsActivity;
 import com.xiaozhi.speaker.ui.settings.SettingsActivity;
+import com.xiaozhi.speaker.ui.settings.XiaozhiSettingsActivity;
 import com.xiaozhi.speaker.util.Perms;
 
 import org.json.JSONObject;
 
 /**
- * 横屏常驻主页：相册背景 + 时钟/天气 + 中央状态球 + 底部字幕 + 右下圆钮。
- *
- * <p>所有视图用代码构建（FrameLayout 分层），事件来自
- * {@link SpeakerService#ACTION_EVENT} / {@link SpeakerService#ACTION_STATE} 广播，
- * 配置来自 {@link Prefs}，动画统一由本页一个 {@link Handler} 与属性动画驱动。
+ * 主屏：极简三段式苹果风排版（顶栏状态+天气 / 居中自适应时钟+播放+字幕 / 底部居中控制坞）。
  */
 public class HomeActivity extends Activity {
 
-    private static final int REQ_PERMS = 100;
+    private static final int REQ_PERMS = 101;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable tick = new Runnable() {
@@ -57,7 +55,6 @@ public class HomeActivity extends Activity {
     private final Runnable screenOff = new Runnable() {
         @Override
         public void run() {
-            // 到点撤销常亮，交回系统息屏策略
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
     };
@@ -69,24 +66,35 @@ public class HomeActivity extends Activity {
     private StatusOrb orb;
     private CaptionStrip captions;
     private HomeChrome chrome;
-
+    private LinearLayout nowPlayingBar;
+    private TextView nowPlayingTitle;
+    private TextView nowPlayingPause;
     private FrameLayout overlay;
     private View guideCard;
     private View permCard;
 
     private GestureDetector gestures;
     private ToneGenerator tone;
-
-    private String orbState = StatusOrb.SLEEP;
     private boolean hasWeather;
-    private boolean receiverOn;
     private boolean chromeShown = true;
+    private boolean receiverOn;
+    private String orbState = StatusOrb.SLEEP;
+    private boolean appliedDark;
 
     private final Prefs.Listener prefsListener = new Prefs.Listener() {
         @Override
         public void onConfigChanged(JSONObject cfg) {
-            applyConfig();
-            updateOverlays();
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    Theme.apply(HomeActivity.this);
+                    if (Theme.isDark() != appliedDark) {
+                        recreate();
+                        return;
+                    }
+                    applyConfig();
+                }
+            });
         }
     };
 
@@ -96,32 +104,31 @@ public class HomeActivity extends Activity {
             if (intent == null) {
                 return;
             }
-            String action = intent.getAction();
-            if (SpeakerService.ACTION_STATE.equals(action)) {
+            String act = intent.getAction();
+            if (SpeakerService.ACTION_STATE.equals(act)) {
                 String st = intent.getStringExtra("state");
-                if (st != null && st.length() > 0) {
+                if (st != null) {
                     onState(st);
                 }
-            } else if (SpeakerService.ACTION_EVENT.equals(action)) {
-                String type = intent.getStringExtra("type");
-                String json = intent.getStringExtra("json");
-                onEvent(type, json);
+                return;
+            }
+            if (SpeakerService.ACTION_EVENT.equals(act)) {
+                onEvent(intent.getStringExtra("type"), intent.getStringExtra("json"));
             }
         }
     };
 
     @Override
-    protected void onCreate(Bundle saved) {
-        super.onCreate(saved);
-        Ui.fullscreen(this);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Theme.apply(this);
+        appliedDark = Theme.isDark();
+        Theme.applySystemBars(this);
         buildUi();
         bindListeners();
 
         registerRx();
         Prefs.addListener(prefsListener);
-        // 进程启动时补排闹钟（AlarmManager 里的定时器在进程/设备重启后会丢）
         try {
             com.xiaozhi.speaker.data.AlarmStore.all(this);
         } catch (Throwable ignored) {
@@ -130,24 +137,20 @@ public class HomeActivity extends Activity {
         Perms.ensure(this, REQ_PERMS, "mic", "notif");
         applyConfig();
         updateOverlays();
+        syncNowPlaying();
 
         if (Prefs.serviceOn(this)) {
             SpeakerService.start(this);
-            // 启动后顺手取一次天气；无网络/无配置时不会有害
             SpeakerService.command(this, "{\"cmd\":\"weather_refresh\"}");
         }
         syncChrome();
-
         resetScreenTimer();
     }
-
-    // ---- 视图装配 ----
 
     private void buildUi() {
         DisplayMetrics dm = getResources().getDisplayMetrics();
         int w = dm.widthPixels;
-        int h = dm.heightPixels;
-        int edge = Math.max(Ui.dp(22f), Math.round(w * 0.026f));
+        int compact = (w < Ui.dp(500) || dm.heightPixels < Ui.dp(460)) ? 1 : 0;
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Theme.BG);
@@ -156,63 +159,140 @@ public class HomeActivity extends Activity {
         album = new AlbumView(this);
         root.addView(album, match());
 
-        clock = new ClockView(this);
-        FrameLayout.LayoutParams clockLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-        clockLp.gravity = Gravity.LEFT | Gravity.TOP;
-        clockLp.leftMargin = edge;
-        clockLp.topMargin = Math.max(Ui.dp(18f), Math.round(h * 0.065f));
-        root.addView(clock, clockLp);
+        LinearLayout page = Ui.column(this);
+        int hPad = compact == 1 ? Ui.dp(12f) : Ui.dp(20f);
+        int vPad = compact == 1 ? Ui.dp(10f) : Ui.dp(16f);
+        page.setPadding(hPad, vPad, hPad, vPad);
 
-        weather = new WeatherView(this);
-        FrameLayout.LayoutParams wLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-        wLp.gravity = Gravity.RIGHT | Gravity.TOP;
-        wLp.rightMargin = edge;
-        wLp.topMargin = clockLp.topMargin;
-        root.addView(weather, wLp);
-
+        // 1) 顶栏：左侧语音状态胶囊 + 右侧天气胶囊（中间弹性留白）
+        LinearLayout topBar = Ui.row(this);
         orb = new StatusOrb(this);
-        FrameLayout.LayoutParams oLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-        oLp.gravity = Gravity.CENTER;
-        oLp.bottomMargin = Ui.dp(40f); // 视觉重心略高于几何中心
-        root.addView(orb, oLp);
+        topBar.addView(orb, Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        View spacer = new View(this);
+        topBar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        weather = new WeatherView(this);
+        topBar.addView(weather, Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        page.addView(topBar, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // 2) 中央舞台：居中时钟 + 正在播放胶囊 + 对话字幕（占用剩余全部高度）
+        LinearLayout centerStage = Ui.column(this);
+        centerStage.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams centerLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        centerLp.topMargin = Ui.dp(6f);
+        centerLp.bottomMargin = Ui.dp(6f);
+
+        clock = new ClockView(this);
+        centerStage.addView(clock, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        nowPlayingBar = buildNowPlayingBar();
+        int barMax = Math.min(Math.round(w * 0.90f), Ui.dp(420f));
+        LinearLayout.LayoutParams npLp = Ui.llp(barMax, LinearLayout.LayoutParams.WRAP_CONTENT);
+        npLp.gravity = Gravity.CENTER_HORIZONTAL;
+        npLp.topMargin = Ui.dp(8f);
+        centerStage.addView(nowPlayingBar, npLp);
 
         captions = new CaptionStrip(this);
-        FrameLayout.LayoutParams cLp = new FrameLayout.LayoutParams(
-                Math.max(Ui.dp(300f), Math.round(w * 0.64f)),
-                FrameLayout.LayoutParams.WRAP_CONTENT);
-        cLp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM;
-        cLp.bottomMargin = Math.max(Ui.dp(16f), Math.round(h * 0.035f));
-        root.addView(captions, cLp);
+        int capW = Math.min(Math.round(w * 0.92f), Ui.dp(540f));
+        LinearLayout.LayoutParams cLp = Ui.llp(capW, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cLp.gravity = Gravity.CENTER_HORIZONTAL;
+        cLp.topMargin = Ui.dp(8f);
+        centerStage.addView(captions, cLp);
 
+        page.addView(centerStage, centerLp);
+
+        // 3) 底部居中控制坞
+        FrameLayout dockWrap = new FrameLayout(this);
         chrome = new HomeChrome(this);
-        root.addView(chrome, match());
+        FrameLayout.LayoutParams dLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        dLp.gravity = Gravity.CENTER_HORIZONTAL;
+        dockWrap.addView(chrome, dLp);
+        page.addView(dockWrap, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        buildOverlay(w, h);
+        root.addView(page, match());
+        buildOverlay(w);
     }
 
-    private void buildOverlay(int w, int h) {
+    private LinearLayout buildNowPlayingBar() {
+        LinearLayout bar = Ui.row(this);
+        bar.setPadding(Ui.dp(14f), Ui.dp(8f), Ui.dp(10f), Ui.dp(8f));
+        Ui.bg(bar, Ui.roundStroke(Theme.CARD, 999f, Theme.STROKE, 0.8f));
+        bar.setVisibility(View.GONE);
+
+        nowPlayingTitle = Ui.text(this, "", Theme.T_SUB, Theme.TEXT, Theme.medium());
+        nowPlayingTitle.setSingleLine(true);
+        nowPlayingTitle.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tlp = Ui.llp(0, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tlp.weight = 1f;
+        bar.addView(nowPlayingTitle, tlp);
+        Ui.clickable(nowPlayingTitle, new Runnable() {
+            @Override
+            public void run() {
+                open(MusicSettingsActivity.class);
+            }
+        });
+
+        nowPlayingPause = Ui.text(this, "暂停", Theme.T_SUB, Theme.ACCENT, Theme.medium());
+        nowPlayingPause.setPadding(Ui.dp(10f), Ui.dp(4f), Ui.dp(10f), Ui.dp(4f));
+        Ui.pressable(nowPlayingPause, 999f, Theme.ACCENT_DIM, Theme.CARD_PRESS);
+        Ui.clickable(nowPlayingPause, new Runnable() {
+            @Override
+            public void run() {
+                MusicPlayer mp = MusicPlayer.get(HomeActivity.this);
+                if (mp.state() == MusicPlayer.S_PAUSED) {
+                    mp.resume();
+                } else {
+                    mp.pause();
+                }
+                syncNowPlaying();
+            }
+        });
+        LinearLayout.LayoutParams plp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        plp.leftMargin = Ui.dp(8f);
+        bar.addView(nowPlayingPause, plp);
+
+        TextView nextBtn = Ui.text(this, "下一首", Theme.T_SUB, Theme.TEXT_DIM, Theme.medium());
+        nextBtn.setPadding(Ui.dp(10f), Ui.dp(4f), Ui.dp(10f), Ui.dp(4f));
+        Ui.pressable(nextBtn, 999f, Theme.CONTROL_BG, Theme.CARD_PRESS);
+        Ui.clickable(nextBtn, new Runnable() {
+            @Override
+            public void run() {
+                MusicPlayer.get(HomeActivity.this).next();
+            }
+        });
+        LinearLayout.LayoutParams nlp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        nlp.leftMargin = Ui.dp(6f);
+        bar.addView(nextBtn, nlp);
+        return bar;
+    }
+
+    private void buildOverlay(int w) {
         overlay = new FrameLayout(this);
         overlay.setVisibility(View.GONE);
         overlay.setAlpha(0f);
 
         View scrim = new View(this);
-        scrim.setBackgroundColor(Theme.alpha(Theme.BG, 0.72f));
+        scrim.setBackgroundColor(Theme.alpha(Theme.BG, 0.78f));
         Ui.clickable(scrim, new Runnable() {
             @Override
             public void run() {
-                // 吞掉遮罩上的点击，避免误触背景
             }
         });
         overlay.addView(scrim, match());
 
-        int cardW = Math.min((int) (w * 0.46f), Ui.dp(430f));
-        cardW = Math.max(cardW, Ui.dp(320f));
+        int cardW = Math.min(Math.round(w * 0.86f), Ui.dp(400f));
+        cardW = Math.max(cardW, Ui.dp(270f));
 
-        guideCard = buildGuideCard(cardW);
-        permCard = buildPermCard(cardW);
+        guideCard = buildGuideCard();
+        permCard = buildPermCard();
 
         FrameLayout.LayoutParams gLp = new FrameLayout.LayoutParams(
                 cardW, FrameLayout.LayoutParams.WRAP_CONTENT);
@@ -227,14 +307,14 @@ public class HomeActivity extends Activity {
         root.addView(overlay, match());
     }
 
-    private View buildGuideCard(int width) {
+    private View buildGuideCard() {
         SoftCard card = new SoftCard(this);
-        card.radius(Theme.R_SHEET).fill(Theme.alpha(Theme.CARD, 0.96f));
-        card.setPadding(Ui.dp(24f), Ui.dp(22f), Ui.dp(24f), Ui.dp(20f));
+        card.radius(Theme.R_SHEET).fill(Theme.CARD);
+        card.setPadding(Ui.dp(22f), Ui.dp(20f), Ui.dp(22f), Ui.dp(18f));
 
         LinearLayout col = Ui.column(this);
-        TextView title = Ui.text(this, "先连接小智 AI", Theme.T_TITLE, Theme.TEXT, Theme.medium());
-        TextView sub = Ui.text(this, "填好 ASR 与 LLM 端点后，小智才能真正听懂你。",
+        TextView title = Ui.text(this, "先启用小智 AI", Theme.T_HEAD, Theme.TEXT, Theme.medium());
+        TextView sub = Ui.text(this, "开启后即可用「小智小智 / 小智同学 / 你好小智」语音对话或点歌。",
                 Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         LinearLayout.LayoutParams subLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -242,7 +322,7 @@ public class HomeActivity extends Activity {
         TextView btn = pillButton("去配置 →", Theme.ACCENT);
         LinearLayout.LayoutParams btnLp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        btnLp.topMargin = Ui.dp(18f);
+        btnLp.topMargin = Ui.dp(16f);
         Ui.clickable(btn, new Runnable() {
             @Override
             public void run() {
@@ -258,14 +338,14 @@ public class HomeActivity extends Activity {
         return card;
     }
 
-    private View buildPermCard(int width) {
+    private View buildPermCard() {
         SoftCard card = new SoftCard(this);
-        card.radius(Theme.R_SHEET).fill(Theme.alpha(Theme.CARD, 0.96f));
-        card.setPadding(Ui.dp(24f), Ui.dp(22f), Ui.dp(24f), Ui.dp(20f));
+        card.radius(Theme.R_SHEET).fill(Theme.CARD);
+        card.setPadding(Ui.dp(22f), Ui.dp(20f), Ui.dp(22f), Ui.dp(18f));
 
         LinearLayout col = Ui.column(this);
-        TextView title = Ui.text(this, "需要麦克风权限", Theme.T_TITLE, Theme.TEXT, Theme.medium());
-        TextView sub = Ui.text(this, "小智靠麦克风听你说话。授权后即可用「小智小智」唤醒。",
+        TextView title = Ui.text(this, "需要麦克风权限", Theme.T_HEAD, Theme.TEXT, Theme.medium());
+        TextView sub = Ui.text(this, "授权后可用「小智小智 / 小智同学 / 你好小智」随时唤醒对话。",
                 Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         LinearLayout.LayoutParams subLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -273,7 +353,7 @@ public class HomeActivity extends Activity {
         TextView btn = pillButton("去授权", Theme.ACCENT);
         LinearLayout.LayoutParams btnLp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        btnLp.topMargin = Ui.dp(18f);
+        btnLp.topMargin = Ui.dp(16f);
         Ui.clickable(btn, new Runnable() {
             @Override
             public void run() {
@@ -290,9 +370,9 @@ public class HomeActivity extends Activity {
     }
 
     private TextView pillButton(String text, int accent) {
-        TextView b = Ui.text(this, text, Theme.T_HEAD, accent, Theme.medium());
+        TextView b = Ui.text(this, text, Theme.T_BODY, accent, Theme.medium());
         b.setGravity(Gravity.CENTER);
-        b.setPadding(Ui.dp(18f), Ui.dp(11f), Ui.dp(18f), Ui.dp(11f));
+        b.setPadding(Ui.dp(18f), Ui.dp(10f), Ui.dp(18f), Ui.dp(10f));
         Ui.pressable(b, Theme.R_PILL, Theme.alpha(accent, 0.16f), Theme.alpha(accent, 0.28f));
         return b;
     }
@@ -331,6 +411,12 @@ public class HomeActivity extends Activity {
             }
         });
 
+        chrome.setOnTalk(new Runnable() {
+            @Override
+            public void run() {
+                onOrbTap();
+            }
+        });
         chrome.setOnSettings(new Runnable() {
             @Override
             public void run() {
@@ -343,10 +429,17 @@ public class HomeActivity extends Activity {
                 open(AlarmListActivity.class);
             }
         });
-        chrome.setOnAlbum(new Runnable() {
+        chrome.setOnMusic(new Runnable() {
             @Override
             public void run() {
-                open(AlbumSettingsActivity.class);
+                open(MusicSettingsActivity.class);
+            }
+        });
+        chrome.setOnThemeToggle(new Runnable() {
+            @Override
+            public void run() {
+                Theme.toggle(HomeActivity.this);
+                recreate();
             }
         });
         chrome.setOnMicToggle(new Runnable() {
@@ -359,7 +452,6 @@ public class HomeActivity extends Activity {
         weather.setOnRefresh(new Runnable() {
             @Override
             public void run() {
-                // command 会在服务未运行时自启，稍后再对齐一次 chrome 状态
                 ui.postDelayed(new Runnable() {
                     @Override
                     public void run() {
@@ -376,12 +468,10 @@ public class HomeActivity extends Activity {
         });
     }
 
-    // ---- 配置 ----
-
     private void applyConfig() {
         clock.applyConfig();
         album.onConfigChanged();
-        captions.setMaxLines(Prefs.getInt(this, "ui.captionLines", 3));
+        captions.setMaxLines(Prefs.getInt(this, "ui.captionLines", 2));
         if (!Prefs.getBool(this, "ui.subtitles", true)) {
             captions.clear();
         }
@@ -391,31 +481,9 @@ public class HomeActivity extends Activity {
         } else {
             weather.setCity(city);
         }
-        applyClockPlacement();
-        long clockTop = Math.max(Ui.dp(18f), Math.round(getResources().getDisplayMetrics().heightPixels * 0.065f));
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) clock.getLayoutParams();
-        lp.topMargin = (int) clockTop;
-        clock.setLayoutParams(lp);
-        FrameLayout.LayoutParams wl = (FrameLayout.LayoutParams) weather.getLayoutParams();
-        wl.topMargin = (int) clockTop;
-        weather.setLayoutParams(wl);
         resetScreenTimer();
     }
 
-    private void applyClockPlacement() {
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) clock.getLayoutParams();
-        if (clock.isMinimal()) {
-            lp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.TOP;
-        } else {
-            lp.gravity = Gravity.LEFT | Gravity.TOP;
-        }
-        clock.setLayoutParams(lp);
-    }
-
-    /**
-     * 是否已经「能用」：现在只有小智一条链路，所以只要启用就算配置好了；
-     * 真正的连接/激活状态在小智页里看。
-     */
     private boolean isConfigured() {
         return Prefs.getBool(this, "xiaozhi.enabled", true);
     }
@@ -426,14 +494,7 @@ public class HomeActivity extends Activity {
         boolean needPerm = !micOk;
         boolean needGuide = micOk && !cfgOk;
         if (!needPerm && !needGuide) {
-            if (overlay.getVisibility() == View.VISIBLE) {
-                overlay.animate().alpha(0f).setDuration(Theme.DUR).withEndAction(new Runnable() {
-                    @Override
-                    public void run() {
-                        overlay.setVisibility(View.GONE);
-                    }
-                }).start();
-            }
+            overlay.setVisibility(View.GONE);
             return;
         }
         if (guideCard != null) {
@@ -442,14 +503,9 @@ public class HomeActivity extends Activity {
         if (permCard != null) {
             permCard.setVisibility(needPerm ? View.VISIBLE : View.GONE);
         }
-        if (overlay.getVisibility() != View.VISIBLE) {
-            overlay.setVisibility(View.VISIBLE);
-            overlay.setAlpha(0f);
-        }
-        overlay.animate().alpha(1f).setDuration(Theme.DUR).start();
+        overlay.setVisibility(View.VISIBLE);
+        overlay.setAlpha(1f);
     }
-
-    // ---- 交互 ----
 
     private void onOrbTap() {
         if (StatusOrb.SPEAKING.equals(orbState)) {
@@ -489,21 +545,8 @@ public class HomeActivity extends Activity {
     private void toggleChrome() {
         chromeShown = !chromeShown;
         chrome.setChromeVisible(chromeShown, true);
-        // 全屏时钟模式：天气一起退场，只留时间与背景
-        if (chromeShown) {
-            weather.setVisibility(View.VISIBLE);
-        }
-        weather.animate().alpha(chromeShown ? 1f : 0f)
-                .setDuration(Theme.DUR_SLOW).setInterpolator(
-                        new android.view.animation.AccelerateDecelerateInterpolator())
-                .withEndAction(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (!chromeShown) {
-                            weather.setVisibility(View.INVISIBLE);
-                        }
-                    }
-                }).start();
+        weather.setVisibility(chromeShown ? View.VISIBLE : View.INVISIBLE);
+        orb.setVisibility(chromeShown ? View.VISIBLE : View.INVISIBLE);
     }
 
     private void open(Class<?> cls) {
@@ -514,7 +557,6 @@ public class HomeActivity extends Activity {
         }
     }
 
-    /** 唤醒「叮」：ToneGenerator 系统音，不引入音频资源。 */
     private void ding() {
         try {
             if (tone == null) {
@@ -524,8 +566,6 @@ public class HomeActivity extends Activity {
         } catch (Throwable ignored) {
         }
     }
-
-    // ---- 广播 ----
 
     private void registerRx() {
         if (receiverOn) {
@@ -563,11 +603,26 @@ public class HomeActivity extends Activity {
         syncChrome();
     }
 
-    /** 让右下麦克风按钮与左下胶囊始终反映真实的开关状态。 */
     private void syncChrome() {
         boolean on = Prefs.serviceOn(this) || SpeakerService.isRunning();
         chrome.setMicOn(on);
         chrome.setServiceRunning(on);
+    }
+
+    private void syncNowPlaying() {
+        MusicPlayer mp = MusicPlayer.get(this);
+        int st = mp.state();
+        if (st == MusicPlayer.S_IDLE) {
+            nowPlayingBar.setVisibility(View.GONE);
+            return;
+        }
+        String title = mp.currentName();
+        String artist = mp.currentArtist();
+        String text = title.length() == 0 ? mp.stateText()
+                : (artist.length() > 0 ? title + " - " + artist : title);
+        nowPlayingTitle.setText("♪ " + text);
+        nowPlayingPause.setText(st == MusicPlayer.S_PAUSED ? "继续" : "暂停");
+        nowPlayingBar.setVisibility(View.VISIBLE);
     }
 
     private void onEvent(String type, String json) {
@@ -588,6 +643,12 @@ public class HomeActivity extends Activity {
         } else if ("wake".equals(type)) {
             ding();
             onState(StatusOrb.WAKED);
+        } else if ("xiaozhi_status".equals(type)) {
+            if (o != null) {
+                orb.setConnectionStatus(o.optString("state", ""), o.optString("msg", ""));
+            }
+        } else if ("music_state".equals(type)) {
+            syncNowPlaying();
         } else if ("asr_partial".equals(type)) {
             if (subtitlesOn() && o != null) {
                 captions.showPartialUser(o.optString("text", ""));
@@ -616,14 +677,11 @@ public class HomeActivity extends Activity {
             String msg = o == null ? "" : o.optString("msg", "");
             Toast2.show(this, msg.length() > 0 ? msg : "出错了，稍后再试");
         }
-        // speak_start / speak_end / barge_in / enroll / log / cmd_result：主页不需要处理
     }
 
     private boolean subtitlesOn() {
         return Prefs.getBool(this, "ui.subtitles", true);
     }
-
-    // ---- 息屏计时 ----
 
     private void resetScreenTimer() {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -634,16 +692,20 @@ public class HomeActivity extends Activity {
         }
     }
 
-    // ---- 生命周期 ----
-
     @Override
     protected void onResume() {
         super.onResume();
+        Theme.apply(this);
+        if (Theme.isDark() != appliedDark) {
+            recreate();
+            return;
+        }
         ui.removeCallbacks(tick);
         ui.post(tick);
         album.resume();
         updateOverlays();
         syncChrome();
+        syncNowPlaying();
     }
 
     @Override
@@ -689,12 +751,10 @@ public class HomeActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        // 常驻主页：返回键不退到黑屏，交给系统回到桌面
-        moveTaskToBack(true);
     }
 
     private static FrameLayout.LayoutParams match() {
-        return new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT);
+        return new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
     }
 }

@@ -25,8 +25,6 @@ import android.widget.TextView;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
-import com.xiaozhi.speaker.service.AsrModelManager;
-import com.xiaozhi.speaker.service.LocalAsr;
 import com.xiaozhi.speaker.service.LocalKws;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.service.XiaozhiAudio;
@@ -78,8 +76,6 @@ public class XiaozhiSettingsActivity extends Activity {
     private TextView statsText;
     private TextView testResult;
     private EditText testInput;
-    /** 「端侧语音识别」入口行（显示引擎/模型状态）。 */
-    private SettingsRow asrLocalRow;
     /** 连续对话等待时长行 / 打断开关行（配置变化时要改副标题）。 */
     private SettingsRow followupRow;
     private SettingsRow bargeWakeRow;
@@ -107,7 +103,8 @@ public class XiaozhiSettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Ui.immersive(this);
+        Theme.apply(this);
+        Theme.applySystemBars(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         page = new SettingsPage(this, "小智 AI");
         setContentView(page);
@@ -118,11 +115,9 @@ public class XiaozhiSettingsActivity extends Activity {
         buildDialog();
         buildBarge();
         buildDevice();
-        buildAsr();
         buildTest();
 
-        page.note("隐私：只有在你唤醒「小智小智」或点了「连接」开始聆听之后，音频才会编码上传到官方云端；"
-                + "平时麦克风数据只留在本机做唤醒判断。");
+        page.note("隐私：只有在你唤醒「小智小智 / 小智同学 / 你好小智」或手动开始聆听后，语音才会上行到小智云端；平时麦克风只在本机做唤醒词匹配。");
         page.note("激活：第一次连接会拿到 6 位激活码，登录 xiaozhi.me 输入即可绑定这台设备；"
                 + "绑定成功后 OTA 会下发 WebSocket 地址与 Token，不再需要激活码。");
         page.note("连不上时先看「连接状态」里的错误文案：显示「小智未启用」说明上面开关没开；"
@@ -141,7 +136,6 @@ public class XiaozhiSettingsActivity extends Activity {
         refreshStats();
         ui.postDelayed(statsTick, 1000);
         refreshStatusAsync();
-        refreshLocalAsrRow();
     }
 
     @Override
@@ -465,74 +459,6 @@ public class XiaozhiSettingsActivity extends Activity {
         if (cid == null || cid.length() == 0) {
             Prefs.setString(this, "xiaozhi.clientId", UUID.randomUUID().toString());
         }
-    }
-
-    // ---------------------------------------------------------------- 语音识别
-
-    private void buildAsr() {
-        SettingsSection sec = page.section("语音识别");
-        String mode = Prefs.getString(this, "xiaozhi.asrMode", "local");
-        boolean local = !"cloud".equals(mode);
-        sec.segmentRow(IconDraw.INTERRUPT, "识别方式", new String[]{"端侧识别（默认）", "云端识别"},
-                local ? 0 : 1, new SegmentedControl.OnSelect() {
-                    @Override
-                    public void onSelect(int index) {
-                        String v = index == 0 ? "local" : "cloud";
-                        Prefs.setString(XiaozhiSettingsActivity.this, "xiaozhi.asrMode", v);
-                        if (index == 0) {
-                            promptLocalAsr();
-                        } else {
-                            Toast2.show(XiaozhiSettingsActivity.this,
-                                    "云端识别：麦克风 Opus 上行，由小智转写");
-                        }
-                        refreshLocalAsrRow();
-                    }
-                });
-
-        // 「去装模型」入口：端侧识别页（模型下载 / 状态 / 删除）
-        asrLocalRow = sec.valueRow(IconDraw.MIC, "端侧语音识别", "", new Runnable() {
-            @Override
-            public void run() {
-                startActivity(new Intent(XiaozhiSettingsActivity.this,
-                        LocalAsrSettingsActivity.class));
-            }
-        });
-        refreshLocalAsrRow();
-
-        page.note("端侧识别（默认）：本机先把整句话转成文字（离线模型随 APK 内置，录音不出设备），"
-                + "只把文字发给小智；老系统（Android 5.0 以下）加载不了时才会回落云端识别。");
-        page.note("云端识别：麦克风音频按 60 ms 一包编码成 Opus 上行，由小智转写。");
-    }
-
-    /** 选中「端侧识别」时的提示：模型没装/引擎不可用就引导去下载。 */
-    private void promptLocalAsr() {
-        boolean installed = AsrModelManager.get(this).isInstalled();
-        boolean ready = LocalAsr.get().isReady();
-        if (installed && ready) {
-            Toast2.show(this, "端侧识别已启用：本机转文字后发给小智");
-            return;
-        }
-        String why;
-        if (!installed) {
-            why = "端侧模型还没下载";
-        } else {
-            String r = LocalAsr.get().reason();
-            why = r.length() == 0 ? "端侧引擎尚未就绪" : r;
-        }
-        Toast2.show(this, why + " · 点「端侧语音识别」去装模型");
-    }
-
-    /** 刷新「端侧语音识别」右值：引擎可用 / 未就绪 / 未装模型。 */
-    private void refreshLocalAsrRow() {
-        if (asrLocalRow == null) {
-            return;
-        }
-        boolean installed = AsrModelManager.get(this).isInstalled();
-        boolean ready = LocalAsr.get().isReady();
-        String state = ready ? "引擎可用" : (installed ? "引擎未就绪" : "未装模型");
-        boolean local = !"cloud".equals(Prefs.getString(this, "xiaozhi.asrMode", "local"));
-        asrLocalRow.value(state);
-        asrLocalRow.subtitle(local ? "已选端侧识别 · 模型与状态在这里" : "端侧模型与状态在这里");
     }
 
     // ---------------------------------------------------------------- 测试
@@ -890,11 +816,11 @@ public class XiaozhiSettingsActivity extends Activity {
     // ---------------------------------------------------------------- 控件
 
     private TextView actionButton(String text) {
-        TextView b = Ui.text(this, text, Theme.T_BODY, 0xFFFFFFFF, Theme.medium());
+        TextView b = Ui.text(this, text, Theme.T_BODY, Theme.TEXT, Theme.medium());
         b.setGravity(Gravity.CENTER);
-        b.setPadding(Ui.dp(10), Ui.dp(14), Ui.dp(10), Ui.dp(14));
+        b.setPadding(Ui.dp(10), Ui.dp(13), Ui.dp(10), Ui.dp(13));
         b.setMinHeight(Ui.dp(44));
-        Ui.pressable(b, 12, 0x2AFFFFFF, 0x3DFFFFFF);
+        Ui.pressable(b, 12, Theme.CONTROL_BG, Theme.CARD_PRESS);
         return b;
     }
 
@@ -905,7 +831,7 @@ public class XiaozhiSettingsActivity extends Activity {
         e.setTextColor(Theme.TEXT);
         e.setHintTextColor(Theme.TEXT_FAINT);
         e.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(Theme.T_BODY));
-        e.setBackground(Ui.round(0x14FFFFFF, 12));
+        e.setBackground(Ui.round(Theme.CONTROL_BG, 12));
         e.setPadding(Ui.dp(12), Ui.dp(10), Ui.dp(12), Ui.dp(10));
         if (secret) {
             e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);

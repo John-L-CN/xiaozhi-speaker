@@ -131,6 +131,7 @@ pub struct UiCfg {
     pub night_dim: bool,
     pub screen_off_min: u32,
     pub clock_style: String,
+    pub theme: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,8 +155,8 @@ impl Default for XiaozhiCfg {
             device_mac: String::new(),
             client_id: String::new(),
             mode: "auto".into(),
-            // 默认端侧识别；引擎/模型没就绪时自动回落云端（见 AudioPath::use_cloud_asr）
-            asr_mode: "local".into(),
+            // 默认小智云端识别（上行 Opus）；端侧引擎仅负责三组唤醒词
+            asr_mode: "cloud".into(),
         }
     }
 }
@@ -192,7 +193,11 @@ impl Default for WakeCfg {
             threshold: 0.62,
             sensitivity: 0.5,
             cooldown_ms: 1200,
-            words: vec!["小智小智".to_string(), "你好小智".to_string()],
+            words: vec![
+                "小智小智".to_string(),
+                "小智同学".to_string(),
+                "你好小智".to_string(),
+            ],
         }
     }
 }
@@ -278,6 +283,7 @@ impl Default for UiCfg {
             night_dim: true,
             screen_off_min: 0,
             clock_style: "hero".to_string(),
+            theme: "dark".to_string(),
         }
     }
 }
@@ -285,7 +291,7 @@ impl Default for UiCfg {
 impl Default for AlbumCfg {
     fn default() -> Self {
         AlbumCfg {
-            enabled: true,
+            enabled: false,
             folder: String::new(),
             interval_sec: 20,
             shuffle: true,
@@ -348,7 +354,7 @@ mod tests {
         let j = c.to_json();
         let c2 = Config::from_json(&j);
         assert_eq!(c2.dialog.barge_in, "keyword");
-        assert_eq!(c2.wake.words.len(), 2);
+        assert_eq!(c2.wake.words.len(), 3);
     }
 
     #[test]

@@ -29,7 +29,7 @@ public final class Prefs {
     /** 与 rust/core/src/config.rs 的 Default 实现保持一致。 */
     private static final String DEFAULTS = "{"
             + "\"wake\":{\"enabled\":true,\"threshold\":0.62,\"sensitivity\":0.5,\"cooldownMs\":1200,"
-            + "\"words\":[\"小智小智\",\"你好小智\"]},"
+            + "\"words\":[\"小智小智\",\"小智同学\",\"你好小智\"]},"
             + "\"dialog\":{\"continuous\":true,\"followupMs\":6000,\"maxTurns\":12,\"bargeIn\":\"keyword\","
             + "\"bargeRatio\":1.45,\"bargeMinMs\":320,\"bargeGraceMs\":260},"
             + "\"audio\":{\"inputGain\":1.0,\"aec\":true,\"sampleRate\":16000},"
@@ -41,15 +41,16 @@ public final class Prefs {
             + "\"voice\":\"alloy\",\"speed\":1.0,\"rate\":0.5},"
             + "\"weather\":{\"city\":\"北京\",\"lat\":39.9042,\"lon\":116.4074,\"refreshMin\":30,\"unit\":\"c\"},"
             + "\"ui\":{\"subtitles\":true,\"captionLines\":3,\"clock24h\":true,\"brightness\":0.85,"
-            + "\"nightDim\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\"},"
-            + "\"album\":{\"enabled\":true,\"folder\":\"\",\"intervalSec\":20,\"shuffle\":true,"
+            + "\"nightDim\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\",\"theme\":\"dark\"},"
+            + "\"album\":{\"enabled\":false,\"folder\":\"\",\"intervalSec\":20,\"shuffle\":true,"
             + "\"kenBurns\":true,\"dim\":0.35},"
-            + "\"music\":{\"base\":\"\",\"searchPath\":\"/search?keyword={keyword}&page=1&limit={limit}\","
-            + "\"urlPath\":\"/url?id={id}\",\"directUrl\":\"\",\"timeoutMs\":15000,\"limit\":8},"
+            + "\"music\":{\"mode\":\"lx_api\",\"source\":\"kw\",\"quality\":\"320k\",\"apiKey\":\"\","
+            + "\"base\":\"\",\"searchPath\":\"/search?keyword={keyword}&source={source}&page=1&limit={limit}\","
+            + "\"urlPath\":\"/url?id={id}&source={source}&quality={quality}\",\"directUrl\":\"\",\"timeoutMs\":15000,\"limit\":8},"
             + "\"skills\":{\"enabled\":true,\"announceTrack\":true},"
             + "\"xiaozhi\":{\"enabled\":true,\"otaUrl\":\"https://api.tenclass.net/xiaozhi/ota/\","
             + "\"wsUrl\":\"\",\"token\":\"\",\"deviceMac\":\"\",\"clientId\":\"\","
-            + "\"mode\":\"auto\",\"asrMode\":\"local\"}"
+            + "\"mode\":\"auto\",\"asrMode\":\"cloud\"}"
             + "}";
 
     private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();
@@ -57,9 +58,10 @@ public final class Prefs {
 
     /**
      * 配置迁移版本。每次「老用户必须跟着改」的升级就 +1：
-     * 2 = 识别方式统一改成端侧（老版本默认存的是 cloud，用户升级后必须走端侧）
+     * 2 = 识别方式统一改成端侧
+     * 3 = 端侧仅保留三组唤醒词，识别默认走小智云端 Opus（低配老设备免 43MB 模型与识别超时）
      */
-    private static final int MIG_VERSION = 2;
+    private static final int MIG_VERSION = 3;
 
     private Prefs() {
     }
@@ -86,12 +88,44 @@ public final class Prefs {
             }
         }
         migrate(c, base);
+        ensureIdentity(c, base);
         cache = base;
         return cache;
     }
 
     public static String configJson(Context c) {
         return config(c).toString();
+    }
+
+    /** 首次启动即持久化随机生成的本机 MAC (02:xx…) 与 UUID，防止多台设备撞 ID。 */
+    private static void ensureIdentity(Context c, JSONObject cfg) {
+        try {
+            JSONObject x = cfg.optJSONObject("xiaozhi");
+            if (x == null) {
+                x = new JSONObject();
+                cfg.put("xiaozhi", x);
+            }
+            boolean changed = false;
+            String mac = x.optString("deviceMac", "").trim();
+            if (mac.length() == 0) {
+                StringBuilder sb = new StringBuilder("02");
+                java.util.Random r = new java.util.Random();
+                for (int i = 0; i < 5; i++) {
+                    sb.append(':').append(String.format(java.util.Locale.US, "%02x", r.nextInt(256)));
+                }
+                x.put("deviceMac", sb.toString());
+                changed = true;
+            }
+            String cid = x.optString("clientId", "").trim();
+            if (cid.length() == 0) {
+                x.put("clientId", java.util.UUID.randomUUID().toString());
+                changed = true;
+            }
+            if (changed) {
+                sp(c).edit().putString(KEY, cfg.toString()).apply();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 一次性迁移：补齐/纠正老版本留下的配置（只跑一次，之后尊重用户的选择）。 */
@@ -108,21 +142,49 @@ public final class Prefs {
         try {
             JSONObject x = cfg.optJSONObject("xiaozhi");
             if (x != null) {
-                // 老版本默认/历史选择是 cloud：识别必须在端侧跑，这里统一纠正一次
-                x.put("asrMode", "local");
+                // v3: 默认走小智云端 Opus 识别，端侧只跑三组唤醒词
+                x.put("asrMode", "cloud");
             }
             JSONObject w = cfg.optJSONObject("wake");
             if (w != null) {
                 JSONArray words = w.optJSONArray("words");
-                if (words == null || words.length() == 0) {
+                boolean isOldDefault = words == null || words.length() == 0;
+                if (!isOldDefault && words.length() == 2) {
+                    String a = words.optString(0, "");
+                    String b = words.optString(1, "");
+                    if (("小智小智".equals(a) && "你好小智".equals(b))
+                            || ("你好小智".equals(a) && "小智小智".equals(b))) {
+                        isOldDefault = true;
+                    }
+                }
+                if (isOldDefault) {
                     JSONArray def = new JSONArray();
                     def.put("小智小智");
+                    def.put("小智同学");
                     def.put("你好小智");
                     w.put("words", def);
+                } else {
+                    JSONArray filtered = new JSONArray();
+                    for (int i = 0; i < words.length(); i++) {
+                        String word = words.optString(i, "").trim();
+                        if ("你好小咩".equals(word) || "嗨小智".equals(word) || word.length() == 0) {
+                            continue;
+                        }
+                        filtered.put(word);
+                    }
+                    if (filtered.length() == 0) {
+                        filtered.put("小智小智");
+                        filtered.put("小智同学");
+                        filtered.put("你好小智");
+                    }
+                    w.put("words", filtered);
                 }
             }
+            JSONObject u = cfg.optJSONObject("ui");
+            if (u != null && u.optString("theme", "").length() == 0) {
+                u.put("theme", "dark");
+            }
         } catch (Throwable ignored) {
-            // 迁移失败不阻塞启动：默认值本来也是端侧
         }
         try {
             sp(c).edit().putInt("mig_version", MIG_VERSION)
