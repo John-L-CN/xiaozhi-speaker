@@ -8,8 +8,8 @@ android {
         applicationId 'com.xiaozhi.speaker'
         minSdk 19
         targetSdk 34
-        versionCode 7
-        versionName '1.5.1'
+        versionCode 8
+        versionName '1.6.0'
         resConfigs 'zh', 'en'
     }
 
@@ -75,4 +75,5 @@ preBuild.dependsOn 'fetchXiaozhiModels'
 dependencies {
     implementation 'io.github.jaredmdobson:concentus:1.0.2'
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
 }

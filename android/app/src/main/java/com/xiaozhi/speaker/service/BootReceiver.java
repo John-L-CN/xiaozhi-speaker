@@ -35,6 +35,13 @@ public class BootReceiver extends BroadcastReceiver {
             // 精确闹钟权限被收回（Android 12+ SCHEDULE_EXACT_ALARM）/ files 目录 IO 失败
             Log.w(TAG, "rescheduleAll failed", t);
         }
+        try {
+            if (Prefs.getBool(context, "web.enabled", true)) {
+                com.xiaozhi.speaker.web.WebAdminService.sync(context);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "restore web admin rejected at boot", t);
+        }
         boolean on;
         try {
             on = Prefs.serviceOn(context);

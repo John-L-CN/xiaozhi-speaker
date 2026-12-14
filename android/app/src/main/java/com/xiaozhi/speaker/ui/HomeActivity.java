@@ -32,8 +32,11 @@ import com.xiaozhi.speaker.ui.kit.Toast2;
 import com.xiaozhi.speaker.ui.kit.Ui;
 import com.xiaozhi.speaker.ui.settings.MusicSettingsActivity;
 import com.xiaozhi.speaker.ui.settings.SettingsActivity;
+import com.xiaozhi.speaker.ui.settings.WebSettingsActivity;
 import com.xiaozhi.speaker.ui.settings.XiaozhiSettingsActivity;
 import com.xiaozhi.speaker.util.Perms;
+import com.xiaozhi.speaker.web.WebAdminServer;
+import com.xiaozhi.speaker.web.WebAdminService;
 
 import org.json.JSONObject;
 
@@ -72,6 +75,9 @@ public class HomeActivity extends Activity {
     private FrameLayout overlay;
     private View guideCard;
     private View permCard;
+    private TextView webHint;
+    private TextView guideWebHint;
+    private TextView permWebHint;
 
     private GestureDetector gestures;
     private ToneGenerator tone;
@@ -93,6 +99,18 @@ public class HomeActivity extends Activity {
                         return;
                     }
                     applyConfig();
+                }
+            });
+        }
+    };
+
+    private final WebAdminServer.StatusListener webStatusListener = new WebAdminServer.StatusListener() {
+        @Override
+        public void onWebStatusChanged() {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    syncWebHint();
                 }
             });
         }
@@ -129,6 +147,7 @@ public class HomeActivity extends Activity {
 
         registerRx();
         Prefs.addListener(prefsListener);
+        WebAdminServer.get(this).addListener(webStatusListener);
         try {
             com.xiaozhi.speaker.data.AlarmStore.all(this);
         } catch (Throwable ignored) {
@@ -143,6 +162,14 @@ public class HomeActivity extends Activity {
             SpeakerService.start(this);
             SpeakerService.command(this, "{\"cmd\":\"weather_refresh\"}");
         }
+        WebAdminService.sync(this);
+        syncWebHint();
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                syncWebHint();
+            }
+        }, 3000L);
         syncChrome();
         resetScreenTimer();
     }
@@ -205,7 +232,7 @@ public class HomeActivity extends Activity {
 
         page.addView(centerStage, centerLp);
 
-        // 3) 底部居中控制坞
+        // 3) 底部居中控制坞 + Web 后台地址提示
         FrameLayout dockWrap = new FrameLayout(this);
         chrome = new HomeChrome(this);
         FrameLayout.LayoutParams dLp = new FrameLayout.LayoutParams(
@@ -214,6 +241,21 @@ public class HomeActivity extends Activity {
         dockWrap.addView(chrome, dLp);
         page.addView(dockWrap, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        webHint = Ui.text(this, "", Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
+        webHint.setGravity(Gravity.CENTER);
+        webHint.setSingleLine(true);
+        webHint.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams whLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        whLp.topMargin = Ui.dp(4f);
+        page.addView(webHint, whLp);
+        Ui.clickable(webHint, new Runnable() {
+            @Override
+            public void run() {
+                open(WebSettingsActivity.class);
+            }
+        });
 
         root.addView(page, match());
         buildOverlay(w);
@@ -333,6 +375,11 @@ public class HomeActivity extends Activity {
         col.addView(title);
         col.addView(sub, subLp);
         col.addView(btn, btnLp);
+        guideWebHint = Ui.text(this, "", Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
+        LinearLayout.LayoutParams gwhLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        gwhLp.topMargin = Ui.dp(10f);
+        col.addView(guideWebHint, gwhLp);
         card.addView(col, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
         return card;
@@ -364,6 +411,11 @@ public class HomeActivity extends Activity {
         col.addView(title);
         col.addView(sub, subLp);
         col.addView(btn, btnLp);
+        permWebHint = Ui.text(this, "", Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
+        LinearLayout.LayoutParams pwhLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        pwhLp.topMargin = Ui.dp(10f);
+        col.addView(permWebHint, pwhLp);
         card.addView(col, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
         return card;
@@ -481,7 +533,30 @@ public class HomeActivity extends Activity {
         } else {
             weather.setCity(city);
         }
+        syncWebHint();
         resetScreenTimer();
+    }
+
+    private void syncWebHint() {
+        boolean enabled = Prefs.getBool(this, "web.enabled", true);
+        boolean show = Prefs.getBool(this, "web.showHint", true);
+        WebAdminServer srv = WebAdminServer.get(this);
+        String url = enabled && srv.isRunning() ? srv.primaryUrl() : "";
+        String line = url.length() > 0 ? ("Web 后台  " + url) : "";
+        if (webHint != null) {
+            boolean vis = chromeShown && show && line.length() > 0;
+            webHint.setText(line);
+            webHint.setVisibility(vis ? View.VISIBLE : View.GONE);
+        }
+        String cardLine = line.length() > 0 ? ("也可以用局域网浏览器访问 " + url + " 进行后台配置") : "";
+        if (guideWebHint != null) {
+            guideWebHint.setText(cardLine);
+            guideWebHint.setVisibility(cardLine.length() > 0 ? View.VISIBLE : View.GONE);
+        }
+        if (permWebHint != null) {
+            permWebHint.setText(cardLine);
+            permWebHint.setVisibility(cardLine.length() > 0 ? View.VISIBLE : View.GONE);
+        }
     }
 
     private boolean isConfigured() {
@@ -547,6 +622,7 @@ public class HomeActivity extends Activity {
         chrome.setChromeVisible(chromeShown, true);
         weather.setVisibility(chromeShown ? View.VISIBLE : View.INVISIBLE);
         orb.setVisibility(chromeShown ? View.VISIBLE : View.INVISIBLE);
+        syncWebHint();
     }
 
     private void open(Class<?> cls) {
@@ -706,6 +782,7 @@ public class HomeActivity extends Activity {
         updateOverlays();
         syncChrome();
         syncNowPlaying();
+        syncWebHint();
     }
 
     @Override
@@ -721,6 +798,7 @@ public class HomeActivity extends Activity {
         super.onDestroy();
         unregisterRx();
         Prefs.removeListener(prefsListener);
+        WebAdminServer.get(this).removeListener(webStatusListener);
         ui.removeCallbacksAndMessages(null);
         if (album != null) {
             album.release();

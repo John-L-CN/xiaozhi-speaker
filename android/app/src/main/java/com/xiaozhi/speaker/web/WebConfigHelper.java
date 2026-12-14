@@ -1,0 +1,258 @@
+package com.xiaozhi.speaker.web;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.util.Locale;
+
+/**
+ * Web 后台配置校验、脱敏与上传文件名安全工具（纯 Java，不依赖 Android）。
+ */
+public final class WebConfigHelper {
+
+    private WebConfigHelper() {
+    }
+
+    /**
+     * 对通用 /api/config 补丁进行数值边界钳制与联动字段修正。
+     * 注意：通用配置接口会移除 web 段，web.enabled / port / pin 必须走专门的 /api/web/config。
+     */
+    public static JSONObject sanitizePatch(JSONObject rawPatch, JSONObject current) throws JSONException {
+        JSONObject p = rawPatch == null ? new JSONObject() : new JSONObject(rawPatch.toString());
+        p.remove("web");
+
+        JSONObject wake = p.optJSONObject("wake");
+        if (wake != null) {
+            if (wake.has("sensitivity")) {
+                double s = clamp(wake.optDouble("sensitivity", 0.5), 0.0, 1.0);
+                wake.put("sensitivity", round(s, 4));
+                wake.put("threshold", round(0.74 - 0.22 * s, 3));
+            }
+            if (wake.has("cooldownMs")) {
+                wake.put("cooldownMs", clampInt(wake.optInt("cooldownMs", 1200), 200, 10000));
+            }
+            JSONArray words = wake.optJSONArray("words");
+            if (words != null) {
+                JSONArray clean = new JSONArray();
+                for (int i = 0; i < words.length(); i++) {
+                    String w = words.optString(i, "").trim();
+                    if (w.length() > 0) {
+                        clean.put(w);
+                    }
+                }
+                if (clean.length() > 0) {
+                    wake.put("words", clean);
+                } else {
+                    wake.remove("words");
+                }
+            }
+        }
+
+        JSONObject dialog = p.optJSONObject("dialog");
+        if (dialog != null) {
+            if (dialog.has("followupMs")) {
+                dialog.put("followupMs", clampInt(dialog.optInt("followupMs", 6000), 2000, 12000));
+            }
+            if (dialog.has("maxTurns")) {
+                dialog.put("maxTurns", clampInt(dialog.optInt("maxTurns", 12), 1, 50));
+            }
+            if (dialog.has("bargeIn")) {
+                String b = dialog.optString("bargeIn", "keyword");
+                if (!"off".equals(b) && !"keyword".equals(b) && !"any".equals(b)) {
+                    b = "keyword";
+                }
+                dialog.put("bargeIn", b);
+            }
+            if (dialog.has("bargeRatio")) {
+                dialog.put("bargeRatio", round(clamp(dialog.optDouble("bargeRatio", 1.45), 1.15, 2.60), 3));
+            }
+            if (dialog.has("bargeMinMs")) {
+                dialog.put("bargeMinMs", clampInt(dialog.optInt("bargeMinMs", 320), 160, 800));
+            }
+            if (dialog.has("bargeGraceMs")) {
+                dialog.put("bargeGraceMs", clampInt(dialog.optInt("bargeGraceMs", 260), 0, 2000));
+            }
+        }
+
+        JSONObject audio = p.optJSONObject("audio");
+        if (audio != null && audio.has("inputGain")) {
+            audio.put("inputGain", round(clamp(audio.optDouble("inputGain", 1.0), 0.5, 2.0), 2));
+        }
+
+        JSONObject llm = p.optJSONObject("llm");
+        if (llm != null) {
+            if (llm.has("maxTokens")) {
+                llm.put("maxTokens", clampInt(llm.optInt("maxTokens", 300), 16, 4096));
+            }
+            if (llm.has("temperature")) {
+                llm.put("temperature", round(clamp(llm.optDouble("temperature", 0.6), 0.0, 2.0), 2));
+            }
+        }
+
+        JSONObject tts = p.optJSONObject("tts");
+        if (tts != null) {
+            if (tts.has("engine")) {
+                String eng = tts.optString("engine", "system");
+                if (!"system".equals(eng) && !"cloud".equals(eng)) {
+                    eng = "system";
+                }
+                tts.put("engine", eng);
+            }
+            if (tts.has("speed")) {
+                tts.put("speed", round(clamp(tts.optDouble("speed", 1.0), 0.25, 4.0), 2));
+            }
+            if (tts.has("rate")) {
+                tts.put("rate", round(clamp(tts.optDouble("rate", 0.5), 0.0, 1.0), 2));
+            }
+        }
+
+        JSONObject weather = p.optJSONObject("weather");
+        if (weather != null) {
+            if (weather.has("refreshMin")) {
+                weather.put("refreshMin", clampInt(weather.optInt("refreshMin", 30), 10, 180));
+            }
+            if (weather.has("city")) {
+                String city = weather.optString("city", "").trim();
+                weather.put("city", city);
+                String oldCity = current != null && current.optJSONObject("weather") != null
+                        ? current.optJSONObject("weather").optString("city", "") : "";
+                boolean hasCoords = weather.has("lat") && weather.has("lon")
+                        && (Math.abs(weather.optDouble("lat", 0.0)) >= 0.01
+                        || Math.abs(weather.optDouble("lon", 0.0)) >= 0.01);
+                if (city.length() > 0 && !city.equals(oldCity) && !hasCoords) {
+                    weather.put("lat", 0.0);
+                    weather.put("lon", 0.0);
+                }
+            }
+        }
+
+        JSONObject ui = p.optJSONObject("ui");
+        if (ui != null) {
+            if (ui.has("captionLines")) {
+                ui.put("captionLines", clampInt(ui.optInt("captionLines", 3), 1, 5));
+            }
+            if (ui.has("brightness")) {
+                ui.put("brightness", round(clamp(ui.optDouble("brightness", 0.85), 0.3, 1.0), 3));
+            }
+            if (ui.has("screenOffMin")) {
+                ui.put("screenOffMin", clampInt(ui.optInt("screenOffMin", 0), 0, 120));
+            }
+            if (ui.has("clockStyle")) {
+                String cs = ui.optString("clockStyle", "hero");
+                if (!"hero".equals(cs) && !"minimal".equals(cs)) {
+                    cs = "hero";
+                }
+                ui.put("clockStyle", cs);
+            }
+            if (ui.has("theme")) {
+                String th = ui.optString("theme", "dark");
+                if (!"dark".equals(th) && !"light".equals(th)) {
+                    th = "dark";
+                }
+                ui.put("theme", th);
+            }
+        }
+
+        JSONObject album = p.optJSONObject("album");
+        if (album != null) {
+            if (album.has("intervalSec")) {
+                album.put("intervalSec", clampInt(album.optInt("intervalSec", 20), 5, 120));
+            }
+            if (album.has("dim")) {
+                album.put("dim", round(clamp(album.optDouble("dim", 0.35), 0.0, 0.8), 3));
+            }
+        }
+
+        JSONObject music = p.optJSONObject("music");
+        if (music != null) {
+            if (music.has("mode")) {
+                String m = music.optString("mode", "lx_api");
+                if (!"lx_api".equals(m) && !"lx_source".equals(m) && !"direct".equals(m)) {
+                    m = "lx_api";
+                }
+                music.put("mode", m);
+            }
+            if (music.has("timeoutMs")) {
+                music.put("timeoutMs", clampInt(music.optInt("timeoutMs", 15000), 1000, 120000));
+            }
+            if (music.has("limit")) {
+                music.put("limit", clampInt(music.optInt("limit", 8), 1, 30));
+            }
+        }
+
+        JSONObject xz = p.optJSONObject("xiaozhi");
+        if (xz != null && xz.has("asrMode")) {
+            String am = xz.optString("asrMode", "cloud");
+            if (!"cloud".equals(am) && !"local".equals(am)) {
+                am = "cloud";
+            }
+            xz.put("asrMode", am);
+        }
+
+        return p;
+    }
+
+    /** 构造返回给前端的配置副本：清空 web.pin 避免密码明文暴露，改由 hasPin 表达。 */
+    public static JSONObject maskConfigForRead(JSONObject cfg) {
+        try {
+            JSONObject copy = new JSONObject(cfg == null ? "{}" : cfg.toString());
+            JSONObject web = copy.optJSONObject("web");
+            if (web == null) {
+                web = new JSONObject();
+                copy.put("web", web);
+            }
+            boolean hasPin = web.optString("pin", "").length() > 0;
+            web.put("hasPin", hasPin);
+            web.put("pin", "");
+            return copy;
+        } catch (JSONException e) {
+            return new JSONObject();
+        }
+    }
+
+    /** 清洗上传相册图片文件名：仅保留安全字符与支持的图片扩展名，防止路径穿越。 */
+    public static String safeUploadFileName(String raw) {
+        String name = raw == null ? "" : raw.trim();
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (slash >= 0) {
+            name = name.substring(slash + 1);
+        }
+        name = name.replace("..", "").replaceAll("[^a-zA-Z0-9._\\-\u4e00-\u9fa5]", "_");
+        while (name.startsWith(".")) {
+            name = name.substring(1);
+        }
+        if (name.length() == 0) {
+            name = "photo_" + System.currentTimeMillis() + ".jpg";
+        }
+        String low = name.toLowerCase(Locale.US);
+        if (!low.endsWith(".jpg") && !low.endsWith(".jpeg") && !low.endsWith(".png")
+                && !low.endsWith(".webp") && !low.endsWith(".bmp")) {
+            name = name + ".jpg";
+        }
+        return name;
+    }
+
+    public static int clampPort(int port) {
+        if (port < 1024 || port > 65535) {
+            return 8080;
+        }
+        return port;
+    }
+
+    private static int clampInt(int v, int lo, int hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    private static double clamp(double v, double lo, double hi) {
+        if (Double.isNaN(v)) {
+            return lo;
+        }
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    private static double round(double v, int scale) {
+        double p = Math.pow(10.0, scale);
+        return Math.round(v * p) / p;
+    }
+}

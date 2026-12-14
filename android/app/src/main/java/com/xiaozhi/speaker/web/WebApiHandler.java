@@ -1,0 +1,1468 @@
+package com.xiaozhi.speaker.web;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.media.AudioManager;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.os.Build;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+
+import com.xiaozhi.speaker.core.CoreBridge;
+import com.xiaozhi.speaker.data.Alarm;
+import com.xiaozhi.speaker.data.AlarmStore;
+import com.xiaozhi.speaker.data.PhotoStore;
+import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.service.AsrModelManager;
+import com.xiaozhi.speaker.service.LocalAsr;
+import com.xiaozhi.speaker.service.LocalKws;
+import com.xiaozhi.speaker.service.MusicPlayer;
+import com.xiaozhi.speaker.service.SkillRouter;
+import com.xiaozhi.speaker.service.SpeakerService;
+import com.xiaozhi.speaker.service.WakeWords;
+import com.xiaozhi.speaker.service.XiaozhiAudio;
+import com.xiaozhi.speaker.util.Perms;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileFilter;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Web 后台全部静态资源与 REST API 路由处理。
+ */
+public final class WebApiHandler implements HttpServer.Handler {
+
+    private static final String SP_NAME = "xiaozhi";
+    private static final String KEY_LAST_ERROR = "last_error";
+
+    private final Context app;
+    private final WebAdminServer server;
+    private final WebAuth auth;
+    private final WebStateHub hub;
+    private final Handler main = new Handler(Looper.getMainLooper());
+
+    public WebApiHandler(Context app, WebAdminServer server, WebAuth auth, WebStateHub hub) {
+        this.app = app.getApplicationContext();
+        this.server = server;
+        this.auth = auth;
+        this.hub = hub;
+    }
+
+    @Override
+    public HttpServer.Response handle(HttpServer.Request req) {
+        String path = req.path;
+        if (!path.startsWith("/api/")) {
+            return handleStatic(req);
+        }
+
+        if (!auth.isPublicPath(path) && !auth.isAuthorized(req)) {
+            return error(401, "未登录或密码错误");
+        }
+
+        try {
+            if ("/api/auth/status".equals(path) && isGet(req)) {
+                return handleAuthStatus(req);
+            }
+            if ("/api/auth/login".equals(path) && isPost(req)) {
+                return handleLogin(req);
+            }
+            if ("/api/auth/logout".equals(path) && isPost(req)) {
+                return handleLogout(req);
+            }
+            if ("/api/status".equals(path) && isGet(req)) {
+                return handleStatus(req);
+            }
+            if ("/api/diag".equals(path) && isGet(req)) {
+                return handleDiag();
+            }
+            if ("/api/error/clear".equals(path) && isPost(req)) {
+                return handleErrorClear();
+            }
+            if ("/api/config".equals(path)) {
+                if (isGet(req)) {
+                    return ok(new JSONObject().put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
+                }
+                if ("PATCH".equals(req.method) || isPost(req)) {
+                    return handlePatchConfig(req);
+                }
+            }
+            if ("/api/config/reset".equals(path) && isPost(req)) {
+                Prefs.resetToDefaults(app);
+                return ok(new JSONObject().put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
+            }
+            if ("/api/backup".equals(path) && isGet(req)) {
+                return handleBackupExport();
+            }
+            if ("/api/backup/restore".equals(path) && isPost(req)) {
+                return handleBackupRestore(req);
+            }
+            if ("/api/service".equals(path) && isPost(req)) {
+                return handleServiceToggle(req);
+            }
+            if ("/api/volume".equals(path) && isPost(req)) {
+                return handleVolume(req);
+            }
+            if ("/api/voice/action".equals(path) && isPost(req)) {
+                return handleVoiceAction(req);
+            }
+            if ("/api/voice/simulate".equals(path) && isPost(req)) {
+                return handleSimulateText(req);
+            }
+            if ("/api/voice/test-llm".equals(path) && isPost(req)) {
+                return handleTestCmd("test_llm", new JSONObject().put("cmd", "test_llm"), 25_000L);
+            }
+            if ("/api/voice/test-tts".equals(path) && isPost(req)) {
+                return handleTestTts(req);
+            }
+            if ("/api/wake/templates".equals(path)) {
+                if (isGet(req)) {
+                    return handleTemplatesList();
+                }
+                if ("DELETE".equals(req.method)) {
+                    return handleTemplateDelete(req);
+                }
+            }
+            if ("/api/wake/validate".equals(path) && isPost(req)) {
+                return handleWakeValidate(req);
+            }
+            if ("/api/asr-model/install".equals(path) && isPost(req)) {
+                return handleAsrInstall();
+            }
+            if ("/api/asr-model/delete".equals(path) && isPost(req)) {
+                AsrModelManager.get(app).deleteAll();
+                return ok(new JSONObject().put("msg", "端侧识别模型已删除"));
+            }
+            if ("/api/xiaozhi/connect".equals(path) && isPost(req)) {
+                return handleXiaozhiConnect();
+            }
+            if ("/api/xiaozhi/disconnect".equals(path) && isPost(req)) {
+                return handleXiaozhiDisconnect();
+            }
+            if ("/api/xiaozhi/send".equals(path) && isPost(req)) {
+                return handleXiaozhiSend(req);
+            }
+            if ("/api/xiaozhi/regenerate-id".equals(path) && isPost(req)) {
+                return handleXiaozhiRegenId();
+            }
+            if ("/api/music/import".equals(path) && isPost(req)) {
+                return handleMusicImport(req);
+            }
+            if ("/api/music/search".equals(path) && isPost(req)) {
+                return handleMusicSearch(req);
+            }
+            if ("/api/music/play".equals(path) && isPost(req)) {
+                return handleMusicPlay(req);
+            }
+            if ("/api/music/control".equals(path) && isPost(req)) {
+                return handleMusicControl(req);
+            }
+            if ("/api/weather/refresh".equals(path) && isPost(req)) {
+                return handleWeatherRefresh();
+            }
+            if ("/api/weather/locate".equals(path) && isPost(req)) {
+                return handleWeatherLocate(req);
+            }
+            if ("/api/alarms".equals(path)) {
+                if (isGet(req)) {
+                    return handleAlarmList();
+                }
+                if (isPost(req)) {
+                    return handleAlarmSave(req);
+                }
+                if ("DELETE".equals(req.method)) {
+                    return handleAlarmDelete(req);
+                }
+            }
+            if ("/api/alarms/toggle".equals(path) && isPost(req)) {
+                return handleAlarmToggle(req);
+            }
+            if ("/api/alarms/skip".equals(path) && isPost(req)) {
+                return handleAlarmSkip(req);
+            }
+            if ("/api/alarms/preview".equals(path) && isPost(req)) {
+                return handleAlarmPreview(req);
+            }
+            if ("/api/holidays".equals(path) && isGet(req)) {
+                return handleHolidayStatus();
+            }
+            if ("/api/holidays/refresh".equals(path) && isPost(req)) {
+                return handleHolidayRefresh(req);
+            }
+            if ("/api/timers".equals(path)) {
+                if (isGet(req)) {
+                    return ok(new JSONObject().put("timers", SkillRouter.get(app).listTimers()));
+                }
+                if (isPost(req)) {
+                    return handleTimerCreate(req);
+                }
+                if ("DELETE".equals(req.method)) {
+                    int n = SkillRouter.get(app).cancelTimers(false);
+                    return ok(new JSONObject().put("cancelled", n));
+                }
+            }
+            if ("/api/album/folders".equals(path) && isGet(req)) {
+                return handleAlbumFolders(req);
+            }
+            if ("/api/album/photos".equals(path) && isGet(req)) {
+                return handleAlbumPhotos(req);
+            }
+            if ("/api/album/thumb".equals(path) && isGet(req)) {
+                return handleAlbumThumb(req);
+            }
+            if ("/api/album/upload".equals(path) && isPost(req)) {
+                return handleAlbumUpload(req);
+            }
+            if ("/api/album/photo".equals(path) && "DELETE".equals(req.method)) {
+                return handleAlbumPhotoDelete(req);
+            }
+            if ("/api/web/config".equals(path) && isPost(req)) {
+                return handleWebConfig(req);
+            }
+            return error(404, "未知 API 路径：" + path);
+        } catch (JSONException e) {
+            return error(400, "JSON 格式错误：" + e.getMessage());
+        } catch (Throwable t) {
+            return error(500, t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
+        }
+    }
+
+    // ---------------------------------------------------------------- 静态页面
+
+    private HttpServer.Response handleStatic(HttpServer.Request req) {
+        if (!isGet(req) && !"HEAD".equals(req.method)) {
+            return error(405, "Method Not Allowed");
+        }
+        String assetName;
+        String contentType;
+        String p = req.path;
+        if ("/".equals(p) || "/index.html".equals(p)) {
+            assetName = "web/index.html";
+            contentType = "text/html; charset=utf-8";
+        } else if ("/style.css".equals(p)) {
+            assetName = "web/style.css";
+            contentType = "text/css; charset=utf-8";
+        } else if ("/app.js".equals(p)) {
+            assetName = "web/app.js";
+            contentType = "application/javascript; charset=utf-8";
+        } else if ("/favicon.svg".equals(p)) {
+            assetName = "web/favicon.svg";
+            contentType = "image/svg+xml";
+        } else {
+            return error(404, "资源不存在");
+        }
+        byte[] data = readAsset(assetName);
+        if (data == null) {
+            return error(404, "静态资源缺失：" + assetName);
+        }
+        if ("HEAD".equals(req.method)) {
+            return HttpServer.Response.bytes(200, contentType, new byte[0]);
+        }
+        return HttpServer.Response.bytes(200, contentType, data)
+                .header("Cache-Control", "no-cache");
+    }
+
+    // ---------------------------------------------------------------- 鉴权
+
+    private HttpServer.Response handleAuthStatus(HttpServer.Request req) throws JSONException {
+        JSONObject o = new JSONObject();
+        o.put("authRequired", auth.isAuthRequired());
+        o.put("authenticated", auth.isAuthorized(req));
+        return ok(o);
+    }
+
+    private HttpServer.Response handleLogin(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String pin = body.optString("pin", "");
+        WebAuth.LoginResult r = auth.login(pin);
+        if (r.locked) {
+            return error(429, "密码连续错误过多，请 " + r.retryAfterSec + " 秒后再试");
+        }
+        if (!r.ok) {
+            return error(401, "访问密码错误");
+        }
+        return ok(new JSONObject().put("authenticated", true))
+                .addCookie(auth.buildSetCookie(r.token));
+    }
+
+    private HttpServer.Response handleLogout(HttpServer.Request req) throws JSONException {
+        auth.logout(req);
+        return ok(new JSONObject().put("authenticated", false))
+                .addCookie(auth.buildClearCookie());
+    }
+
+    // ---------------------------------------------------------------- 总览与状态
+
+    private HttpServer.Response handleStatus(HttpServer.Request req) throws JSONException {
+        long since = 0L;
+        try {
+            since = Long.parseLong(req.queryParam("since", "0"));
+        } catch (NumberFormatException ignored) {
+        }
+        WebStateHub.Snapshot snap = hub.snapshot(since);
+        JSONObject root = new JSONObject();
+
+        // 服务与语音状态
+        boolean svcRunning = SpeakerService.isRunning();
+        boolean svcWanted = Prefs.serviceOn(app);
+        JSONObject svc = new JSONObject();
+        svc.put("running", svcRunning);
+        svc.put("enabled", svcWanted);
+        svc.put("voiceState", svcRunning ? SpeakerService.currentState() : snap.voiceState);
+        svc.put("micPermission", Perms.hasMic(app));
+        svc.put("imagesPermission", Perms.hasImages(app));
+        svc.put("notifPermission", Perms.hasNotif(app));
+        svc.put("micDb", SpeakerService.lastMicDb());
+        boolean aecAvail = false;
+        try {
+            aecAvail = AcousticEchoCanceler.isAvailable();
+        } catch (Throwable ignored) {
+        }
+        svc.put("aecAvailable", aecAvail);
+        root.put("service", svc);
+
+        // 端侧 KWS / ASR 引擎状态
+        JSONObject engines = new JSONObject();
+        engines.put("kwsReady", LocalKws.get().isReady());
+        engines.put("kwsReason", LocalKws.get().reason());
+        engines.put("kwsWords", LocalKws.get().activeWords());
+        engines.put("kwsThreshold", LocalKws.get().threshold());
+        engines.put("asrReady", LocalAsr.get().isReady());
+        engines.put("asrReason", LocalAsr.get().reason());
+        AsrModelManager mgr = AsrModelManager.get(app);
+        engines.put("asrInstalled", mgr.isInstalled());
+        engines.put("asrAssetsAvailable", mgr.assetsAvailable());
+        engines.put("asrDownloading", mgr.isDownloading());
+        engines.put("asrBytes", mgr.installedBytes());
+        engines.put("asrTotalBytes", mgr.totalBytes());
+        root.put("engines", engines);
+
+        // 小智 AI 云端状态
+        JSONObject xz = new JSONObject();
+        boolean xzConnected = false;
+        String xzAct = snap.xzActivation;
+        try {
+            String rawXz = CoreBridge.xzStatus();
+            JSONObject xo = new JSONObject(rawXz);
+            if (xo.optBoolean("ok", false)) {
+                xzConnected = xo.optBoolean("connected", false);
+                String act = xo.optString("activation", "");
+                if (act.length() > 0) {
+                    xzAct = act;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        String st = snap.xzState;
+        if (xzConnected) {
+            st = "connected";
+        } else if (st.length() == 0) {
+            st = Prefs.getBool(app, "xiaozhi.enabled", true) ? "disconnected" : "disabled";
+        }
+        xz.put("enabled", Prefs.getBool(app, "xiaozhi.enabled", true));
+        xz.put("state", st);
+        xz.put("msg", snap.xzMsg);
+        xz.put("connected", xzConnected);
+        xz.put("activation", xzAct);
+        xz.put("sampleRate", snap.xzSampleRate);
+        XiaozhiAudio xa = XiaozhiAudio.activeInstance();
+        xz.put("upPackets", xa == null ? 0 : xa.upPackets());
+        xz.put("downPackets", xa == null ? 0 : xa.downPackets());
+        xz.put("codecFailures", xa == null ? 0 : xa.codecFailures());
+        root.put("xiaozhi", xz);
+
+        // 音乐播放状态
+        MusicPlayer mp = MusicPlayer.get(app);
+        JSONObject music = new JSONObject();
+        music.put("state", mp.state());
+        music.put("playing", mp.isPlaying());
+        music.put("paused", mp.state() == MusicPlayer.S_PAUSED);
+        music.put("name", mp.currentName());
+        music.put("artist", mp.currentArtist());
+        music.put("text", mp.stateText());
+        root.put("music", music);
+
+        // 音量
+        root.put("volume", readVolumeJson());
+
+        // 天气（优先用实时广播，其次用 SkillRouter 缓存）
+        JSONObject w = snap.lastWeather;
+        if (w == null) {
+            w = SkillRouter.get(app).lastWeather();
+        }
+        root.put("weather", w == null ? JSONObject.NULL : w);
+
+        // 字幕、错误与事件流
+        root.put("captions", snap.captions);
+        root.put("partialUser", snap.partialUser);
+        root.put("partialReply", snap.partialReply);
+        root.put("events", snap.events);
+        root.put("seq", snap.seq);
+
+        SharedPreferences sp = app.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE);
+        String storedErr = sp.getString(KEY_LAST_ERROR, "");
+        String err = snap.lastError.length() > 0 ? snap.lastError : storedErr;
+        root.put("lastError", err);
+
+        // Web 后台自身信息
+        JSONObject webInfo = new JSONObject();
+        webInfo.put("enabled", Prefs.getBool(app, "web.enabled", true));
+        webInfo.put("port", server.boundPort() > 0 ? server.boundPort() : Prefs.getInt(app, "web.port", 8080));
+        webInfo.put("preferredPort", Prefs.getInt(app, "web.port", 8080));
+        webInfo.put("hasPin", auth.isAuthRequired());
+        webInfo.put("urls", new JSONArray(server.allUrls()));
+        webInfo.put("primaryUrl", server.primaryUrl());
+        webInfo.put("mdns", "xiaozhi-speaker._http._tcp.local");
+        root.put("web", webInfo);
+
+        // 设备元信息
+        root.put("device", deviceInfoJson());
+        root.put("timers", SkillRouter.get(app).listTimers());
+
+        return ok(root);
+    }
+
+    private HttpServer.Response handleDiag() throws JSONException {
+        ensureCoreNonMic();
+        String raw = CoreBridge.request("{\"cmd\":\"diag\"}");
+        JSONObject o = new JSONObject(raw);
+        o.put("serviceRunning", SpeakerService.isRunning());
+        o.put("micDb", SpeakerService.lastMicDb());
+        o.put("device", deviceInfoJson());
+        return ok(o);
+    }
+
+    private HttpServer.Response handleErrorClear() throws JSONException {
+        hub.clearLastError();
+        app.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE)
+                .edit().putString(KEY_LAST_ERROR, "").apply();
+        return ok(new JSONObject());
+    }
+
+    // ---------------------------------------------------------------- 配置与备份
+
+    private HttpServer.Response handlePatchConfig(HttpServer.Request req) throws JSONException {
+        JSONObject rawPatch = bodyJson(req);
+        JSONObject cur = Prefs.config(app);
+        JSONObject clean = WebConfigHelper.sanitizePatch(rawPatch, cur);
+        Prefs.patch(app, clean);
+        JSONObject xzPatch = clean.optJSONObject("xiaozhi");
+        if (xzPatch != null && xzPatch.has("enabled")
+                && !xzPatch.optBoolean("enabled", true) && SpeakerService.isRunning()) {
+            SpeakerService.command(app, "{\"cmd\":\"xz_disconnect\"}");
+        }
+        return ok(new JSONObject().put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
+    }
+
+    private HttpServer.Response handleBackupExport() throws JSONException {
+        JSONObject doc = new JSONObject();
+        doc.put("schemaVersion", 1);
+        doc.put("exportedAt", System.currentTimeMillis());
+        doc.put("appVersion", appVersionString());
+        doc.put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app)));
+        JSONArray alarms = new JSONArray();
+        for (Alarm a : AlarmStore.all(app)) {
+            alarms.put(a.toJson());
+        }
+        doc.put("alarms", alarms);
+        return HttpServer.Response.json(200, doc.toString())
+                .header("Content-Disposition", "attachment; filename=\"xiaozhi-backup.json\"");
+    }
+
+    private HttpServer.Response handleBackupRestore(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        JSONObject cfg = body.optJSONObject("config");
+        if (cfg != null) {
+            JSONObject clean = WebConfigHelper.sanitizePatch(cfg, Prefs.config(app));
+            Prefs.patch(app, clean);
+        }
+        JSONArray alarms = body.optJSONArray("alarms");
+        if (alarms != null) {
+            List<Alarm> existing = new ArrayList<Alarm>(AlarmStore.all(app));
+            for (Alarm a : existing) {
+                AlarmStore.delete(app, a.id);
+            }
+            for (int i = 0; i < alarms.length(); i++) {
+                JSONObject ao = alarms.optJSONObject(i);
+                if (ao != null) {
+                    Alarm a = Alarm.fromJson(ao);
+                    AlarmStore.save(app, a);
+                }
+            }
+        }
+        return ok(new JSONObject()
+                .put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app)))
+                .put("alarmCount", AlarmStore.all(app).size()));
+    }
+
+    // ---------------------------------------------------------------- 服务、音量与对话测试
+
+    private HttpServer.Response handleServiceToggle(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        boolean on = body.optBoolean("on", false);
+        if (on) {
+            if (!Perms.hasMic(app)) {
+                return error(400, "设备尚未授予麦克风权限，请在设备上确认录音权限后开启");
+            }
+            SpeakerService.start(app);
+        } else {
+            SpeakerService.stop(app);
+        }
+        JSONObject out = new JSONObject();
+        out.put("enabled", Prefs.serviceOn(app));
+        out.put("running", SpeakerService.isRunning());
+        return ok(out);
+    }
+
+    private HttpServer.Response handleVolume(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) {
+            return error(500, "设备不支持音量控制");
+        }
+        int max = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        try {
+            if (body.has("percent")) {
+                int p = Math.max(0, Math.min(100, body.optInt("percent", 50)));
+                int vol = Math.max(0, Math.min(max, Math.round(max * (p / 100f))));
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, vol, 0);
+            } else if (body.has("delta")) {
+                int delta = body.optInt("delta", 0);
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                        delta >= 0 ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER, 0);
+            }
+            if (body.has("mute")) {
+                boolean mute = body.optBoolean("mute", false);
+                if (Build.VERSION.SDK_INT >= 23) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                            mute ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE, 0);
+                } else {
+                    setStreamMuteLegacy(am, mute);
+                }
+            }
+        } catch (Throwable t) {
+            return error(400, "系统限制修改音量：" + t.getMessage());
+        }
+        return ok(readVolumeJson());
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void setStreamMuteLegacy(AudioManager am, boolean mute) {
+        am.setStreamMute(AudioManager.STREAM_MUSIC, mute);
+    }
+
+    private HttpServer.Response handleVoiceAction(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String action = body.optString("action", "").trim();
+        if (!"start_listen".equals(action) && !"stop_speak".equals(action)) {
+            return error(400, "不支持的动作：" + action);
+        }
+        if ("start_listen".equals(action) && !Perms.hasMic(app)) {
+            return error(400, "缺少麦克风权限，无法开始聆听");
+        }
+        SpeakerService.command(app, new JSONObject().put("cmd", action).toString());
+        return ok(new JSONObject().put("action", action));
+    }
+
+    private HttpServer.Response handleSimulateText(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String text = body.optString("text", "").trim();
+        if (text.length() == 0) {
+            return error(400, "指令文本不能为空");
+        }
+        ensureCoreNonMic();
+        String parseRaw = CoreBridge.request(new JSONObject().put("cmd", "skill_parse").put("text", text).toString());
+        JSONObject parsed = new JSONObject(parseRaw);
+        boolean isLocal = parsed.optBoolean("local", false);
+        JSONObject cmd = new JSONObject().put("cmd", "simulate_text").put("text", text);
+        if (SpeakerService.isRunning() || isLocal) {
+            SpeakerService.command(app, cmd.toString());
+        } else {
+            CoreBridge.request(cmd.toString());
+        }
+        return ok(new JSONObject()
+                .put("local", isLocal)
+                .put("intent", parsed.opt("intent")));
+    }
+
+    private HttpServer.Response handleTestTts(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String text = body.optString("text", "你好，我是小智，Web 后台测试播报正常").trim();
+        if (text.length() == 0) {
+            text = "你好，我是小智";
+        }
+        JSONObject cmd = new JSONObject().put("cmd", "test_tts").put("text", text);
+        SpeakerService.command(app, cmd.toString());
+        return ok(new JSONObject().put("msg", "已提交语音播报请求"));
+    }
+
+    private HttpServer.Response handleTestCmd(String cmdName, JSONObject cmdObj, long timeoutMs) throws JSONException {
+        ensureCoreNonMic();
+        long after = hub.currentCmdSeq(cmdName);
+        String imm = CoreBridge.request(cmdObj.toString());
+        JSONObject immObj = new JSONObject(imm);
+        if (immObj.optBoolean("queued", false)) {
+            JSONObject res = hub.awaitCommandResult(cmdName, after, timeoutMs);
+            if (res == null) {
+                return error(504, "等待核心响应超时");
+            }
+            if (!res.optBoolean("ok", false)) {
+                return error(400, res.optString("reply", res.optString("msg", "执行失败")));
+            }
+            return ok(res);
+        }
+        return ok(immObj);
+    }
+
+    // ---------------------------------------------------------------- 唤醒与端侧模型
+
+    private HttpServer.Response handleTemplatesList() throws JSONException {
+        ensureCoreNonMic();
+        String raw = CoreBridge.request("{\"cmd\":\"templates\"}");
+        JSONObject o = new JSONObject(raw);
+        o.put("kwsReady", LocalKws.get().isReady());
+        o.put("kwsWords", LocalKws.get().activeWords());
+        return ok(o);
+    }
+
+    private HttpServer.Response handleTemplateDelete(HttpServer.Request req) throws JSONException {
+        String name = req.queryParam("name", "").trim();
+        if (name.length() == 0) {
+            return error(400, "缺少模板名称");
+        }
+        ensureCoreNonMic();
+        String raw = CoreBridge.request(new JSONObject()
+                .put("cmd", "delete_template").put("name", name).toString());
+        return ok(new JSONObject(raw));
+    }
+
+    private HttpServer.Response handleWakeValidate(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String raw = body.optString("words", "");
+        Set<String> tokens = loadKwsTokens();
+        WakeWords.Built built = WakeWords.build(raw, tokens);
+        JSONObject out = new JSONObject();
+        out.put("labels", new JSONArray(built.labels));
+        out.put("warnings", new JSONArray(built.warnings));
+        out.put("keywordsText", built.keywordsText);
+        return ok(out);
+    }
+
+    private Set<String> loadKwsTokens() {
+        try {
+            File f = new File(new File(app.getFilesDir(), "kws"), LocalKws.FILE_TOKENS);
+            if (f.isFile()) {
+                byte[] buf = readFileBytes(f);
+                return WakeWords.parseTokenSet(new String(buf, "UTF-8"));
+            }
+            byte[] asset = readAsset(LocalKws.ASSET_DIR + "/" + LocalKws.FILE_TOKENS);
+            if (asset != null) {
+                return WakeWords.parseTokenSet(new String(asset, "UTF-8"));
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private HttpServer.Response handleAsrInstall() throws JSONException {
+        final AsrModelManager mgr = AsrModelManager.get(app);
+        if (mgr.isInstalled()) {
+            LocalAsr.get().invalidate(true);
+            return ok(new JSONObject().put("msg", "端侧识别模型已安装，正在加载"));
+        }
+        if (mgr.assetsAvailable()) {
+            boolean okInstall = mgr.installFromAssets();
+            if (!okInstall) {
+                return error(500, "内置模型安装失败");
+            }
+            LocalAsr.get().invalidate(true);
+            return ok(new JSONObject().put("msg", "内置端侧识别模型已安装"));
+        }
+        if (mgr.isDownloading()) {
+            return ok(new JSONObject().put("msg", "模型正在后台下载中"));
+        }
+        mgr.download(new AsrModelManager.Callback() {
+            @Override
+            public void onProgress(long done, long total, String file) {
+            }
+
+            @Override
+            public void onDone(boolean success, String err) {
+                if (success) {
+                    LocalAsr.get().invalidate(true);
+                }
+            }
+
+            @Override
+            public void onCancelled() {
+            }
+        });
+        return ok(new JSONObject().put("msg", "已启动端侧识别模型后台下载"));
+    }
+
+    // ---------------------------------------------------------------- 小智 AI
+
+    private HttpServer.Response handleXiaozhiConnect() throws JSONException {
+        if (!Prefs.getBool(app, "xiaozhi.enabled", true)) {
+            Prefs.setBool(app, "xiaozhi.enabled", true);
+        }
+        SpeakerService.command(app, "{\"cmd\":\"xz_connect\"}");
+        return ok(new JSONObject().put("msg", "正在连接小智 AI"));
+    }
+
+    private HttpServer.Response handleXiaozhiDisconnect() throws JSONException {
+        SpeakerService.command(app, "{\"cmd\":\"xz_disconnect\"}");
+        return ok(new JSONObject().put("msg", "已请求断开小智 AI"));
+    }
+
+    private HttpServer.Response handleXiaozhiSend(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String text = body.optString("text", "").trim();
+        if (text.length() == 0) {
+            return error(400, "请输入要发送的话");
+        }
+        if (!Prefs.getBool(app, "xiaozhi.enabled", true)) {
+            return error(400, "请先启用小智 AI");
+        }
+        SpeakerService.command(app, new JSONObject().put("cmd", "xz_send_text").put("text", text).toString());
+        return ok(new JSONObject().put("msg", "已发送给小智 AI"));
+    }
+
+    private HttpServer.Response handleXiaozhiRegenId() throws JSONException {
+        StringBuilder mac = new StringBuilder("02");
+        java.util.Random r = new java.util.Random();
+        for (int i = 0; i < 5; i++) {
+            mac.append(':').append(String.format(Locale.US, "%02x", r.nextInt(256)));
+        }
+        String cid = UUID.randomUUID().toString();
+        JSONObject xz = new JSONObject()
+                .put("deviceMac", mac.toString())
+                .put("clientId", cid)
+                .put("wsUrl", "")
+                .put("token", "");
+        Prefs.patch(app, new JSONObject().put("xiaozhi", xz));
+        if (SpeakerService.isRunning()) {
+            SpeakerService.command(app, "{\"cmd\":\"xz_disconnect\"}");
+        }
+        return ok(new JSONObject()
+                .put("deviceMac", mac.toString())
+                .put("clientId", cid));
+    }
+
+    // ---------------------------------------------------------------- 音乐
+
+    private HttpServer.Response handleMusicImport(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String content = body.optString("content", "").trim();
+        if (content.length() == 0) {
+            return error(400, "音源 JSON 内容不能为空");
+        }
+        ensureCoreNonMic();
+        String raw = CoreBridge.request(new JSONObject()
+                .put("cmd", "music_import")
+                .put("content", content)
+                .toString());
+        JSONObject res = new JSONObject(raw);
+        if (!res.optBoolean("ok", false)) {
+            return error(400, res.optString("msg", "无法识别音源配置"));
+        }
+        JSONObject music = res.optJSONObject("music");
+        if (music != null) {
+            Prefs.patch(app, new JSONObject().put("music", music));
+        }
+        return ok(new JSONObject()
+                .put("music", music == null ? new JSONObject() : music)
+                .put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
+    }
+
+    private HttpServer.Response handleMusicSearch(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String kw = body.optString("keyword", "").trim();
+        if (kw.length() == 0) {
+            return error(400, "请输入搜歌关键词");
+        }
+        ensureCoreNonMic();
+        long after = hub.currentMusicSearchSeq();
+        CoreBridge.request(new JSONObject().put("cmd", "music_search").put("keyword", kw).toString());
+        JSONObject res = hub.awaitMusicSearch(after, 18_000L);
+        if (res == null) {
+            return error(504, "搜歌超时，请检查音源配置或网络连接");
+        }
+        return ok(res);
+    }
+
+    private HttpServer.Response handleMusicPlay(HttpServer.Request req) throws JSONException {
+        final JSONObject body = bodyJson(req);
+        final JSONObject track = body.optJSONObject("track");
+        final String query = body.optString("query", "").trim();
+        if (track == null && query.length() == 0
+                && Prefs.getString(app, "music.directUrl", "").length() == 0) {
+            return error(400, "请提供歌曲或关键词");
+        }
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                MusicPlayer mp = MusicPlayer.get(app);
+                if (track != null) {
+                    mp.playTrack(track);
+                } else {
+                    mp.playByQuery(query);
+                }
+            }
+        });
+        return ok(new JSONObject().put("msg", "已开始播放"));
+    }
+
+    private HttpServer.Response handleMusicControl(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        final String action = body.optString("action", "").trim();
+        if (!"pause".equals(action) && !"resume".equals(action)
+                && !"next".equals(action) && !"stop".equals(action)) {
+            return error(400, "不支持的播放控制：" + action);
+        }
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                MusicPlayer mp = MusicPlayer.get(app);
+                if ("pause".equals(action)) {
+                    mp.pause();
+                } else if ("resume".equals(action)) {
+                    mp.resume();
+                } else if ("next".equals(action)) {
+                    mp.next();
+                } else {
+                    mp.stop();
+                }
+            }
+        });
+        return ok(new JSONObject().put("action", action));
+    }
+
+    // ---------------------------------------------------------------- 天气
+
+    private HttpServer.Response handleWeatherRefresh() throws JSONException {
+        ensureCoreNonMic();
+        long after = hub.currentWeatherSeq();
+        CoreBridge.request("{\"cmd\":\"weather_refresh\"}");
+        JSONObject w = hub.awaitWeather(after, 15_000L);
+        if (w == null) {
+            return error(504, "刷新天气超时，请检查网络或城市名称");
+        }
+        return ok(new JSONObject().put("weather", w));
+    }
+
+    private HttpServer.Response handleWeatherLocate(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        JSONObject cmd = new JSONObject().put("cmd", "weather_locate");
+        if (body.has("lat") && body.has("lon")) {
+            cmd.put("lat", body.optDouble("lat", 0.0));
+            cmd.put("lon", body.optDouble("lon", 0.0));
+        }
+        if (body.has("city")) {
+            cmd.put("city", body.optString("city", ""));
+        }
+        ensureCoreNonMic();
+        long after = hub.currentCmdSeq("weather_locate");
+        CoreBridge.request(cmd.toString());
+        JSONObject res = hub.awaitCommandResult("weather_locate", after, 15_000L);
+        if (res == null) {
+            return error(504, "IP 定位超时，请稍后再试或手动输入城市");
+        }
+        if (!res.optBoolean("ok", false)) {
+            return error(400, res.optString("msg", "定位失败"));
+        }
+        String city = res.optString("city", "").trim();
+        double lat = res.optDouble("lat", 0.0);
+        double lon = res.optDouble("lon", 0.0);
+        JSONObject patch = new JSONObject();
+        if (city.length() > 0) {
+            patch.put("city", city);
+        }
+        patch.put("lat", lat);
+        patch.put("lon", lon);
+        Prefs.patch(app, new JSONObject().put("weather", patch));
+        return ok(new JSONObject()
+                .put("locate", res)
+                .put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
+    }
+
+    // ---------------------------------------------------------------- 闹钟 / 节假日 / 倒计时
+
+    private HttpServer.Response handleAlarmList() throws JSONException {
+        ensureCoreNonMic();
+        List<Alarm> list = AlarmStore.all(app);
+        long now = System.currentTimeMillis();
+        JSONArray arr = new JSONArray();
+        for (Alarm a : list) {
+            JSONObject item = a.toJson();
+            JSONObject info = AlarmStore.nextInfo(app, a, now);
+            item.put("desc", info.optString("desc", a.desc));
+            item.put("nextInfo", info);
+            arr.put(item);
+        }
+        return ok(new JSONObject().put("alarms", arr));
+    }
+
+    private HttpServer.Response handleAlarmSave(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        Alarm a = Alarm.fromJson(body);
+        if (a.hour < 0 || a.hour > 23) {
+            a.hour = 7;
+        }
+        if (a.minute < 0 || a.minute > 59) {
+            a.minute = 0;
+        }
+        if (a.label == null || a.label.trim().length() == 0) {
+            a.label = "闹钟";
+        }
+        if (!a.hasRules()) {
+            JSONArray r = new JSONArray();
+            r.put(Alarm.rule("daily"));
+            a.rules = r;
+        }
+        AlarmStore.save(app, a);
+        Alarm saved = AlarmStore.get(app, a.id);
+        JSONObject out = saved == null ? a.toJson() : saved.toJson();
+        if (saved != null) {
+            out.put("nextInfo", AlarmStore.nextInfo(app, saved, System.currentTimeMillis()));
+            out.put("desc", out.optJSONObject("nextInfo").optString("desc", saved.desc));
+        }
+        return ok(new JSONObject().put("alarm", out));
+    }
+
+    private HttpServer.Response handleAlarmDelete(HttpServer.Request req) throws JSONException {
+        String id = req.queryParam("id", "").trim();
+        if (id.length() == 0) {
+            return error(400, "缺少闹钟 ID");
+        }
+        AlarmStore.delete(app, id);
+        return ok(new JSONObject().put("deleted", id));
+    }
+
+    private HttpServer.Response handleAlarmToggle(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String id = body.optString("id", "").trim();
+        Alarm existing = AlarmStore.get(app, id);
+        if (existing == null) {
+            return error(404, "闹钟不存在");
+        }
+        boolean enabled = body.has("enabled") ? body.optBoolean("enabled", true) : !existing.enabled;
+        AlarmStore.setEnabled(app, id, enabled);
+        Alarm updated = AlarmStore.get(app, id);
+        return ok(new JSONObject().put("alarm", updated == null ? existing.toJson() : updated.toJson()));
+    }
+
+    private HttpServer.Response handleAlarmSkip(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String id = body.optString("id", "").trim();
+        Alarm existing = AlarmStore.get(app, id);
+        if (existing == null) {
+            return error(404, "闹钟不存在");
+        }
+        existing.skipNext = body.has("skipNext") ? body.optBoolean("skipNext", false) : !existing.skipNext;
+        AlarmStore.save(app, existing);
+        Alarm updated = AlarmStore.get(app, id);
+        return ok(new JSONObject().put("alarm", updated == null ? existing.toJson() : updated.toJson()));
+    }
+
+    private HttpServer.Response handleAlarmPreview(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        Alarm a = Alarm.fromJson(body);
+        ensureCoreNonMic();
+        JSONObject info = AlarmStore.nextInfo(app, a, System.currentTimeMillis());
+        return ok(new JSONObject().put("nextInfo", info));
+    }
+
+    private HttpServer.Response handleHolidayStatus() throws JSONException {
+        ensureCoreNonMic();
+        return ok(AlarmStore.holidayStatus(app));
+    }
+
+    private HttpServer.Response handleHolidayRefresh(HttpServer.Request req) throws JSONException {
+        ensureCoreNonMic();
+        int y = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR);
+        JSONObject cmd = new JSONObject()
+                .put("cmd", "holiday_refresh")
+                .put("years", new JSONArray().put(y - 1).put(y).put(y + 1));
+        long after = hub.currentCmdSeq("holiday_refresh");
+        CoreBridge.request(cmd.toString());
+        JSONObject res = hub.awaitCommandResult("holiday_refresh", after, 18_000L);
+        JSONObject st = AlarmStore.holidayStatus(app);
+        if (res != null && !res.optBoolean("ok", true)) {
+            return error(502, res.optString("reply", "更新节假日数据失败"));
+        }
+        return ok(st);
+    }
+
+    private HttpServer.Response handleTimerCreate(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        long ms = body.optLong("ms", 0L);
+        if (ms <= 0 && body.has("seconds")) {
+            ms = body.optLong("seconds", 0L) * 1000L;
+        }
+        if (ms <= 0 && body.has("minutes")) {
+            ms = body.optLong("minutes", 0L) * 60_000L;
+        }
+        String label = body.optString("label", "");
+        JSONObject res = SkillRouter.get(app).createTimer(ms, label, false);
+        if (!res.optBoolean("ok", false)) {
+            return error(400, res.optString("msg", "创建倒计时失败"));
+        }
+        res.put("timers", SkillRouter.get(app).listTimers());
+        return ok(res);
+    }
+
+    // ---------------------------------------------------------------- 相册与上传
+
+    private File builtinAlbumDir() {
+        File d = new File(app.getFilesDir(), "album");
+        if (!d.isDirectory()) {
+            d.mkdirs();
+        }
+        return d;
+    }
+
+    private File resolveStorageBase() {
+        File a = new File("/storage/emulated/0");
+        if (a.isDirectory()) {
+            return a;
+        }
+        File b = new File("/sdcard");
+        if (b.isDirectory()) {
+            return b;
+        }
+        File c = Environment.getExternalStorageDirectory();
+        if (c != null && c.isDirectory()) {
+            return c;
+        }
+        return builtinAlbumDir();
+    }
+
+    private HttpServer.Response handleAlbumFolders(HttpServer.Request req) throws JSONException {
+        File builtin = builtinAlbumDir();
+        String path = req.queryParam("path", "").trim();
+        File cur = path.length() == 0 ? resolveStorageBase() : new File(path);
+        if (!cur.isDirectory()) {
+            cur = builtin;
+        }
+
+        JSONObject out = new JSONObject();
+        out.put("builtinFolder", builtin.getAbsolutePath());
+        out.put("builtinCount", PhotoStore.list(app, builtin.getAbsolutePath()).size());
+        out.put("current", cur.getAbsolutePath());
+        File parent = cur.getParentFile();
+        out.put("parent", parent == null ? "" : parent.getAbsolutePath());
+        out.put("hasImagesPermission", Perms.hasImages(app));
+
+        JSONArray list = new JSONArray();
+        File[] subs = null;
+        if (cur.equals(builtin) || Perms.hasImages(app) || cur.canRead()) {
+            subs = cur.listFiles(new FileFilter() {
+                @Override
+                public boolean accept(File f) {
+                    return f.isDirectory() && !f.getName().startsWith(".");
+                }
+            });
+        }
+        if (subs != null) {
+            List<File> dirs = new ArrayList<File>();
+            Collections.addAll(dirs, subs);
+            Collections.sort(dirs, new Comparator<File>() {
+                @Override
+                public int compare(File a, File b) {
+                    return a.getName().compareToIgnoreCase(b.getName());
+                }
+            });
+            for (File d : dirs) {
+                JSONObject item = new JSONObject();
+                item.put("name", d.getName());
+                item.put("path", d.getAbsolutePath());
+                item.put("count", PhotoStore.list(app, d.getAbsolutePath()).size());
+                list.put(item);
+            }
+        } else {
+            out.put("blocked", true);
+        }
+        out.put("folders", list);
+        return ok(out);
+    }
+
+    private HttpServer.Response handleAlbumPhotos(HttpServer.Request req) throws JSONException {
+        String folder = req.queryParam("folder", "").trim();
+        if (folder.length() == 0) {
+            folder = Prefs.getString(app, "album.folder", "");
+        }
+        if (folder.length() == 0) {
+            folder = builtinAlbumDir().getAbsolutePath();
+        }
+        List<String> paths = PhotoStore.list(app, folder);
+        String builtinPath = canonical(builtinAlbumDir());
+        JSONArray arr = new JSONArray();
+        for (int i = 0; i < paths.size(); i++) {
+            File f = new File(paths.get(i));
+            JSONObject o = new JSONObject();
+            o.put("name", f.getName());
+            o.put("path", f.getAbsolutePath());
+            o.put("size", f.length());
+            String fp = canonical(f);
+            o.put("deletable", builtinPath.length() > 0 && fp.startsWith(builtinPath + File.separator));
+            arr.put(o);
+        }
+        return ok(new JSONObject().put("folder", folder).put("photos", arr));
+    }
+
+    private HttpServer.Response handleAlbumThumb(HttpServer.Request req) {
+        String rawPath = req.queryParam("path", "").trim();
+        if (rawPath.length() == 0) {
+            return error(400, "缺少 path 参数");
+        }
+        File target = new File(rawPath);
+        if (!isAllowedImageFile(target)) {
+            return error(403, "无权访问该路径");
+        }
+        Bitmap bmp = PhotoStore.load(target.getAbsolutePath(), 360, 360);
+        if (bmp == null) {
+            return error(404, "图片无法解码");
+        }
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        bmp.compress(Bitmap.CompressFormat.JPEG, 82, bos);
+        return HttpServer.Response.bytes(200, "image/jpeg", bos.toByteArray())
+                .header("Cache-Control", "private, max-age=300");
+    }
+
+    private HttpServer.Response handleAlbumUpload(HttpServer.Request req) throws JSONException {
+        if (req.body == null || req.body.length == 0) {
+            return error(400, "上传图片内容为空");
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(req.body, 0, req.body.length, opts);
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+            return error(400, "不是有效的图片文件");
+        }
+        String name = WebConfigHelper.safeUploadFileName(req.queryParam("name", ""));
+        File dir = builtinAlbumDir();
+        File out = new File(dir, name);
+        if (out.exists()) {
+            int dot = name.lastIndexOf('.');
+            String stem = dot > 0 ? name.substring(0, dot) : name;
+            String ext = dot > 0 ? name.substring(dot) : ".jpg";
+            out = new File(dir, stem + "_" + (System.currentTimeMillis() % 100000) + ext);
+        }
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(out);
+            fos.write(req.body);
+            fos.flush();
+        } catch (Exception e) {
+            return error(500, "保存图片失败：" + e.getMessage());
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        PhotoStore.clearCache();
+
+        boolean autoUse = "1".equals(req.queryParam("autoUse", "1"))
+                || "true".equalsIgnoreCase(req.queryParam("autoUse", "true"));
+        if (autoUse) {
+            String curFolder = Prefs.getString(app, "album.folder", "");
+            JSONObject alb = new JSONObject();
+            if (curFolder.length() == 0) {
+                alb.put("folder", dir.getAbsolutePath());
+                alb.put("enabled", true);
+            } else {
+                // 通知 AlbumView 重载图片列表
+                alb.put("enabled", Prefs.getBool(app, "album.enabled", true));
+            }
+            Prefs.patch(app, new JSONObject().put("album", alb));
+        }
+
+        return ok(new JSONObject()
+                .put("file", out.getName())
+                .put("path", out.getAbsolutePath())
+                .put("folder", dir.getAbsolutePath())
+                .put("width", opts.outWidth)
+                .put("height", opts.outHeight));
+    }
+
+    private HttpServer.Response handleAlbumPhotoDelete(HttpServer.Request req) throws JSONException {
+        String name = req.queryParam("name", "").trim();
+        if (name.length() == 0) {
+            return error(400, "缺少文件名");
+        }
+        File dir = builtinAlbumDir();
+        File f = new File(dir, new File(name).getName());
+        String dirCan = canonical(dir);
+        String fileCan = canonical(f);
+        if (dirCan.length() == 0 || !fileCan.startsWith(dirCan + File.separator)) {
+            return error(403, "仅允许删除内置相册目录中的照片");
+        }
+        if (!f.isFile() || !f.delete()) {
+            return error(404, "文件不存在或无法删除");
+        }
+        PhotoStore.clearCache();
+        Prefs.patch(app, new JSONObject().put("album",
+                new JSONObject().put("enabled", Prefs.getBool(app, "album.enabled", false))));
+        return ok(new JSONObject().put("deleted", f.getName()));
+    }
+
+    private boolean isAllowedImageFile(File target) {
+        if (!target.isFile()) {
+            return false;
+        }
+        String cand = canonical(target);
+        if (cand.length() == 0) {
+            return false;
+        }
+        String low = cand.toLowerCase(Locale.US);
+        if (!low.endsWith(".jpg") && !low.endsWith(".jpeg") && !low.endsWith(".png")
+                && !low.endsWith(".webp") && !low.endsWith(".bmp")) {
+            return false;
+        }
+        String builtin = canonical(builtinAlbumDir());
+        if (builtin.length() > 0 && cand.startsWith(builtin + File.separator)) {
+            return true;
+        }
+        String configured = Prefs.getString(app, "album.folder", "");
+        if (configured.length() > 0) {
+            String cfgCan = canonical(new File(configured));
+            if (cfgCan.length() > 0 && cand.startsWith(cfgCan + File.separator)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String canonical(File f) {
+        try {
+            return f.getCanonicalPath();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    // ---------------------------------------------------------------- Web 后台自身配置
+
+    private HttpServer.Response handleWebConfig(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        boolean enabled = body.has("enabled")
+                ? body.optBoolean("enabled", true)
+                : Prefs.getBool(app, "web.enabled", true);
+        int port = body.has("port")
+                ? WebConfigHelper.clampPort(body.optInt("port", 8080))
+                : Prefs.getInt(app, "web.port", 8080);
+        boolean showHint = body.has("showHint")
+                ? body.optBoolean("showHint", true)
+                : Prefs.getBool(app, "web.showHint", true);
+
+        String pin = Prefs.getString(app, "web.pin", "");
+        boolean pinChanged = false;
+        if (body.optBoolean("clearPin", false)) {
+            pin = "";
+            pinChanged = true;
+        } else if (body.has("pin")) {
+            String nextPin = body.optString("pin", "").trim();
+            if (!nextPin.equals(pin)) {
+                pin = nextPin;
+                pinChanged = true;
+            }
+        }
+
+        int oldPort = Prefs.getInt(app, "web.port", 8080);
+        boolean oldEnabled = Prefs.getBool(app, "web.enabled", true);
+
+        JSONObject webPatch = new JSONObject()
+                .put("enabled", enabled)
+                .put("port", port)
+                .put("pin", pin)
+                .put("showHint", showHint);
+        Prefs.patch(app, new JSONObject().put("web", webPatch));
+        if (pinChanged) {
+            auth.setPin(pin);
+        }
+
+        boolean needRestart = (enabled != oldEnabled) || (port != oldPort);
+        if (needRestart) {
+            server.scheduleReload(350L);
+        }
+
+        JSONObject resp = new JSONObject();
+        resp.put("enabled", enabled);
+        resp.put("port", port);
+        resp.put("hasPin", pin.length() > 0);
+        resp.put("showHint", showHint);
+        resp.put("restarting", needRestart);
+        resp.put("urls", new JSONArray(NetUtil.urls(port)));
+        HttpServer.Response r = ok(resp);
+        if (pinChanged && pin.length() == 0) {
+            r.addCookie(auth.buildClearCookie());
+        }
+        return r;
+    }
+
+    // ---------------------------------------------------------------- 工具方法
+
+    private void ensureCoreNonMic() {
+        if (!CoreBridge.get().isInited()) {
+            CoreBridge.get().ensureInit(app);
+        }
+        CoreBridge.get().startEventPump();
+    }
+
+    private JSONObject readVolumeJson() throws JSONException {
+        JSONObject v = new JSONObject();
+        AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) {
+            v.put("percent", 0);
+            v.put("muted", false);
+            return v;
+        }
+        int max = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+        int pct = Math.round(cur * 100f / max);
+        boolean muted = cur == 0;
+        if (Build.VERSION.SDK_INT >= 23) {
+            try {
+                muted = Api23Audio.isMuted(am);
+            } catch (Throwable ignored) {
+            }
+        }
+        v.put("current", cur);
+        v.put("max", max);
+        v.put("percent", pct);
+        v.put("muted", muted);
+        return v;
+    }
+
+    private JSONObject deviceInfoJson() throws JSONException {
+        JSONObject d = new JSONObject();
+        d.put("appVersion", appVersionString());
+        d.put("model", Build.MODEL == null ? "未知" : Build.MODEL);
+        d.put("device", Build.DEVICE == null ? "未知" : Build.DEVICE);
+        d.put("android", "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")");
+        d.put("abi", abiString());
+        return d;
+    }
+
+    private String appVersionString() {
+        try {
+            PackageInfo pi = app.getPackageManager().getPackageInfo(app.getPackageName(), 0);
+            long code = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+            return (pi.versionName == null ? "1.6.0" : pi.versionName) + " (" + code + ")";
+        } catch (Throwable t) {
+            return "1.6.0";
+        }
+    }
+
+    private static String abiString() {
+        try {
+            if (Build.VERSION.SDK_INT >= 21 && Build.SUPPORTED_ABIS != null
+                    && Build.SUPPORTED_ABIS.length > 0) {
+                return Build.SUPPORTED_ABIS[0];
+            }
+            return Build.CPU_ABI == null ? "未知" : Build.CPU_ABI;
+        } catch (Throwable t) {
+            return "未知";
+        }
+    }
+
+    private byte[] readAsset(String assetPath) {
+        InputStream in = null;
+        try {
+            in = app.getAssets().open(assetPath);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static byte[] readFileBytes(File f) throws Exception {
+        InputStream in = new java.io.FileInputStream(f);
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream((int) Math.max(256, f.length()));
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } finally {
+            try {
+                in.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean isGet(HttpServer.Request req) {
+        return "GET".equals(req.method);
+    }
+
+    private static boolean isPost(HttpServer.Request req) {
+        return "POST".equals(req.method);
+    }
+
+    private static JSONObject bodyJson(HttpServer.Request req) throws JSONException {
+        String raw = req.bodyText().trim();
+        if (raw.length() == 0) {
+            return new JSONObject();
+        }
+        return new JSONObject(raw);
+    }
+
+    private static HttpServer.Response ok(JSONObject data) throws JSONException {
+        if (!data.has("ok")) {
+            data.put("ok", true);
+        }
+        return HttpServer.Response.json(200, data.toString());
+    }
+
+    private static HttpServer.Response error(int status, String msg) {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("ok", false);
+            o.put("msg", msg == null ? "请求失败" : msg);
+        } catch (JSONException ignored) {
+        }
+        return HttpServer.Response.json(status, o.toString());
+    }
+
+    private static final class Api23Audio {
+        static boolean isMuted(AudioManager am) {
+            return am.isStreamMute(AudioManager.STREAM_MUSIC);
+        }
+    }
+}

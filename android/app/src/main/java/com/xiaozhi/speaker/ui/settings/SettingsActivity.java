@@ -32,6 +32,7 @@ import com.xiaozhi.speaker.ui.kit.Theme;
 import com.xiaozhi.speaker.ui.kit.Toast2;
 import com.xiaozhi.speaker.ui.kit.Ui;
 import com.xiaozhi.speaker.util.Perms;
+import com.xiaozhi.speaker.web.WebAdminServer;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -59,6 +60,7 @@ public class SettingsActivity extends Activity {
     private TextView micValue;
     private TextView cloudValue;
     private TextView errorValue;
+    private SettingsRow webRow;
 
     private BroadcastReceiver evReceiver;
     private boolean appliedDark;
@@ -281,6 +283,18 @@ public class SettingsActivity extends Activity {
         errorValue.setText(err.length() == 0 ? "无" : err);
         errorValue.setTextColor(err.length() == 0 ? Theme.TEXT_FAINT : Theme.RED);
 
+        if (webRow != null) {
+            boolean webOn = Prefs.getBool(this, "web.enabled", true);
+            WebAdminServer srv = WebAdminServer.get(this);
+            if (!webOn) {
+                webRow.subtitle("已关闭 · 点此开启局域网管理后台");
+            } else if (srv.isRunning()) {
+                webRow.subtitle("运行中 · " + srv.primaryUrl());
+            } else {
+                webRow.subtitle("局域网浏览器配置与远控 · 端口 " + Prefs.getInt(this, "web.port", 8080));
+            }
+        }
+
         loadTemplates();
     }
 
@@ -357,6 +371,13 @@ public class SettingsActivity extends Activity {
 
         SettingsSection sys = page.section("系统");
         link(sys, IconDraw.ALARM, "闹钟", "起床闹钟、贪睡与天气播报", AlarmListActivity.class);
+        webRow = sys.row(IconDraw.WIFI, "Web 后台管理", "局域网浏览器配置与远控", true);
+        Ui.clickable(webRow, new Runnable() {
+            @Override
+            public void run() {
+                startActivity(new Intent(SettingsActivity.this, WebSettingsActivity.class));
+            }
+        });
         link(sys, IconDraw.INFO, "关于与自检", "版本、核心、隐私与开源许可", AboutActivity.class);
     }
 

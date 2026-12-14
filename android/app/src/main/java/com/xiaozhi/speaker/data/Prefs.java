@@ -50,7 +50,8 @@ public final class Prefs {
             + "\"skills\":{\"enabled\":true,\"announceTrack\":true},"
             + "\"xiaozhi\":{\"enabled\":true,\"otaUrl\":\"https://api.tenclass.net/xiaozhi/ota/\","
             + "\"wsUrl\":\"\",\"token\":\"\",\"deviceMac\":\"\",\"clientId\":\"\","
-            + "\"mode\":\"auto\",\"asrMode\":\"cloud\"}"
+            + "\"mode\":\"auto\",\"asrMode\":\"cloud\"},"
+            + "\"web\":{\"enabled\":true,\"port\":8080,\"pin\":\"\",\"showHint\":true}"
             + "}";
 
     private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();
@@ -209,6 +210,56 @@ public final class Prefs {
         for (Listener l : LISTENERS) {
             try {
                 l.onConfigChanged(cfg);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * 恢复出厂默认配置，但保留设备绑定身份（deviceMac/clientId）与 Web 后台配置（避免无屏设备失联）。
+     */
+    public static synchronized void resetToDefaults(Context c) {
+        JSONObject cur = config(c);
+        String mac = "";
+        String cid = "";
+        JSONObject webKeep = null;
+        try {
+            JSONObject xz = cur.optJSONObject("xiaozhi");
+            if (xz != null) {
+                mac = xz.optString("deviceMac", "");
+                cid = xz.optString("clientId", "");
+            }
+            JSONObject w = cur.optJSONObject("web");
+            if (w != null) {
+                webKeep = new JSONObject(w.toString());
+            }
+        } catch (Throwable ignored) {
+        }
+        JSONObject fresh;
+        try {
+            fresh = new JSONObject(DEFAULTS);
+            JSONObject xz = fresh.optJSONObject("xiaozhi");
+            if (xz != null) {
+                if (mac.length() > 0) {
+                    xz.put("deviceMac", mac);
+                }
+                if (cid.length() > 0) {
+                    xz.put("clientId", cid);
+                }
+            }
+            if (webKeep != null) {
+                fresh.put("web", webKeep);
+            }
+        } catch (JSONException e) {
+            fresh = new JSONObject();
+        }
+        ensureIdentity(c, fresh);
+        cache = fresh;
+        sp(c).edit().putString(KEY, fresh.toString()).apply();
+        CoreBridge.get().setConfig(fresh.toString());
+        for (Listener l : LISTENERS) {
+            try {
+                l.onConfigChanged(fresh);
             } catch (Throwable ignored) {
             }
         }

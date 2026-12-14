@@ -185,6 +185,9 @@ public final class SkillRouter {
                 case "askWeather":
                     askWeather();
                     break;
+                case "askWebUrl":
+                    askWebUrl();
+                    break;
                 case "stop":
                     // 停止一切发声：音乐 + 技能确认语（云端播报由服务自己收口）
                     music.stop();
@@ -201,49 +204,109 @@ public final class SkillRouter {
         }
     }
 
-    // ---------------------------------------------------------------- 计时器
+    /** 缓存最近一次天气（供 Web 后台总览使用）。 */
+    public JSONObject lastWeather() {
+        return lastWeather;
+    }
 
-    private void onTimer(long ms, String labelRaw) {
+    /** 列出未过期的倒计时（供 Web 后台查看）。 */
+    public synchronized JSONArray listTimers() {
+        JSONArray arr = timers();
+        JSONArray keep = new JSONArray();
+        JSONArray out = new JSONArray();
+        long now = System.currentTimeMillis();
+        boolean pruned = false;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) {
+                continue;
+            }
+            long at = o.optLong("at", 0L);
+            if (at <= now) {
+                pruned = true;
+                continue;
+            }
+            keep.put(o);
+            try {
+                JSONObject item = new JSONObject();
+                item.put("id", o.optString("id", ""));
+                item.put("at", at);
+                item.put("remainSec", Math.max(0L, (at - now + 999L) / 1000L));
+                item.put("label", o.optString("label", ""));
+                out.put(item);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (pruned) {
+            saveTimers(keep);
+        }
+        return out;
+    }
+
+    /** 创建倒计时（供 Web 后台或本地技能统一使用）。 */
+    public synchronized JSONObject createTimer(long ms, String labelRaw, boolean speak) {
+        JSONObject res = new JSONObject();
         String label = labelRaw == null ? "" : labelRaw.trim();
         if (ms <= 0) {
-            say("要计时多久呢？可以说「十分钟后提醒我」");
-            return;
+            try {
+                res.put("ok", false);
+                res.put("msg", "倒计时时长必须大于 0");
+            } catch (Throwable ignored) {
+            }
+            return res;
         }
         long at = System.currentTimeMillis() + ms;
         String id = TIMER_ID_PREFIX + at;
         AlarmManager am = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
         if (am == null) {
-            say("这台设备不支持定时器");
-            return;
+            try {
+                res.put("ok", false);
+                res.put("msg", "这台设备不支持定时器");
+            } catch (Throwable ignored) {
+            }
+            return res;
         }
         PendingIntent pi = timerIntent(id, label, at);
         try {
             if (Build.VERSION.SDK_INT >= 23) {
                 am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
             } else {
-                // API 19 起 setExact 语义已精确
                 am.setExact(AlarmManager.RTC_WAKEUP, at, pi);
             }
         } catch (Throwable t) {
-            // 部分 ROM 限制精确闹钟（省电策略/权限被撤）：退化为非精确，至少还能响
             Log.w(TAG, "setExact failed, fallback to set()", t);
             try {
                 am.set(AlarmManager.RTC_WAKEUP, at, pi);
             } catch (Throwable t2) {
                 Log.w(TAG, "set() also failed", t2);
-                say("定时器排不上，可能被系统限制");
-                return;
+                try {
+                    res.put("ok", false);
+                    res.put("msg", "定时器排不上，可能被系统限制");
+                } catch (Throwable ignored) {
+                }
+                return res;
             }
         }
         rememberTimer(id, at, label);
-        say("好的，" + humanDuration(ms) + "后提醒你" + (label.length() > 0 ? label : ""));
+        if (speak) {
+            say("好的，" + humanDuration(ms) + "后提醒你" + (label.length() > 0 ? label : ""));
+        }
+        try {
+            res.put("ok", true);
+            res.put("id", id);
+            res.put("at", at);
+            res.put("label", label);
+        } catch (Throwable ignored) {
+        }
+        return res;
     }
 
-    /** 取消所有还没响的计时器。 */
-    private void onTimerCancel() {
+    /** 取消所有还没响的倒计时，返回取消数量。 */
+    public synchronized int cancelTimers(boolean speak) {
         AlarmManager am = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
         JSONArray arr = timers();
-        boolean any = false;
+        int count = 0;
+        long now = System.currentTimeMillis();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) {
@@ -256,13 +319,36 @@ public final class SkillRouter {
             String label = o.optString("label", "");
             try {
                 am.cancel(timerIntent(id, label, o.optLong("at", 0L)));
-                any = true;
+                if (o.optLong("at", 0L) > now) {
+                    count++;
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "cancel timer failed", t);
             }
         }
         saveTimers(new JSONArray());
-        say(any ? "已取消计时" : "现在没有正在计时的提醒");
+        if (speak) {
+            say(count > 0 ? "已取消计时" : "现在没有正在计时的提醒");
+        }
+        return count;
+    }
+
+    // ---------------------------------------------------------------- 计时器
+
+    private void onTimer(long ms, String labelRaw) {
+        if (ms <= 0) {
+            say("要计时多久呢？可以说「十分钟后提醒我」");
+            return;
+        }
+        JSONObject r = createTimer(ms, labelRaw, true);
+        if (!r.optBoolean("ok", false)) {
+            say(r.optString("msg", "定时器排不上"));
+        }
+    }
+
+    /** 取消所有还没响的计时器。 */
+    private void onTimerCancel() {
+        cancelTimers(true);
     }
 
     /** 到点后的登记清理（TimerReceiver 调用）。 */
@@ -551,6 +637,26 @@ public final class SkillRouter {
         say(city.length() > 0
                 ? "还没获取到" + city + "的天气，正在刷新，稍后再问我一次"
                 : "还没获取到天气，先到设置里填一下城市");
+    }
+
+    /** 播报本机 Web 后台访问地址（无屏设备实用技能）。 */
+    private void askWebUrl() {
+        if (!Prefs.getBool(app, "web.enabled", true)) {
+            say("Web 后台管理当前未开启，请在设备设置或使用 ADB 开启");
+            return;
+        }
+        com.xiaozhi.speaker.web.WebAdminServer srv = com.xiaozhi.speaker.web.WebAdminServer.get(app);
+        int port = srv.boundPort();
+        if (port <= 0) {
+            port = Prefs.getInt(app, "web.port", 8080);
+        }
+        java.util.List<String> ips = com.xiaozhi.speaker.web.NetUtil.localIpv4List();
+        if (ips.isEmpty()) {
+            say("Web 后台运行在端口 " + port + "，但当前还没连上局域网，请先检查 Wi-Fi");
+            return;
+        }
+        String ipSpoken = ips.get(0).replace(".", " 点 ");
+        say("Web 后台已开启，请在手机或电脑浏览器访问 " + ipSpoken + "，端口 " + port);
     }
 
     // ---------------------------------------------------------------- 天气缓存
