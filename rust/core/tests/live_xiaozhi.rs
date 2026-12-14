@@ -98,8 +98,8 @@ fn live_session_hello_and_reply() {
                     println!("首个 Opus 包 {} 字节", b.len());
                 }
             }
-            Ok(Some(WsEvent::Closed(why))) => {
-                println!("连接关闭：{}", why);
+            Ok(Some(WsEvent::Closed { reason, .. })) => {
+                println!("连接关闭：{}", reason);
                 break;
             }
             Ok(None) => {}

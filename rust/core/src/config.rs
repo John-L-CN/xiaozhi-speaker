@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::book::BookConfig;
 use crate::music::MusicConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -18,6 +19,7 @@ pub struct Config {
     pub ui: UiCfg,
     pub album: AlbumCfg,
     pub music: MusicConfig,
+    pub book: BookConfig,
     pub skills: SkillsCfg,
     pub xiaozhi: XiaozhiCfg,
     pub web: WebCfg,
@@ -202,6 +204,7 @@ impl Default for Config {
             ui: UiCfg::default(),
             album: AlbumCfg::default(),
             music: MusicConfig::default(),
+            book: BookConfig::default(),
             skills: SkillsCfg::default(),
             xiaozhi: XiaozhiCfg::default(),
             web: WebCfg::default(),
@@ -232,9 +235,9 @@ impl Default for DialogCfg {
             followup_ms: 6000,
             max_turns: 12,
             barge_in: "keyword".to_string(),
-            barge_ratio: 1.45,
+            barge_ratio: 1.85,
             barge_min_ms: 320,
-            barge_grace_ms: 260,
+            barge_grace_ms: 500,
         }
     }
 }

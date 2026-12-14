@@ -39,6 +39,11 @@ public final class XiaozhiAudio {
         void onDrained();
     }
 
+    /** 首次真正写出 PCM 到 AudioTrack 时回调（用于对齐回声门启动时机）。 */
+    public interface OnFirstAudio {
+        void onFirstAudio();
+    }
+
     // ---- 下行 ----
     private final Object lock = new Object();
     private final byte[] pkt = new byte[PKT_MAX];
@@ -49,6 +54,7 @@ public final class XiaozhiAudio {
     private volatile boolean streamEnded;
     private volatile boolean wroteAny;
     private volatile OnDrained onDrained;
+    private volatile OnFirstAudio onFirstAudio;
     private Thread thread;
     private volatile boolean run;
     /** 播放线程的唤醒监视器：没在播时报 0 唤醒，开播/退出时 notify 叫醒它。 */
@@ -105,6 +111,11 @@ public final class XiaozhiAudio {
     /** 设置下行 Opus 全部排空并播放完毕的回调。 */
     public void setOnDrained(OnDrained cb) {
         this.onDrained = cb;
+    }
+
+    /** 设置首次真实写入 AudioTrack 的回调。 */
+    public void setOnFirstAudio(OnFirstAudio cb) {
+        this.onFirstAudio = cb;
     }
 
     /** 通知下行流已结束：不立刻截断 AudioTrack，等队列和硬件缓冲播完再回调 {@link OnDrained}。 */
@@ -339,6 +350,7 @@ public final class XiaozhiAudio {
                 noteCodecFailure();
                 continue;
             }
+            boolean fireFirst = false;
             synchronized (lock) {
                 AudioTrack t = track;
                 if (!playing || t == null) {
@@ -347,11 +359,20 @@ public final class XiaozhiAudio {
                 try {
                     // write 是阻塞的，天然按 60 ms 一包节流；stopPlayback 的 pause/flush 会让它立刻返回
                     t.write(pcmOut, 0, samples);
-                    wroteAny = true;
+                    if (!wroteAny) {
+                        wroteAny = true;
+                        fireFirst = true;
+                    }
                 } catch (Throwable e) {
                     Logs.w(TAG, "track.write failed", e);
                     playing = false;
                     break;
+                }
+            }
+            if (fireFirst) {
+                OnFirstAudio cb = onFirstAudio;
+                if (cb != null) {
+                    cb.onFirstAudio();
                 }
             }
             downPackets++;

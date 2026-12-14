@@ -209,6 +209,35 @@ public final class WebApiHandler implements HttpServer.Handler {
             if ("/api/music/import".equals(path) && isPost(req)) {
                 return handleMusicImport(req);
             }
+            if ("/api/music/sources".equals(path)) {
+                if (isPost(req)) {
+                    return handleMusicSourceSave(req);
+                }
+                if ("DELETE".equals(req.method)) {
+                    return handleMusicSourceDelete(req);
+                }
+            }
+            if ("/api/music/sources/select".equals(path) && isPost(req)) {
+                return handleMusicSourceCmd(req, "music_source_select");
+            }
+            if ("/api/music/sources/toggle".equals(path) && isPost(req)) {
+                return handleMusicSourceCmd(req, "music_source_toggle");
+            }
+            if ("/api/music/sources/move".equals(path) && isPost(req)) {
+                return handleMusicSourceCmd(req, "music_source_move");
+            }
+            if ("/api/music/sources/test".equals(path) && isPost(req)) {
+                return handleMusicSourceTest(req);
+            }
+            if ("/api/book/test".equals(path) && isPost(req)) {
+                return handleBookTest(req);
+            }
+            if ("/api/book/list".equals(path) && (isGet(req) || isPost(req))) {
+                return handleBookList(req);
+            }
+            if ("/api/book/play".equals(path) && isPost(req)) {
+                return handleBookPlay(req);
+            }
             if ("/api/music/search".equals(path) && isPost(req)) {
                 return handleMusicSearch(req);
             }
@@ -395,8 +424,14 @@ public final class WebApiHandler implements HttpServer.Handler {
         engines.put("kwsReason", LocalKws.get().reason());
         engines.put("kwsWords", LocalKws.get().activeWords());
         engines.put("kwsThreshold", LocalKws.get().threshold());
-        engines.put("asrReady", LocalAsr.get().isReady());
-        engines.put("asrReason", LocalAsr.get().reason());
+        boolean asrReady = LocalAsr.get().isReady();
+        String asrMode = Prefs.getString(app, "xiaozhi.asrMode", "cloud");
+        String asrReason = LocalAsr.get().reason();
+        if (!asrReady && "cloud".equals(asrMode)) {
+            asrReason = "云端识别模式（无需加载端侧模型）";
+        }
+        engines.put("asrReady", asrReady);
+        engines.put("asrReason", asrReason);
         AsrModelManager mgr = AsrModelManager.get(app);
         engines.put("asrInstalled", mgr.isInstalled());
         engines.put("asrAssetsAvailable", mgr.assetsAvailable());
@@ -1074,8 +1109,139 @@ public final class WebApiHandler implements HttpServer.Handler {
             Prefs.patch(app, new JSONObject().put("music", music));
         }
         return ok(new JSONObject()
+                .put("count", res.optInt("count", 1))
                 .put("music", music == null ? new JSONObject() : music)
                 .put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
+    }
+
+    private HttpServer.Response handleMusicSourceSave(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        ensureCoreNonMic();
+        JSONObject src = body.optJSONObject("source");
+        JSONObject cmd = new JSONObject()
+                .put("cmd", "music_source_save")
+                .put("source", src != null ? src : body);
+        String raw = CoreBridge.request(cmd.toString());
+        JSONObject res = new JSONObject(raw);
+        if (!res.optBoolean("ok", false)) {
+            return error(400, res.optString("msg", "保存音源失败"));
+        }
+        JSONObject music = res.optJSONObject("music");
+        if (music != null) {
+            Prefs.patch(app, new JSONObject().put("music", music));
+        }
+        return ok(new JSONObject()
+                .put("music", music == null ? new JSONObject() : music)
+                .put("source", res.optJSONObject("source") == null ? new JSONObject() : res.optJSONObject("source"))
+                .put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
+    }
+
+    private HttpServer.Response handleMusicSourceDelete(HttpServer.Request req) throws JSONException {
+        String id = req.queryParam("id", "").trim();
+        if (id.length() == 0) {
+            id = bodyJson(req).optString("id", "").trim();
+        }
+        if (id.length() == 0) {
+            return error(400, "缺少音源 id");
+        }
+        ensureCoreNonMic();
+        String raw = CoreBridge.request(new JSONObject()
+                .put("cmd", "music_source_delete")
+                .put("id", id)
+                .toString());
+        JSONObject res = new JSONObject(raw);
+        if (!res.optBoolean("ok", false)) {
+            return error(400, res.optString("msg", "删除音源失败"));
+        }
+        JSONObject music = res.optJSONObject("music");
+        if (music != null) {
+            Prefs.patch(app, new JSONObject().put("music", music));
+        }
+        return ok(new JSONObject()
+                .put("music", music == null ? new JSONObject() : music)
+                .put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
+    }
+
+    private HttpServer.Response handleMusicSourceCmd(HttpServer.Request req, String cmdName) throws JSONException {
+        JSONObject body = bodyJson(req);
+        body.put("cmd", cmdName);
+        ensureCoreNonMic();
+        String raw = CoreBridge.request(body.toString());
+        JSONObject res = new JSONObject(raw);
+        if (!res.optBoolean("ok", false)) {
+            return error(400, res.optString("msg", "操作失败"));
+        }
+        JSONObject music = res.optJSONObject("music");
+        if (music != null) {
+            Prefs.patch(app, new JSONObject().put("music", music));
+        }
+        return ok(new JSONObject()
+                .put("music", music == null ? new JSONObject() : music)
+                .put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
+    }
+
+    private HttpServer.Response handleMusicSourceTest(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        JSONObject cmd = new JSONObject()
+                .put("cmd", "music_source_test")
+                .put("id", body.optString("id", "").trim());
+        return handleTestCmd("music_source_test", cmd, 20_000L);
+    }
+
+    private HttpServer.Response handleBookTest(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        JSONObject cmd = new JSONObject().put("cmd", "book_test");
+        if (body.has("baseUrl")) {
+            cmd.put("baseUrl", body.optString("baseUrl", "").trim());
+        }
+        if (body.has("token")) {
+            cmd.put("token", body.optString("token", "").trim());
+        }
+        return handleTestCmd("book_test", cmd, 15_000L);
+    }
+
+    private HttpServer.Response handleBookList(HttpServer.Request req) throws JSONException {
+        String kw;
+        int limit;
+        if (isGet(req)) {
+            kw = req.queryParam("keyword", req.queryParam("q", "")).trim();
+            limit = parseInt(req.queryParam("limit", "30"), 30);
+        } else {
+            JSONObject body = bodyJson(req);
+            kw = body.optString("keyword", body.optString("q", "")).trim();
+            limit = body.optInt("limit", 30);
+        }
+        JSONObject cmd = new JSONObject()
+                .put("cmd", "book_list")
+                .put("keyword", kw)
+                .put("limit", limit);
+        return handleTestCmd("book_list", cmd, 15_000L);
+    }
+
+    private HttpServer.Response handleBookPlay(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        ensureCoreNonMic();
+        JSONObject cmd = new JSONObject(body.toString());
+        cmd.put("cmd", "book_play");
+        long after = hub.currentCmdSeq("book_play");
+        CoreBridge.request(cmd.toString());
+        JSONObject res = hub.awaitCommandResult("book_play", after, 18_000L);
+        if (res == null) {
+            return error(504, "等待绘本服务响应超时");
+        }
+        if (!res.optBoolean("ok", false)) {
+            return error(400, res.optString("reply", res.optString("msg", "绘本播放失败")));
+        }
+        if (!SpeakerService.isRunning() && res.has("url")) {
+            final JSONObject playObj = new JSONObject(res.toString());
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    MusicPlayer.get(app).playResolved(playObj, false);
+                }
+            });
+        }
+        return ok(res);
     }
 
     private HttpServer.Response handleMusicSearch(HttpServer.Request req) throws JSONException {

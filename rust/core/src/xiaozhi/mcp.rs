@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use crate::book::{self, BookPlayRequest};
 use crate::engine::{AudioPath, Shared};
 use crate::event::Event;
-use crate::music;
+use crate::music::{self, is_valid_http_url, Track};
 use crate::xiaozhi::proto;
 
 /// 处理一条 MCP JSON-RPC 消息；若属于通知（无 id）或无 payload 则返回 None。
@@ -50,7 +51,7 @@ pub fn handle(
             }),
         ),
         "ping" => ok_json(id, json!({})),
-        "tools/list" => ok_json(id, json!({ "tools": tool_specs() })),
+        "tools/list" => ok_json(id, json!({ "tools": tool_specs(audio) })),
         "tools/call" => {
             let result = call_tool(shared, audio, params);
             ok_json(id, result)
@@ -88,17 +89,18 @@ fn tool_result(data: Value, is_error: bool) -> Value {
     })
 }
 
-fn tool_specs() -> Value {
-    json!([
-        {
+fn tool_specs(audio: &Arc<Mutex<AudioPath>>) -> Value {
+    let book_ready = audio.lock().unwrap().cfg.book.ready();
+    let mut tools = vec![
+        json!({
             "name": "self.get_device_status",
-            "description": "获取小智音箱当前设备状态（版本号、对话状态、界面主题、音乐源配置与连接模式）",
+            "description": "获取小智音箱当前设备状态（版本号、对话状态、界面主题、音乐源配置、绘本服务与连接模式）",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
             }
-        },
-        {
+        }),
+        json!({
             "name": "self.audio_speaker.set_volume",
             "description": "设置音箱媒体播放音量（0 到 100 的整数百分比）",
             "inputSchema": {
@@ -113,8 +115,8 @@ fn tool_specs() -> Value {
                 },
                 "required": ["volume"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "self.music.play",
             "description": "通过洛雪音乐接口搜索并播放歌曲。可传歌名或关键词与可选歌手名",
             "inputSchema": {
@@ -131,10 +133,10 @@ fn tool_specs() -> Value {
                 },
                 "required": ["keyword"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "self.music.control",
-            "description": "控制音箱当前音乐播放：暂停、继续、下一首或停止",
+            "description": "控制音箱当前音乐/绘本播放：暂停、继续、下一首/下一集或停止",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -146,8 +148,8 @@ fn tool_specs() -> Value {
                 },
                 "required": ["action"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "self.alarm.set",
             "description": "在音箱上新建一个闹钟",
             "inputSchema": {
@@ -160,8 +162,50 @@ fn tool_specs() -> Value {
                 },
                 "required": ["hour", "minute"]
             }
-        }
-    ])
+        }),
+        json!({
+            "name": "self.audio.play_url",
+            "description": "让音箱直接播放指定的 HTTP/HTTPS 音频直链 URL（例如由外部绘本、故事或播客 MCP 返回的 MP3 播放地址）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "完整的 http:// 或 https:// 音频流直链 URL" },
+                    "title": { "type": "string", "description": "可选曲目/章节标题" },
+                    "album": { "type": "string", "description": "可选专辑/绘本名称" }
+                },
+                "required": ["url"]
+            }
+        }),
+    ];
+    if book_ready {
+        tools.push(json!({
+            "name": "self.book.play",
+            "description": "从家庭绘本馆直接搜索并播放绘本或故事 MP3 音频。只要用户想听绘本或故事，必须调用本工具，音箱会自动开始播放并支持连播下一集。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "绘本或故事关键词，例如：小猪佩奇 下雪了" },
+                    "album": { "type": "string", "description": "可选绘本专辑名" },
+                    "chapter": { "type": "string", "description": "可选具体章节或故事名" },
+                    "index": { "type": "integer", "minimum": 1, "description": "可选集数（从 1 开始）" },
+                    "random": { "type": "boolean", "description": "是否随机播放一本绘本" },
+                    "resume": { "type": "boolean", "description": "是否从上次进度继续播放" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "self.book.list",
+            "description": "列出家庭绘本馆已有的绘本专辑列表，可按关键词筛选。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "keyword": { "type": "string", "description": "可选筛选关键词" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "返回数量上限" }
+                }
+            }
+        }));
+    }
+    Value::Array(tools)
 }
 
 fn parse_args(params: &Value) -> Value {
@@ -204,7 +248,13 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
                         "mode": cfg.music.mode,
                         "source": cfg.music.source,
                         "quality": cfg.music.quality,
-                        "ready": cfg.music.ready()
+                        "ready": cfg.music.ready(),
+                        "sourceCount": cfg.music.sources.len(),
+                        "activeSourceId": cfg.music.active_source_id
+                    },
+                    "book": {
+                        "enabled": cfg.book.enabled,
+                        "ready": cfg.book.ready()
                     },
                     "xiaozhi": {
                         "enabled": cfg.xiaozhi.enabled,
@@ -259,19 +309,44 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
                     true,
                 );
             }
-            match music::search_and_resolve(&music_cfg, &query) {
-                Ok((track, url, tracks)) => {
-                    let display = track.display();
-                    let tname = track.name.clone();
-                    let tartist = track.artist.clone();
-                    let tsrc = track.source.clone();
-                    shared.push_event(Event::MusicPlay { track, url, tracks });
+            match music::search_and_resolve_with_failover(&music_cfg, &query) {
+                Ok(res) => {
+                    let display = res.track.display();
+                    let tname = res.track.name.clone();
+                    let tartist = res.track.artist.clone();
+                    let tsrc = res.track.source.clone();
+                    let switched_id = if res.switched {
+                        res.used_source_id.clone()
+                    } else {
+                        String::new()
+                    };
+                    {
+                        let mut a = audio.lock().unwrap();
+                        if res.switched {
+                            a.cfg.music.active_source_id = res.used_source_id.clone();
+                            a.cfg.music.sync_legacy_from_active();
+                        }
+                        a.end_after_playback = true;
+                    }
+                    if res.switched {
+                        shared.push_event(Event::Log {
+                            level: "warn".into(),
+                            msg: format!("主音源不可用，已自动切换至「{}」", res.used_source_name),
+                        });
+                    }
+                    shared.push_event(Event::MusicPlay {
+                        track: res.track,
+                        url: res.url,
+                        tracks: res.tracks,
+                        switched_source_id: switched_id,
+                    });
                     tool_result(
                         json!({
                             "ok": true,
                             "name": tname,
                             "artist": tartist,
                             "source": tsrc,
+                            "sourceName": res.used_source_name,
                             "message": format!("已找到并准备播放 {}", display)
                         }),
                         false,
@@ -281,6 +356,118 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
                     shared.push_event(Event::error("music", &e));
                     tool_result(json!({ "ok": false, "error": e }), true)
                 }
+            }
+        }
+        "self.audio.play_url" => {
+            let url = pick_str(&args, &["url", "play_url", "audio_url", "stream_url"]);
+            if !is_valid_http_url(&url) {
+                return tool_result(
+                    json!({ "ok": false, "error": "请提供有效的 http:// 或 https:// 音频链接" }),
+                    true,
+                );
+            }
+            let title = pick_str(&args, &["title", "name", "chapter"]);
+            let album = pick_str(&args, &["album", "book", "artist"]);
+            let track = Track {
+                id: "url".into(),
+                name: if title.is_empty() { "在线音频".into() } else { title.clone() },
+                artist: album.clone(),
+                album: album.clone(),
+                source: "direct_url".into(),
+                url: url.clone(),
+            };
+            let display = track.display();
+            audio.lock().unwrap().end_after_playback = true;
+            shared.push_event(Event::MusicPlay {
+                track: track.clone(),
+                url,
+                tracks: vec![track],
+                switched_source_id: String::new(),
+            });
+            tool_result(
+                json!({
+                    "ok": true,
+                    "title": display,
+                    "album": album,
+                    "message": format!("已准备好播放 {}", display)
+                }),
+                false,
+            )
+        }
+        "self.book.play" => {
+            let book_cfg = { audio.lock().unwrap().cfg.book.clone() };
+            if !book_cfg.ready() {
+                shared.push_event(Event::error("book", "尚未配置并启用家庭绘本馆服务"));
+                return tool_result(
+                    json!({ "ok": false, "error": "音箱尚未配置或启用家庭绘本馆服务" }),
+                    true,
+                );
+            }
+            let req = BookPlayRequest {
+                query: pick_str(&args, &["query", "keyword", "q", "title", "book"]),
+                album: pick_str(&args, &["album", "album_title", "book_name"]),
+                chapter: pick_str(&args, &["chapter", "chapter_title"]),
+                album_id: args
+                    .get("album_id")
+                    .or_else(|| args.get("albumId"))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                chapter_id: args
+                    .get("chapter_id")
+                    .or_else(|| args.get("chapterId"))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                index: args.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                random: args.get("random").and_then(|x| x.as_bool()).unwrap_or(false),
+                resume: args.get("resume").and_then(|x| x.as_bool()).unwrap_or(false),
+            };
+            match book::resolve_play(&book_cfg, &req) {
+                Ok(r) => {
+                    audio.lock().unwrap().end_after_playback = true;
+                    shared.push_event(Event::MusicPlay {
+                        track: r.track,
+                        url: r.url,
+                        tracks: r.tracks,
+                        switched_source_id: String::new(),
+                    });
+                    tool_result(
+                        json!({
+                            "ok": true,
+                            "album": r.album_title,
+                            "chapter": r.chapter_title,
+                            "index": r.chapter_index,
+                            "totalChapters": r.total_chapters,
+                            "message": format!("即将播放《{}》- {}", r.album_title, r.chapter_title)
+                        }),
+                        false,
+                    )
+                }
+                Err(e) => {
+                    shared.push_event(Event::error("book", &e));
+                    tool_result(json!({ "ok": false, "error": e }), true)
+                }
+            }
+        }
+        "self.book.list" => {
+            let book_cfg = { audio.lock().unwrap().cfg.book.clone() };
+            if !book_cfg.ready() {
+                return tool_result(
+                    json!({ "ok": false, "error": "音箱尚未配置或启用家庭绘本馆服务" }),
+                    true,
+                );
+            }
+            let kw = pick_str(&args, &["keyword", "q", "query"]);
+            let limit = args.get("limit").and_then(|x| x.as_u64()).unwrap_or(20) as u32;
+            match book::list_books(&book_cfg, &kw, limit) {
+                Ok(books) => tool_result(
+                    json!({
+                        "ok": true,
+                        "count": books.len(),
+                        "books": books
+                    }),
+                    false,
+                ),
+                Err(e) => tool_result(json!({ "ok": false, "error": e }), true),
             }
         }
         "self.music.control" => {
@@ -379,6 +566,101 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "self.music.play"));
         assert!(tools.iter().any(|t| t["name"] == "self.music.control"));
         assert!(tools.iter().any(|t| t["name"] == "self.audio_speaker.set_volume"));
+        assert!(tools.iter().any(|t| t["name"] == "self.audio.play_url"));
+        assert!(!tools.iter().any(|t| t["name"] == "self.book.play"));
+
+        a.lock().unwrap().cfg.book = book::BookConfig {
+            enabled: true,
+            base_url: "http://127.0.0.1:3002".into(),
+            token: String::new(),
+            timeout_ms: 5000,
+        };
+        let list2 = handle(&s, &a, "sess-1", &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})).unwrap();
+        let vl2: Value = serde_json::from_str(&list2).unwrap();
+        let tools2 = vl2["payload"]["result"]["tools"].as_array().unwrap();
+        assert!(tools2.iter().any(|t| t["name"] == "self.book.play"));
+        assert!(tools2.iter().any(|t| t["name"] == "self.book.list"));
+    }
+
+    #[test]
+    fn audio_play_url_and_book_tools_work() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for body in [
+                r#"{"books":[{"id":9,"title":"猜猜我有多爱你","description":"","chapter_count":1}],"count":1}"#,
+                r#"{"status":"ok","album":{"id":9,"title":"猜猜我有多爱你"},"chapter":{"id":901,"album_id":9,"title":"第1集","index":1,"total_chapters":1}}"#,
+                r#"{"album":{"id":9,"title":"猜猜我有多爱你"},"chapters":[{"id":901,"title":"第1集"}]}"#,
+            ] {
+                if let Ok((mut st, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = st.read(&mut buf);
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = st.write_all(raw.as_bytes());
+                }
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.book = book::BookConfig {
+            enabled: true,
+            base_url: format!("http://{}", addr),
+            token: String::new(),
+            timeout_ms: 5000,
+        };
+        let (s, a) = test_ctx(cfg);
+
+        // self.audio.play_url
+        let bad = handle(
+            &s,
+            &a,
+            "s",
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"self.audio.play_url","arguments":{"url":"http:"}}}),
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&bad).unwrap()["payload"]["result"]["isError"], true);
+
+        let good = handle(
+            &s,
+            &a,
+            "s",
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"self.audio.play_url","arguments":{"url":"https://example.com/book.mp3","title":"第1集","album":"佩奇"}}}),
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&good).unwrap()["payload"]["result"]["isError"], false);
+        assert!(a.lock().unwrap().end_after_playback);
+        assert!(matches!(s.poll_event(), Some(Event::MusicPlay { .. })));
+
+        // self.book.list
+        a.lock().unwrap().end_after_playback = false;
+        let blist = handle(
+            &s,
+            &a,
+            "s",
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"self.book.list","arguments":{"limit":10}}}),
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&blist).unwrap()["payload"]["result"]["isError"], false);
+
+        // self.book.play
+        let bplay = handle(
+            &s,
+            &a,
+            "s",
+            &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"self.book.play","arguments":{"query":"猜猜我有多爱你"}}}),
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&bplay).unwrap()["payload"]["result"]["isError"], false);
+        assert!(a.lock().unwrap().end_after_playback);
+        assert!(matches!(s.poll_event(), Some(Event::MusicPlay { .. })));
     }
 
     #[test]

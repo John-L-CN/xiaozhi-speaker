@@ -65,13 +65,13 @@ public final class WebConfigHelper {
                 dialog.put("bargeIn", b);
             }
             if (dialog.has("bargeRatio")) {
-                dialog.put("bargeRatio", round(clamp(dialog.optDouble("bargeRatio", 1.45), 1.15, 2.60), 3));
+                dialog.put("bargeRatio", round(clamp(dialog.optDouble("bargeRatio", 1.85), 1.15, 2.60), 3));
             }
             if (dialog.has("bargeMinMs")) {
                 dialog.put("bargeMinMs", clampInt(dialog.optInt("bargeMinMs", 320), 160, 800));
             }
             if (dialog.has("bargeGraceMs")) {
-                dialog.put("bargeGraceMs", clampInt(dialog.optInt("bargeGraceMs", 260), 0, 2000));
+                dialog.put("bargeGraceMs", clampInt(dialog.optInt("bargeGraceMs", 500), 0, 2000));
             }
         }
 
@@ -167,17 +167,63 @@ public final class WebConfigHelper {
         JSONObject music = p.optJSONObject("music");
         if (music != null) {
             if (music.has("mode")) {
-                String m = music.optString("mode", "lx_api");
-                if (!"lx_api".equals(m) && !"lx_source".equals(m) && !"direct".equals(m)) {
-                    m = "lx_api";
-                }
-                music.put("mode", m);
+                music.put("mode", normMusicMode(music.optString("mode", "lx_api")));
             }
             if (music.has("timeoutMs")) {
                 music.put("timeoutMs", clampInt(music.optInt("timeoutMs", 15000), 1000, 120000));
             }
             if (music.has("limit")) {
                 music.put("limit", clampInt(music.optInt("limit", 8), 1, 30));
+            }
+            if (music.has("activeSourceId")) {
+                music.put("activeSourceId", music.optString("activeSourceId", "").trim());
+            }
+            if (music.has("sources")) {
+                JSONArray rawList = music.optJSONArray("sources");
+                JSONArray cleanList = new JSONArray();
+                if (rawList != null) {
+                    int cap = Math.min(rawList.length(), 50);
+                    for (int i = 0; i < cap; i++) {
+                        JSONObject item = rawList.optJSONObject(i);
+                        if (item == null) {
+                            continue;
+                        }
+                        JSONObject cItem = new JSONObject();
+                        cItem.put("id", item.optString("id", "").trim());
+                        cItem.put("name", item.optString("name", "").trim());
+                        cItem.put("mode", normMusicMode(item.optString("mode", "lx_source")));
+                        cItem.put("base", item.optString("base", "").trim().replaceAll("/+$", ""));
+                        cItem.put("apiKey", item.optString("apiKey", "").trim());
+                        cItem.put("searchPath", item.optString("searchPath", "").trim());
+                        cItem.put("urlPath", item.optString("urlPath", "").trim());
+                        cItem.put("directUrl", item.optString("directUrl", "").trim());
+                        cItem.put("source", item.optString("source", "").trim());
+                        cItem.put("quality", item.optString("quality", "").trim());
+                        cItem.put("enabled", item.optBoolean("enabled", true));
+                        String note = item.optString("note", "").trim();
+                        if (note.length() > 0) {
+                            cItem.put("note", note);
+                        }
+                        cleanList.put(cItem);
+                    }
+                }
+                music.put("sources", cleanList);
+            }
+        }
+
+        JSONObject book = p.optJSONObject("book");
+        if (book != null) {
+            if (book.has("enabled")) {
+                book.put("enabled", book.optBoolean("enabled", false));
+            }
+            if (book.has("baseUrl")) {
+                book.put("baseUrl", book.optString("baseUrl", "").trim().replaceAll("/+$", ""));
+            }
+            if (book.has("token")) {
+                book.put("token", book.optString("token", "").trim());
+            }
+            if (book.has("timeoutMs")) {
+                book.put("timeoutMs", clampInt(book.optInt("timeoutMs", 15000), 1000, 120000));
             }
         }
 
@@ -300,6 +346,13 @@ public final class WebConfigHelper {
             return 8080;
         }
         return port;
+    }
+
+    private static String normMusicMode(String m) {
+        if ("lx_source".equals(m) || "direct".equals(m)) {
+            return m;
+        }
+        return "lx_api";
     }
 
     private static int clampInt(int v, int lo, int hi) {

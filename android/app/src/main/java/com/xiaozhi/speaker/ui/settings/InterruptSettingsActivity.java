@@ -112,7 +112,7 @@ public class InterruptSettingsActivity extends Activity {
                     }
                 });
 
-        float ratio = Prefs.getFloat(this, "dialog.bargeRatio", 1.45f);
+        float ratio = Prefs.getFloat(this, "dialog.bargeRatio", 1.85f);
         ratio = Math.max(RATIO_MIN, Math.min(RATIO_MIN + RATIO_SPAN, ratio));
         // 滑块位置 = 越靠右越保守（ratio 越大越不容易被打断）
         float pos = (ratio - RATIO_MIN) / RATIO_SPAN;

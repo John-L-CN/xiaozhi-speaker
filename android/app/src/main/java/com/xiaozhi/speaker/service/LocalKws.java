@@ -333,7 +333,7 @@ public final class LocalKws {
                 cfg.modelConfig = mc;
                 cfg.maxActivePaths = 4;
                 cfg.keywordsFile = keywordsFile.getAbsolutePath();
-                cfg.keywordsScore = 1.5f;
+                cfg.keywordsScore = 1.0f;
                 cfg.keywordsThreshold = thr;
                 cfg.numTrailingBlanks = 2;
 

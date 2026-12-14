@@ -31,7 +31,7 @@ public final class Prefs {
             + "\"wake\":{\"enabled\":true,\"threshold\":0.62,\"sensitivity\":0.5,\"cooldownMs\":1200,"
             + "\"words\":[\"小智小智\",\"小智同学\",\"你好小智\"]},"
             + "\"dialog\":{\"continuous\":true,\"followupMs\":6000,\"maxTurns\":12,\"bargeIn\":\"keyword\","
-            + "\"bargeRatio\":1.45,\"bargeMinMs\":320,\"bargeGraceMs\":260},"
+            + "\"bargeRatio\":1.85,\"bargeMinMs\":320,\"bargeGraceMs\":500},"
             + "\"audio\":{\"inputGain\":1.0,\"aec\":true,\"sampleRate\":16000},"
             + "\"asr\":{\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
             + "\"llm\":{\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"gpt-4o-mini\","
@@ -46,7 +46,9 @@ public final class Prefs {
             + "\"kenBurns\":true,\"dim\":0.35},"
             + "\"music\":{\"mode\":\"lx_api\",\"source\":\"kw\",\"quality\":\"320k\",\"sourceName\":\"\",\"apiKey\":\"\","
             + "\"base\":\"\",\"searchPath\":\"/search?keyword={keyword}&source={source}&page=1&limit={limit}\","
-            + "\"urlPath\":\"/url?id={id}&source={source}&quality={quality}\",\"directUrl\":\"\",\"timeoutMs\":15000,\"limit\":8},"
+            + "\"urlPath\":\"/url?id={id}&source={source}&quality={quality}\",\"directUrl\":\"\",\"timeoutMs\":15000,\"limit\":8,"
+            + "\"sources\":[],\"activeSourceId\":\"\"},"
+            + "\"book\":{\"enabled\":false,\"baseUrl\":\"\",\"token\":\"\",\"timeoutMs\":15000},"
             + "\"skills\":{\"enabled\":true,\"announceTrack\":true},"
             + "\"xiaozhi\":{\"enabled\":true,\"otaUrl\":\"https://api.tenclass.net/xiaozhi/ota/\","
             + "\"wsUrl\":\"\",\"token\":\"\",\"deviceMac\":\"\",\"clientId\":\"\","
@@ -61,8 +63,9 @@ public final class Prefs {
      * 配置迁移版本。每次「老用户必须跟着改」的升级就 +1：
      * 2 = 识别方式统一改成端侧
      * 3 = 端侧仅保留三组唤醒词，识别默认走小智云端 Opus（低配老设备免 43MB 模型与识别超时）
+     * 4 = 升级打断回声门默认值、清洗异常洛雪音源地址并迁移多音源/绘本默认结构
      */
-    private static final int MIG_VERSION = 3;
+    private static final int MIG_VERSION = 4;
 
     private Prefs() {
     }
@@ -141,49 +144,110 @@ public final class Prefs {
             return;
         }
         try {
-            JSONObject x = cfg.optJSONObject("xiaozhi");
-            if (x != null) {
-                // v3: 默认走小智云端 Opus 识别，端侧只跑三组唤醒词
-                x.put("asrMode", "cloud");
-            }
-            JSONObject w = cfg.optJSONObject("wake");
-            if (w != null) {
-                JSONArray words = w.optJSONArray("words");
-                boolean isOldDefault = words == null || words.length() == 0;
-                if (!isOldDefault && words.length() == 2) {
-                    String a = words.optString(0, "");
-                    String b = words.optString(1, "");
-                    if (("小智小智".equals(a) && "你好小智".equals(b))
-                            || ("你好小智".equals(a) && "小智小智".equals(b))) {
-                        isOldDefault = true;
-                    }
+            if (mig < 3) {
+                JSONObject x = cfg.optJSONObject("xiaozhi");
+                if (x != null) {
+                    // v3: 默认走小智云端 Opus 识别，端侧只跑三组唤醒词
+                    x.put("asrMode", "cloud");
                 }
-                if (isOldDefault) {
-                    JSONArray def = new JSONArray();
-                    def.put("小智小智");
-                    def.put("小智同学");
-                    def.put("你好小智");
-                    w.put("words", def);
-                } else {
-                    JSONArray filtered = new JSONArray();
-                    for (int i = 0; i < words.length(); i++) {
-                        String word = words.optString(i, "").trim();
-                        if ("你好小咩".equals(word) || "嗨小智".equals(word) || word.length() == 0) {
-                            continue;
+                JSONObject w = cfg.optJSONObject("wake");
+                if (w != null) {
+                    JSONArray words = w.optJSONArray("words");
+                    boolean isOldDefault = words == null || words.length() == 0;
+                    if (!isOldDefault && words.length() == 2) {
+                        String a = words.optString(0, "");
+                        String b = words.optString(1, "");
+                        if (("小智小智".equals(a) && "你好小智".equals(b))
+                                || ("你好小智".equals(a) && "小智小智".equals(b))) {
+                            isOldDefault = true;
                         }
-                        filtered.put(word);
                     }
-                    if (filtered.length() == 0) {
-                        filtered.put("小智小智");
-                        filtered.put("小智同学");
-                        filtered.put("你好小智");
+                    if (isOldDefault) {
+                        JSONArray def = new JSONArray();
+                        def.put("小智小智");
+                        def.put("小智同学");
+                        def.put("你好小智");
+                        w.put("words", def);
+                    } else {
+                        JSONArray filtered = new JSONArray();
+                        for (int i = 0; i < words.length(); i++) {
+                            String word = words.optString(i, "").trim();
+                            if ("你好小咩".equals(word) || "嗨小智".equals(word) || word.length() == 0) {
+                                continue;
+                            }
+                            filtered.put(word);
+                        }
+                        if (filtered.length() == 0) {
+                            filtered.put("小智小智");
+                            filtered.put("小智同学");
+                            filtered.put("你好小智");
+                        }
+                        w.put("words", filtered);
                     }
-                    w.put("words", filtered);
+                }
+                JSONObject u = cfg.optJSONObject("ui");
+                if (u != null && u.optString("theme", "").length() == 0) {
+                    u.put("theme", "dark");
                 }
             }
-            JSONObject u = cfg.optJSONObject("ui");
-            if (u != null && u.optString("theme", "").length() == 0) {
-                u.put("theme", "dark");
+            if (mig < 4) {
+                JSONObject dlg = cfg.optJSONObject("dialog");
+                if (dlg != null) {
+                    if (Math.abs(dlg.optDouble("bargeRatio", 1.85) - 1.45) < 0.01) {
+                        dlg.put("bargeRatio", 1.85);
+                    }
+                    if (dlg.optInt("bargeGraceMs", 500) == 260) {
+                        dlg.put("bargeGraceMs", 500);
+                    }
+                }
+                JSONObject mus = cfg.optJSONObject("music");
+                if (mus != null) {
+                    String mBase = mus.optString("base", "").trim();
+                    if (mBase.length() > 0 && !isValidHttpUrl(mBase)) {
+                        mus.put("base", "");
+                        mBase = "";
+                    }
+                    String mDirect = mus.optString("directUrl", "").trim();
+                    if (mDirect.length() > 0 && !isValidHttpUrl(mDirect)) {
+                        mus.put("directUrl", "");
+                        mDirect = "";
+                    }
+                    JSONArray srcs = mus.optJSONArray("sources");
+                    if (srcs == null || srcs.length() == 0) {
+                        srcs = new JSONArray();
+                        String mode = mus.optString("mode", "lx_api");
+                        boolean hasValid = isValidHttpUrl(mBase)
+                                || ("direct".equals(mode) && isValidHttpUrl(mDirect));
+                        if (hasValid) {
+                            JSONObject item = new JSONObject();
+                            item.put("id", "src-legacy");
+                            item.put("name", mus.optString("sourceName", ""));
+                            item.put("mode", mode);
+                            item.put("base", mBase.replaceAll("/+$", ""));
+                            item.put("apiKey", mus.optString("apiKey", ""));
+                            item.put("searchPath", mus.optString("searchPath",
+                                    "/search?keyword={keyword}&source={source}&page=1&limit={limit}"));
+                            item.put("urlPath", mus.optString("urlPath",
+                                    "/url?id={id}&source={source}&quality={quality}"));
+                            item.put("directUrl", mDirect);
+                            item.put("source", mus.optString("source", "kw"));
+                            item.put("quality", mus.optString("quality", "320k"));
+                            item.put("enabled", true);
+                            srcs.put(item);
+                            mus.put("activeSourceId", "src-legacy");
+                        } else {
+                            mus.put("activeSourceId", "");
+                        }
+                        mus.put("sources", srcs);
+                    }
+                }
+                if (cfg.optJSONObject("book") == null) {
+                    cfg.put("book", new JSONObject()
+                            .put("enabled", false)
+                            .put("baseUrl", "")
+                            .put("token", "")
+                            .put("timeoutMs", 15000));
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -371,5 +435,113 @@ public final class Prefs {
     public static JSONArray words(Context c) {
         JSONObject w = config(c).optJSONObject("wake");
         return w == null ? new JSONArray() : w.optJSONArray("words");
+    }
+
+    /** 校验 HTTP/HTTPS 地址合法性（拦截 `"http:"`、`http://${host}` 等异常残留）。 */
+    public static boolean isValidHttpUrl(String raw) {
+        if (raw == null) {
+            return false;
+        }
+        String u = raw.trim();
+        if (u.length() == 0) {
+            return false;
+        }
+        for (int i = 0; i < u.length(); i++) {
+            char ch = u.charAt(i);
+            if (Character.isWhitespace(ch) || ch == '"' || ch == '\'' || ch == '`'
+                    || ch == '$' || ch == '{' || ch == '}' || ch == '<' || ch == '>' || ch == '\\') {
+                return false;
+            }
+        }
+        String after;
+        if (u.startsWith("http://")) {
+            after = u.substring(7);
+        } else if (u.startsWith("https://")) {
+            after = u.substring(8);
+        } else {
+            return false;
+        }
+        int end = after.length();
+        for (char stop : new char[]{'/', '?', '#'}) {
+            int p = after.indexOf(stop);
+            if (p >= 0 && p < end) {
+                end = p;
+            }
+        }
+        String authority = after.substring(0, end);
+        if (authority.length() == 0) {
+            return false;
+        }
+        if (authority.startsWith("[")) {
+            int close = authority.indexOf(']');
+            if (close <= 1) {
+                return false;
+            }
+            String ipv6 = authority.substring(1, close);
+            if (!ipv6.contains(":")) {
+                return false;
+            }
+            for (int i = 0; i < ipv6.length(); i++) {
+                char c = ipv6.charAt(i);
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                        || (c >= 'A' && c <= 'F') || c == ':' || c == '.')) {
+                    return false;
+                }
+            }
+            String rest = authority.substring(close + 1);
+            if (rest.length() == 0) {
+                return true;
+            }
+            if (!rest.startsWith(":") || rest.length() == 1) {
+                return false;
+            }
+            return isValidPort(rest.substring(1));
+        }
+        int colon = authority.indexOf(':');
+        String host = authority;
+        if (colon >= 0) {
+            if (authority.indexOf(':', colon + 1) >= 0) {
+                return false;
+            }
+            host = authority.substring(0, colon);
+            String port = authority.substring(colon + 1);
+            if (host.length() == 0 || !isValidPort(port)) {
+                return false;
+            }
+        }
+        if ("localhost".equalsIgnoreCase(host)) {
+            return true;
+        }
+        if (host.length() == 0 || host.startsWith(".") || host.endsWith(".")
+                || !host.contains(".") || host.contains("..")) {
+            return false;
+        }
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '-' || c == '.';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidPort(String p) {
+        if (p == null || p.length() == 0 || p.length() > 5) {
+            return false;
+        }
+        for (int i = 0; i < p.length(); i++) {
+            char c = p.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        try {
+            int val = Integer.parseInt(p);
+            return val >= 1 && val <= 65535;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 }

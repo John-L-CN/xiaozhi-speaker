@@ -73,6 +73,7 @@ public class MusicSettingsActivity extends Activity {
     private String curQuality = "320k";
 
     private SettingsRow sourceStatusRow;
+    private IOSSwitch bookSwitch;
     private SegmentedControl modeSeg;
     private SegmentedControl sourceSeg;
     private SegmentedControl qualitySeg;
@@ -84,10 +85,15 @@ public class MusicSettingsActivity extends Activity {
     private EditText directInput;
     private EditText timeoutInput;
     private EditText keywordInput;
+    private EditText bookBaseInput;
+    private EditText bookTokenInput;
+    private EditText bookKeywordInput;
 
     private TextView statusText;
+    private TextView bookStatusText;
     private SoftCard resultsCard;
     private LinearLayout resultsBox;
+    private LinearLayout sourcesBox;
     private LinearLayout advContainer;
     private SettingsRow advToggleRow;
     private boolean advOpen;
@@ -103,7 +109,9 @@ public class MusicSettingsActivity extends Activity {
         page = new SettingsPage(this, "音乐与技能");
         setContentView(page);
 
+        buildBookSection();
         buildImportCard();
+        buildSourcesSection();
         buildPreferenceSection();
         buildSearchCard();
         buildSkillsSection();
@@ -111,6 +119,7 @@ public class MusicSettingsActivity extends Activity {
 
         registerEvents();
         refreshSummary();
+        renderSources();
         updatePlayerStatus();
     }
 
@@ -118,6 +127,8 @@ public class MusicSettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshSummary();
+        renderSources();
+        updateBookSummary();
         updatePlayerStatus();
     }
 
@@ -129,17 +140,189 @@ public class MusicSettingsActivity extends Activity {
         super.onDestroy();
     }
 
-    // ---------------------------------------------------------------- 一键导入 JSON
+    // ---------------------------------------------------------------- 家庭绘本馆（ListenBook）
+
+    private void buildBookSection() {
+        SettingsSection sec = page.section("家庭绘本馆（ListenBook 直连）");
+        boolean enabled = Prefs.getBool(this, "book.enabled", false);
+        SettingsRow bRow = sec.switchRow(IconDraw.MUSIC, "启用绘本直连点播",
+                "对小智说「播放小猪佩奇绘本」或「随便放一本绘本」直接播 MP3",
+                enabled,
+                new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        saveBookConfig(checked, false);
+                    }
+                });
+        bookSwitch = findSwitch(bRow);
+
+        bookBaseInput = input("http://192.168.1.21:3002 或 https://...",
+                Prefs.getString(this, "book.baseUrl", ""));
+        bookTokenInput = input("访问 Token（服务端未启用可留空）",
+                Prefs.getString(this, "book.token", ""));
+        sec.addFull(field("绘本服务地址（book.baseUrl）", bookBaseInput));
+        sec.addFull(field("访问 Token（可选）", bookTokenInput));
+
+        LinearLayout box = Ui.column(this);
+        box.setPadding(Ui.dp(16), Ui.dp(6), Ui.dp(16), Ui.dp(14));
+
+        bookStatusText = Ui.text(this, "", Theme.T_SUB, Theme.TEXT_FAINT, Theme.regular());
+        bookStatusText.setLineSpacing(Ui.dp(3), 1f);
+        box.addView(bookStatusText, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        updateBookSummary();
+
+        LinearLayout btnRow = Ui.row(this);
+        LinearLayout.LayoutParams brp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        brp.topMargin = Ui.dp(10);
+
+        TextView testBtn = Ui.text(this, "保存并测试连接", Theme.T_SUB, 0xFFFFFFFF, Theme.medium());
+        testBtn.setGravity(Gravity.CENTER);
+        testBtn.setPadding(Ui.dp(10), Ui.dp(11), Ui.dp(10), Ui.dp(11));
+        testBtn.setMinHeight(Ui.dp(42));
+        Ui.pressable(testBtn, 12, Theme.ACCENT, Theme.mix(Theme.ACCENT, 0xFF000000, 0.16f));
+        Ui.clickable(testBtn, new Runnable() {
+            @Override
+            public void run() {
+                saveBookConfig(Prefs.getBool(MusicSettingsActivity.this, "book.enabled", false), true);
+            }
+        });
+        LinearLayout.LayoutParams b1p = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        b1p.rightMargin = Ui.dp(10);
+        btnRow.addView(testBtn, b1p);
+
+        TextView saveBtn = smallSecondaryBtn("仅保存配置");
+        Ui.clickable(saveBtn, new Runnable() {
+            @Override
+            public void run() {
+                saveBookConfig(Prefs.getBool(MusicSettingsActivity.this, "book.enabled", false), false);
+            }
+        });
+        btnRow.addView(saveBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        box.addView(btnRow, brp);
+
+        bookKeywordInput = input("输入绘本名试播，如：小猪佩奇", "");
+        LinearLayout.LayoutParams bkp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        bkp.topMargin = Ui.dp(10);
+        box.addView(bookKeywordInput, bkp);
+
+        LinearLayout playRow = Ui.row(this);
+        LinearLayout.LayoutParams prp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        prp.topMargin = Ui.dp(10);
+
+        TextView playKwBtn = smallSecondaryBtn("搜索试播绘本");
+        Ui.clickable(playKwBtn, new Runnable() {
+            @Override
+            public void run() {
+                String kw = text(bookKeywordInput);
+                triggerBookPlay(kw, kw.length() == 0);
+            }
+        });
+        LinearLayout.LayoutParams pk1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        pk1.rightMargin = Ui.dp(10);
+        playRow.addView(playKwBtn, pk1);
+
+        TextView randBtn = smallSecondaryBtn("随便放一本");
+        Ui.clickable(randBtn, new Runnable() {
+            @Override
+            public void run() {
+                triggerBookPlay("", true);
+            }
+        });
+        playRow.addView(randBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        box.addView(playRow, prp);
+
+        sec.addFull(box);
+    }
+
+    private void saveBookConfig(boolean enabled, boolean runTest) {
+        final String base = text(bookBaseInput).replaceAll("/+$", "");
+        final String tok = text(bookTokenInput);
+        if ((enabled || runTest) && !Prefs.isValidHttpUrl(base)) {
+            if (bookSwitch != null) {
+                bookSwitch.setChecked(false, false);
+            }
+            Toast2.show(this, "请填写完整的 http:// 或 https:// 绘本服务地址");
+            return;
+        }
+        try {
+            JSONObject b = new JSONObject()
+                    .put("enabled", enabled)
+                    .put("baseUrl", base)
+                    .put("token", tok);
+            Prefs.patch(this, new JSONObject().put("book", b));
+            updateBookSummary();
+            if (!runTest) {
+                Toast2.show(this, "已保存绘本服务配置");
+                return;
+            }
+            bookStatusText.setTextColor(Theme.TEXT_DIM);
+            bookStatusText.setText("正在连接绘本服务测试…");
+            JSONObject cmd = new JSONObject()
+                    .put("cmd", "book_test")
+                    .put("baseUrl", base)
+                    .put("token", tok);
+            SpeakerService.command(this, cmd.toString());
+        } catch (Throwable t) {
+            Toast2.show(this, "保存绘本配置失败");
+        }
+    }
+
+    private void triggerBookPlay(String query, boolean random) {
+        String base = text(bookBaseInput).replaceAll("/+$", "");
+        if (!Prefs.isValidHttpUrl(base)) {
+            Toast2.show(this, "请先填写并保存有效的绘本服务地址");
+            return;
+        }
+        if (bookSwitch != null) {
+            bookSwitch.setChecked(true, false);
+        }
+        saveBookConfig(true, false);
+        try {
+            JSONObject cmd = new JSONObject()
+                    .put("cmd", "book_play")
+                    .put("query", query == null ? "" : query)
+                    .put("random", random || query == null || query.trim().length() == 0);
+            bookStatusText.setTextColor(Theme.TEXT_DIM);
+            bookStatusText.setText(random ? "正在随机选取绘本…" : "正在查找「" + query + "」…");
+            SpeakerService.command(this, cmd.toString());
+        } catch (Throwable t) {
+            Toast2.show(this, "发送绘本播放请求失败");
+        }
+    }
+
+    private void updateBookSummary() {
+        if (bookStatusText == null) {
+            return;
+        }
+        boolean en = Prefs.getBool(this, "book.enabled", false);
+        String base = Prefs.getString(this, "book.baseUrl", "");
+        if (en && Prefs.isValidHttpUrl(base)) {
+            bookStatusText.setTextColor(Theme.GREEN);
+            bookStatusText.setText("已就绪 · " + base + "（支持语音点播与自动连播）");
+        } else if (Prefs.isValidHttpUrl(base)) {
+            bookStatusText.setTextColor(Theme.ORANGE);
+            bookStatusText.setText("已填地址但未启用开关 · 可先点「保存并测试连接」");
+        } else {
+            bookStatusText.setTextColor(Theme.TEXT_FAINT);
+            bookStatusText.setText("填好 ListenBook 地址后，即可让小智直接播放家庭绘本 MP3");
+        }
+    }
+
+    // ---------------------------------------------------------------- 一键导入 .js / JSON
 
     private void buildImportCard() {
-        SettingsSection sec = page.section("洛雪音乐源（免装 App，直接可用）");
+        SettingsSection sec = page.section("洛雪音乐源（支持多源 · 自动故障切换）");
 
-        sourceStatusRow = sec.row(IconDraw.MUSIC, "当前音源", "内置搜歌引擎 · 导入 JSON 即可语音点歌", false);
+        sourceStatusRow = sec.row(IconDraw.MUSIC, "当前首选音源", "支持导入多个 .js / .json 音源并自动切换", false);
 
         LinearLayout actBox = Ui.column(this);
         actBox.setPadding(Ui.dp(16), Ui.dp(6), Ui.dp(16), Ui.dp(14));
 
-        TextView importBtn = Ui.text(this, "导入 JSON 配置文件", Theme.T_BODY, 0xFFFFFFFF, Theme.medium());
+        TextView importBtn = Ui.text(this, "导入洛雪源文件（.js / .json）", Theme.T_BODY, 0xFFFFFFFF, Theme.medium());
         importBtn.setGravity(Gravity.CENTER);
         importBtn.setPadding(Ui.dp(14), Ui.dp(13), Ui.dp(14), Ui.dp(13));
         importBtn.setMinHeight(Ui.dp(44));
@@ -158,7 +341,7 @@ public class MusicSettingsActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         srp.topMargin = Ui.dp(10);
 
-        TextView pasteBtn = smallSecondaryBtn("粘贴 JSON 内容");
+        TextView pasteBtn = smallSecondaryBtn("粘贴 .js / JSON");
         Ui.clickable(pasteBtn, new Runnable() {
             @Override
             public void run() {
@@ -275,9 +458,187 @@ public class MusicSettingsActivity extends Activity {
         }
     }
 
+    private void buildSourcesSection() {
+        SettingsSection sec = page.section("已保存音源列表（失效自动顺延切换）");
+        sourcesBox = Ui.column(this);
+        sourcesBox.setPadding(Ui.dp(14), Ui.dp(8), Ui.dp(14), Ui.dp(12));
+        sec.addFull(sourcesBox);
+    }
+
+    private void renderSources() {
+        if (sourcesBox == null) {
+            return;
+        }
+        sourcesBox.removeAllViews();
+        JSONObject music = Prefs.config(this).optJSONObject("music");
+        JSONArray list = music == null ? null : music.optJSONArray("sources");
+        String activeId = music == null ? "" : music.optString("activeSourceId", "");
+        if (list == null || list.length() == 0) {
+            TextView empty = Ui.text(this,
+                    "暂无已保存音源。可在上方导入明文 .js / JSON，或在下方「手动接口参数」添加。",
+                    Theme.T_SUB, Theme.TEXT_FAINT, Theme.regular());
+            empty.setLineSpacing(Ui.dp(3), 1f);
+            sourcesBox.addView(empty, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject s = list.optJSONObject(i);
+            if (s == null) {
+                continue;
+            }
+            final String id = s.optString("id", "");
+            final String name = s.optString("name", "");
+            final String mode = s.optString("mode", "lx_source");
+            final String base = s.optString("base", "");
+            final String direct = s.optString("directUrl", "");
+            final boolean enabled = s.optBoolean("enabled", true);
+            final boolean isActive = id.equals(activeId);
+            String urlShow = "direct".equals(mode) ? direct : (base.length() > 0 ? base : direct);
+            if (!Prefs.isValidHttpUrl(urlShow)) {
+                urlShow = urlShow.length() == 0 ? "(未填写网址)" : urlShow + " (地址无效)";
+            }
+            String modeTag = "direct".equals(mode) ? "直链" : ("lx_api".equals(mode) ? "聚合 API" : "自定义源");
+            final String displayName = name.length() > 0 ? name : urlShow;
+
+            LinearLayout card = Ui.column(this);
+            card.setBackground(Ui.round(Theme.CONTROL_BG, 12));
+            card.setPadding(Ui.dp(12), Ui.dp(10), Ui.dp(12), Ui.dp(10));
+            LinearLayout.LayoutParams clp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (i > 0) {
+                clp.topMargin = Ui.dp(10);
+            }
+
+            String badge = !enabled ? "[已停用] " : (isActive ? "[首选] " : "[备用] ");
+            TextView title = Ui.text(this, badge + displayName + " · " + modeTag,
+                    Theme.T_BODY, !enabled ? Theme.TEXT_FAINT : (isActive ? Theme.GREEN : Theme.TEXT), Theme.medium());
+            card.addView(title);
+
+            TextView urlTv = Ui.text(this, "地址：" + urlShow, Theme.T_TINY, Theme.TEXT_DIM, Theme.regular());
+            urlTv.setLineSpacing(Ui.dp(2), 1f);
+            LinearLayout.LayoutParams ulp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            ulp.topMargin = Ui.dp(3);
+            card.addView(urlTv, ulp);
+
+            LinearLayout ops = Ui.row(this);
+            LinearLayout.LayoutParams olp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            olp.topMargin = Ui.dp(8);
+
+            if (!isActive) {
+                ops.addView(chipBtn("设首选", Theme.ACCENT, 0xFFFFFFFF, new Runnable() {
+                    @Override
+                    public void run() {
+                        musicSourceOpOnBg("music_source_select", id, null);
+                    }
+                }));
+            }
+            ops.addView(chipBtn("测速", Theme.CARD, Theme.TEXT, new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Toast2.show(MusicSettingsActivity.this, "正在测试「" + displayName + "」…");
+                        SpeakerService.command(MusicSettingsActivity.this,
+                                new JSONObject().put("cmd", "music_source_test").put("id", id).toString());
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }));
+            ops.addView(chipBtn(enabled ? "停用" : "启用", Theme.CARD,
+                    enabled ? Theme.ORANGE : Theme.GREEN, new Runnable() {
+                        @Override
+                        public void run() {
+                            musicSourceOpOnBg("music_source_toggle", id, !enabled);
+                        }
+                    }));
+            ops.addView(chipBtn("删除", Theme.CARD, Theme.RED, new Runnable() {
+                @Override
+                public void run() {
+                    new AlertDialog.Builder(MusicSettingsActivity.this)
+                            .setTitle("删除音源")
+                            .setMessage("确定删除「" + displayName + "」？")
+                            .setPositiveButton("删除", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    musicSourceOpOnBg("music_source_delete", id, null);
+                                }
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
+                }
+            }));
+
+            card.addView(ops, olp);
+            sourcesBox.addView(card, clp);
+        }
+    }
+
+    private TextView chipBtn(String label, int bgColor, int textColor, Runnable onClick) {
+        TextView b = Ui.text(this, label, Theme.T_TINY, textColor, Theme.medium());
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(Ui.dp(10), Ui.dp(6), Ui.dp(10), Ui.dp(6));
+        b.setMinHeight(Ui.dp(30));
+        Ui.pressable(b, 8, bgColor, Theme.CARD_PRESS);
+        Ui.clickable(b, onClick);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = Ui.dp(8);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void musicSourceOpOnBg(final String cmdName, final String id, final Boolean enabledVal) {
+        bg.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject cmd = new JSONObject().put("cmd", cmdName).put("id", id);
+                    if (enabledVal != null) {
+                        cmd.put("enabled", enabledVal.booleanValue());
+                    }
+                    CoreBridge.get().ensureInit(MusicSettingsActivity.this);
+                    String res = CoreBridge.request(cmd.toString());
+                    final JSONObject o = new JSONObject(res);
+                    if (!o.optBoolean("ok", false)) {
+                        final String msg = o.optString("msg", "操作失败");
+                        ui.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast2.show(MusicSettingsActivity.this, msg);
+                            }
+                        });
+                        return;
+                    }
+                    final JSONObject music = o.optJSONObject("music");
+                    if (music != null) {
+                        Prefs.patch(MusicSettingsActivity.this, new JSONObject().put("music", music));
+                    }
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            syncInputsFromPrefs();
+                            refreshSummary();
+                            renderSources();
+                            Toast2.show(MusicSettingsActivity.this, "已更新音源列表");
+                        }
+                    });
+                } catch (Throwable t) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast2.show(MusicSettingsActivity.this, "操作音源失败");
+                        }
+                    });
+                }
+            }
+        });
+    }
+
     private void showPasteDialog() {
         final EditText et = new EditText(this);
-        et.setHint("粘贴音源 JSON 配置（支持 apiUrl / base / apiKey 等字段）");
+        et.setHint("粘贴洛雪 .js 脚本文本或 JSON 配置（支持多条 JSON 数组）");
         et.setTextColor(Theme.TEXT);
         et.setHintTextColor(Theme.TEXT_FAINT);
         et.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(Theme.T_SUB));
@@ -287,14 +648,14 @@ public class MusicSettingsActivity extends Activity {
         et.setMaxLines(10);
         et.setGravity(Gravity.TOP | Gravity.START);
         new AlertDialog.Builder(this)
-                .setTitle("粘贴音源 JSON")
+                .setTitle("粘贴 .js / JSON 音源")
                 .setView(et)
                 .setPositiveButton("导入", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int which) {
                         final String content = et.getText() == null ? "" : et.getText().toString().trim();
                         if (content.length() == 0) {
-                            Toast2.show(MusicSettingsActivity.this, "请先粘贴 JSON 内容");
+                            Toast2.show(MusicSettingsActivity.this, "请先粘贴音源内容");
                             return;
                         }
                         bg.execute(new Runnable() {
@@ -311,11 +672,12 @@ public class MusicSettingsActivity extends Activity {
 
     private void showGuideDialog() {
         new AlertDialog.Builder(this)
-                .setTitle("如何使用洛雪音源 JSON")
+                .setTitle("如何使用洛雪音源（支持多源自动切换）")
                 .setMessage("不需要在设备上安装洛雪音乐 App！\n\n"
-                        + "本应用内置了酷我/酷狗/网易云搜歌引擎，只要通过上方导入含有接口地址的 JSON 配置文件，"
-                        + "喊「小智小智，播放晴天」就会直接联网搜歌、取流并播放。\n\n"
-                        + "推荐 JSON 格式示例：\n" + SAMPLE_JSON)
+                        + "1. 支持导入多个明文 .js 自定义源脚本或 JSON 配置文件，导入后可在列表查看解析出的真实网址。\n"
+                        + "2. 当前首选源失效时，会自动切换到列表中下一个已启用的备用音源。\n"
+                        + "3. 注：经过代码混淆加密（_0x/eval）的 JS 脚本无法静态提取地址，请改用明文脚本、JSON，或查看真实接口地址后在底部手动添加。\n\n"
+                        + "JSON 示例：\n" + SAMPLE_JSON)
                 .setPositiveButton("复制示例 JSON", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int which) {
@@ -352,6 +714,7 @@ public class MusicSettingsActivity extends Activity {
                 return;
             }
             final JSONObject music = o.optJSONObject("music");
+            final int count = o.optInt("count", 1);
             if (music != null) {
                 Prefs.patch(MusicSettingsActivity.this, new JSONObject().put("music", music));
             }
@@ -360,16 +723,18 @@ public class MusicSettingsActivity extends Activity {
                 public void run() {
                     syncInputsFromPrefs();
                     refreshSummary();
+                    renderSources();
                     String title = music == null ? "" : music.optString("sourceName", "");
                     Toast2.show(MusicSettingsActivity.this,
-                            title.length() > 0 ? "已导入「" + title + "」" : "已导入洛雪音源配置");
+                            count > 1 ? "已导入 " + count + " 个音源，已设为首选"
+                                    : (title.length() > 0 ? "已导入「" + title + "」" : "已导入洛雪音源配置"));
                 }
             });
         } catch (Throwable t) {
             ui.post(new Runnable() {
                 @Override
                 public void run() {
-                    Toast2.show(MusicSettingsActivity.this, "导入失败，请检查 JSON 格式");
+                    Toast2.show(MusicSettingsActivity.this, "导入失败，请检查 .js / JSON 格式");
                 }
             });
         }
@@ -382,20 +747,27 @@ public class MusicSettingsActivity extends Activity {
         String base = Prefs.getString(this, "music.base", "");
         String direct = Prefs.getString(this, "music.directUrl", "");
         String name = Prefs.getString(this, "music.sourceName", "");
+        JSONObject m = Prefs.config(this).optJSONObject("music");
+        JSONArray srcs = m == null ? null : m.optJSONArray("sources");
+        int srcCount = srcs == null ? 0 : srcs.length();
 
         if (sourceStatusRow == null) {
             return;
         }
-        boolean ready = "direct".equals(curMode) ? direct.length() > 0 : (base.length() > 0 || direct.length() > 0);
+        boolean ready = "direct".equals(curMode)
+                ? Prefs.isValidHttpUrl(direct)
+                : (Prefs.isValidHttpUrl(base) || Prefs.isValidHttpUrl(direct));
         if (!ready) {
-            sourceStatusRow.value("未导入");
-            sourceStatusRow.subtitle("无需安装洛雪 App · 点下方导入 JSON 即可直接语音点歌");
+            sourceStatusRow.value("未就绪");
+            sourceStatusRow.subtitle(srcCount > 0
+                    ? "当前音源地址无效或已全部停用 · 请在下方列表中检查/切换"
+                    : "导入 .js / JSON 后即可多源顺延语音点歌");
         } else {
             String modeLabel = "direct".equals(curMode) ? "直链模式"
                     : ("lx_source".equals(curMode) ? "自定义源" : "聚合 API");
             String displayName = name.length() > 0 ? name : ("direct".equals(curMode) ? "音频直链" : base);
-            sourceStatusRow.value("已就绪");
-            sourceStatusRow.subtitle(displayName + " · " + modeLabel);
+            sourceStatusRow.value(srcCount > 1 ? ("共 " + srcCount + " 源") : "已就绪");
+            sourceStatusRow.subtitle(displayName + " · " + modeLabel + "（首选）");
         }
     }
 
@@ -590,7 +962,7 @@ public class MusicSettingsActivity extends Activity {
         sec.addFull(field("音频直链（directUrl）", directInput));
         sec.addFull(field("超时毫秒", timeoutInput));
 
-        sec.valueRow(IconDraw.CHECK, "保存手动配置", "写入并即时生效", new Runnable() {
+        sec.valueRow(IconDraw.CHECK, "保存并加入音源列表", "校检地址后写入多源列表并设首选", new Runnable() {
             @Override
             public void run() {
                 saveManual();
@@ -645,25 +1017,79 @@ public class MusicSettingsActivity extends Activity {
         if (timeout > 120000) {
             timeout = 120000;
         }
-        try {
-            JSONObject music = new JSONObject()
-                    .put("mode", curMode)
-                    .put("source", curSource)
-                    .put("quality", curQuality)
-                    .put("base", text(baseInput))
-                    .put("apiKey", text(apiKeyInput))
-                    .put("searchPath", orDefault(searchInput,
-                            "/search?keyword={keyword}&source={source}&page=1&limit={limit}"))
-                    .put("urlPath", orDefault(urlInput,
-                            "/url?id={id}&source={source}&quality={quality}"))
-                    .put("directUrl", text(directInput))
-                    .put("timeoutMs", timeout);
-            Prefs.patch(this, new JSONObject().put("music", music));
-            refreshSummary();
-            Toast2.show(this, "已保存手动配置");
-        } catch (Throwable t) {
-            Toast2.show(this, "保存失败：" + t.getClass().getSimpleName());
+        final String base = text(baseInput).replaceAll("/+$", "");
+        final String direct = text(directInput);
+        if ("direct".equals(curMode)) {
+            if (!Prefs.isValidHttpUrl(direct)) {
+                Toast2.show(this, "直链模式下请填写完整的 http:// 或 https:// 地址");
+                return;
+            }
+        } else if (!Prefs.isValidHttpUrl(base)) {
+            Toast2.show(this, "请填写完整的 http:// 或 https:// 服务根地址");
+            return;
         }
+        final int finalTimeout = timeout;
+        bg.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String activeId = Prefs.getString(MusicSettingsActivity.this, "music.activeSourceId", "");
+                    String curName = Prefs.getString(MusicSettingsActivity.this, "music.sourceName", "");
+                    JSONObject src = new JSONObject()
+                            .put("id", activeId)
+                            .put("name", curName.length() > 0 ? curName : ("direct".equals(curMode) ? "手动直链" : base))
+                            .put("mode", curMode)
+                            .put("source", curSource)
+                            .put("quality", curQuality)
+                            .put("base", base)
+                            .put("apiKey", text(apiKeyInput))
+                            .put("searchPath", orDefault(searchInput,
+                                    "/search?keyword={keyword}&source={source}&page=1&limit={limit}"))
+                            .put("urlPath", orDefault(urlInput,
+                                    "/url?id={id}&source={source}&quality={quality}"))
+                            .put("directUrl", direct)
+                            .put("enabled", true);
+                    Prefs.patch(MusicSettingsActivity.this, new JSONObject().put("music",
+                            new JSONObject().put("timeoutMs", finalTimeout)));
+                    CoreBridge.get().ensureInit(MusicSettingsActivity.this);
+                    String res = CoreBridge.request(new JSONObject()
+                            .put("cmd", "music_source_save")
+                            .put("source", src)
+                            .toString());
+                    final JSONObject o = new JSONObject(res);
+                    if (!o.optBoolean("ok", false)) {
+                        final String msg = o.optString("msg", "保存失败");
+                        ui.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast2.show(MusicSettingsActivity.this, msg);
+                            }
+                        });
+                        return;
+                    }
+                    JSONObject music = o.optJSONObject("music");
+                    if (music != null) {
+                        Prefs.patch(MusicSettingsActivity.this, new JSONObject().put("music", music));
+                    }
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            syncInputsFromPrefs();
+                            refreshSummary();
+                            renderSources();
+                            Toast2.show(MusicSettingsActivity.this, "已保存并同步到音源列表");
+                        }
+                    });
+                } catch (Throwable t) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast2.show(MusicSettingsActivity.this, "保存失败：" + t.getClass().getSimpleName());
+                        }
+                    });
+                }
+            }
+        });
     }
 
     // ---------------------------------------------------------------- 搜索结果
@@ -859,6 +1285,22 @@ public class MusicSettingsActivity extends Activity {
             } else if ("error".equals(type) && "music".equals(o.optString("code", ""))) {
                 statusText.setTextColor(Theme.RED);
                 statusText.setText("音乐出错：" + o.optString("msg", "未知错误"));
+            } else if ("error".equals(type) && "book".equals(o.optString("code", "")) && bookStatusText != null) {
+                bookStatusText.setTextColor(Theme.RED);
+                bookStatusText.setText("绘本出错：" + o.optString("msg", "未知错误"));
+            } else if ("cmd_result".equals(type)) {
+                String cmd = o.optString("cmd", "");
+                boolean ok = o.optBoolean("ok", false);
+                String reply = o.optString("reply", "");
+                if ("music_source_test".equals(cmd)) {
+                    Toast2.show(this, reply.length() > 0 ? reply : (ok ? "音源测试通过" : "音源不可用"));
+                } else if ("book_test".equals(cmd) && bookStatusText != null) {
+                    bookStatusText.setTextColor(ok ? Theme.GREEN : Theme.RED);
+                    bookStatusText.setText(reply.length() > 0 ? reply : (ok ? "连接成功" : "连接失败"));
+                } else if ("book_play".equals(cmd) && bookStatusText != null) {
+                    bookStatusText.setTextColor(ok ? Theme.GREEN : Theme.RED);
+                    bookStatusText.setText(reply.length() > 0 ? reply : (ok ? "开始播放绘本" : "播放失败"));
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -889,6 +1331,22 @@ public class MusicSettingsActivity extends Activity {
         ep.topMargin = Ui.dp(6);
         col.addView(e, ep);
         return col;
+    }
+
+    private static IOSSwitch findSwitch(View v) {
+        if (v instanceof IOSSwitch) {
+            return (IOSSwitch) v;
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                IOSSwitch s = findSwitch(g.getChildAt(i));
+                if (s != null) {
+                    return s;
+                }
+            }
+        }
+        return null;
     }
 
     private static SegmentedControl findSeg(View v) {

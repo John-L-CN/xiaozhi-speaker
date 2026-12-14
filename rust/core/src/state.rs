@@ -79,11 +79,13 @@ pub struct EchoGate {
     baseline_db: f32,
     /// 连续超阈值的时长
     above_ms: u32,
-    /// 已标定的帧数（前 ~400ms 用于基线收敛）
+    /// 已标定的帧数（前 ~300ms 用于基线收敛）
     settled_frames: u32,
     speaking: bool,
     started_ms: u64,
 }
+
+const ABS_FLOOR_DB: f32 = -38.0;
 
 impl EchoGate {
     pub fn new(ratio: f32, min_ms: u32, grace_ms: u32) -> Self {
@@ -130,7 +132,7 @@ impl EchoGate {
     /// 阈值（dBFS）
     pub fn threshold_db(&self) -> f32 {
         let gain_db = 20.0 * self.ratio.log10();
-        (self.baseline_db + gain_db).max(-46.0)
+        (self.baseline_db + gain_db).max(ABS_FLOOR_DB)
     }
 
     /// 每 20ms 喂一次输入电平；返回 true 表示“检测到打断”。
@@ -139,22 +141,22 @@ impl EchoGate {
         if !self.speaking {
             return false;
         }
-        // 前 8 帧（约 160ms）只用于标定基线，不判定
-        if self.settled_frames < 8 {
+        // 前 15 帧（约 300ms 真实出声期）只用于标定峰值回声基线，不判定
+        if self.settled_frames < 15 {
             self.settled_frames += 1;
             if self.baseline_db <= -59.0 {
                 self.baseline_db = rms_db;
             } else {
-                // 取较大值：回声只会把电平抬高，起播爆音不该压低基线
+                // 取较大值：回声只会把电平抬高，词间停顿不该压低基线
                 self.baseline_db = self.baseline_db.max(rms_db);
             }
             return false;
         }
-        // 基线缓慢跟随（下降快、上升慢），避免被一次噪声顶高后长期迟钝
+        // 基线慢降快升：TTS 词间停顿 200-400ms 时基线几乎不掉，防止停顿后下一句 TTS 自激打断
         if rms_db < self.baseline_db {
-            self.baseline_db += 0.35 * (rms_db - self.baseline_db);
+            self.baseline_db += 0.015 * (rms_db - self.baseline_db);
         } else {
-            self.baseline_db += 0.02 * (rms_db - self.baseline_db);
+            self.baseline_db += 0.04 * (rms_db - self.baseline_db);
         }
 
         if now.saturating_sub(self.started_ms) < self.grace_ms as u64 {
@@ -202,7 +204,7 @@ mod tests {
 
     #[test]
     fn echo_gate_ignores_steady_echo() {
-        let mut g = EchoGate::new(1.45, 320, 260);
+        let mut g = EchoGate::new(1.85, 320, 500);
         g.begin(0);
         // 起播：稳定回声 -22 dBFS
         for i in 0..60 {
@@ -219,7 +221,7 @@ mod tests {
 
     #[test]
     fn echo_gate_triggers_on_louder_voice() {
-        let mut g = EchoGate::new(1.45, 320, 260);
+        let mut g = EchoGate::new(1.85, 320, 500);
         g.begin(0);
         for i in 0..40 {
             g.feed(-30.0, i * 20);
@@ -231,6 +233,42 @@ mod tests {
             t += 1;
         }
         assert!(hit, "比回声高 14dB 的人声应触发打断");
+    }
+
+    #[test]
+    fn echo_gate_ignores_tts_syllable_pauses() {
+        let mut g = EchoGate::new(1.85, 320, 500);
+        g.begin(0);
+        // 前 400ms 播报回声 -24 dBFS
+        for i in 0..20 {
+            assert!(!g.feed(-24.0, i * 20));
+        }
+        // 句间停顿 400ms（-60 dBFS）
+        for i in 20..40 {
+            assert!(!g.feed(-60.0, i * 20));
+        }
+        // 下一句继续按 -24 dBFS 播报，不应该把自己当成打断
+        let mut hit = false;
+        for i in 40..80 {
+            hit |= g.feed(-24.0, i * 20);
+        }
+        assert!(!hit, "TTS 停顿后继续播报不应自激打断，基线={}", g.baseline_db());
+    }
+
+    #[test]
+    fn echo_gate_works_with_low_aec_residual() {
+        let mut g = EchoGate::new(1.85, 320, 500);
+        g.begin(0);
+        // 硬件 AEC 开启时回声残留很低（-58 dBFS），偶发抖动到 -45 dBFS 也不该触发
+        for i in 0..60 {
+            assert!(!g.feed(if i % 5 == 0 { -45.0 } else { -58.0 }, i * 20));
+        }
+        // 真人近距离说话（-24 dBFS 持续 400ms）必须能打断
+        let mut hit = false;
+        for i in 60..85 {
+            hit |= g.feed(-24.0, i * 20);
+        }
+        assert!(hit, "开启 AEC 后真人说话应正常触发打断");
     }
 
     #[test]

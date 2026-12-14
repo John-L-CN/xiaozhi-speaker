@@ -297,8 +297,9 @@ public class VoiceSettingsActivity extends Activity {
         } catch (Throwable t) {
             aecOk = false;
         }
-        mic.switchRow(IconDraw.SPEAKER, "硬件回声消除",
-                aecOk ? "本机支持 AcousticEchoCanceler，建议保持开启" : "本机不支持硬件 AEC，改用软件回声门",
+        mic.switchRow(IconDraw.SPEAKER, "通话降噪与回声消除（HAL AEC/NS）",
+                aecOk ? "对话时自动切换通话音频链路消除外放回声，防止实时打断自激"
+                        : "对话时自动切换通话音频链路，并结合软件回声门防自激",
                 Prefs.getBool(this, "audio.aec", true), new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {

@@ -233,6 +233,99 @@
     $("#btn-logout").classList.toggle("hidden", !web.hasPin);
     const albFolder = getPath(cfg, "album.folder", "");
     $("#album-folder-sub").textContent = albFolder || "未选择（使用渐变背景 / 可上传照片到内置目录）";
+
+    renderMusicSources();
+    updateBookStatusHint();
+  }
+
+  function updateBookStatusHint() {
+    const el = $("#book-status");
+    if (!el || !state.cfg) return;
+    const b = state.cfg.book || {};
+    if (b.enabled && b.baseUrl && /^https?:\/\/[^/\s]+/.test(b.baseUrl)) {
+      el.textContent = "已启用直连：" + b.baseUrl;
+    } else if (b.baseUrl) {
+      el.textContent = "已保存地址（尚未启用语音开关），可点「测试连接」";
+    } else {
+      el.textContent = "填好 ListenBook 地址即可让小智直接播放家庭绘本 MP3";
+    }
+  }
+
+  function renderMusicSources() {
+    const box = $("#music-source-list");
+    if (!box || !state.cfg) return;
+    const m = state.cfg.music || {};
+    const list = Array.isArray(m.sources) ? m.sources : [];
+    const activeId = m.activeSourceId || "";
+    if (!list.length) {
+      box.innerHTML = '<div class="stat-sub">暂无已导入音源。可在上方粘贴/选择 .js 或 .json，或在下方手动添加。</div>';
+      return;
+    }
+    const modeLabel = (md) => md === "direct" ? "直链" : md === "lx_api" ? "聚合 API" : "自定义源";
+    box.innerHTML = list.map((s) => {
+      const isAct = s.id === activeId;
+      const addr = s.mode === "direct" ? (s.directUrl || "") : (s.base || s.directUrl || "");
+      const validUrl = /^https?:\/\/[^/\s]+/.test(addr);
+      const urlText = addr ? (validUrl ? addr : addr + "（地址无效）") : "（未填写网址）";
+      const badge = !s.enabled
+        ? '<span class="pill" style="color:var(--orange);">已停用</span>'
+        : (isAct ? '<span class="pill" style="color:var(--green);">当前首选</span>' : '<span class="pill">备用</span>');
+      return `
+        <div class="sub-card">
+          <div style="flex:1; min-width:0;">
+            <div class="row-title">${badge} ${esc(s.name || addr || "未命名音源")} <span style="font-size:12px; color:var(--text-dim);">· ${esc(modeLabel(s.mode))}</span></div>
+            <div class="row-sub" style="word-break:break-all;">${esc(urlText)}</div>
+          </div>
+          <div class="btn-row">
+            ${!isAct ? `<button class="btn btn-sm btn-primary ms-select" data-id="${esc(s.id)}">设为首选</button>` : ""}
+            <button class="btn btn-sm ms-up" data-id="${esc(s.id)}">上移</button>
+            <button class="btn btn-sm ms-test" data-id="${esc(s.id)}">测试</button>
+            <button class="btn btn-sm ms-toggle" data-id="${esc(s.id)}">${s.enabled ? "停用" : "启用"}</button>
+            <button class="btn btn-sm btn-danger ms-del" data-id="${esc(s.id)}">删除</button>
+          </div>
+        </div>`;
+    }).join("");
+
+    $$(".ms-select", box).forEach((b) => b.addEventListener("click", () =>
+      api("/api/music/sources/select", { method: "POST", json: { id: b.dataset.id } })
+        .then((r) => { state.cfg = r.config; syncConfigToDom(); toast("已切换首选音源"); })
+        .catch((e) => toast(e.message))));
+    $$(".ms-up", box).forEach((b) => b.addEventListener("click", () =>
+      api("/api/music/sources/move", { method: "POST", json: { id: b.dataset.id, delta: -1 } })
+        .then((r) => { state.cfg = r.config; syncConfigToDom(); })
+        .catch((e) => toast(e.message))));
+    $$(".ms-test", box).forEach((b) => b.addEventListener("click", () => {
+      toast("正在测试音源…");
+      api("/api/music/sources/test", { method: "POST", json: { id: b.dataset.id } })
+        .then((r) => toast(r.reply || "音源测试可用"))
+        .catch((e) => toast(e.message));
+    }));
+    $$(".ms-toggle", box).forEach((b) => b.addEventListener("click", () =>
+      api("/api/music/sources/toggle", { method: "POST", json: { id: b.dataset.id } })
+        .then((r) => { state.cfg = r.config; syncConfigToDom(); toast("已更新音源状态"); })
+        .catch((e) => toast(e.message))));
+    $$(".ms-del", box).forEach((b) => b.addEventListener("click", () => {
+      if (!confirm("确定删除该音乐源？")) return;
+      api("/api/music/sources?id=" + encodeURIComponent(b.dataset.id), { method: "DELETE" })
+        .then((r) => { state.cfg = r.config; syncConfigToDom(); toast("已删除音源"); })
+        .catch((e) => toast(e.message));
+    }));
+  }
+
+  function collectPrefixPatch(prefix) {
+    const pane = $(`.tab-pane[data-pane="music"]`);
+    const patch = {};
+    $$(`[data-cfg^="${prefix}."]`, pane).forEach((el) => {
+      if (el.type === "range") return;
+      const p = el.dataset.cfg;
+      let v = el.type === "checkbox" ? el.checked : el.value;
+      if (el.type === "number") {
+        v = parseInt(v || "0", 10);
+        if (Number.isNaN(v)) v = 0;
+      }
+      setPath(patch, p, v);
+    });
+    return patch;
   }
 
   function updateSliderLabels() {
@@ -242,7 +335,7 @@
     $("#audio-gain-label").textContent = "×" + gain.toFixed(2);
     const follow = parseInt($('[data-cfg="dialog.followupMs"]').value || "6000", 10);
     $("#dlg-follow-label").textContent = (follow / 1000).toFixed(1) + " 秒";
-    const ratio = parseFloat($('[data-cfg="dialog.bargeRatio"]').value || "1.45");
+    const ratio = parseFloat($('[data-cfg="dialog.bargeRatio"]').value || "1.85");
     $("#dlg-ratio-label").textContent = "×" + ratio.toFixed(2) + (ratio <= 1.55 ? "（较灵敏）" : ratio <= 2.05 ? "（平衡）" : "（较保守）");
     const minMs = parseInt($('[data-cfg="dialog.bargeMinMs"]').value || "320", 10);
     $("#dlg-min-label").textContent = minMs + " ms";
@@ -350,7 +443,9 @@
     $("#wake-engine-sub").textContent = eng.kwsReady
       ? `本地 KWS 就绪：${eng.kwsWords || ""}（门限 ${Math.round((eng.kwsThreshold || 0.25) * 100)}%）`
       : `本地 KWS：${eng.kwsReason || "待常驻服务启动后加载"}`;
-    $("#audio-aec-sub").textContent = svc.aecAvailable ? "本机支持硬件 AcousticEchoCanceler" : "本机无硬件 AEC，自动启用软件回声门";
+    $("#audio-aec-sub").textContent = svc.aecAvailable
+      ? "通信模式硬件 AEC + 降噪就绪（VOICE_COMMUNICATION）"
+      : "本机无硬件 AEC，自动启用通信模式 + 软件回声门";
     $("#asr-model-sub").textContent = eng.asrReady
       ? "端侧识别引擎已就绪"
       : `${eng.asrInstalled ? "模型已安装" : "模型未安装"}（${Math.round((eng.asrBytes || 0) / 1048576)} MB）${eng.asrReason ? " · " + eng.asrReason : ""}`;
@@ -559,15 +654,60 @@
       api("/api/asr-model/delete", { method: "POST" }).then((r) => toast(r.msg)).catch((e) => toast(e.message));
     });
 
+    // 家庭绘本馆（ListenBook）
+    $("#btn-book-save").addEventListener("click", () =>
+      patchConfig(collectPrefixPatch("book")).then(() => toast("绘本配置已保存")).catch((e) => toast(e.message)));
+    $("#btn-book-test").addEventListener("click", async () => {
+      const p = collectPrefixPatch("book");
+      await patchConfig(p);
+      $("#book-status").textContent = "正在测试连接…";
+      api("/api/book/test", { method: "POST", json: { baseUrl: (p.book || {}).baseUrl || "", token: (p.book || {}).token || "" } })
+        .then((r) => { $("#book-status").textContent = r.reply || "连接成功"; toast(r.reply || "连接成功"); })
+        .catch((e) => { $("#book-status").textContent = "连接失败：" + e.message; toast(e.message); });
+    });
+    $("#btn-book-refresh").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/book/list?limit=30");
+        const books = res.books || [];
+        const box = $("#book-list");
+        if (!books.length) {
+          box.innerHTML = '<div class="stat-sub">书库暂无绘本或未找到匹配专辑</div>';
+          return;
+        }
+        box.innerHTML = books.map((b) => `
+          <div class="sub-card">
+            <div style="flex:1; min-width:0;"><div class="row-title">${esc(b.title)}</div><div class="row-sub">共 ${b.chapterCount || 0} 集${b.description ? " · " + esc(b.description) : ""}</div></div>
+            <button class="btn btn-sm btn-primary play-book-btn" data-id="${b.id}" data-title="${esc(b.title)}">播放</button>
+          </div>`).join("");
+        $$(".play-book-btn", box).forEach((btn) => btn.addEventListener("click", () => {
+          api("/api/book/play", { method: "POST", json: { albumId: parseInt(btn.dataset.id, 10), resume: true } })
+            .then((r) => toast(r.reply || "开始播放绘本"))
+            .catch((e) => toast(e.message));
+        }));
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+    $("#btn-book-random").addEventListener("click", () =>
+      api("/api/book/play", { method: "POST", json: { random: true } })
+        .then((r) => toast(r.reply || "已随机开始播放"))
+        .catch((e) => toast(e.message)));
+    $("#btn-book-play").addEventListener("click", () => {
+      const query = $("#book-play-kw").value.trim();
+      api("/api/book/play", { method: "POST", json: { query, random: !query } })
+        .then((r) => toast(r.reply || "开始播放绘本"))
+        .catch((e) => toast(e.message));
+    });
+
     // 音乐
     $("#btn-music-import").addEventListener("click", () => {
       const content = $("#music-import-json").value.trim();
-      if (!content) return toast("先粘贴洛雪音源 JSON");
+      if (!content) return toast("先粘贴洛雪音源 .js / JSON 内容");
       api("/api/music/import", { method: "POST", json: { content } })
         .then((r) => {
           state.cfg = r.config;
           syncConfigToDom();
-          toast("音源导入成功");
+          toast(r.count > 1 ? `已导入 ${r.count} 个音源` : "音源导入成功");
         }).catch((e) => toast(e.message));
     });
     $("#music-import-file").addEventListener("change", async (e) => {
@@ -577,7 +717,34 @@
       $("#btn-music-import").click();
       e.target.value = "";
     });
-    $("#btn-save-music").addEventListener("click", () => saveSectionFields("music"));
+    async function saveManualMusicSource(asNew) {
+      const mp = (collectPrefixPatch("music").music) || {};
+      const activeId = asNew ? "" : ((state.cfg && state.cfg.music && state.cfg.music.activeSourceId) || "");
+      await patchConfig({ music: { timeoutMs: mp.timeoutMs || 15000, limit: mp.limit || 8 } });
+      const res = await api("/api/music/sources", {
+        method: "POST",
+        json: {
+          source: {
+            id: activeId,
+            name: mp.sourceName || "",
+            mode: getPath(state.cfg, "music.mode", "lx_source"),
+            source: getPath(state.cfg, "music.source", "kw"),
+            quality: getPath(state.cfg, "music.quality", "320k"),
+            base: mp.base || "",
+            apiKey: mp.apiKey || "",
+            searchPath: mp.searchPath || "",
+            urlPath: mp.urlPath || "",
+            directUrl: mp.directUrl || "",
+            enabled: true
+          }
+        }
+      });
+      state.cfg = res.config;
+      syncConfigToDom();
+      toast(asNew ? "已添加到音源列表并设为首选" : "已保存当前音源");
+    }
+    $("#btn-save-music").addEventListener("click", () => saveManualMusicSource(false).catch((e) => toast(e.message)));
+    $("#btn-add-music-source").addEventListener("click", () => saveManualMusicSource(true).catch((e) => toast(e.message)));
     $("#btn-music-search").addEventListener("click", async () => {
       const keyword = $("#music-search-kw").value.trim();
       if (!keyword) return toast("请输入搜索关键词");
