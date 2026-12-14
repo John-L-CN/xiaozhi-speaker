@@ -13,6 +13,7 @@ import android.os.PowerManager;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.BootTrace;
 import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.util.Perms;
 
@@ -311,6 +312,7 @@ public class SpeakerService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        BootTrace.mark(this, "svc:onCreate");
         INSTANCE = this;
         RUNNING = true;
         Notifier.createChannel(this);

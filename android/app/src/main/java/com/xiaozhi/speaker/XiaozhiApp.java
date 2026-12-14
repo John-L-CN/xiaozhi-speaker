@@ -6,6 +6,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.BootTrace;
 import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.web.WebAdminServer;
 import com.xiaozhi.speaker.web.WebStateHub;
@@ -19,13 +20,17 @@ public class XiaozhiApp extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        BootTrace.begin(this);
         Logs.init(this);
+        BootTrace.mark(this, "app:Logs.init");
         installCrashLogger();
         Logs.i("XZApp", "进程启动 pid=" + android.os.Process.myPid()
                 + "，机型 " + android.os.Build.MODEL + "，Android " + android.os.Build.VERSION.RELEASE);
         WebStateHub.get(this).ensureStarted();
+        BootTrace.mark(this, "app:WebStateHub");
         if (Prefs.getBool(this, "web.enabled", true)) {
             WebAdminServer.get(this).syncFromPrefs();
+            BootTrace.mark(this, "app:WebAdminServer");
         }
     }
 
