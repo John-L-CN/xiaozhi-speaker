@@ -371,6 +371,23 @@ public final class CoreBridge {
      * Rust JNI 回调：通过内置 WebView JS 引擎执行洛雪自定义 `.js` 音源脚本获取播放直链。
      * 方法签名与 {@code jni_api.rs} 中的 JNI 调用严格一致，不可更名。
      */
+    /**
+     * 供 Rust 通过缓存的 **实例**（GlobalRef）调用的取流入口。
+     *
+     * <p>为什么不用静态方法：Rust 取流跑在自己 attach 的原生线程上，那里 JNI 的
+     * `FindClass` 用的是 boot classloader，找不到 APK 里的类（真机日志：
+     * `ClassNotFoundException: com.xiaozhi.speaker.core.CoreBridge`）。
+     * 实例方法走 `GetObjectClass + GetMethodID`，不需要类加载器查找，永远可用。
+     */
+    public String resolveLxScriptFromCore(
+            String scriptFile,
+            String source,
+            String trackJson,
+            String quality,
+            int timeoutMs) {
+        return resolveLxScript(scriptFile, source, trackJson, quality, timeoutMs);
+    }
+
     public static String resolveLxScript(
             String scriptFile,
             String source,

@@ -352,6 +352,14 @@
     $("#dlg-min-label").textContent = minMs + " ms";
     $("#ui-lines-label").textContent = $('[data-cfg="ui.captionLines"]').value + " 条";
     $("#ui-bright-label").textContent = Math.round(parseFloat($('[data-cfg="ui.brightness"]').value || "0.85") * 100) + "%";
+    const cscale = parseFloat($('[data-cfg="ui.clockScale"]').value || "1");
+    $("#ui-clock-scale-label").textContent = Math.round(cscale * 100) + "%";
+    const coff = parseInt($('[data-cfg="ui.clockOffsetY"]').value || "0", 10);
+    $("#ui-clock-offset-label").textContent = coff > 0 ? ("向下 " + coff + " dp")
+      : (coff < 0 ? ("向上 " + Math.abs(coff) + " dp") : "居中 0 dp");
+    const hideMs = parseInt($('[data-cfg="ui.autoHideMs"]').value || "5000", 10);
+    $("#ui-autohide-label").textContent = hideMs <= 0 ? "不自动隐藏"
+      : ("无操作 " + Math.round(hideMs / 1000) + " 秒后隐藏（点屏幕唤回）");
     $("#album-interval-label").textContent = $('[data-cfg="album.intervalSec"]').value + " 秒";
     $("#album-dim-label").textContent = Math.round(parseFloat($('[data-cfg="album.dim"]').value || "0.22") * 100) + "%";
   }

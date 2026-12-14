@@ -25,6 +25,8 @@ public class ClockView extends View {
 
     private boolean h24 = true;
     private boolean compact = false;
+    /** 用户缩放百分比（0.6~1.8，1.0 = 默认），叠加在自适应字号之上。 */
+    private float userScale = 1f;
     private boolean onWallpaper = false;
     private String style = "hero";
     private String timeText = "--:--";
@@ -122,6 +124,23 @@ public class ClockView extends View {
         return now.get(Calendar.AM_PM) == Calendar.AM ? "上午" : "下午";
     }
 
+    /** 水平和垂直位置：left/center/right + 垂直偏移（dp，正数向下）。 */
+    public void setPlacement(String align, int offsetYDp) {
+        android.view.ViewGroup.LayoutParams raw = getLayoutParams();
+        if (!(raw instanceof android.widget.LinearLayout.LayoutParams)) {
+            return;
+        }
+        android.widget.LinearLayout.LayoutParams lp = (android.widget.LinearLayout.LayoutParams) raw;
+        // WRAP_CONTENT 才能让 gravity 生效（MATCH_PARENT 下 gravity 无意义）
+        lp.width = android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+        lp.gravity = "left".equals(align) ? android.view.Gravity.START
+                : ("right".equals(align) ? android.view.Gravity.END
+                : android.view.Gravity.CENTER_HORIZONTAL);
+        lp.topMargin = (int) (Theme.dp(1f) * offsetYDp);
+        setLayoutParams(lp);
+        requestLayout();
+    }
+
     private void applyStyle() {
         int hDp = Math.round(getResources().getDisplayMetrics().heightPixels / Math.max(1f, Theme.dp(1f)));
         if (isMinimal()) {
@@ -135,6 +154,10 @@ public class ClockView extends View {
                     : Math.min(1f, Math.max(0.56f, hDp / 580f));
             pTime.setTextSize(Theme.sp(Theme.T_HERO * scale));
             pDate.setTextSize(Theme.sp(compact ? 14.5f : Theme.T_HEAD));
+        }
+        if (userScale != 1f) {
+            pTime.setTextSize(pTime.getTextSize() * userScale);
+            pDate.setTextSize(pDate.getTextSize() * userScale);
         }
     }
 
@@ -237,6 +260,10 @@ public class ClockView extends View {
 
     public void applyConfig() {
         Context c = getContext();
+        float sc = Prefs.getFloat(c, "ui.clockScale", 1.0f);
+        userScale = Math.max(0.6f, Math.min(1.8f, sc));
+        setPlacement(Prefs.getString(c, "ui.clockAlign", "center"),
+                Prefs.getInt(c, "ui.clockOffsetY", 0));
         h24 = Prefs.getBool(c, "ui.clock24h", true);
         style = "minimal".equals(Prefs.getString(c, "ui.clockStyle", "hero")) ? "minimal" : "hero";
         applyStyle();

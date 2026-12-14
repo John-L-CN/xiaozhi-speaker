@@ -625,6 +625,35 @@
             </div>
             <div class="row">
               <div class="row-info">
+                <div class="row-title">时钟大小</div>
+                <div class="row-sub" id="ui-clock-scale-label">100%</div>
+              </div>
+              <input type="range" min="0.6" max="1.8" step="0.05" data-cfg="ui.clockScale">
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">时钟水平位置</div></div>
+              <div class="seg" data-seg="ui.clockAlign">
+                <button data-val="left">靠左</button>
+                <button data-val="center">居中</button>
+                <button data-val="right">靠右</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">时钟上下偏移</div>
+                <div class="row-sub" id="ui-clock-offset-label">居中 0 dp</div>
+              </div>
+              <input type="range" min="-60" max="60" step="2" data-cfg="ui.clockOffsetY">
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">主屏控件自动隐藏</div>
+                <div class="row-sub" id="ui-autohide-label">无操作 5 秒后隐藏（点屏幕唤回）</div>
+              </div>
+              <input type="range" min="0" max="30000" step="1000" data-cfg="ui.autoHideMs">
+            </div>
+            <div class="row">
+              <div class="row-info">
                 <div class="row-title">Siri 语音动效</div>
                 <div class="row-sub">聆听时展示变幻彩色声纹球，说话时全屏流光呼吸边框</div>
               </div>

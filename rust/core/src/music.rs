@@ -180,6 +180,17 @@ impl MusicSource {
         }
     }
 
+    /// 带模式后缀的显示名：`栖弦(聚合API)` / `长青(JS脚本)`，避免同名源分不清。
+    fn display_name_with_mode(&self) -> String {
+        let tag = match self.mode_norm() {
+            "lx_script" => "JS脚本",
+            "lx_source" => "聚合API",
+            "direct" => "直链",
+            _ => "HTTP接口",
+        };
+        format!("{}({})", self.display_name(), tag)
+    }
+
     pub fn display_name(&self) -> String {
         let n = self.name.trim();
         if !n.is_empty() {
@@ -1831,7 +1842,7 @@ pub fn search_with_failover(
         let sc = src.to_single_config(cfg);
         match search_single(&sc, kw) {
             Ok(tracks) => return Ok((tracks, src.id.clone(), src.display_name(), idx > 0)),
-            Err(e) => errors.push(format!("{}：{}", src.display_name(), e)),
+            Err(e) => errors.push(format!("{}：{}", src.display_name_with_mode(), e)),
         }
     }
     Err(format!("全部 {} 个音源均失败（{}）", sources.len(), errors.join("；")))
@@ -1859,7 +1870,7 @@ pub fn resolve_with_failover(
         let sc = src.to_single_config(cfg);
         match resolve_single(&sc, track) {
             Ok(url) => return Ok((url, src.id.clone(), src.display_name(), idx > 0)),
-            Err(e) => errors.push(format!("{}：{}", src.display_name(), e)),
+            Err(e) => errors.push(format!("{}：{}", src.display_name_with_mode(), e)),
         }
     }
     // 洛雪 findMusic 风格：原平台/原 ID 全源取流失败时，自动跨平台搜索同名同歌手曲目并取流
@@ -1896,7 +1907,7 @@ pub fn search_and_resolve_with_failover(
                     switched: idx > 0,
                 });
             }
-            Err(e) => errors.push(format!("{}：{}", src.display_name(), e)),
+            Err(e) => errors.push(format!("{}：{}", src.display_name_with_mode(), e)),
         }
     }
     Err(format!("全部 {} 个音源均失败（{}）", sources.len(), errors.join("；")))

@@ -29,11 +29,16 @@ import java.util.Locale;
 public class DisplaySettingsActivity extends Activity {
 
     private static final int[] OFF_MIN = {0, 1, 5, 10, 30};
+    private static final String[] CLOCK_ALIGNS = {"left", "center", "right"};
     private static final String[] CLOCK_STYLES = {"hero", "minimal"};
 
     private SettingsPage page;
     private final Throttle brightThrottle = new Throttle();
     private final Throttle lineThrottle = new Throttle();
+    private final Throttle clockThrottle = new Throttle();
+    private SettingsRow clockScaleRow;
+    private SettingsRow clockOffsetRow;
+    private SettingsRow hideRow;
 
     private SettingsRow lineRow;
     private SettingsRow brightRow;
@@ -231,6 +236,81 @@ public class DisplaySettingsActivity extends Activity {
                                 CLOCK_STYLES[index]);
                     }
                 });
+
+        // 大小：60%~180%（1.0 为默认，字号按屏幕自适应后乘这个百分比）
+        float sc = Prefs.getFloat(this, "ui.clockScale", 1.0f);
+        sc = Math.max(0.6f, Math.min(1.8f, sc));
+        clockScaleRow = sec.sliderRow(IconDraw.CLOCK, "时钟大小",
+                (sc - 0.6f) / 1.2f, new IOSSlider.OnValueChange() {
+                    @Override
+                    public void onChanged(float value, boolean fromUser) {
+                        final int pct = 60 + Math.round(value * 120f);
+                        clockScaleRow.subtitle(pct + "%");
+                        clockThrottle.submit(new Runnable() {
+                            @Override
+                            public void run() {
+                                Prefs.setFloat(DisplaySettingsActivity.this, "ui.clockScale",
+                                        pct / 100f);
+                            }
+                        });
+                    }
+                });
+        clockScaleRow.subtitle(Math.round(sc * 100f) + "%");
+
+        // 水平位置
+        String align = Prefs.getString(this, "ui.clockAlign", "center");
+        int ai = "left".equals(align) ? 0 : ("right".equals(align) ? 2 : 1);
+        sec.segmentRow(IconDraw.CLOCK, "时钟位置",
+                new String[]{"靠左", "居中", "靠右"}, ai,
+                new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int index) {
+                        Prefs.setString(DisplaySettingsActivity.this, "ui.clockAlign",
+                                CLOCK_ALIGNS[index]);
+                    }
+                });
+
+        // 垂直微调：上下各 60dp
+        int off = Prefs.getInt(this, "ui.clockOffsetY", 0);
+        off = Math.max(-60, Math.min(60, off));
+        clockOffsetRow = sec.sliderRow(IconDraw.CLOCK, "时钟上下偏移",
+                (off + 60f) / 120f, new IOSSlider.OnValueChange() {
+                    @Override
+                    public void onChanged(float value, boolean fromUser) {
+                        final int dp = Math.round(value * 120f) - 60;
+                        clockOffsetRow.subtitle((dp > 0 ? "向下 " : (dp < 0 ? "向上 " : "居中 "))
+                                + Math.abs(dp) + " dp");
+                        clockThrottle.submit(new Runnable() {
+                            @Override
+                            public void run() {
+                                Prefs.setInt(DisplaySettingsActivity.this, "ui.clockOffsetY", dp);
+                            }
+                        });
+                    }
+                });
+        clockOffsetRow.subtitle((off > 0 ? "向下 " : (off < 0 ? "向上 " : "居中 "))
+                + Math.abs(off) + " dp");
+
+        // 主屏控件自动隐藏
+        int hideMs = Prefs.getInt(this, "ui.autoHideMs", 5000);
+        hideRow = sec.sliderRow(IconDraw.INFO, "主屏控件自动隐藏",
+                hideMs <= 0 ? 0f : Math.max(0f, Math.min(1f, (hideMs - 2000f) / 28000f)),
+                new IOSSlider.OnValueChange() {
+                    @Override
+                    public void onChanged(float value, boolean fromUser) {
+                        final int ms = value <= 0.01f ? 0 : (2000 + Math.round(value * 28000f));
+                        hideRow.subtitle(ms <= 0 ? "不自动隐藏"
+                                : ("无操作 " + (ms / 1000) + " 秒后隐藏（点屏幕唤回）"));
+                        clockThrottle.submit(new Runnable() {
+                            @Override
+                            public void run() {
+                                Prefs.setInt(DisplaySettingsActivity.this, "ui.autoHideMs", ms);
+                            }
+                        });
+                    }
+                });
+        hideRow.subtitle(hideMs <= 0 ? "不自动隐藏"
+                : ("无操作 " + (hideMs / 1000) + " 秒后隐藏（点屏幕唤回）"));
     }
 
     // ---------------------------------------------------------------- 系统桌面
