@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.Configuration;
 import android.media.AudioManager;
 import android.media.ToneGenerator;
 import android.os.Build;
@@ -17,6 +18,7 @@ import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -41,11 +43,17 @@ import com.xiaozhi.speaker.web.WebAdminService;
 import org.json.JSONObject;
 
 /**
- * 主屏：极简三段式苹果风排版（顶栏状态+天气 / 居中自适应时钟+播放+字幕 / 底部居中控制坞）。
+ * 主屏：苹果 StandBy / 控制中心风响应式排版
+ * （顶栏状态 + 天气 / 横屏分栏或竖屏堆叠的时钟、播放卡与大号滚动字幕 / 底部控制坞 + Siri 语音动效）。
  */
 public class HomeActivity extends Activity {
 
     private static final int REQ_PERMS = 101;
+    private static final int L_IDLE = 0;
+    private static final int L_LAND_BOTH = 1;
+    private static final int L_LAND_PLAYER = 2;
+    private static final int L_LAND_CAPTION = 3;
+    private static final int L_PORTRAIT_ACTIVE = 4;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable tick = new Runnable() {
@@ -53,6 +61,31 @@ public class HomeActivity extends Activity {
         public void run() {
             clock.tick();
             ui.postDelayed(this, 500L);
+        }
+    };
+    private final Runnable progressTick = new Runnable() {
+        @Override
+        public void run() {
+            MusicPlayer mp = MusicPlayer.get(HomeActivity.this);
+            if (!mp.isPlaying()) {
+                return;
+            }
+            if (applePlayer != null) {
+                applePlayer.updateProgress(mp.currentPositionMs(), mp.durationMs(), mp.bufferedPercent());
+            }
+            ui.postDelayed(this, 250L);
+        }
+    };
+    private final Runnable micDbTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!siriEffectsOn || !isListeningState(orbState)) {
+                return;
+            }
+            if (siriOverlay != null) {
+                siriOverlay.setMicDb(SpeakerService.lastMicDb());
+            }
+            ui.postDelayed(this, 50L);
         }
     };
     private final Runnable screenOff = new Runnable() {
@@ -64,14 +97,17 @@ public class HomeActivity extends Activity {
 
     private FrameLayout root;
     private AlbumView album;
+    private LinearLayout stageContainer;
+    private LinearLayout leftPane;
+    private LinearLayout rightPane;
     private ClockView clock;
     private WeatherView weather;
     private StatusOrb orb;
     private CaptionStrip captions;
     private HomeChrome chrome;
-    private LinearLayout nowPlayingBar;
-    private TextView nowPlayingTitle;
-    private TextView nowPlayingPause;
+    private ApplePlayerCard applePlayer;
+    private SiriEffectOverlay siriOverlay;
+
     private FrameLayout overlay;
     private View guideCard;
     private View permCard;
@@ -86,6 +122,8 @@ public class HomeActivity extends Activity {
     private boolean receiverOn;
     private String orbState = StatusOrb.SLEEP;
     private boolean appliedDark;
+    private boolean siriEffectsOn = true;
+    private int lastLayoutMode = -1;
 
     private final Prefs.Listener prefsListener = new Prefs.Listener() {
         @Override
@@ -191,7 +229,7 @@ public class HomeActivity extends Activity {
         int vPad = compact == 1 ? Ui.dp(10f) : Ui.dp(16f);
         page.setPadding(hPad, vPad, hPad, vPad);
 
-        // 1) 顶栏：左侧语音状态胶囊 + 右侧天气胶囊（中间弹性留白）
+        // 1) 顶栏：左侧语音状态胶囊 + 右侧天气胶囊
         LinearLayout topBar = Ui.row(this);
         orb = new StatusOrb(this);
         topBar.addView(orb, Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -204,33 +242,39 @@ public class HomeActivity extends Activity {
         page.addView(topBar, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // 2) 中央舞台：居中时钟 + 正在播放胶囊 + 对话字幕（占用剩余全部高度）
-        LinearLayout centerStage = Ui.column(this);
-        centerStage.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams centerLp = new LinearLayout.LayoutParams(
+        // 2) 中央舞台：双栏自适应容器（横屏苹果 StandBy 分栏，竖屏上下分布，互不遮挡）
+        stageContainer = Ui.row(this);
+        stageContainer.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams stageLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        centerLp.topMargin = Ui.dp(6f);
-        centerLp.bottomMargin = Ui.dp(6f);
+        stageLp.topMargin = Ui.dp(6f);
+        stageLp.bottomMargin = Ui.dp(6f);
+
+        leftPane = Ui.column(this);
+        leftPane.setGravity(Gravity.CENTER);
+        rightPane = Ui.column(this);
+        rightPane.setGravity(Gravity.CENTER);
 
         clock = new ClockView(this);
-        centerStage.addView(clock, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+        leftPane.addView(clock, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        nowPlayingBar = buildNowPlayingBar();
-        int barMax = Math.min(Math.round(w * 0.90f), Ui.dp(420f));
-        LinearLayout.LayoutParams npLp = Ui.llp(barMax, LinearLayout.LayoutParams.WRAP_CONTENT);
-        npLp.gravity = Gravity.CENTER_HORIZONTAL;
-        npLp.topMargin = Ui.dp(8f);
-        centerStage.addView(nowPlayingBar, npLp);
+        applePlayer = new ApplePlayerCard(this);
+        applePlayer.setVisibility(View.GONE);
+        leftPane.addView(applePlayer, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
 
         captions = new CaptionStrip(this);
-        int capW = Math.min(Math.round(w * 0.92f), Ui.dp(540f));
-        LinearLayout.LayoutParams cLp = Ui.llp(capW, LinearLayout.LayoutParams.WRAP_CONTENT);
-        cLp.gravity = Gravity.CENTER_HORIZONTAL;
-        cLp.topMargin = Ui.dp(8f);
-        centerStage.addView(captions, cLp);
+        rightPane.addView(captions, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
 
-        page.addView(centerStage, centerLp);
+        stageContainer.addView(leftPane, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
+        rightPane.setVisibility(View.GONE);
+        stageContainer.addView(rightPane, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        page.addView(stageContainer, stageLp);
 
         // 3) 底部居中控制坞 + Web 后台地址提示
         FrameLayout dockWrap = new FrameLayout(this);
@@ -258,62 +302,154 @@ public class HomeActivity extends Activity {
         });
 
         root.addView(page, match());
+
+        // 4) Siri 语音动效层（非拦截触摸，待机零耗时）
+        siriOverlay = new SiriEffectOverlay(this);
+        root.addView(siriOverlay, match());
+
         buildOverlay(w);
+        updateStageLayout(true);
     }
 
-    private LinearLayout buildNowPlayingBar() {
-        LinearLayout bar = Ui.row(this);
-        bar.setPadding(Ui.dp(14f), Ui.dp(8f), Ui.dp(10f), Ui.dp(8f));
-        Ui.bg(bar, Ui.roundStroke(Theme.CARD, 999f, Theme.STROKE, 0.8f));
-        bar.setVisibility(View.GONE);
+    private void updateStageLayout(boolean force) {
+        if (stageContainer == null || leftPane == null || rightPane == null) {
+            return;
+        }
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int w = dm.widthPixels;
+        int h = dm.heightPixels;
+        boolean landscape = w > h;
+        boolean playerVis = applePlayer != null && applePlayer.getVisibility() == View.VISIBLE;
+        boolean captionVis = captions != null && captions.getVisibility() == View.VISIBLE && !captions.isEmpty();
 
-        nowPlayingTitle = Ui.text(this, "", Theme.T_SUB, Theme.TEXT, Theme.medium());
-        nowPlayingTitle.setSingleLine(true);
-        nowPlayingTitle.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams tlp = Ui.llp(0, LinearLayout.LayoutParams.WRAP_CONTENT);
-        tlp.weight = 1f;
-        bar.addView(nowPlayingTitle, tlp);
-        Ui.clickable(nowPlayingTitle, new Runnable() {
-            @Override
-            public void run() {
-                open(MusicSettingsActivity.class);
+        final int mode;
+        if (!playerVis && !captionVis) {
+            mode = L_IDLE;
+        } else if (landscape) {
+            if (playerVis && captionVis) {
+                mode = L_LAND_BOTH;
+            } else if (playerVis) {
+                mode = L_LAND_PLAYER;
+            } else {
+                mode = L_LAND_CAPTION;
             }
-        });
+        } else {
+            mode = L_PORTRAIT_ACTIVE;
+        }
 
-        nowPlayingPause = Ui.text(this, "暂停", Theme.T_SUB, Theme.ACCENT, Theme.medium());
-        nowPlayingPause.setPadding(Ui.dp(10f), Ui.dp(4f), Ui.dp(10f), Ui.dp(4f));
-        Ui.pressable(nowPlayingPause, 999f, Theme.ACCENT_DIM, Theme.CARD_PRESS);
-        Ui.clickable(nowPlayingPause, new Runnable() {
-            @Override
-            public void run() {
-                MusicPlayer mp = MusicPlayer.get(HomeActivity.this);
-                if (mp.state() == MusicPlayer.S_PAUSED) {
-                    mp.resume();
+        if (!force && mode == lastLayoutMode) {
+            return;
+        }
+        lastLayoutMode = mode;
+
+        // 仅在「横屏纯播放」时把播放卡摆到右栏与左栏时钟分庭抗礼，其余情况摆在时钟下方或主列中
+        ViewGroup targetPlayerParent = (mode == L_LAND_PLAYER) ? rightPane : leftPane;
+        if (applePlayer.getParent() != targetPlayerParent) {
+            ViewGroup curParent = (ViewGroup) applePlayer.getParent();
+            if (curParent != null) {
+                curParent.removeView(applePlayer);
+            }
+            if (targetPlayerParent == leftPane) {
+                leftPane.addView(applePlayer);
+            } else {
+                rightPane.addView(applePlayer, 0);
+            }
+        }
+
+        if (landscape) {
+            stageContainer.setOrientation(LinearLayout.HORIZONTAL);
+            stageContainer.setGravity(Gravity.CENTER_VERTICAL);
+            if (mode == L_IDLE) {
+                clock.setCompact(false);
+                LinearLayout.LayoutParams lLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.MATCH_PARENT);
+                leftPane.setLayoutParams(lLp);
+                rightPane.setVisibility(View.GONE);
+            } else if (mode == L_LAND_BOTH) {
+                clock.setCompact(true);
+                LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.45f);
+                lLp.rightMargin = Ui.dp(14f);
+                leftPane.setLayoutParams(lLp);
+
+                int pW = Math.min(Math.round(w * 0.43f), Ui.dp(440f));
+                LinearLayout.LayoutParams pLp = Ui.llp(pW, LinearLayout.LayoutParams.WRAP_CONTENT);
+                pLp.gravity = Gravity.CENTER_HORIZONTAL;
+                pLp.topMargin = Ui.dp(10f);
+                applePlayer.setLayoutParams(pLp);
+
+                rightPane.setVisibility(View.VISIBLE);
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.MATCH_PARENT, 0.55f);
+                rightPane.setLayoutParams(rLp);
+
+                LinearLayout.LayoutParams cLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.MATCH_PARENT);
+                captions.setLayoutParams(cLp);
+            } else if (mode == L_LAND_PLAYER) {
+                clock.setCompact(h < Ui.dp(500));
+                LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.43f);
+                lLp.rightMargin = Ui.dp(16f);
+                leftPane.setLayoutParams(lLp);
+
+                rightPane.setVisibility(View.VISIBLE);
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.57f);
+                rightPane.setLayoutParams(rLp);
+
+                int pW = Math.min(Math.round(w * 0.50f), Ui.dp(480f));
+                LinearLayout.LayoutParams pLp = Ui.llp(pW, LinearLayout.LayoutParams.WRAP_CONTENT);
+                pLp.gravity = Gravity.CENTER_HORIZONTAL;
+                applePlayer.setLayoutParams(pLp);
+            } else {
+                clock.setCompact(false);
+                LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.42f);
+                lLp.rightMargin = Ui.dp(16f);
+                leftPane.setLayoutParams(lLp);
+
+                rightPane.setVisibility(View.VISIBLE);
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f);
+                rightPane.setLayoutParams(rLp);
+
+                LinearLayout.LayoutParams cLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.MATCH_PARENT);
+                captions.setLayoutParams(cLp);
+            }
+        } else {
+            stageContainer.setOrientation(LinearLayout.VERTICAL);
+            stageContainer.setGravity(Gravity.CENTER_HORIZONTAL);
+            if (mode == L_IDLE) {
+                clock.setCompact(false);
+                leftPane.setLayoutParams(Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.MATCH_PARENT));
+                rightPane.setVisibility(View.GONE);
+            } else {
+                clock.setCompact(true);
+                leftPane.setLayoutParams(Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
+                int pW = Math.min(Math.round(w * 0.94f), Ui.dp(520f));
+                LinearLayout.LayoutParams pLp = Ui.llp(pW, LinearLayout.LayoutParams.WRAP_CONTENT);
+                pLp.gravity = Gravity.CENTER_HORIZONTAL;
+                pLp.topMargin = Ui.dp(10f);
+                applePlayer.setLayoutParams(pLp);
+
+                if (captionVis) {
+                    rightPane.setVisibility(View.VISIBLE);
+                    int rW = Math.min(Math.round(w * 0.94f), Ui.dp(560f));
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(rW, 0, 1f);
+                    rLp.gravity = Gravity.CENTER_HORIZONTAL;
+                    rLp.topMargin = Ui.dp(10f);
+                    rightPane.setLayoutParams(rLp);
+                    captions.setLayoutParams(Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.MATCH_PARENT));
                 } else {
-                    mp.pause();
+                    rightPane.setVisibility(View.GONE);
                 }
-                syncNowPlaying();
             }
-        });
-        LinearLayout.LayoutParams plp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        plp.leftMargin = Ui.dp(8f);
-        bar.addView(nowPlayingPause, plp);
-
-        TextView nextBtn = Ui.text(this, "下一首", Theme.T_SUB, Theme.TEXT_DIM, Theme.medium());
-        nextBtn.setPadding(Ui.dp(10f), Ui.dp(4f), Ui.dp(10f), Ui.dp(4f));
-        Ui.pressable(nextBtn, 999f, Theme.CONTROL_BG, Theme.CARD_PRESS);
-        Ui.clickable(nextBtn, new Runnable() {
-            @Override
-            public void run() {
-                MusicPlayer.get(HomeActivity.this).next();
-            }
-        });
-        LinearLayout.LayoutParams nlp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        nlp.leftMargin = Ui.dp(6f);
-        bar.addView(nextBtn, nlp);
-        return bar;
+        }
     }
 
     private void buildOverlay(int w) {
@@ -501,6 +637,52 @@ public class HomeActivity extends Activity {
             }
         });
 
+        applePlayer.setListener(new ApplePlayerCard.Listener() {
+            @Override
+            public void onPlayPause() {
+                MusicPlayer mp = MusicPlayer.get(HomeActivity.this);
+                if (mp.isPaused()) {
+                    mp.resume();
+                } else {
+                    mp.pause();
+                }
+                syncNowPlaying();
+            }
+
+            @Override
+            public void onPrev() {
+                MusicPlayer.get(HomeActivity.this).previous();
+            }
+
+            @Override
+            public void onNext() {
+                MusicPlayer.get(HomeActivity.this).next();
+            }
+
+            @Override
+            public void onSeekBy(int deltaMs) {
+                MusicPlayer.get(HomeActivity.this).seekBy(deltaMs);
+                syncNowPlaying();
+            }
+
+            @Override
+            public void onSeekTo(int positionMs) {
+                MusicPlayer.get(HomeActivity.this).seekTo(positionMs);
+                syncNowPlaying();
+            }
+
+            @Override
+            public void onStop() {
+                MusicPlayer.get(HomeActivity.this).stop();
+                syncNowPlaying();
+            }
+
+            @Override
+            public void onOpenDetail() {
+                open(MusicSettingsActivity.class);
+            }
+        });
+
         weather.setOnRefresh(new Runnable() {
             @Override
             public void run() {
@@ -518,15 +700,33 @@ public class HomeActivity extends Activity {
                 captions.clear();
             }
         });
+        captions.setOnVisibilityChange(new Runnable() {
+            @Override
+            public void run() {
+                updateStageLayout(false);
+            }
+        });
     }
 
     private void applyConfig() {
         clock.applyConfig();
         album.onConfigChanged();
-        captions.setMaxLines(Prefs.getInt(this, "ui.captionLines", 2));
+        clock.setOnWallpaper(album.hasVisualBackground());
+
+        captions.setMaxLines(Prefs.getInt(this, "ui.captionLines", 6));
+        captions.applyTheme();
         if (!Prefs.getBool(this, "ui.subtitles", true)) {
             captions.clear();
         }
+        applePlayer.applyTheme();
+
+        siriEffectsOn = Prefs.getBool(this, "ui.siriEffects", true);
+        if (siriOverlay != null) {
+            siriOverlay.setEffectsEnabled(siriEffectsOn);
+            siriOverlay.setState(orbState);
+        }
+        syncMicDbLoop();
+
         String city = Prefs.getString(this, "weather.city", "北京");
         if (!hasWeather) {
             weather.showEmpty(city);
@@ -534,6 +734,7 @@ public class HomeActivity extends Activity {
             weather.setCity(city);
         }
         syncWebHint();
+        updateStageLayout(true);
         resetScreenTimer();
     }
 
@@ -673,10 +874,30 @@ public class HomeActivity extends Activity {
         receiverOn = false;
     }
 
+    private static boolean isListeningState(String st) {
+        return StatusOrb.WAKED.equals(st)
+                || StatusOrb.LISTENING.equals(st)
+                || StatusOrb.FOLLOWUP.equals(st);
+    }
+
     private void onState(String st) {
-        orbState = st;
-        orb.setState(st);
+        orbState = st == null ? StatusOrb.SLEEP : st;
+        orb.setState(orbState);
+        if (siriOverlay != null) {
+            siriOverlay.setState(orbState);
+        }
+        if (StatusOrb.WAKED.equals(orbState) || StatusOrb.LISTENING.equals(orbState)) {
+            captions.markNewTurn();
+        }
+        syncMicDbLoop();
         syncChrome();
+    }
+
+    private void syncMicDbLoop() {
+        ui.removeCallbacks(micDbTick);
+        if (siriEffectsOn && isListeningState(orbState)) {
+            ui.post(micDbTick);
+        }
     }
 
     private void syncChrome() {
@@ -687,18 +908,12 @@ public class HomeActivity extends Activity {
 
     private void syncNowPlaying() {
         MusicPlayer mp = MusicPlayer.get(this);
-        int st = mp.state();
-        if (st == MusicPlayer.S_IDLE) {
-            nowPlayingBar.setVisibility(View.GONE);
-            return;
+        applePlayer.render(mp);
+        updateStageLayout(false);
+        ui.removeCallbacks(progressTick);
+        if (mp.isPlaying()) {
+            ui.post(progressTick);
         }
-        String title = mp.currentName();
-        String artist = mp.currentArtist();
-        String text = title.length() == 0 ? mp.stateText()
-                : (artist.length() > 0 ? title + " - " + artist : title);
-        nowPlayingTitle.setText("♪ " + text);
-        nowPlayingPause.setText(st == MusicPlayer.S_PAUSED ? "继续" : "暂停");
-        nowPlayingBar.setVisibility(View.VISIBLE);
     }
 
     private void onEvent(String type, String json) {
@@ -769,6 +984,12 @@ public class HomeActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        updateStageLayout(true);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         Theme.apply(this);
@@ -779,17 +1000,28 @@ public class HomeActivity extends Activity {
         ui.removeCallbacks(tick);
         ui.post(tick);
         album.resume();
+        clock.setOnWallpaper(album.hasVisualBackground());
+        if (siriOverlay != null) {
+            siriOverlay.resume();
+        }
         updateOverlays();
         syncChrome();
         syncNowPlaying();
+        syncMicDbLoop();
         syncWebHint();
+        updateStageLayout(true);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         ui.removeCallbacks(tick);
+        ui.removeCallbacks(progressTick);
+        ui.removeCallbacks(micDbTick);
         ui.removeCallbacks(screenOff);
+        if (siriOverlay != null) {
+            siriOverlay.pause();
+        }
         album.pause();
     }
 

@@ -81,9 +81,13 @@ public final class MusicPlayer {
     /** 连续失败计数：队列里自动跳过不可播曲目，最多连跳 3 首。 */
     private int consecutiveErrors;
     private boolean announceNext = true;
+    private volatile boolean prepared;
+    private volatile int durationMs;
+    private volatile int bufferedPercent;
     private String keyword = "";
     private String trackName = "";
     private String trackArtist = "";
+    private String trackSource = "";
 
     private MusicPlayer(Context app) {
         this.app = app;
@@ -93,6 +97,14 @@ public final class MusicPlayer {
 
     public boolean isPlaying() {
         return state == S_PLAYING || state == S_PREPARING;
+    }
+
+    public boolean isPaused() {
+        return state == S_PAUSED;
+    }
+
+    public boolean isActive() {
+        return state != S_IDLE;
     }
 
     public int state() {
@@ -105,6 +117,46 @@ public final class MusicPlayer {
 
     public String currentArtist() {
         return trackArtist;
+    }
+
+    public String currentSource() {
+        return trackSource;
+    }
+
+    public boolean isPictureBook() {
+        return "listenbook".equalsIgnoreCase(trackSource);
+    }
+
+    public int queueIndex() {
+        return queue.isEmpty() ? 0 : index + 1;
+    }
+
+    public int queueTotal() {
+        return queue.size();
+    }
+
+    public int durationMs() {
+        return prepared ? durationMs : 0;
+    }
+
+    public int bufferedPercent() {
+        return bufferedPercent;
+    }
+
+    public int currentPositionMs() {
+        MediaPlayer p = player;
+        if (p == null || !prepared || (state != S_PLAYING && state != S_PAUSED)) {
+            return 0;
+        }
+        try {
+            int pos = Math.max(0, p.getCurrentPosition());
+            if (durationMs > 0 && pos > durationMs) {
+                return durationMs;
+            }
+            return pos;
+        } catch (Throwable ignored) {
+            return 0;
+        }
     }
 
     /** 状态的中文描述（UI 直接用）。 */
@@ -143,7 +195,7 @@ public final class MusicPlayer {
                 index = 0;
                 consecutiveErrors = 0;
                 announceNext = true;
-                playUrl(direct, "直链播放", "");
+                playUrl(direct, "直链播放", "", "direct");
                 return;
             }
             fail("没听清要放什么，可以说「放周杰伦的晴天」");
@@ -154,7 +206,7 @@ public final class MusicPlayer {
             index = 0;
             consecutiveErrors = 0;
             announceNext = true;
-            playUrl(direct, q, "");
+            playUrl(direct, q, "", "direct");
             return;
         }
         keyword = q;
@@ -185,6 +237,7 @@ public final class MusicPlayer {
         JSONObject track = json.optJSONObject("track");
         String name = track != null ? track.optString("name", "") : json.optString("name", "");
         String artist = track != null ? track.optString("artist", "") : json.optString("artist", "");
+        String src = track != null ? track.optString("source", "") : json.optString("source", "");
         String targetId = track != null ? track.optString("id", "") : "";
 
         queue.clear();
@@ -205,6 +258,9 @@ public final class MusicPlayer {
             queue.add(track);
             index = 0;
         }
+        if (src.isEmpty() && !queue.isEmpty()) {
+            src = queue.get(Math.min(index, queue.size() - 1)).optString("source", "");
+        }
         if (url.length() == 0) {
             fail("播放地址是空的");
             return;
@@ -212,7 +268,7 @@ public final class MusicPlayer {
         boolean shouldAnnounce = announce || (state == S_SEARCHING && announceNext);
         consecutiveErrors = 0;
         announceNext = shouldAnnounce;
-        playUrl(url, name, artist);
+        playUrl(url, name, artist, src);
         announceNext = true;
     }
 
@@ -234,7 +290,7 @@ public final class MusicPlayer {
         String direct = Prefs.getString(app, "music.directUrl", "");
         if (queue.isEmpty()) {
             if (direct.length() > 0) {
-                playUrl(direct, "直链播放", "");
+                playUrl(direct, "直链播放", "", "direct");
             } else {
                 stop();
             }
@@ -242,6 +298,51 @@ public final class MusicPlayer {
         }
         index = (index + 1) % queue.size();
         resolveCurrent();
+    }
+
+    /** 上一首（队列空且配了直链则重播直链；单曲循环定位到开头）。 */
+    public void previous() {
+        String direct = Prefs.getString(app, "music.directUrl", "");
+        if (queue.isEmpty()) {
+            if (direct.length() > 0) {
+                playUrl(direct, "直链播放", "", "direct");
+            } else {
+                stop();
+            }
+            return;
+        }
+        if (queue.size() == 1 && prepared) {
+            seekTo(0);
+            return;
+        }
+        index = (index - 1 + queue.size()) % queue.size();
+        resolveCurrent();
+    }
+
+    /** 跳转到指定毫秒位置（仅在媒体准备完毕后生效）。 */
+    public void seekTo(int positionMs) {
+        MediaPlayer p = player;
+        if (p == null || !prepared || (state != S_PLAYING && state != S_PAUSED)) {
+            return;
+        }
+        int target = Math.max(0, positionMs);
+        if (durationMs > 0) {
+            target = Math.min(target, Math.max(0, durationMs - 200));
+        }
+        try {
+            p.seekTo(target);
+            broadcast();
+        } catch (Throwable t) {
+            Logs.w(TAG, "seekTo failed", t);
+        }
+    }
+
+    /** 相对当前位置快进/快退（如 -15000 / +15000 毫秒）。 */
+    public void seekBy(int deltaMs) {
+        if (!prepared || (state != S_PLAYING && state != S_PAUSED)) {
+            return;
+        }
+        seekTo(currentPositionMs() + deltaMs);
     }
 
     /** 暂停（没有在放就忽略）。 */
@@ -301,6 +402,7 @@ public final class MusicPlayer {
         keyword = "";
         trackName = "";
         trackArtist = "";
+        trackSource = "";
     }
 
     // ---------------------------------------------------------------- 事件
@@ -351,13 +453,20 @@ public final class MusicPlayer {
         String url = json.optString("url", "");
         String name = json.optString("name", "");
         String artist = json.optString("artist", "");
-        if (name.length() == 0 && !queue.isEmpty()) {
-            name = queue.get(Math.min(index, queue.size() - 1)).optString("name", "");
+        String src = json.optString("source", "");
+        if (!queue.isEmpty()) {
+            JSONObject cur = queue.get(Math.min(index, queue.size() - 1));
+            if (name.length() == 0) {
+                name = cur.optString("name", "");
+            }
+            if (artist.length() == 0) {
+                artist = cur.optString("artist", "");
+            }
+            if (src.length() == 0) {
+                src = cur.optString("source", "");
+            }
         }
-        if (artist.length() == 0 && !queue.isEmpty()) {
-            artist = queue.get(Math.min(index, queue.size() - 1)).optString("artist", "");
-        }
-        playUrl(url, name, artist);
+        playUrl(url, name, artist, src);
     }
 
     // ---------------------------------------------------------------- 内部
@@ -374,9 +483,10 @@ public final class MusicPlayer {
         JSONObject t = queue.get(index);
         trackName = t.optString("name", "");
         trackArtist = t.optString("artist", "");
+        trackSource = t.optString("source", "");
         String preUrl = t.optString("url", "").trim();
         if (Prefs.isValidHttpUrl(preUrl)) {
-            playUrl(preUrl, trackName, trackArtist);
+            playUrl(preUrl, trackName, trackArtist, trackSource);
             return;
         }
         state = S_RESOLVING;
@@ -393,13 +503,14 @@ public final class MusicPlayer {
     }
 
     /** 网络流播放：setDataSource → prepareAsync → onPrepared 里 start。 */
-    private void playUrl(String url, String name, String artist) {
+    private void playUrl(String url, String name, String artist, String source) {
         if (url == null || url.length() == 0) {
             fail("播放地址是空的");
             return;
         }
         trackName = name == null ? "" : name;
         trackArtist = artist == null ? "" : artist;
+        trackSource = source == null ? "" : source;
         gen++;
         final int g = gen;
         releasePlayer();
@@ -420,11 +531,25 @@ public final class MusicPlayer {
                 // API 19/20 没有 setAudioAttributes，只能指定流类型（媒体流，受媒体音量键控制）
                 p.setAudioStreamType(AudioManager.STREAM_MUSIC);
             }
+            p.setOnBufferingUpdateListener(new MediaPlayer.OnBufferingUpdateListener() {
+                @Override
+                public void onBufferingUpdate(MediaPlayer mp, int percent) {
+                    if (g == gen) {
+                        bufferedPercent = Math.max(0, Math.min(100, percent));
+                    }
+                }
+            });
             p.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override
                 public void onPrepared(MediaPlayer mp) {
                     if (g != gen) {
                         return;
+                    }
+                    prepared = true;
+                    try {
+                        durationMs = Math.max(0, mp.getDuration());
+                    } catch (Throwable ignored) {
+                        durationMs = 0;
                     }
                     try {
                         mp.start();
@@ -489,6 +614,9 @@ public final class MusicPlayer {
     }
 
     private void releasePlayer() {
+        prepared = false;
+        durationMs = 0;
+        bufferedPercent = 0;
         MediaPlayer p = player;
         player = null;
         if (p == null) {
@@ -540,8 +668,13 @@ public final class MusicPlayer {
             j.put("state", stateName());
             j.put("name", trackName);
             j.put("artist", trackArtist);
+            j.put("source", trackSource);
+            j.put("isBook", isPictureBook());
             j.put("index", queue.isEmpty() ? 0 : index + 1);
             j.put("total", queue.size());
+            j.put("positionMs", currentPositionMs());
+            j.put("durationMs", durationMs());
+            j.put("bufferedPercent", bufferedPercent);
             j.put("text", stateText());
         } catch (Throwable ignored) {
             // 忽略

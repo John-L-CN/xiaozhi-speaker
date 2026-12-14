@@ -322,6 +322,7 @@ pub fn resolve_play(
         album: album_title.clone(),
         source: "listenbook".into(),
         url: stream_url.clone(),
+        ..Track::default()
     };
 
     // 拉取专辑完整章节列表，供端侧顺序连播下一集
@@ -354,6 +355,7 @@ pub fn resolve_play(
                                 album: album_title.clone(),
                                 source: "listenbook".into(),
                                 url: cfg.build_stream_url(cid),
+                                ..Track::default()
                             });
                         }
                     }

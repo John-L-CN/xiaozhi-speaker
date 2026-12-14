@@ -51,7 +51,7 @@ import java.util.concurrent.Executors;
 public class MusicSettingsActivity extends Activity {
 
     private static final int REQ_IMPORT_JSON = 1501;
-    private static final int MAX_IMPORT_BYTES = 512 * 1024;
+    private static final int MAX_IMPORT_BYTES = 2 * 1024 * 1024;
     private static final String[] MODES = {"lx_api", "lx_source", "direct"};
     private static final String[] SOURCES = {"kw", "wy", "tx", "kg", "mg"};
     private static final String[] QUALITIES = {"128k", "320k", "flac"};
@@ -492,13 +492,36 @@ public class MusicSettingsActivity extends Activity {
             final String mode = s.optString("mode", "lx_source");
             final String base = s.optString("base", "");
             final String direct = s.optString("directUrl", "");
+            final String scriptFile = s.optString("scriptFile", "");
+            final JSONArray platArr = s.optJSONArray("platforms");
             final boolean enabled = s.optBoolean("enabled", true);
             final boolean isActive = id.equals(activeId);
-            String urlShow = "direct".equals(mode) ? direct : (base.length() > 0 ? base : direct);
-            if (!Prefs.isValidHttpUrl(urlShow)) {
-                urlShow = urlShow.length() == 0 ? "(未填写网址)" : urlShow + " (地址无效)";
+            final boolean isJsScript = "lx_script".equals(mode);
+            String urlShow;
+            if (isJsScript) {
+                StringBuilder plats = new StringBuilder();
+                if (platArr != null) {
+                    for (int pi = 0; pi < platArr.length(); pi++) {
+                        String pt = platArr.optString(pi, "").trim();
+                        if (!pt.isEmpty()) {
+                            if (plats.length() > 0) {
+                                plats.append('/');
+                            }
+                            plats.append(pt);
+                        }
+                    }
+                }
+                urlShow = scriptFile.length() > 0
+                        ? ("内置 JS 沙箱 · " + scriptFile + (plats.length() > 0 ? "（平台：" + plats + "）" : ""))
+                        : "(脚本缺失)";
+            } else {
+                urlShow = "direct".equals(mode) ? direct : (base.length() > 0 ? base : direct);
+                if (!Prefs.isValidHttpUrl(urlShow)) {
+                    urlShow = urlShow.length() == 0 ? "(未填写网址)" : urlShow + " (地址无效)";
+                }
             }
-            String modeTag = "direct".equals(mode) ? "直链" : ("lx_api".equals(mode) ? "聚合 API" : "自定义源");
+            String modeTag = isJsScript ? "洛雪 JS 脚本"
+                    : ("direct".equals(mode) ? "直链" : ("lx_api".equals(mode) ? "聚合 API" : "自定义源"));
             final String displayName = name.length() > 0 ? name : urlShow;
 
             LinearLayout card = Ui.column(this);
@@ -515,7 +538,8 @@ public class MusicSettingsActivity extends Activity {
                     Theme.T_BODY, !enabled ? Theme.TEXT_FAINT : (isActive ? Theme.GREEN : Theme.TEXT), Theme.medium());
             card.addView(title);
 
-            TextView urlTv = Ui.text(this, "地址：" + urlShow, Theme.T_TINY, Theme.TEXT_DIM, Theme.regular());
+            TextView urlTv = Ui.text(this, (isJsScript ? "运行方式：" : "地址：") + urlShow,
+                    Theme.T_TINY, Theme.TEXT_DIM, Theme.regular());
             urlTv.setLineSpacing(Ui.dp(2), 1f);
             LinearLayout.LayoutParams ulp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -672,11 +696,11 @@ public class MusicSettingsActivity extends Activity {
 
     private void showGuideDialog() {
         new AlertDialog.Builder(this)
-                .setTitle("如何使用洛雪音源（支持多源自动切换）")
+                .setTitle("如何使用洛雪音源（支持完整 JS 脚本 & 多源切换）")
                 .setMessage("不需要在设备上安装洛雪音乐 App！\n\n"
-                        + "1. 支持导入多个明文 .js 自定义源脚本或 JSON 配置文件，导入后可在列表查看解析出的真实网址。\n"
-                        + "2. 当前首选源失效时，会自动切换到列表中下一个已启用的备用音源。\n"
-                        + "3. 注：经过代码混淆加密（_0x/eval）的 JS 脚本无法静态提取地址，请改用明文脚本、JSON，或查看真实接口地址后在底部手动添加。\n\n"
+                        + "1. 直接导入洛雪 .js 自定义源脚本（含多子源聚合/动态签名脚本）或 JSON 配置文件，支持一键启用。\n"
+                        + "2. 当前首选源失效时，会自动切换到列表中下一个已启用的备用音源，并在脚本内多平台兜底。\n"
+                        + "3. 也可以在底部手动添加聚合 API 或直链测试。\n\n"
                         + "JSON 示例：\n" + SAMPLE_JSON)
                 .setPositiveButton("复制示例 JSON", new DialogInterface.OnClickListener() {
                     @Override
@@ -747,6 +771,7 @@ public class MusicSettingsActivity extends Activity {
         String base = Prefs.getString(this, "music.base", "");
         String direct = Prefs.getString(this, "music.directUrl", "");
         String name = Prefs.getString(this, "music.sourceName", "");
+        String scriptFile = Prefs.getString(this, "music.scriptFile", "");
         JSONObject m = Prefs.config(this).optJSONObject("music");
         JSONArray srcs = m == null ? null : m.optJSONArray("sources");
         int srcCount = srcs == null ? 0 : srcs.length();
@@ -754,18 +779,25 @@ public class MusicSettingsActivity extends Activity {
         if (sourceStatusRow == null) {
             return;
         }
-        boolean ready = "direct".equals(curMode)
-                ? Prefs.isValidHttpUrl(direct)
-                : (Prefs.isValidHttpUrl(base) || Prefs.isValidHttpUrl(direct));
+        boolean ready;
+        if ("lx_script".equals(curMode)) {
+            ready = scriptFile.trim().length() > 0;
+        } else if ("direct".equals(curMode)) {
+            ready = Prefs.isValidHttpUrl(direct);
+        } else {
+            ready = Prefs.isValidHttpUrl(base) || Prefs.isValidHttpUrl(direct);
+        }
         if (!ready) {
             sourceStatusRow.value("未就绪");
             sourceStatusRow.subtitle(srcCount > 0
                     ? "当前音源地址无效或已全部停用 · 请在下方列表中检查/切换"
                     : "导入 .js / JSON 后即可多源顺延语音点歌");
         } else {
-            String modeLabel = "direct".equals(curMode) ? "直链模式"
-                    : ("lx_source".equals(curMode) ? "自定义源" : "聚合 API");
-            String displayName = name.length() > 0 ? name : ("direct".equals(curMode) ? "音频直链" : base);
+            String modeLabel = "lx_script".equals(curMode) ? "洛雪 JS 脚本"
+                    : ("direct".equals(curMode) ? "直链模式"
+                    : ("lx_source".equals(curMode) ? "自定义源" : "聚合 API"));
+            String displayName = name.length() > 0 ? name
+                    : ("lx_script".equals(curMode) ? scriptFile : ("direct".equals(curMode) ? "音频直链" : base));
             sourceStatusRow.value(srcCount > 1 ? ("共 " + srcCount + " 源") : "已就绪");
             sourceStatusRow.subtitle(displayName + " · " + modeLabel + "（首选）");
         }

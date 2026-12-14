@@ -5,6 +5,7 @@ import android.graphics.Typeface;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.xiaozhi.speaker.ui.kit.Theme;
@@ -14,42 +15,46 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 底部字幕区：最多 {@code ui.captionLines} 行。
- *
- * <p>{@code reply_delta} 逐字追加、{@code reply_final} 定稿覆盖；
- * {@code asr_final} 以「你：…」单独成行。无内容时整体淡出隐藏，
- * 文字带轻微阴影 + 半透明圆角底衬，任意照片背景上都可读。
+ * 苹果风大字号可滚动对话字幕卡片（支持完整多行换行、流式增量、多句答案自动顺延与清空）。
  */
 public class CaptionStrip extends LinearLayout {
 
-    private static final int MAX_HARD_LINES = 6;
+    private static final int MAX_HARD_LINES = 10;
 
+    private final TextView headerLabel;
+    private final TextView clearBtn;
+    private final ScrollView scroll;
     private final LinearLayout lines;
     private final List<TextView> views = new ArrayList<TextView>();
     private final List<Boolean> isUser = new ArrayList<Boolean>();
 
-    private int maxLines = 3;
+    private int maxLines = 6;
     private Runnable onTap;
+    private Runnable onVisibilityChange;
     private boolean hiding;
+    private boolean partialUserOpen;
+    private boolean replyStreaming;
 
     public CaptionStrip(Context c) {
         super(c);
         setOrientation(VERTICAL);
-        setGravity(Gravity.BOTTOM);
+        setClickable(true);
         setClipChildren(false);
         setClipToPadding(false);
-        setPadding(Ui.dp(16f), Ui.dp(10f), Ui.dp(16f), Ui.dp(10f));
-        Ui.bg(this, Ui.roundStroke(Theme.CARD, Theme.R_CARD, Theme.STROKE, 0.8f));
+        Ui.pad(this, 16f, 12f, 16f, 14f);
 
-        lines = Ui.column(c);
-        lines.setGravity(Gravity.BOTTOM);
-        addView(lines, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
+        // 顶部细栏：标题 + 右侧清空按钮
+        LinearLayout header = Ui.row(c);
+        header.setGravity(Gravity.CENTER_VERTICAL);
 
-        setAlpha(0f);
-        setVisibility(View.GONE);
-        setClickable(true);
-        Ui.clickable(this, new Runnable() {
+        headerLabel = Ui.text(c, "对话字幕", Theme.T_TINY, Theme.TEXT_DIM, Theme.medium());
+        LinearLayout.LayoutParams hlp = Ui.llp(0, LayoutParams.WRAP_CONTENT);
+        hlp.weight = 1f;
+        header.addView(headerLabel, hlp);
+
+        clearBtn = Ui.text(c, "清空", Theme.T_TINY, Theme.TEXT_DIM, Theme.medium());
+        Ui.pad(clearBtn, 10f, 3f, 10f, 3f);
+        Ui.clickable(clearBtn, new Runnable() {
             @Override
             public void run() {
                 if (onTap != null) {
@@ -59,9 +64,44 @@ public class CaptionStrip extends LinearLayout {
                 }
             }
         });
+        header.addView(clearBtn, Ui.llp(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams topLp = Ui.llp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        topLp.bottomMargin = Ui.dp(6f);
+        addView(header, topLp);
+
+        // 可滚动对话列表（横向/竖向自适应撑满剩余空间）
+        scroll = new ScrollView(c);
+        scroll.setVerticalScrollBarEnabled(true);
+        scroll.setFillViewport(false);
+        scroll.setOverScrollMode(OVER_SCROLL_IF_CONTENT_SCROLLS);
+
+        lines = Ui.column(c);
+        lines.setGravity(Gravity.TOP);
+        scroll.addView(lines, Ui.lp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+
+        LinearLayout.LayoutParams slp = Ui.llp(LayoutParams.MATCH_PARENT, 0);
+        slp.weight = 1f;
+        addView(scroll, slp);
+
+        applyTheme();
+        setAlpha(0f);
+        setVisibility(View.GONE);
     }
 
-    /** 最多显示行数（{@code ui.captionLines}，1..6）。 */
+    public void applyTheme() {
+        int cardBg = Theme.isDark() ? Theme.alpha(Theme.CARD, 0.86f) : Theme.alpha(Theme.CARD, 0.92f);
+        int border = Theme.isDark() ? Theme.alpha(0xFFFFFFFF, 0.14f) : Theme.STROKE;
+        Ui.bg(this, Ui.roundStroke(cardBg, 20f, border, 0.9f));
+        headerLabel.setTextColor(Theme.TEXT_DIM);
+        clearBtn.setTextColor(Theme.TEXT_DIM);
+        Ui.pressable(clearBtn, 999f, Theme.alpha(Theme.CONTROL_BG, 0.8f), Theme.CARD_PRESS);
+        for (int i = 0; i < views.size(); i++) {
+            boolean u = isUser.get(i);
+            views.get(i).setTextColor(u ? Theme.TEXT_DIM : Theme.TEXT);
+        }
+    }
+
+    /** 最多保留消息条数（{@code ui.captionLines}，1..10）。 */
     public void setMaxLines(int n) {
         maxLines = Math.max(1, Math.min(MAX_HARD_LINES, n));
         while (views.size() > maxLines) {
@@ -73,7 +113,17 @@ public class CaptionStrip extends LinearLayout {
         onTap = r;
     }
 
-    /** 用户一句话定稿：以「你：…」前缀单独一行。 */
+    public void setOnVisibilityChange(Runnable r) {
+        onVisibilityChange = r;
+    }
+
+    /** 新一轮语音唤醒或聆听开始时调用，避免下一轮回复与上一轮合并。 */
+    public void markNewTurn() {
+        replyStreaming = false;
+        partialUserOpen = false;
+    }
+
+    /** 用户一句话定稿：以「你：…」单独成段（替换同一轮临时识别文本）。 */
     public void addUser(String text) {
         if (text == null) {
             return;
@@ -82,10 +132,19 @@ public class CaptionStrip extends LinearLayout {
         if (t.length() == 0) {
             return;
         }
+        replyStreaming = false;
+        if (partialUserOpen && !views.isEmpty() && isUser.get(views.size() - 1)) {
+            views.get(views.size() - 1).setText("你：" + t);
+            partialUserOpen = false;
+            scrollToBottom();
+            reveal();
+            return;
+        }
+        partialUserOpen = false;
         addLine("你：" + t, true);
     }
 
-    /** ASR 中间结果：替换掉上一行「你：…」的临时内容（没有则新建）。 */
+    /** ASR 中间结果：就地刷新上一条临时识别文本。 */
     public void showPartialUser(String text) {
         if (text == null) {
             return;
@@ -94,35 +153,35 @@ public class CaptionStrip extends LinearLayout {
         if (t.length() == 0) {
             return;
         }
-        if (!views.isEmpty()) {
-            int last = views.size() - 1;
-            if (isUser.get(last)) {
-                views.get(last).setText("你：" + t);
-                reveal();
-                return;
-            }
+        replyStreaming = false;
+        if (partialUserOpen && !views.isEmpty() && isUser.get(views.size() - 1)) {
+            views.get(views.size() - 1).setText("你：" + t);
+            scrollToBottom();
+            reveal();
+            return;
         }
+        partialUserOpen = true;
         addLine("你：" + t, true);
     }
 
-    /** 助手回复流式拼接；最后一行不是助手行时新起一行。 */
+    /** 助手回复流式增量：首次起新行，后续拼接在同一条答案末尾。 */
     public void appendReply(String delta) {
         if (delta == null || delta.length() == 0) {
             return;
         }
-        if (!views.isEmpty()) {
-            int last = views.size() - 1;
-            if (!isUser.get(last)) {
-                TextView v = views.get(last);
-                v.setText(v.getText().toString() + delta);
-                reveal();
-                return;
-            }
+        partialUserOpen = false;
+        if (replyStreaming && !views.isEmpty() && !isUser.get(views.size() - 1)) {
+            TextView v = views.get(views.size() - 1);
+            v.setText(v.getText().toString() + delta);
+            scrollToBottom();
+            reveal();
+            return;
         }
+        replyStreaming = true;
         addLine(delta, false);
     }
 
-    /** 助手回复定稿：覆盖最后一行助手文本（以最终答案为准）。 */
+    /** 助手单句回复定稿：若同一轮连续多句到达，追加换行顺延而不覆盖前句。 */
     public void finalizeReply(String text) {
         if (text == null) {
             return;
@@ -131,19 +190,30 @@ public class CaptionStrip extends LinearLayout {
         if (t.length() == 0) {
             return;
         }
-        if (!views.isEmpty()) {
-            int last = views.size() - 1;
-            if (!isUser.get(last)) {
-                views.get(last).setText(t);
-                reveal();
-                return;
+        partialUserOpen = false;
+        if (!views.isEmpty() && !isUser.get(views.size() - 1)) {
+            TextView v = views.get(views.size() - 1);
+            if (replyStreaming) {
+                v.setText(t);
+            } else {
+                String cur = v.getText().toString().trim();
+                if (!cur.endsWith(t)) {
+                    v.setText(cur.length() == 0 ? t : (cur + "\n" + t));
+                }
             }
+            replyStreaming = false;
+            scrollToBottom();
+            reveal();
+            return;
         }
+        replyStreaming = false;
         addLine(t, false);
     }
 
-    /** 清空并淡出（点击字幕 / 新一轮对话开始时）。 */
+    /** 清空并淡出。 */
     public void clear() {
+        replyStreaming = false;
+        partialUserOpen = false;
         lines.removeAllViews();
         views.clear();
         isUser.clear();
@@ -165,15 +235,18 @@ public class CaptionStrip extends LinearLayout {
     // ---- 内部 ----
 
     private void addLine(String text, boolean user) {
-        TextView v = Ui.text(getContext(), text, user ? Theme.T_SUB : Theme.T_BODY,
-                user ? Theme.TEXT_DIM : Theme.TEXT, user ? Theme.regular() : Theme.regular());
+        TextView v = Ui.text(getContext(), text, user ? 14.5f : 17.5f,
+                user ? Theme.TEXT_DIM : Theme.TEXT, user ? Theme.regular() : Theme.medium());
         v.setTypeface(user ? Theme.regular() : Theme.medium(), Typeface.NORMAL);
-        v.setLineSpacing(Theme.dp(2f), 1f);
-        v.setMaxLines(2);
+        v.setLineSpacing(Theme.dp(4f), 1.05f);
+        v.setSingleLine(false);
+        v.setMaxLines(Integer.MAX_VALUE);
         v.setGravity(Gravity.LEFT);
-        LinearLayout.LayoutParams lp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = views.isEmpty() ? 0 : Ui.dp(4f);
+        if (!user) {
+            Ui.pad(v, 0f, 2f, 0f, 2f);
+        }
+        LinearLayout.LayoutParams lp = Ui.llp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        lp.topMargin = views.isEmpty() ? 0 : Ui.dp(user ? 10f : 6f);
         lines.addView(v, lp);
         views.add(v);
         isUser.add(user);
@@ -183,6 +256,7 @@ public class CaptionStrip extends LinearLayout {
         v.setAlpha(0f);
         v.setTranslationY(Ui.dp(6f));
         v.animate().alpha(1f).translationY(0f).setDuration(Theme.DUR).start();
+        scrollToBottom();
         reveal();
     }
 
@@ -197,23 +271,42 @@ public class CaptionStrip extends LinearLayout {
         }
     }
 
+    private void scrollToBottom() {
+        scroll.post(new Runnable() {
+            @Override
+            public void run() {
+                scroll.fullScroll(ScrollView.FOCUS_DOWN);
+            }
+        });
+    }
+
     private void reveal() {
         hiding = false;
-        if (getVisibility() != View.VISIBLE) {
+        boolean becameVisible = getVisibility() != View.VISIBLE;
+        if (becameVisible) {
             setVisibility(View.VISIBLE);
             setAlpha(0f);
             setTranslationY(Ui.dp(8f));
+            if (onVisibilityChange != null) {
+                onVisibilityChange.run();
+            }
         }
         animate().alpha(1f).translationY(0f).setDuration(Theme.DUR).start();
     }
 
     private void hide() {
         hiding = true;
+        if (onVisibilityChange != null) {
+            onVisibilityChange.run();
+        }
         animate().alpha(0f).translationY(Ui.dp(6f)).setDuration(Theme.DUR).withEndAction(new Runnable() {
             @Override
             public void run() {
                 if (hiding && views.isEmpty()) {
                     setVisibility(View.GONE);
+                    if (onVisibilityChange != null) {
+                        onVisibilityChange.run();
+                    }
                 }
             }
         }).start();

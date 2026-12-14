@@ -112,7 +112,7 @@ public class InterruptSettingsActivity extends Activity {
                     }
                 });
 
-        float ratio = Prefs.getFloat(this, "dialog.bargeRatio", 1.85f);
+        float ratio = Prefs.getFloat(this, "dialog.bargeRatio", 1.55f);
         ratio = Math.max(RATIO_MIN, Math.min(RATIO_MIN + RATIO_SPAN, ratio));
         // 滑块位置 = 越靠右越保守（ratio 越大越不容易被打断）
         float pos = (ratio - RATIO_MIN) / RATIO_SPAN;
@@ -134,13 +134,13 @@ public class InterruptSettingsActivity extends Activity {
         ratioRow.subtitle(ratioLabel(ratio) + " · 回声门 ×"
                 + String.format(Locale.US, "%.2f", ratio));
 
-        int minMs = Prefs.getInt(this, "dialog.bargeMinMs", 320);
-        minMs = Math.max(160, Math.min(800, minMs));
-        minRow = sec.sliderRow(IconDraw.CLOCK, "打断确认时长", (minMs - 160) / 640f,
+        int minMs = Prefs.getInt(this, "dialog.bargeMinMs", 200);
+        minMs = Math.max(100, Math.min(800, minMs));
+        minRow = sec.sliderRow(IconDraw.CLOCK, "打断确认时长", (minMs - 100) / 700f,
                 new IOSSlider.OnValueChange() {
                     @Override
                     public void onChanged(float value, boolean fromUser) {
-                        final int v = 160 + Math.round(value * 640f / 20f) * 20;
+                        final int v = 100 + Math.round(value * 700f / 20f) * 20;
                         minRow.subtitle("人声持续 " + v + " ms 才打断");
                         minThrottle.submit(new Runnable() {
                             @Override
@@ -154,10 +154,10 @@ public class InterruptSettingsActivity extends Activity {
     }
 
     private static String ratioLabel(float ratio) {
-        if (ratio <= 1.55f) {
+        if (ratio <= 1.45f) {
             return "较灵敏";
         }
-        if (ratio <= 2.05f) {
+        if (ratio <= 1.95f) {
             return "平衡";
         }
         return "较保守";

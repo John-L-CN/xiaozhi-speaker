@@ -69,7 +69,7 @@ public final class AudioInput {
             return;
         }
         want = true;
-        gain = clampGain(Prefs.getFloat(app, "audio.inputGain", 1f));
+        gain = clampGain(Prefs.getFloat(app, "audio.inputGain", 2.2f));
         aecWanted = Prefs.getBool(app, "audio.aec", true);
         kwsOn = Prefs.getBool(app, "wake.enabled", true);
         Thread t = new Thread(new Runnable() {
@@ -452,13 +452,22 @@ public final class AudioInput {
             return;
         }
         for (int i = 0; i < n; i++) {
-            int v = (int) (frame[i] * g);
-            if (v > 32767) {
-                v = 32767;
-            } else if (v < -32768) {
-                v = -32768;
+            float v = frame[i] * g;
+            // C1 连续软限幅膝部（>28000），避免高增益下强突发音硬削波
+            if (v > 28000f) {
+                float excess = v - 28000f;
+                v = 28000f + 4767f * (excess / (excess + 4767f));
+            } else if (v < -28000f) {
+                float excess = -28000f - v;
+                v = -(28000f + 4767f * (excess / (excess + 4767f)));
             }
-            frame[i] = (short) v;
+            int iv = Math.round(v);
+            if (iv > 32767) {
+                iv = 32767;
+            } else if (iv < -32768) {
+                iv = -32768;
+            }
+            frame[i] = (short) iv;
         }
     }
 
@@ -482,11 +491,11 @@ public final class AudioInput {
 
     private static float clampGain(float g) {
         if (Float.isNaN(g)) {
-            return 1f;
+            return 2.2f;
         }
         if (g < 0.5f) {
             return 0.5f;
         }
-        return g > 2f ? 2f : g;
+        return g > 4.0f ? 4.0f : g;
     }
 }

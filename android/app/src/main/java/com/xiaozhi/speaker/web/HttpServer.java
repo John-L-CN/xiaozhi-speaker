@@ -32,6 +32,7 @@ public final class HttpServer {
 
     public static final int DEFAULT_MAX_BODY = 2 * 1024 * 1024;
     public static final int MAX_UPLOAD_BODY = 16 * 1024 * 1024;
+    public static final int MAX_BG_UPLOAD_BODY = 64 * 1024 * 1024;
     private static final int SOCKET_TIMEOUT_MS = 15_000;
 
     public interface Handler {
@@ -339,7 +340,8 @@ public final class HttpServer {
                     return;
                 }
             }
-            int limit = path.startsWith("/api/album/upload") ? MAX_UPLOAD_BODY : DEFAULT_MAX_BODY;
+            int limit = path.startsWith("/api/background/upload") ? MAX_BG_UPLOAD_BODY
+                    : (path.startsWith("/api/album/upload") ? MAX_UPLOAD_BODY : DEFAULT_MAX_BODY);
             if (contentLen < 0 || contentLen > limit) {
                 writeResponse(out, Response.json(413, "{\"ok\":false,\"msg\":\"请求体过大\"}"));
                 return;

@@ -3,6 +3,7 @@ package com.xiaozhi.speaker.core;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import com.xiaozhi.speaker.service.LxScriptEngine;
 import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONObject;
@@ -51,6 +52,7 @@ public final class CoreBridge {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean pumping = new AtomicBoolean(false);
     private volatile boolean inited = false;
+    private volatile Context appCtx;
     private Thread pumpThread;
 
     private CoreBridge() {
@@ -68,6 +70,9 @@ public final class CoreBridge {
 
     /** 初始化（幂等）。filesDir 用于存放唤醒词模板。 */
     public synchronized boolean init(Context ctx, String configJson) {
+        if (ctx != null && appCtx == null) {
+            appCtx = ctx.getApplicationContext();
+        }
         if (inited) {
             setConfig(configJson);
             return true;
@@ -360,5 +365,22 @@ public final class CoreBridge {
         } catch (Throwable t) {
             return "{\"ok\":false,\"msg\":\"native error\"}";
         }
+    }
+
+    /**
+     * Rust JNI 回调：通过内置 WebView JS 引擎执行洛雪自定义 `.js` 音源脚本获取播放直链。
+     * 方法签名与 {@code jni_api.rs} 中的 JNI 调用严格一致，不可更名。
+     */
+    public static String resolveLxScript(
+            String scriptFile,
+            String source,
+            String trackJson,
+            String quality,
+            int timeoutMs) {
+        Context ctx = INSTANCE.appCtx;
+        if (ctx == null) {
+            return "{\"ok\":false,\"msg\":\"CoreBridge 尚未初始化\"}";
+        }
+        return LxScriptEngine.get(ctx).resolveSync(scriptFile, source, trackJson, quality, timeoutMs);
     }
 }

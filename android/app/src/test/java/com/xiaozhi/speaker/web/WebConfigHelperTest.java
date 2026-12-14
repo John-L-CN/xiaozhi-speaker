@@ -78,4 +78,60 @@ public class WebConfigHelperTest {
         assertEquals(true, masked.getJSONObject("web").getBoolean("hasPin"));
         assertEquals("sk-123", masked.getJSONObject("llm").getString("apiKey"));
     }
+
+    @Test
+    public void sanitizesLxScriptAudioBargeUiAndBackgrounds() throws Exception {
+        JSONObject patch = new JSONObject()
+                .put("audio", new JSONObject().put("inputGain", 3.5))
+                .put("dialog", new JSONObject().put("bargeMinMs", 120))
+                .put("ui", new JSONObject().put("captionLines", 8).put("siriEffects", false))
+                .put("album", new JSONObject()
+                        .put("mode", "video")
+                        .put("htmlSource", " builtin://starry_night ")
+                        .put("videoSource", " https://cdn.example.com/bg.mp4 "))
+                .put("music", new JSONObject()
+                        .put("mode", "lx_script")
+                        .put("scriptFile", " src-js-1234.js ")
+                        .put("sources", new JSONArray().put(new JSONObject()
+                                .put("id", "src-js-1234")
+                                .put("mode", "lx_script")
+                                .put("scriptFile", " src-js-1234.js ")
+                                .put("platforms", new JSONArray().put("KW").put("tx")))));
+
+        JSONObject clean = WebConfigHelper.sanitizePatch(patch, new JSONObject());
+        assertEquals(3.5, clean.getJSONObject("audio").getDouble("inputGain"), 0.001);
+        assertEquals(120, clean.getJSONObject("dialog").getInt("bargeMinMs"));
+        assertEquals(8, clean.getJSONObject("ui").getInt("captionLines"));
+        assertEquals(false, clean.getJSONObject("ui").getBoolean("siriEffects"));
+        assertEquals("video", clean.getJSONObject("album").getString("mode"));
+        assertEquals("builtin://starry_night", clean.getJSONObject("album").getString("htmlSource"));
+        assertEquals("https://cdn.example.com/bg.mp4", clean.getJSONObject("album").getString("videoSource"));
+
+        JSONObject mus = clean.getJSONObject("music");
+        assertEquals("lx_script", mus.getString("mode"));
+        assertEquals("src-js-1234.js", mus.getString("scriptFile"));
+        JSONObject src = mus.getJSONArray("sources").getJSONObject(0);
+        assertEquals("lx_script", src.getString("mode"));
+        assertEquals("src-js-1234.js", src.getString("scriptFile"));
+        assertEquals("kw", src.getJSONArray("platforms").getString(0));
+        assertEquals("tx", src.getJSONArray("platforms").getString(1));
+    }
+
+    @Test
+    public void clampsOutOfRangeAudioGainCaptionAndSafeBgNames() throws Exception {
+        JSONObject patch = new JSONObject()
+                .put("audio", new JSONObject().put("inputGain", 9.0))
+                .put("dialog", new JSONObject().put("bargeMinMs", 20))
+                .put("ui", new JSONObject().put("captionLines", 50))
+                .put("album", new JSONObject().put("mode", "invalid_mode"));
+        JSONObject clean = WebConfigHelper.sanitizePatch(patch, new JSONObject());
+        assertEquals(4.0, clean.getJSONObject("audio").getDouble("inputGain"), 0.001);
+        assertEquals(100, clean.getJSONObject("dialog").getInt("bargeMinMs"));
+        assertEquals(10, clean.getJSONObject("ui").getInt("captionLines"));
+        assertEquals("html", clean.getJSONObject("album").getString("mode"));
+
+        assertEquals("scene.html", WebConfigHelper.safeBackgroundFileName("../../dir/scene", "html"));
+        assertEquals("clip.mp4", WebConfigHelper.safeBackgroundFileName("../clip", "video"));
+        assertEquals("loop.webm", WebConfigHelper.safeBackgroundFileName("loop.webm", "video"));
+    }
 }

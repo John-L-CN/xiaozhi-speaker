@@ -303,6 +303,9 @@ public final class WebApiHandler implements HttpServer.Handler {
             if ("/api/album/upload".equals(path) && isPost(req)) {
                 return handleAlbumUpload(req);
             }
+            if ("/api/background/upload".equals(path) && isPost(req)) {
+                return handleBackgroundUpload(req);
+            }
             if ("/api/album/photo".equals(path) && "DELETE".equals(req.method)) {
                 return handleAlbumPhotoDelete(req);
             }
@@ -482,6 +485,13 @@ public final class WebApiHandler implements HttpServer.Handler {
         music.put("paused", mp.state() == MusicPlayer.S_PAUSED);
         music.put("name", mp.currentName());
         music.put("artist", mp.currentArtist());
+        music.put("source", mp.currentSource());
+        music.put("isBook", mp.isPictureBook());
+        music.put("index", mp.queueIndex());
+        music.put("total", mp.queueTotal());
+        music.put("positionMs", mp.currentPositionMs());
+        music.put("durationMs", mp.durationMs());
+        music.put("bufferedPercent", mp.bufferedPercent());
         music.put("text", mp.stateText());
         root.put("music", music);
 
@@ -1285,8 +1295,12 @@ public final class WebApiHandler implements HttpServer.Handler {
     private HttpServer.Response handleMusicControl(HttpServer.Request req) throws JSONException {
         JSONObject body = bodyJson(req);
         final String action = body.optString("action", "").trim();
+        final int posMs = body.optInt("positionMs", 0);
+        final int deltaMs = body.optInt("deltaMs", 0);
         if (!"pause".equals(action) && !"resume".equals(action)
-                && !"next".equals(action) && !"stop".equals(action)) {
+                && !"next".equals(action) && !"prev".equals(action)
+                && !"stop".equals(action) && !"seek".equals(action)
+                && !"seekBy".equals(action)) {
             return error(400, "不支持的播放控制：" + action);
         }
         main.post(new Runnable() {
@@ -1299,6 +1313,12 @@ public final class WebApiHandler implements HttpServer.Handler {
                     mp.resume();
                 } else if ("next".equals(action)) {
                     mp.next();
+                } else if ("prev".equals(action)) {
+                    mp.previous();
+                } else if ("seek".equals(action)) {
+                    mp.seekTo(posMs);
+                } else if ("seekBy".equals(action)) {
+                    mp.seekBy(deltaMs);
                 } else {
                     mp.stop();
                 }
@@ -1656,6 +1676,55 @@ public final class WebApiHandler implements HttpServer.Handler {
                 .put("folder", dir.getAbsolutePath())
                 .put("width", opts.outWidth)
                 .put("height", opts.outHeight));
+    }
+
+    private HttpServer.Response handleBackgroundUpload(HttpServer.Request req) throws JSONException {
+        if (req.body == null || req.body.length == 0) {
+            return error(400, "上传文件内容为空");
+        }
+        String rawType = req.queryParam("type", "html").trim().toLowerCase(java.util.Locale.US);
+        String type = "video".equals(rawType) ? "video" : "html";
+        String name = WebConfigHelper.safeBackgroundFileName(req.queryParam("name", ""), type);
+
+        File dir = new File(app.getFilesDir(), "backgrounds");
+        if (!dir.isDirectory()) {
+            dir.mkdirs();
+        }
+        File out = new File(dir, name);
+        if (out.exists()) {
+            int dot = name.lastIndexOf('.');
+            String stem = dot > 0 ? name.substring(0, dot) : name;
+            String ext = dot > 0 ? name.substring(dot) : ("video".equals(type) ? ".mp4" : ".html");
+            out = new File(dir, stem + "_" + (System.currentTimeMillis() % 100000) + ext);
+        }
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(out);
+            fos.write(req.body);
+            fos.flush();
+        } catch (Exception e) {
+            return error(500, "保存背景文件失败：" + e.getMessage());
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        String localUri = "local://" + out.getName();
+        JSONObject alb = new JSONObject();
+        alb.put("enabled", true);
+        alb.put("mode", type);
+        alb.put("video".equals(type) ? "videoSource" : "htmlSource", localUri);
+        Prefs.patch(app, new JSONObject().put("album", alb));
+
+        return ok(new JSONObject()
+                .put("file", out.getName())
+                .put("mode", type)
+                .put("localUri", localUri)
+                .put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
     }
 
     private HttpServer.Response handleAlbumPhotoDelete(HttpServer.Request req) throws JSONException {

@@ -31,8 +31,8 @@ public final class Prefs {
             + "\"wake\":{\"enabled\":true,\"threshold\":0.62,\"sensitivity\":0.5,\"cooldownMs\":1200,"
             + "\"words\":[\"小智小智\",\"小智同学\",\"你好小智\"]},"
             + "\"dialog\":{\"continuous\":true,\"followupMs\":6000,\"maxTurns\":12,\"bargeIn\":\"keyword\","
-            + "\"bargeRatio\":1.85,\"bargeMinMs\":320,\"bargeGraceMs\":500},"
-            + "\"audio\":{\"inputGain\":1.0,\"aec\":true,\"sampleRate\":16000},"
+            + "\"bargeRatio\":1.55,\"bargeMinMs\":200,\"bargeGraceMs\":350},"
+            + "\"audio\":{\"inputGain\":2.2,\"aec\":true,\"sampleRate\":16000},"
             + "\"asr\":{\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
             + "\"llm\":{\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"gpt-4o-mini\","
             + "\"systemPrompt\":\"你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
@@ -40,10 +40,10 @@ public final class Prefs {
             + "\"tts\":{\"engine\":\"system\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"tts-1\","
             + "\"voice\":\"alloy\",\"speed\":1.0,\"rate\":0.5},"
             + "\"weather\":{\"city\":\"北京\",\"lat\":39.9042,\"lon\":116.4074,\"refreshMin\":30,\"unit\":\"c\"},"
-            + "\"ui\":{\"subtitles\":true,\"captionLines\":3,\"clock24h\":true,\"brightness\":0.85,"
-            + "\"nightDim\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\",\"theme\":\"dark\"},"
-            + "\"album\":{\"enabled\":false,\"folder\":\"\",\"intervalSec\":20,\"shuffle\":true,"
-            + "\"kenBurns\":true,\"dim\":0.35},"
+            + "\"ui\":{\"subtitles\":true,\"captionLines\":6,\"clock24h\":true,\"brightness\":0.85,"
+            + "\"nightDim\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\",\"theme\":\"dark\",\"siriEffects\":true},"
+            + "\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\",\"videoSource\":\"\",\"folder\":\"\",\"intervalSec\":20,\"shuffle\":true,"
+            + "\"kenBurns\":true,\"dim\":0.22},"
             + "\"music\":{\"mode\":\"lx_api\",\"source\":\"kw\",\"quality\":\"320k\",\"sourceName\":\"\",\"apiKey\":\"\","
             + "\"base\":\"\",\"searchPath\":\"/search?keyword={keyword}&source={source}&page=1&limit={limit}\","
             + "\"urlPath\":\"/url?id={id}&source={source}&quality={quality}\",\"directUrl\":\"\",\"timeoutMs\":15000,\"limit\":8,"
@@ -64,8 +64,9 @@ public final class Prefs {
      * 2 = 识别方式统一改成端侧
      * 3 = 端侧仅保留三组唤醒词，识别默认走小智云端 Opus（低配老设备免 43MB 模型与识别超时）
      * 4 = 升级打断回声门默认值、清洗异常洛雪音源地址并迁移多音源/绘本默认结构
+     * 5 = 提升默认麦克风增益至 ×2.2 与更容易打断、开启 Siri 动效/增大字幕、默认开启星月夜 HTML 背景
      */
-    private static final int MIG_VERSION = 4;
+    private static final int MIG_VERSION = 5;
 
     private Prefs() {
     }
@@ -247,6 +248,55 @@ public final class Prefs {
                             .put("baseUrl", "")
                             .put("token", "")
                             .put("timeoutMs", 15000));
+                }
+            }
+            if (mig < 5) {
+                JSONObject dlg = cfg.optJSONObject("dialog");
+                if (dlg != null) {
+                    if (Math.abs(dlg.optDouble("bargeRatio", 1.55) - 1.85) < 0.02) {
+                        dlg.put("bargeRatio", 1.55);
+                    }
+                    if (dlg.optInt("bargeMinMs", 200) == 320) {
+                        dlg.put("bargeMinMs", 200);
+                    }
+                    if (dlg.optInt("bargeGraceMs", 350) == 500) {
+                        dlg.put("bargeGraceMs", 350);
+                    }
+                }
+                JSONObject aud = cfg.optJSONObject("audio");
+                if (aud != null && aud.optDouble("inputGain", 2.2) <= 1.35) {
+                    aud.put("inputGain", 2.2);
+                }
+                JSONObject u = cfg.optJSONObject("ui");
+                if (u != null) {
+                    if (u.optInt("captionLines", 6) <= 3) {
+                        u.put("captionLines", 6);
+                    }
+                    if (!u.has("siriEffects")) {
+                        u.put("siriEffects", true);
+                    }
+                }
+                JSONObject alb = cfg.optJSONObject("album");
+                if (alb != null && alb.optString("mode", "").trim().isEmpty()) {
+                    String existingFolder = alb.optString("folder", "").trim();
+                    boolean hadAlbum = alb.optBoolean("enabled", false) && !existingFolder.isEmpty();
+                    if (hadAlbum) {
+                        alb.put("mode", "photos");
+                        if (!alb.has("htmlSource")) {
+                            alb.put("htmlSource", "builtin://starry_night");
+                        }
+                        if (!alb.has("videoSource")) {
+                            alb.put("videoSource", "");
+                        }
+                    } else {
+                        alb.put("enabled", true);
+                        alb.put("mode", "html");
+                        alb.put("htmlSource", "builtin://starry_night");
+                        if (!alb.has("videoSource")) {
+                            alb.put("videoSource", "");
+                        }
+                        alb.put("dim", 0.22);
+                    }
                 }
             }
         } catch (Throwable ignored) {

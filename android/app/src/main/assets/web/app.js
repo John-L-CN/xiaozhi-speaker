@@ -22,7 +22,8 @@
     logs: [],
     logSeq: 0,
     logPaused: false,
-    logTimer: null
+    logTimer: null,
+    seekingMusic: false
   };
 
   const TAB_TITLES = {
@@ -232,7 +233,13 @@
     }
     $("#btn-logout").classList.toggle("hidden", !web.hasPin);
     const albFolder = getPath(cfg, "album.folder", "");
-    $("#album-folder-sub").textContent = albFolder || "未选择（使用渐变背景 / 可上传照片到内置目录）";
+    $("#album-folder-sub").textContent = albFolder || "未选择（仅相册模式需要）";
+    if (document.activeElement !== $("#bg-html-input")) {
+      $("#bg-html-input").value = getPath(cfg, "album.htmlSource", "builtin://starry_night");
+    }
+    if (document.activeElement !== $("#bg-video-input")) {
+      $("#bg-video-input").value = getPath(cfg, "album.videoSource", "");
+    }
 
     renderMusicSources();
     updateBookStatusHint();
@@ -261,12 +268,16 @@
       box.innerHTML = '<div class="stat-sub">暂无已导入音源。可在上方粘贴/选择 .js 或 .json，或在下方手动添加。</div>';
       return;
     }
-    const modeLabel = (md) => md === "direct" ? "直链" : md === "lx_api" ? "聚合 API" : "自定义源";
+    const modeLabel = (md) => md === "lx_script" ? "洛雪 JS 脚本" : md === "direct" ? "直链" : md === "lx_api" ? "聚合 API" : "自定义源";
     box.innerHTML = list.map((s) => {
       const isAct = s.id === activeId;
-      const addr = s.mode === "direct" ? (s.directUrl || "") : (s.base || s.directUrl || "");
-      const validUrl = /^https?:\/\/[^/\s]+/.test(addr);
-      const urlText = addr ? (validUrl ? addr : addr + "（地址无效）") : "（未填写网址）";
+      const isJs = s.mode === "lx_script";
+      const plats = Array.isArray(s.platforms) && s.platforms.length ? `（平台：${s.platforms.join("/")}）` : "";
+      const addr = isJs ? (s.scriptFile || "") : (s.mode === "direct" ? (s.directUrl || "") : (s.base || s.directUrl || ""));
+      const validUrl = isJs ? !!addr : /^https?:\/\/[^/\s]+/.test(addr);
+      const urlText = isJs
+        ? (addr ? `内置 JS 沙箱：${addr}${plats}` : "（脚本文件缺失）")
+        : (addr ? (validUrl ? addr : addr + "（地址无效）") : "（未填写网址）");
       const badge = !s.enabled
         ? '<span class="pill" style="color:var(--orange);">已停用</span>'
         : (isAct ? '<span class="pill" style="color:var(--green);">当前首选</span>' : '<span class="pill">备用</span>');
@@ -331,18 +342,18 @@
   function updateSliderLabels() {
     const sens = parseFloat($('[data-cfg="wake.sensitivity"]').value || "0.5");
     $("#wake-sens-label").textContent = "灵敏度 " + sens.toFixed(2) + " · 阈值 " + (0.74 - 0.22 * sens).toFixed(3);
-    const gain = parseFloat($('[data-cfg="audio.inputGain"]').value || "1");
+    const gain = parseFloat($('[data-cfg="audio.inputGain"]').value || "2.2");
     $("#audio-gain-label").textContent = "×" + gain.toFixed(2);
     const follow = parseInt($('[data-cfg="dialog.followupMs"]').value || "6000", 10);
     $("#dlg-follow-label").textContent = (follow / 1000).toFixed(1) + " 秒";
-    const ratio = parseFloat($('[data-cfg="dialog.bargeRatio"]').value || "1.85");
-    $("#dlg-ratio-label").textContent = "×" + ratio.toFixed(2) + (ratio <= 1.55 ? "（较灵敏）" : ratio <= 2.05 ? "（平衡）" : "（较保守）");
-    const minMs = parseInt($('[data-cfg="dialog.bargeMinMs"]').value || "320", 10);
+    const ratio = parseFloat($('[data-cfg="dialog.bargeRatio"]').value || "1.55");
+    $("#dlg-ratio-label").textContent = "×" + ratio.toFixed(2) + (ratio <= 1.45 ? "（较灵敏）" : ratio <= 1.95 ? "（平衡）" : "（较保守）");
+    const minMs = parseInt($('[data-cfg="dialog.bargeMinMs"]').value || "200", 10);
     $("#dlg-min-label").textContent = minMs + " ms";
-    $("#ui-lines-label").textContent = $('[data-cfg="ui.captionLines"]').value + " 行";
+    $("#ui-lines-label").textContent = $('[data-cfg="ui.captionLines"]').value + " 条";
     $("#ui-bright-label").textContent = Math.round(parseFloat($('[data-cfg="ui.brightness"]').value || "0.85") * 100) + "%";
     $("#album-interval-label").textContent = $('[data-cfg="album.intervalSec"]').value + " 秒";
-    $("#album-dim-label").textContent = Math.round(parseFloat($('[data-cfg="album.dim"]').value || "0.35") * 100) + "%";
+    $("#album-dim-label").textContent = Math.round(parseFloat($('[data-cfg="album.dim"]').value || "0.22") * 100) + "%";
   }
 
   function bindConfigControls() {
@@ -429,9 +440,24 @@
       $("#weather-card-sub").textContent = `最高 ${Math.round(w.high || 0)}° · 最低 ${Math.round(w.low || 0)}°`;
     }
 
-    $("#ov-music-state").textContent = mus.text || "未播放";
-    $("#ov-music-title").textContent = mus.name ? (mus.name + (mus.artist ? " - " + mus.artist : "")) : "暂无播放曲目";
+    const tagPrefix = mus.isBook ? "[绘本] " : (mus.name ? "[音乐] " : "");
+    const idxText = mus.total > 1 && mus.index > 0 ? ` (${mus.index}/${mus.total})` : "";
+    $("#ov-music-state").textContent = (mus.text || "未播放") + idxText;
+    $("#ov-music-title").textContent = mus.name
+      ? (tagPrefix + mus.name + (mus.artist ? " - " + mus.artist : ""))
+      : "暂无播放曲目";
     $("#ov-m-pause").textContent = mus.paused ? "继续" : "暂停";
+    const durMs = Math.max(0, mus.durationMs || 0);
+    const posMs = Math.max(0, mus.positionMs || 0);
+    const seekEl = $("#ov-m-seek");
+    if (seekEl) {
+      seekEl.disabled = durMs <= 0;
+      if (!state.seekingMusic) {
+        seekEl.value = durMs > 0 ? Math.min(1000, Math.round((posMs * 1000) / durMs)) : 0;
+        $("#ov-m-pos").textContent = fmtMediaMs(posMs);
+      }
+      $("#ov-m-dur").textContent = durMs > 0 ? fmtMediaMs(durMs) : "--:--";
+    }
 
     // 激活码
     const act = xz.activation || "";
@@ -547,14 +573,35 @@
     $("#ov-clear-err").addEventListener("click", () =>
       api("/api/error/clear", { method: "POST" }).then(() => toast("已清除错误记录")));
 
+    $("#ov-m-prev").addEventListener("click", () =>
+      api("/api/music/control", { method: "POST", json: { action: "prev" } }));
+    $("#ov-m-back15").addEventListener("click", () =>
+      api("/api/music/control", { method: "POST", json: { action: "seekBy", deltaMs: -15000 } }));
     $("#ov-m-pause").addEventListener("click", () => {
       const paused = !!(state.status && state.status.music && state.status.music.paused);
       api("/api/music/control", { method: "POST", json: { action: paused ? "resume" : "pause" } });
     });
+    $("#ov-m-fwd15").addEventListener("click", () =>
+      api("/api/music/control", { method: "POST", json: { action: "seekBy", deltaMs: 15000 } }));
     $("#ov-m-next").addEventListener("click", () =>
       api("/api/music/control", { method: "POST", json: { action: "next" } }));
     $("#ov-m-stop").addEventListener("click", () =>
       api("/api/music/control", { method: "POST", json: { action: "stop" } }));
+    const seekEl = $("#ov-m-seek");
+    if (seekEl) {
+      seekEl.addEventListener("input", () => {
+        state.seekingMusic = true;
+        const dur = (state.status && state.status.music && state.status.music.durationMs) || 0;
+        const preview = Math.round((dur * parseInt(seekEl.value || "0", 10)) / 1000);
+        $("#ov-m-pos").textContent = fmtMediaMs(preview);
+      });
+      seekEl.addEventListener("change", () => {
+        const dur = (state.status && state.status.music && state.status.music.durationMs) || 0;
+        const targetMs = Math.round((dur * parseInt(seekEl.value || "0", 10)) / 1000);
+        state.seekingMusic = false;
+        api("/api/music/control", { method: "POST", json: { action: "seek", positionMs: targetMs } });
+      });
+    }
 
     // 小智 AI
     const xzConn = () => api("/api/xiaozhi/connect", { method: "POST" }).then(() => toast("正在连接小智 AI")).catch((e) => toast(e.message));
@@ -815,6 +862,49 @@
       api("/api/timers", { method: "DELETE" }).then(() => { renderTimers([]); toast("已取消全部倒计时"); }));
 
     // 相册目录与上传
+    $("#btn-bg-html-apply").addEventListener("click", () => {
+      const url = $("#bg-html-input").value.trim() || "builtin://starry_night";
+      patchConfig({ album: { enabled: true, mode: "html", htmlSource: url } })
+        .then(() => toast("已应用 HTML 网页背景"))
+        .catch((e) => toast(e.message));
+    });
+    $("#btn-bg-starry").addEventListener("click", () => {
+      $("#bg-html-input").value = "builtin://starry_night";
+      patchConfig({ album: { enabled: true, mode: "html", htmlSource: "builtin://starry_night" } })
+        .then(() => toast("已恢复默认梵高《星月夜》"))
+        .catch((e) => toast(e.message));
+    });
+    $("#btn-bg-video-apply").addEventListener("click", () => {
+      const url = $("#bg-video-input").value.trim();
+      if (!url) return toast("请输入视频网址或 local:// 文件名");
+      patchConfig({ album: { enabled: true, mode: "video", videoSource: url } })
+        .then(() => toast("已应用视频背景"))
+        .catch((e) => toast(e.message));
+    });
+    const uploadBg = async (file, type) => {
+      if (!file) return;
+      toast(`正在上传${type === "video" ? "视频" : "HTML"}背景…`);
+      const buf = await file.arrayBuffer();
+      const res = await api(`/api/background/upload?type=${type}&name=${encodeURIComponent(file.name)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: buf
+      });
+      state.cfg = res.config || state.cfg;
+      syncConfigToDom();
+      toast(`已设为当前${type === "video" ? "视频" : "HTML"}背景`);
+    };
+    $("#bg-html-upload").addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      uploadBg(f, "html").catch((err) => toast(err.message));
+    });
+    $("#bg-video-upload").addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      uploadBg(f, "video").catch((err) => toast(err.message));
+    });
+
     $("#btn-album-browse").addEventListener("click", () => {
       $("#folder-modal").classList.remove("hidden");
       loadFolder(getPath(state.cfg, "album.folder", ""));
@@ -824,13 +914,13 @@
       if (state.folderParent) loadFolder(state.folderParent);
     });
     $("#btn-folder-use").addEventListener("click", async () => {
-      await patchConfig({ album: { folder: state.folderCur, enabled: true } });
+      await patchConfig({ album: { folder: state.folderCur, enabled: true, mode: "photos" } });
       $("#folder-modal").classList.add("hidden");
       loadAlbumPhotos();
     });
     $("#btn-folder-builtin").addEventListener("click", async () => {
       if (!state.folderBuiltin) return;
-      await patchConfig({ album: { folder: state.folderBuiltin, enabled: true } });
+      await patchConfig({ album: { folder: state.folderBuiltin, enabled: true, mode: "photos" } });
       $("#folder-modal").classList.add("hidden");
       loadAlbumPhotos();
     });
@@ -1240,6 +1330,16 @@
     if (bytes < 1024) return bytes + " B";
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
     return (bytes / 1048576).toFixed(1) + " MB";
+  }
+
+  function fmtMediaMs(ms) {
+    if (!ms || ms <= 0) return "00:00";
+    const total = Math.floor(ms / 1000);
+    const s = total % 60;
+    const m = Math.floor(total / 60) % 60;
+    const h = Math.floor(total / 3600);
+    const pad = (n) => (n < 10 ? "0" + n : String(n));
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
   }
 
   function stopLogPolling() {

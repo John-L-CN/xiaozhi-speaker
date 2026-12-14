@@ -158,6 +158,12 @@ public final class SkillRouter {
                         say("下一首");
                     }
                     break;
+                case "musicPrev":
+                    music.previous();
+                    if (!silent) {
+                        say("上一首");
+                    }
+                    break;
                 case "musicStop":
                     music.stop();
                     if (!silent) {

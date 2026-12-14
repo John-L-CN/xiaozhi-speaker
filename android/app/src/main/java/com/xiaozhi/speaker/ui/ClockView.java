@@ -24,6 +24,8 @@ public class ClockView extends View {
     private final Paint pDate = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private boolean h24 = true;
+    private boolean compact = false;
+    private boolean onWallpaper = false;
     private String style = "hero";
     private String timeText = "--:--";
     private String dateText = "";
@@ -48,9 +50,41 @@ public class ClockView extends View {
     }
 
     public void refreshTheme() {
-        pTime.setColor(Theme.TEXT);
-        pDate.setColor(Theme.TEXT_DIM);
+        updateTextPaints();
         invalidate();
+    }
+
+    public void setCompact(boolean on) {
+        if (compact == on) {
+            return;
+        }
+        compact = on;
+        applyStyle();
+        requestLayout();
+        invalidate();
+    }
+
+    public void setOnWallpaper(boolean on) {
+        if (onWallpaper == on) {
+            return;
+        }
+        onWallpaper = on;
+        updateTextPaints();
+        invalidate();
+    }
+
+    private void updateTextPaints() {
+        if (onWallpaper) {
+            pTime.setColor(0xFFFFFFFF);
+            pDate.setColor(0xE0F5F5F7);
+            pTime.setShadowLayer(Theme.dp(6f), 0f, Theme.dp(1.5f), 0x8C000000);
+            pDate.setShadowLayer(Theme.dp(4f), 0f, Theme.dp(1f), 0x8C000000);
+        } else {
+            pTime.setColor(Theme.TEXT);
+            pDate.setColor(Theme.TEXT_DIM);
+            pTime.clearShadowLayer();
+            pDate.clearShadowLayer();
+        }
     }
 
     public void set24h(boolean on) {
@@ -91,12 +125,16 @@ public class ClockView extends View {
     private void applyStyle() {
         int hDp = Math.round(getResources().getDisplayMetrics().heightPixels / Math.max(1f, Theme.dp(1f)));
         if (isMinimal()) {
-            pTime.setTextSize(Theme.sp(Math.min(54f, Math.max(36f, hDp * 0.11f))));
-            pDate.setTextSize(Theme.sp(Theme.T_SUB));
+            float sz = compact ? Math.min(44f, Math.max(30f, hDp * 0.085f))
+                    : Math.min(54f, Math.max(36f, hDp * 0.11f));
+            pTime.setTextSize(Theme.sp(sz));
+            pDate.setTextSize(Theme.sp(compact ? 12f : Theme.T_SUB));
         } else {
-            float scale = Math.min(1f, Math.max(0.56f, hDp / 580f));
+            float scale = compact
+                    ? Math.min(0.68f, Math.max(0.45f, hDp / 700f))
+                    : Math.min(1f, Math.max(0.56f, hDp / 580f));
             pTime.setTextSize(Theme.sp(Theme.T_HERO * scale));
-            pDate.setTextSize(Theme.sp(Theme.T_HEAD));
+            pDate.setTextSize(Theme.sp(compact ? 14.5f : Theme.T_HEAD));
         }
     }
 
@@ -142,8 +180,7 @@ public class ClockView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
-        pTime.setColor(Theme.TEXT);
-        pDate.setColor(Theme.TEXT_DIM);
+        updateTextPaints();
         float cx = getWidth() / 2f;
         float y = Theme.dp(2f) - pTime.getFontMetrics().ascent;
         pTime.setAlpha(Math.round(255 * timeAlpha));

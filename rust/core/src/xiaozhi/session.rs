@@ -592,8 +592,14 @@ fn handle_text(ctx: &Ctx, raw: &str) -> bool {
         }
         ServerEvent::TtsSentence(text) => {
             if !text.is_empty() {
-                ctx.shared.push_event(Event::ReplyDelta { text: text.clone() });
-                ctx.shared.push_event(Event::ReplyFinal { text });
+                if text.trim_start().starts_with("% ") {
+                    ctx.shared.push_event(Event::Log {
+                        level: "debug".into(),
+                        msg: text,
+                    });
+                } else {
+                    ctx.shared.push_event(Event::ReplyFinal { text });
+                }
             }
         }
         ServerEvent::TtsSentenceEnd => {
