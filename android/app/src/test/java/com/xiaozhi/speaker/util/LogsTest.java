@@ -94,6 +94,25 @@ public class LogsTest {
     }
 
     @Test
+    public void fileRecordOfIncludesStackAndOmitsTrailingNewline() {
+        Logs.i("XZTest", "plain");
+        Logs.e("XZCrash", "fatal", new IllegalStateException("boom"));
+        List<Logs.Entry> list = Logs.tail(0L, 0, Logs.I, "", "");
+        assertEquals(2, list.size());
+
+        String plainRec = Logs.fileRecordOf(list.get(0));
+        assertEquals(Logs.lineOf(list.get(0)), plainRec);
+        assertFalse(plainRec.endsWith("\n"));
+
+        String crashRec = Logs.fileRecordOf(list.get(1));
+        assertTrue(crashRec.startsWith(Logs.lineOf(list.get(1)) + "\n"));
+        assertTrue(crashRec.contains("IllegalStateException"));
+        assertTrue(crashRec.contains("boom"));
+        assertTrue(crashRec.contains("LogsTest"));
+        assertFalse(crashRec.endsWith("\n"));
+    }
+
+    @Test
     public void dumpTextUsesLogcatLikeFormat() {
         Logs.i("XZTest", "hello");
         String text = Logs.dumpText(0L, Logs.I);

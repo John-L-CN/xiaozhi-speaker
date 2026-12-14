@@ -167,25 +167,49 @@ public final class Ui {
             return;
         }
         if (Build.VERSION.SDK_INT >= 28) {
-            Api28.shortEdges(w);
+            try {
+                int cutoutMode = Build.VERSION.SDK_INT >= 30
+                        ? android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                        : android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                Api28.applyCutout(w, cutoutMode);
+            } catch (Throwable ignored) {
+            }
         }
         if (Build.VERSION.SDK_INT >= 21) {
-            Api21.transparentBars(w);
+            try {
+                Api21.transparentBars(w);
+            } catch (Throwable ignored) {
+            }
+        }
+        View decor = null;
+        try {
+            // 先触发 DecorView 创建，避免 Android 11+ Window.getInsetsController() 因 mDecor 为空崩溃
+            decor = w.getDecorView();
+        } catch (Throwable ignored) {
         }
         if (Build.VERSION.SDK_INT >= 30) {
-            Api30.hideBars(w);
-            return;
+            try {
+                if (Api30.hideBars(w, decor)) {
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
         }
-        w.addFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                | View.SYSTEM_UI_FLAG_FULLSCREEN;
-        if (Build.VERSION.SDK_INT >= 19) {
-            flags |= View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+        try {
+            w.addFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_FULLSCREEN;
+            if (Build.VERSION.SDK_INT >= 19) {
+                flags |= View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+            }
+            if (decor != null) {
+                decor.setSystemUiVisibility(flags);
+            }
+        } catch (Throwable ignored) {
         }
-        w.getDecorView().setSystemUiVisibility(flags);
     }
 
     private static final class Api21 {
@@ -199,24 +223,30 @@ public final class Ui {
     }
 
     private static final class Api28 {
-        static void shortEdges(android.view.Window w) {
+        static void applyCutout(android.view.Window w, int mode) {
             android.view.WindowManager.LayoutParams lp = w.getAttributes();
-            lp.layoutInDisplayCutoutMode =
-                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-            w.setAttributes(lp);
+            if (lp != null && lp.layoutInDisplayCutoutMode != mode) {
+                lp.layoutInDisplayCutoutMode = mode;
+                w.setAttributes(lp);
+            }
         }
     }
 
     private static final class Api30 {
-        static void hideBars(android.view.Window w) {
+        static boolean hideBars(android.view.Window w, View decor) {
             w.setDecorFitsSystemWindows(false);
-            android.view.WindowInsetsController ctrl = w.getInsetsController();
+            android.view.WindowInsetsController ctrl = decor != null ? decor.getWindowInsetsController() : null;
+            if (ctrl == null) {
+                ctrl = w.getInsetsController();
+            }
             if (ctrl != null) {
                 ctrl.hide(android.view.WindowInsets.Type.statusBars()
                         | android.view.WindowInsets.Type.navigationBars());
                 ctrl.setSystemBarsBehavior(
                         android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                return true;
             }
+            return false;
         }
     }
 

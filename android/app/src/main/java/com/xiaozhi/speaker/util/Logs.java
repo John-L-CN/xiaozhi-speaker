@@ -192,7 +192,7 @@ public final class Logs {
                 if (PENDING.size() >= PENDING_LIMIT) {
                     DROPPED.incrementAndGet();
                 } else {
-                    PENDING.addLast(lineOf(e));
+                    PENDING.addLast(fileRecordOf(e));
                 }
             }
         }
@@ -327,6 +327,26 @@ public final class Logs {
             }
         }
         return sb.toString();
+    }
+
+    /** 单条落盘文本（含异常堆栈），不含末尾换行符。 */
+    public static String fileRecordOf(Entry e) {
+        String base = lineOf(e);
+        if (e.stack == null || e.stack.length() == 0) {
+            return base;
+        }
+        String trimmed = e.stack;
+        while (trimmed.endsWith("\n") || trimmed.endsWith("\r")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        if (trimmed.length() == 0) {
+            return base;
+        }
+        String indented = indent(trimmed);
+        if (indented.endsWith("\n")) {
+            indented = indented.substring(0, indented.length() - 1);
+        }
+        return base + "\n" + indented;
     }
 
     public static String lineOf(Entry e) {

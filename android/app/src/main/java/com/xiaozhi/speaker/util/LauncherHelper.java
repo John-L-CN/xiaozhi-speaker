@@ -14,13 +14,13 @@ import android.provider.Settings;
  */
 public final class LauncherHelper {
 
-    private static final String ALIAS_SUFFIX = ".LauncherHomeAlias";
+    private static final String ALIAS_CLASS = "com.xiaozhi.speaker.LauncherHomeAlias";
 
     private LauncherHelper() {
     }
 
     private static ComponentName aliasComponent(Context c) {
-        return new ComponentName(c.getPackageName(), c.getPackageName() + ALIAS_SUFFIX);
+        return new ComponentName(c.getPackageName(), ALIAS_CLASS);
     }
 
     /** 是否已开启桌面接管（Manifest 别名组件处于启用态）。 */

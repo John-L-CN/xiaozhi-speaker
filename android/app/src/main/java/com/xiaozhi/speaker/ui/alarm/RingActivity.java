@@ -50,7 +50,6 @@ public class RingActivity extends Activity {
         super.onCreate(b);
         Theme.apply(this);
         Theme.applySystemBars(this);
-        Ui.fullscreen(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
                 | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
                 | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
@@ -65,6 +64,7 @@ public class RingActivity extends Activity {
         alarm = AlarmStore.get(this, alarmId);
 
         setContentView(buildRoot());
+        Ui.fullscreen(this);
 
         // 铃声与渐强由服务负责；本页不重复震动/播放
         AlarmSoundService.start(this, alarmId);

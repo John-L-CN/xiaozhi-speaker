@@ -524,6 +524,9 @@ public class AlbumView extends FrameLayout {
         hidePhotoSlides();
         stopVideoLayer(false);
         ensureWebView();
+        if (webView == null) {
+            return;
+        }
         bringBelowBackdrop(webView);
         webView.setVisibility(View.VISIBLE);
         try {
@@ -585,36 +588,41 @@ public class AlbumView extends FrameLayout {
         if (webView != null) {
             return;
         }
-        WallpaperWebView wv = new WallpaperWebView(getContext());
-        WebSettings ws = wv.getSettings();
-        ws.setJavaScriptEnabled(true);
-        ws.setDomStorageEnabled(true);
-        ws.setAllowFileAccess(true);
-        ws.setAllowContentAccess(true);
-        ws.setUseWideViewPort(true);
-        ws.setLoadWithOverviewMode(true);
-        ws.setBuiltInZoomControls(false);
-        ws.setDisplayZoomControls(false);
-        ws.setMediaPlaybackRequiresUserGesture(false);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        }
-        wv.setBackgroundColor(0xFF0A1226);
-        wv.setVerticalScrollBarEnabled(false);
-        wv.setHorizontalScrollBarEnabled(false);
-        wv.setWebViewClient(new WebViewClient() {
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                super.onPageFinished(view, url);
-                if (released || view == null || "about:blank".equals(url)) {
-                    return;
-                }
-                injectAutoFitJs(view, scaleMode);
+        try {
+            WallpaperWebView wv = new WallpaperWebView(getContext());
+            WebSettings ws = wv.getSettings();
+            ws.setJavaScriptEnabled(true);
+            ws.setDomStorageEnabled(true);
+            ws.setAllowFileAccess(true);
+            ws.setAllowContentAccess(true);
+            ws.setUseWideViewPort(true);
+            ws.setLoadWithOverviewMode(true);
+            ws.setBuiltInZoomControls(false);
+            ws.setDisplayZoomControls(false);
+            ws.setMediaPlaybackRequiresUserGesture(false);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
             }
-        });
-        int idx = Math.max(0, indexOfChild(backdrop));
-        addView(wv, idx, full());
-        webView = wv;
+            wv.setBackgroundColor(0xFF0A1226);
+            wv.setVerticalScrollBarEnabled(false);
+            wv.setHorizontalScrollBarEnabled(false);
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    super.onPageFinished(view, url);
+                    if (released || view == null || "about:blank".equals(url)) {
+                        return;
+                    }
+                    injectAutoFitJs(view, scaleMode);
+                }
+            });
+            int idx = Math.max(0, indexOfChild(backdrop));
+            addView(wv, idx, full());
+            webView = wv;
+        } catch (Throwable t) {
+            Logs.w(TAG, "init wallpaper webview failed", t);
+            webView = null;
+        }
     }
 
     private static void injectAutoFitJs(WebView view, String mode) {
@@ -1120,11 +1128,15 @@ public class AlbumView extends FrameLayout {
         if (child == null) {
             return;
         }
+        int bgIdx = indexOfChild(backdrop);
         if (child.getParent() == this) {
+            if (bgIdx > 0 && indexOfChild(child) == bgIdx - 1) {
+                return;
+            }
             removeView(child);
+            bgIdx = indexOfChild(backdrop);
         }
-        int bgIdx = Math.max(0, indexOfChild(backdrop));
-        addView(child, bgIdx, full());
+        addView(child, Math.max(0, bgIdx), full());
     }
 
     private static void resetTransform(View v) {
