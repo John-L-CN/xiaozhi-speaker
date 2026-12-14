@@ -25,6 +25,7 @@ import com.xiaozhi.speaker.service.SkillRouter;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.service.WakeWords;
 import com.xiaozhi.speaker.service.XiaozhiAudio;
+import com.xiaozhi.speaker.util.BootTrace;
 import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.util.Perms;
 
@@ -427,6 +428,7 @@ public final class WebApiHandler implements HttpServer.Handler {
         engines.put("kwsReason", LocalKws.get().reason());
         engines.put("kwsWords", LocalKws.get().activeWords());
         engines.put("kwsThreshold", LocalKws.get().threshold());
+        engines.put("bootTrace", BootTrace.dump(app));
         boolean asrReady = LocalAsr.get().isReady();
         String asrMode = Prefs.getString(app, "xiaozhi.asrMode", "cloud");
         String asrReason = LocalAsr.get().reason();

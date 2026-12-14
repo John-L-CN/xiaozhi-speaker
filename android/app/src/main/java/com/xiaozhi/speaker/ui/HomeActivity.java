@@ -3,6 +3,8 @@ package com.xiaozhi.speaker.ui;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
@@ -33,6 +35,7 @@ import com.xiaozhi.speaker.ui.kit.SoftCard;
 import com.xiaozhi.speaker.ui.kit.Theme;
 import com.xiaozhi.speaker.ui.kit.Toast2;
 import com.xiaozhi.speaker.ui.kit.Ui;
+import com.xiaozhi.speaker.util.BootTrace;
 import com.xiaozhi.speaker.ui.settings.MusicSettingsActivity;
 import com.xiaozhi.speaker.ui.settings.SettingsActivity;
 import com.xiaozhi.speaker.ui.settings.WebSettingsActivity;
@@ -211,11 +214,15 @@ public class HomeActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        BootTrace.mark(this, "home:onCreate");
         Theme.apply(this);
         appliedDark = Theme.isDark();
         getWindow().setBackgroundDrawable(new ColorDrawable(Theme.BG));
         buildUi();
+        BootTrace.mark(this, "home:buildUi");
         Ui.fullscreen(this);
+        // 尽早弹（晚于崩溃点就看不到上次的记录了）
+        showPrevBootIfCrashed();
         bindListeners();
 
         registerRx();
@@ -226,9 +233,11 @@ public class HomeActivity extends Activity {
         } catch (Throwable ignored) {
         }
 
-        Perms.ensure(this, REQ_PERMS, "mic", "notif");
         applyConfig();
+        BootTrace.mark(this, "home:applyConfig");
         updateOverlays();
+        BootTrace.mark(this, "home:updateOverlays");
+        Perms.ensure(this, REQ_PERMS, "mic", "notif");
         syncNowPlaying();
 
         if (Prefs.serviceOn(this)) {
@@ -243,6 +252,8 @@ public class HomeActivity extends Activity {
                 syncWebHint();
             }
         }, 3000L);
+        // 走到这里说明首页完整跑通：写 BOOT_OK，下次启动不会被当成「上次没起来」
+        BootTrace.ok(this);
         syncChrome();
         resetScreenTimer();
     }
@@ -862,6 +873,39 @@ public class HomeActivity extends Activity {
             SpeakerService.stop(this);
         }
         syncChrome();
+    }
+
+    /**
+     * 上一轮启动没走完（进程被 native abort / LMK 杀掉）时，把崩溃前最后的步骤摊给用户看。
+     *
+     * <p>「打开就闪退、来不及导出日志」的场景下，这是唯一能拿到信息的途径：
+     * 用户截图这一屏就能告诉我们死在哪一步。
+     */
+    private void showPrevBootIfCrashed() {
+        final String prev;
+        try {
+            prev = BootTrace.previousIncomplete(this);
+        } catch (Throwable t) {
+            return;
+        }
+        if (prev == null || prev.length() == 0) {
+            return;
+        }
+        try {
+            new AlertDialog.Builder(this)
+                    .setTitle("上次启动未完成")
+                    .setMessage("上一次打开时进程异常退出。崩溃前最后执行的步骤：\n\n" + prev
+                            + "\n\n（完整记录在 文件管理 → Android/data/com.xiaozhi.speaker/files/diag/boot.log）")
+                    .setPositiveButton("知道了", new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface d, int w) {
+                            BootTrace.clear(HomeActivity.this);
+                        }
+                    })
+                    .setCancelable(false)
+                    .show();
+        } catch (Throwable ignored) {
+        }
     }
 
     private void ensureServiceOn() {

@@ -20,8 +20,7 @@ tungstenite = { version = "0.24", features = ["handshake", "rustls-tls-webpki-ro
 opt-level = 3
 lto = true
 codegen-units = 1
-# panic 必须是 unwind：abort 会把「任何一处 panic」变成进程级 SIGABRT，
-# 用户看到的就是莫名闪退且一行日志都没有。unwind + JNI 边界 catch_unwind
-# 可以把它降级成一条可读的错误。
-panic = "unwind"
+# 保持 abort：cdylib 里 unwind 有额外风险（跨 FFI 展开会 UB）。
+# 但 panic hook 会先把 XZPANIC at file:line 打到 logcat，崩溃位置不会丢。
+panic = "abort"
 strip = true
