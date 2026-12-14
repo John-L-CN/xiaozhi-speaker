@@ -87,6 +87,7 @@ pub struct DialogCfg {
 #[serde(default, rename_all = "camelCase")]
 pub struct AudioCfg {
     pub input_gain: f32,
+    pub auto_gain: bool,
     pub aec: bool,
     pub sample_rate: u32,
 }
@@ -142,6 +143,7 @@ pub struct UiCfg {
     pub clock24h: bool,
     pub brightness: f32,
     pub night_dim: bool,
+    pub keep_screen_on: bool,
     pub screen_off_min: u32,
     pub clock_style: String,
     pub theme: String,
@@ -156,6 +158,9 @@ pub struct AlbumCfg {
     pub html_source: String,
     pub video_source: String,
     pub folder: String,
+    pub scale_mode: String,
+    pub transition: String,
+    pub motion: String,
     pub interval_sec: u32,
     pub shuffle: bool,
     pub ken_burns: bool,
@@ -220,8 +225,8 @@ impl Default for WakeCfg {
     fn default() -> Self {
         WakeCfg {
             enabled: true,
-            threshold: 0.62,
-            sensitivity: 0.5,
+            threshold: 0.604,
+            sensitivity: 0.62,
             cooldown_ms: 1200,
             words: vec![
                 "小智小智".to_string(),
@@ -248,7 +253,12 @@ impl Default for DialogCfg {
 
 impl Default for AudioCfg {
     fn default() -> Self {
-        AudioCfg { input_gain: 2.2, aec: true, sample_rate: 16000 }
+        AudioCfg {
+            input_gain: 2.2,
+            auto_gain: true,
+            aec: true,
+            sample_rate: 16000,
+        }
     }
 }
 
@@ -311,6 +321,7 @@ impl Default for UiCfg {
             clock24h: true,
             brightness: 0.85,
             night_dim: true,
+            keep_screen_on: true,
             screen_off_min: 0,
             clock_style: "hero".to_string(),
             theme: "dark".to_string(),
@@ -327,6 +338,9 @@ impl Default for AlbumCfg {
             html_source: "builtin://starry_night".to_string(),
             video_source: String::new(),
             folder: String::new(),
+            scale_mode: "cover".to_string(),
+            transition: "fade".to_string(),
+            motion: "ken_burns".to_string(),
             interval_sec: 20,
             shuffle: true,
             ken_burns: true,
@@ -392,11 +406,16 @@ mod tests {
         assert_eq!(c2.dialog.barge_min_ms, 200);
         assert_eq!(c2.dialog.barge_grace_ms, 350);
         assert!((c2.audio.input_gain - 2.2).abs() < 1e-4);
+        assert!(c2.audio.auto_gain);
         assert_eq!(c2.ui.caption_lines, 6);
         assert!(c2.ui.siri_effects);
+        assert!(c2.ui.keep_screen_on);
         assert!(c2.album.enabled);
         assert_eq!(c2.album.mode, "html");
         assert_eq!(c2.album.html_source, "builtin://starry_night");
+        assert_eq!(c2.album.scale_mode, "cover");
+        assert_eq!(c2.album.transition, "fade");
+        assert_eq!(c2.album.motion, "ken_burns");
         assert_eq!(c2.wake.words.len(), 3);
         assert!(c2.web.enabled);
         assert_eq!(c2.web.port, 8080);

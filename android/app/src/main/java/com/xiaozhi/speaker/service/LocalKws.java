@@ -21,8 +21,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 
 /**
  * 端侧唤醒词引擎（sherpa-onnx KWS，zipformer wenetspeech 3.3M）。
@@ -82,6 +84,10 @@ public final class LocalKws {
     private volatile float loadedSensitivity = -1f;
     private volatile long lastHitAtMs;
     private volatile int reported = -1;
+
+    private final ArrayBlockingQueue<short[]> decodeQueue = new ArrayBlockingQueue<short[]>(25);
+    private final Object workerLock = new Object();
+    private Thread decodeWorker;
 
     /** 喂帧用的临时缓冲（采集线程固定 320 采样，避免每帧 new）。 */
     private volatile float[] scratch;
@@ -171,6 +177,7 @@ public final class LocalKws {
     }
 
     public void release() {
+        stopWorker();
         synchronized (lock) {
             loaded = false;
             loading = false;
@@ -247,20 +254,66 @@ public final class LocalKws {
     }
 
     /**
-     * 采集线程用：命中就发给核心（决定唤醒 / 唤醒词打断）。
+     * 采集线程用：异步入队并在专用后台线程解码，绝不阻塞 AudioRecord 实时采集循环。
      *
      * <p>调试用：{@link #setPaused(boolean)} 打开时采集线程不再喂帧，
      * 便于用一段 WAV 在无麦克风环境里做端到端验证。
      */
     public void feedAndDispatch(short[] pcm, int len) {
-        if (paused) {
+        if (paused || !ready || pcm == null || len <= 0) {
             return;
         }
-        String hit = feed(pcm, len);
-        if (hit == null) {
-            return;
+        ensureWorker();
+        short[] copy = Arrays.copyOf(pcm, len);
+        if (!decodeQueue.offer(copy)) {
+            decodeQueue.poll();
+            decodeQueue.offer(copy);
         }
-        dispatchHit(hit);
+    }
+
+    private void ensureWorker() {
+        synchronized (workerLock) {
+            if (decodeWorker != null && decodeWorker.isAlive()) {
+                return;
+            }
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    while (true) {
+                        try {
+                            short[] pcm = decodeQueue.take();
+                            if (!ready || paused) {
+                                continue;
+                            }
+                            String hit = feed(pcm, pcm.length);
+                            if (hit != null) {
+                                dispatchHit(hit);
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        } catch (Throwable t) {
+                            Logs.w(TAG, "kws worker error", t);
+                        }
+                    }
+                }
+            }, "xz-kws-decode");
+            t.setDaemon(true);
+            decodeWorker = t;
+            t.start();
+        }
+    }
+
+    private void stopWorker() {
+        Thread t;
+        synchronized (workerLock) {
+            t = decodeWorker;
+            decodeWorker = null;
+            decodeQueue.clear();
+        }
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+        }
     }
 
     /** 调试/测试用：临时只让外部喂帧（不打断音频线程的其它逻辑）。 */
@@ -300,7 +353,7 @@ public final class LocalKws {
             String tokensTxt = readFile(new File(dir, FILE_TOKENS));
             Set<String> tokens = WakeWords.parseTokenSet(tokensTxt);
 
-            float sens = Prefs.getFloat(c, "wake.sensitivity", 0.5f);
+            float sens = Prefs.getFloat(c, "wake.sensitivity", 0.62f);
             float thr = WakeWords.thresholdFloat(sens);
             String wordsInput = wordsInput(c);
             WakeWords.Built built = WakeWords.build(wordsInput, tokens);

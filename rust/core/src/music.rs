@@ -220,15 +220,20 @@ impl MusicSource {
     }
 
     fn to_single_config(&self, global: &MusicConfig) -> MusicConfig {
-        let source = if self.source.trim().is_empty() {
+        let source = if self.source.trim().is_empty()
+            || (self.mode_norm() == "lx_script" && self.platforms.len() != 1)
+        {
             global.source_norm().to_string()
         } else {
             self.source.trim().to_string()
         };
-        let quality = if self.quality.trim().is_empty() {
-            global.quality_norm().to_string()
-        } else {
+        let gq = global.quality.trim();
+        let quality = if !gq.is_empty() {
+            gq.to_string()
+        } else if !self.quality.trim().is_empty() {
             self.quality.trim().to_string()
+        } else {
+            global.quality_norm().to_string()
         };
         MusicConfig {
             mode: self.mode_norm().into(),
@@ -391,10 +396,17 @@ pub fn url_encode(s: &str) -> String {
 }
 
 fn clean_text(s: &str) -> String {
-    s.replace("&nbsp;", " ")
+    s.replace("<em>", "")
+        .replace("</em>", "")
+        .replace("<EM>", "")
+        .replace("</EM>", "")
+        .replace("&nbsp;", " ")
         .replace("&amp;", "&")
         .replace("&apos;", "'")
+        .replace("&#39;", "'")
         .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
         .trim()
         .to_string()
 }
@@ -416,10 +428,28 @@ fn pick(v: &Value, keys: &[&str]) -> Option<String> {
 }
 
 fn pick_artist(item: &Value) -> String {
-    if let Some(s) = pick(item, &["artist", "singer", "singername", "author", "ARTIST"]) {
+    if let Some(s) = pick(
+        item,
+        &[
+            "artist",
+            "singer",
+            "SingerName",
+            "singername",
+            "author",
+            "ARTIST",
+        ],
+    ) {
         return s;
     }
-    for key in ["artists", "ar", "authors", "singer"] {
+    for key in [
+        "artists",
+        "ar",
+        "authors",
+        "singer",
+        "Singers",
+        "singers",
+        "singerList",
+    ] {
         if let Some(arr) = item.get(key).and_then(|x| x.as_array()) {
             let names: Vec<String> = arr
                 .iter()
@@ -436,7 +466,14 @@ fn pick_artist(item: &Value) -> String {
 fn pick_album(item: &Value) -> String {
     if let Some(s) = pick(
         item,
-        &["album", "albumName", "album_name", "albumname", "ALBUM"],
+        &[
+            "album",
+            "AlbumName",
+            "albumName",
+            "album_name",
+            "albumname",
+            "ALBUM",
+        ],
     ) {
         return s;
     }
@@ -444,6 +481,13 @@ fn pick_album(item: &Value) -> String {
         if let Some(obj) = item.get(key).and_then(|x| x.as_object()) {
             let v = Value::Object(obj.clone());
             if let Some(name) = pick(&v, &["name", "title"]) {
+                return name;
+            }
+        }
+    }
+    if let Some(arr) = item.get("albums").and_then(|x| x.as_array()) {
+        if let Some(first) = arr.first() {
+            if let Some(name) = pick(first, &["name", "title"]) {
                 return name;
             }
         }
@@ -466,7 +510,7 @@ fn pick_interval(item: &Value) -> String {
             }
         }
     }
-    for key in ["interval", "DURATION", "duration"] {
+    for key in ["interval", "DURATION", "Duration", "duration"] {
         if let Some(n) = item
             .get(key)
             .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.trim().parse().ok())))
@@ -511,6 +555,16 @@ fn strip_jsonp(raw: &str) -> &str {
 }
 
 fn extract_songs_array(v: &Value) -> Option<&Vec<Value>> {
+    if let Some(a) = v
+        .get("music.search.SearchCgiService")
+        .and_then(|m| m.get("data"))
+        .and_then(|d| d.get("body"))
+        .and_then(|b| b.get("song"))
+        .and_then(|s| s.get("list"))
+        .and_then(|x| x.as_array())
+    {
+        return Some(a);
+    }
     if let Some(d) = v.get("data") {
         if let Some(a) = d.as_array() {
             return Some(a);
@@ -522,11 +576,18 @@ fn extract_songs_array(v: &Value) -> Option<&Vec<Value>> {
         {
             return Some(a);
         }
-        for key in ["list", "songs", "info"] {
+        for key in ["lists", "list", "songs", "info"] {
             if let Some(a) = d.get(key).and_then(|x| x.as_array()) {
                 return Some(a);
             }
         }
+    }
+    if let Some(a) = v
+        .get("songResultData")
+        .and_then(|s| s.get("result"))
+        .and_then(|x| x.as_array())
+    {
+        return Some(a);
     }
     v.get("abslist")
         .and_then(|x| x.as_array())
@@ -555,15 +616,42 @@ pub fn parse_search_with_source(json: &str, default_source: &str) -> Result<Vec<
     let arr = extract_songs_array(&v).ok_or_else(|| "返回里没有歌曲列表".to_string())?;
     let mut out = Vec::new();
     for item in arr {
-        let Some(name) = pick(
-            item,
-            &["name", "songname", "title", "songName", "SONGNAME", "songname_original"],
-        ) else {
-            continue;
+        let name = if let Some(ori) = pick(item, &["OriSongName"]) {
+            if let Some(suf) = pick(item, &["Suffix"]) {
+                format!("{} {}", ori, suf)
+            } else {
+                ori
+            }
+        } else {
+            let Some(n) = pick(
+                item,
+                &[
+                    "name",
+                    "songname",
+                    "title",
+                    "songName",
+                    "SONGNAME",
+                    "SongName",
+                    "songname_original",
+                ],
+            ) else {
+                continue;
+            };
+            n
         };
         let id = pick(
             item,
-            &["songmid", "DC_TARGETID", "hash", "id", "rid", "mid", "MUSICRID"],
+            &[
+                "copyrightId",
+                "songmid",
+                "DC_TARGETID",
+                "FileHash",
+                "hash",
+                "mid",
+                "id",
+                "rid",
+                "MUSICRID",
+            ],
         )
         .map(normalize_id)
         .unwrap_or_default();
@@ -960,40 +1048,213 @@ fn join(base: &str, path: &str) -> String {
     }
 }
 
-fn builtin_search_url(source: &str, keyword: &str, limit: u32) -> Option<(&'static str, String)> {
+const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut padded = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            let b = i * 4;
+            w[i] = u32::from_be_bytes([chunk[b], chunk[b + 1], chunk[b + 2], chunk[b + 3]]);
+        }
+        for t in 16..80 {
+            w[t] = (w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for t in 0..80 {
+            let (f, k) = match t {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(w[t]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in [h0, h1, h2, h3, h4].into_iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn base64_encode_strip_urlsafe(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 0x3F] as char);
+        out.push(TABLE[(n >> 12) & 0x3F] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(n >> 6) & 0x3F] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[n & 0x3F] as char);
+        }
+    }
+    out.retain(|c| !matches!(c, '/' | '+' | '='));
+    out
+}
+
+/// 复刻洛雪音乐 QQ 音乐 `zzcSign` 算法：SHA-1 混洗置换 + Base64（无 `url`/`+`/`/`）。
+pub fn zzc_sign(text: &str) -> String {
+    const PART_1_INDEXES: [usize; 8] = [23, 14, 6, 36, 16, 40, 7, 19];
+    const PART_2_INDEXES: [usize; 8] = [16, 1, 32, 12, 19, 27, 8, 5];
+    const SCRAMBLE_VALUES: [u8; 20] = [
+        89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179,
+    ];
+
+    let digest = sha1_digest(text.as_bytes());
+    let mut hex = String::with_capacity(40);
+    for b in digest {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    let hex_bytes = hex.as_bytes();
+    let pick_hex = |indexes: &[usize]| -> String {
+        let mut s = String::with_capacity(indexes.len());
+        for &idx in indexes {
+            if let Some(&ch) = hex_bytes.get(idx) {
+                s.push(ch as char);
+            }
+        }
+        s
+    };
+
+    let part1 = pick_hex(&PART_1_INDEXES);
+    let part2 = pick_hex(&PART_2_INDEXES);
+    let mut xored = [0u8; 20];
+    for i in 0..20 {
+        xored[i] = SCRAMBLE_VALUES[i] ^ digest[i];
+    }
+    let b64 = base64_encode_strip_urlsafe(&xored);
+    format!("zzc{}{}{}", part1, b64, part2).to_ascii_lowercase()
+}
+
+fn search_tx_qq_signed(keyword: &str, limit: u32, timeout_ms: u64) -> Result<Vec<Track>, String> {
+    let n = limit.clamp(1, 30);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(1700000000000);
+    let search_id = format!("{:032X}{:05}", ms, (ms % 100_000));
+    let payload = serde_json::json!({
+        "comm": {
+            "ct": "11",
+            "cv": "14090508",
+            "v": "14090508",
+            "tmeAppID": "qqmusic",
+            "phonetype": "EBG-AN10",
+            "deviceScore": "553.47",
+            "devicelevel": "50",
+            "newdevicelevel": "20",
+            "ram": "5192",
+            "rom": "62040",
+            "os_ver": "12",
+            "userip": ""
+        },
+        "music.search.SearchCgiService": {
+            "module": "music.search.SearchCgiService",
+            "method": "DoSearchForQQMusicDesktop",
+            "param": {
+                "grp": 1,
+                "num_per_page": n,
+                "page_num": 1,
+                "query": keyword,
+                "remoteplace": "txt.newclient.top",
+                "search_type": 0,
+                "searchid": search_id
+            }
+        }
+    });
+    let body_str = serde_json::to_string(&payload).map_err(|e| format!("序列化失败：{}", e))?;
+    let sign = zzc_sign(&body_str);
+    let url = format!("https://u.y.qq.com/cgi-bin/musics.fcg?sign={}", sign);
+    let headers = vec![
+        ("User-Agent", "QQMusic 14090508(android 12)".to_string()),
+        ("Referer", "https://y.qq.com/".to_string()),
+        ("Content-Type", "application/json".to_string()),
+    ];
+    let resp = http::post_json(&url, &headers, body_str.as_bytes(), timeout_ms)
+        .map_err(|e| format!("tx 搜索失败：{}", e))?;
+    if resp.status != 200 {
+        return Err(format!("tx 搜索返回 HTTP {}", resp.status));
+    }
+    parse_search_with_source(&resp.text(), "tx")
+        .map_err(|e| format!("tx 搜索未命中：{}", e))
+}
+
+fn search_kw_builtin(keyword: &str, limit: u32, timeout_ms: u64) -> Result<Vec<Track>, String> {
     let q = url_encode(keyword);
     let n = limit.clamp(1, 20);
-    match source {
-        "kw" => Some((
-            "kw",
-            format!(
-                "http://search.kuwo.cn/r.s?client=kt&all={}&pn=0&rn={}&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1",
-                q, n
-            ),
-        )),
-        "tx" => Some((
-            "tx",
-            format!(
-                "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?n={}&w={}&format=json",
-                n, q
-            ),
-        )),
-        "kg" => Some((
-            "kg",
-            format!(
-                "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={}&page=1&pagesize={}&showtype=1",
-                q, n
-            ),
-        )),
-        "wy" => Some((
-            "wy",
-            format!(
-                "https://music.163.com/api/cloudsearch/pc?type=1&s={}&limit={}&offset=0",
-                q, n
-            ),
-        )),
-        _ => None,
+    let url = format!(
+        "http://search.kuwo.cn/r.s?client=kt&all={}&pn=0&rn={}&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1",
+        q, n
+    );
+    let headers = vec![
+        ("Referer", "http://kuwo.cn/".to_string()),
+        ("User-Agent", CHROME_UA.to_string()),
+    ];
+    let mut last_err = "kw 搜索失败".to_string();
+    for _ in 0..3 {
+        match http::get(&url, &headers, timeout_ms) {
+            Ok(resp) if resp.status == 200 => {
+                let text = resp.text();
+                if let Ok(v) = serde_json::from_str::<Value>(strip_jsonp(&text)) {
+                    let total_nonzero = v
+                        .get("TOTAL")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s != "0")
+                        .unwrap_or(false);
+                    let show_zero = v.get("SHOW").and_then(|x| x.as_str()) == Some("0");
+                    if total_nonzero && show_zero {
+                        last_err = "kw 搜索结果受限重试".into();
+                        continue;
+                    }
+                }
+                match parse_search_with_source(&text, "kw") {
+                    Ok(tracks) => return Ok(tracks),
+                    Err(e) => last_err = format!("kw 搜索未命中：{}", e),
+                }
+            }
+            Ok(resp) => last_err = format!("kw 搜索返回 HTTP {}", resp.status),
+            Err(e) => last_err = format!("kw 搜索失败：{}", e),
+        }
     }
+    Err(last_err)
 }
 
 fn search_builtin_for_platform(
@@ -1002,41 +1263,107 @@ fn search_builtin_for_platform(
     limit: u32,
     timeout_ms: u64,
 ) -> Result<Vec<Track>, String> {
-    let Some((src_id, url)) = builtin_search_url(src, keyword, limit) else {
-        return Err(format!("不支持内置搜索平台：{}", src));
-    };
-    let extra = match src_id {
-        "wy" => vec![
-            ("Referer", "https://music.163.com/".to_string()),
-            (
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36".to_string(),
-            ),
-        ],
-        "tx" => vec![
-            ("Referer", "https://y.qq.com/".to_string()),
-            (
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string(),
-            ),
-        ],
-        _ => Vec::new(),
-    };
-    let resp = http::get(&url, &extra, timeout_ms)
-        .map_err(|e| format!("{} 搜索失败：{}", src_id, e))?;
-    if resp.status != 200 {
-        return Err(format!("{} 搜索返回 HTTP {}", src_id, resp.status));
+    let q = url_encode(keyword);
+    let n = limit.clamp(1, 20);
+    match src {
+        "kw" => search_kw_builtin(keyword, limit, timeout_ms),
+        "tx" => match search_tx_qq_signed(keyword, n, timeout_ms) {
+            Ok(tracks) => Ok(tracks),
+            Err(primary_err) => {
+                let fb_url = format!(
+                    "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?n={}&w={}&format=json",
+                    n, q
+                );
+                let headers = vec![
+                    ("Referer", "https://y.qq.com/".to_string()),
+                    ("User-Agent", CHROME_UA.to_string()),
+                ];
+                let resp = http::get(&fb_url, &headers, timeout_ms).map_err(|_| primary_err.clone())?;
+                if resp.status != 200 {
+                    return Err(primary_err);
+                }
+                parse_search_with_source(&resp.text(), "tx").map_err(|_| primary_err)
+            }
+        },
+        "kg" => {
+            let v2_url = format!(
+                "http://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1&keyword={}&hifiquality=0&pagesize={}&PrivilegeFilter=0&page=1",
+                q, n
+            );
+            let headers = vec![
+                ("Referer", "https://www.kugou.com/".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            if let Ok(resp) = http::get(&v2_url, &headers, timeout_ms) {
+                if resp.status == 200 {
+                    if let Ok(tracks) = parse_search_with_source(&resp.text(), "kg") {
+                        return Ok(tracks);
+                    }
+                }
+            }
+            let fb_url = format!(
+                "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={}&page=1&pagesize={}&showtype=1",
+                q, n
+            );
+            let resp = http::get(&fb_url, &headers, timeout_ms)
+                .map_err(|e| format!("kg 搜索失败：{}", e))?;
+            if resp.status != 200 {
+                return Err(format!("kg 搜索返回 HTTP {}", resp.status));
+            }
+            parse_search_with_source(&resp.text(), "kg").map_err(|e| format!("kg 搜索未命中：{}", e))
+        }
+        "mg" => {
+            let url = format!(
+                "https://app.c.nf.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text={}&pageNo=1&pageSize={}&isCopyright=1&sort=1&searchSwitch=%7B%22song%22%3A1%2C%22album%22%3A0%2C%22singer%22%3A0%2C%22tagSong%22%3A1%2C%22mvSong%22%3A0%2C%22bestShow%22%3A1%7D",
+                q, n
+            );
+            let headers = vec![
+                ("Referer", "https://m.music.migu.cn/v3/".to_string()),
+                ("channel", "0140210".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            let resp = http::get(&url, &headers, timeout_ms)
+                .map_err(|e| format!("mg 搜索失败：{}", e))?;
+            if resp.status != 200 {
+                return Err(format!("mg 搜索返回 HTTP {}", resp.status));
+            }
+            parse_search_with_source(&resp.text(), "mg").map_err(|e| format!("mg 搜索未命中：{}", e))
+        }
+        "wy" => {
+            let headers = vec![
+                ("Referer", "https://music.163.com/".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            let primary_url = format!(
+                "https://music.163.com/api/cloudsearch/pc?type=1&s={}&limit={}&offset=0",
+                q, n
+            );
+            if let Ok(resp) = http::get(&primary_url, &headers, timeout_ms) {
+                if resp.status == 200 {
+                    if let Ok(tracks) = parse_search_with_source(&resp.text(), "wy") {
+                        return Ok(tracks);
+                    }
+                }
+            }
+            let fb_url = format!(
+                "https://music.163.com/api/search/get/web?type=1&s={}&limit={}&offset=0",
+                q, n
+            );
+            let resp = http::get(&fb_url, &headers, timeout_ms)
+                .map_err(|e| format!("wy 搜索失败：{}", e))?;
+            if resp.status != 200 {
+                return Err(format!("wy 搜索返回 HTTP {}", resp.status));
+            }
+            parse_search_with_source(&resp.text(), "wy").map_err(|e| format!("wy 搜索未命中：{}", e))
+        }
+        _ => Err(format!("不支持内置搜索平台：{}", src)),
     }
-    parse_search_with_source(&resp.text(), src_id)
-        .map_err(|e| format!("{} 搜索未命中：{}", src_id, e))
 }
 
 fn builtin_platform_order(cfg: &MusicConfig) -> Vec<&'static str> {
-    const ALL: [&str; 4] = ["kw", "tx", "wy", "kg"];
-    let allow = |p: &str| {
-        cfg.platforms.is_empty() || cfg.platforms.iter().any(|x| x == p)
-    };
-    let mut order: Vec<&'static str> = Vec::with_capacity(4);
+    const ALL: [&str; 5] = ["kw", "tx", "wy", "kg", "mg"];
+    let allow = |p: &str| cfg.platforms.is_empty() || cfg.platforms.iter().any(|x| x == p);
+    let mut order: Vec<&'static str> = Vec::with_capacity(5);
     let preferred = cfg.source_norm();
     for p in ALL {
         if p == preferred && allow(p) {
@@ -1103,6 +1430,48 @@ fn search_single(cfg: &MusicConfig, kw: &str) -> Result<Vec<Track>, String> {
     parse_search_with_source(&resp.text(), cfg.source_norm())
 }
 
+fn quality_candidates(preferred: &str) -> Vec<&'static str> {
+    let pref = match normalize_quality_code(preferred) {
+        Some(q) => q,
+        None => "320k",
+    };
+    let mut out = vec![pref];
+    for fallback in ["320k", "128k"] {
+        if !out.contains(&fallback) {
+            out.push(fallback);
+        }
+    }
+    out
+}
+
+fn is_mock_example_host(url: &str) -> bool {
+    let host = url_host(url).to_ascii_lowercase();
+    host == "example.com" || host.ends_with(".example.com")
+}
+
+/// 校验并跟踪跳转，确认链接返回真实音频而非失效链接/HTML/501/超时。
+fn verify_audio_url_if_needed(url: &str) -> Result<String, String> {
+    let u = url.trim();
+    if !is_valid_http_url(u) {
+        return Err("返回的播放地址不是有效的 http 链接".into());
+    }
+    if cfg!(test) && is_mock_example_host(u) {
+        return Ok(u.to_string());
+    }
+    let (status, ctype, final_url) = http::probe_audio_url(u, 2800)?;
+    if !(200..400).contains(&status) {
+        return Err(format!("音频直链返回 HTTP {}", status));
+    }
+    if ctype.starts_with("text/html")
+        || ctype.starts_with("application/json")
+        || ctype.starts_with("text/plain")
+        || ctype.starts_with("application/xml")
+    {
+        return Err(format!("音频直链返回非音频内容（{}）", ctype));
+    }
+    Ok(final_url)
+}
+
 fn resolve_single(cfg: &MusicConfig, track: &Track) -> Result<String, String> {
     // 已自带有效播放直链（如家庭绘本馆 / 支持搜索返直链的服务）直接返回
     if !track.url.trim().is_empty() && is_valid_http_url(&track.url) {
@@ -1120,13 +1489,17 @@ fn resolve_single(cfg: &MusicConfig, track: &Track) -> Result<String, String> {
         } else {
             track.source.trim()
         };
-        return resolver(
-            cfg.script_file.trim(),
-            src,
-            track,
-            cfg.quality_norm(),
-            cfg.timeout_ms,
-        );
+        let mut last_err = "JS 脚本未返回可播地址".to_string();
+        for q in quality_candidates(cfg.quality_norm()) {
+            match resolver(cfg.script_file.trim(), src, track, q, cfg.timeout_ms) {
+                Ok(raw_url) => match verify_audio_url_if_needed(&raw_url) {
+                    Ok(valid) => return Ok(valid),
+                    Err(ve) => last_err = ve,
+                },
+                Err(e) => last_err = e,
+            }
+        }
+        return Err(last_err);
     }
     if cfg.mode_norm() == "direct"
         || (cfg.base.trim().is_empty() && !cfg.direct_url.trim().is_empty())
@@ -1145,24 +1518,160 @@ fn resolve_single(cfg: &MusicConfig, track: &Track) -> Result<String, String> {
         return Err("这首歌没有 id，无法取流".into());
     }
     let headers = cfg.headers();
-    let resp = http::get(&cfg.url_url(&track.id, &track.source), &headers, cfg.timeout_ms)?;
-    if resp.status != 200 {
-        return Err(format!("取流返回 HTTP {}", resp.status));
+    let qualities = quality_candidates(cfg.quality_norm());
+    let mut last_err = "取流失败".to_string();
+    for (qi, q) in qualities.iter().enumerate() {
+        let mut q_cfg = cfg.clone();
+        q_cfg.quality = (*q).to_string();
+        let resp = http::get(&q_cfg.url_url(&track.id, &track.source), &headers, cfg.timeout_ms)?;
+        if resp.status != 200 {
+            last_err = format!("取流返回 HTTP {}", resp.status);
+            // 遇到 501 / 404 时继续降级音质（例如 flac 降 320k / 128k），其余错误直接交由上层换源
+            if (resp.status == 501 || resp.status == 404 || resp.status == 400)
+                && qi + 1 < qualities.len()
+            {
+                continue;
+            }
+            return Err(last_err);
+        }
+        match parse_url(&resp.text()) {
+            Ok(raw_url) => match verify_audio_url_if_needed(&raw_url) {
+                Ok(valid) => return Ok(valid),
+                Err(ve) => {
+                    last_err = ve;
+                    if qi + 1 < qualities.len() {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            },
+            Err(e) => {
+                last_err = e;
+                let low = last_err.to_ascii_lowercase();
+                if (low.contains("501") || low.contains("音质") || low.contains("quality"))
+                    && qi + 1 < qualities.len()
+                {
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
     }
-    parse_url(&resp.text())
+    Err(last_err)
 }
 
 fn is_source_fatal_err(err: &str) -> bool {
-    err.contains("HTTP 5")
-        || err.contains("HTTP 401")
-        || err.contains("HTTP 403")
+    err.contains("HTTP 401")
         || err.contains("没有配置有效")
         || err.contains("服务地址无效")
         || err.contains("运行时引擎尚未就绪")
         || err.contains("未配置脚本文件")
-        || err.starts_with("请求失败")
-        || err.contains("timed out")
-        || err.contains("Connection refused")
+}
+
+fn norm_match_token(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_paren = false;
+    for ch in s.chars() {
+        if matches!(ch, '(' | '（' | '[' | '【') {
+            in_paren = true;
+            continue;
+        }
+        if matches!(ch, ')' | '）' | ']' | '】') {
+            in_paren = false;
+            continue;
+        }
+        if in_paren {
+            continue;
+        }
+        if ch.is_alphanumeric() || !ch.is_ascii() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+/// 计算跨平台换源候选曲目的相似度分数（> 0 表示可替代，`>= 60` 认为可靠匹配）。
+pub fn score_alt_track(orig: &Track, cand: &Track) -> i32 {
+    let on = norm_match_token(&orig.name);
+    let cn = norm_match_token(&cand.name);
+    if on.is_empty() || cn.is_empty() {
+        return -100;
+    }
+    let mut score = if on == cn {
+        100
+    } else if cn.contains(&on) || on.contains(&cn) {
+        55
+    } else {
+        return -100;
+    };
+
+    let oa = norm_match_token(&orig.artist);
+    let ca = norm_match_token(&cand.artist);
+    if !oa.is_empty() && !ca.is_empty() {
+        if oa == ca {
+            score += 40;
+        } else if ca.contains(&oa) || oa.contains(&ca) {
+            score += 25;
+        } else {
+            let first_oa = orig
+                .artist
+                .split(&['/', '、', ','][..])
+                .next()
+                .map(norm_match_token)
+                .unwrap_or_default();
+            if !first_oa.is_empty() && ca.contains(&first_oa) {
+                score += 20;
+            } else {
+                score -= 45;
+            }
+        }
+    }
+    score
+}
+
+fn resolve_alt_platform(
+    sources: &[MusicSource],
+    cfg: &MusicConfig,
+    orig: &Track,
+) -> Option<(String, String, String)> {
+    let kw = format!("{} {}", orig.name.trim(), orig.artist.trim())
+        .trim()
+        .to_string();
+    if kw.is_empty() {
+        return None;
+    }
+    let timeout_ms = cfg.timeout_ms.min(6000);
+    for plat in ["kw", "tx", "wy", "mg", "kg"] {
+        if !orig.source.trim().is_empty() && orig.source.trim().eq_ignore_ascii_case(plat) {
+            continue;
+        }
+        if !cfg.platforms.is_empty() && !cfg.platforms.iter().any(|p| p == plat) {
+            continue;
+        }
+        let Ok(cands) = search_builtin_for_platform(plat, &kw, 5, timeout_ms) else {
+            continue;
+        };
+        let mut ranked: Vec<(i32, Track)> = cands
+            .into_iter()
+            .map(|t| (score_alt_track(orig, &t), t))
+            .filter(|(sc, _)| *sc >= 60)
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, cand) in ranked.into_iter().take(2) {
+            for src in sources {
+                if !src.platforms.is_empty() && !src.platforms.iter().any(|p| p == plat) {
+                    continue;
+                }
+                let sc = src.to_single_config(cfg);
+                if let Ok(url) = resolve_single(&sc, &cand) {
+                    return Some((url, src.id.clone(), src.display_name()));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn search_and_resolve_single(
@@ -1267,6 +1776,10 @@ pub fn resolve_with_failover(
             Ok(url) => return Ok((url, src.id.clone(), src.display_name(), idx > 0)),
             Err(e) => errors.push(format!("{}：{}", src.display_name(), e)),
         }
+    }
+    // 洛雪 findMusic 风格：原平台/原 ID 全源取流失败时，自动跨平台搜索同名同歌手曲目并取流
+    if let Some((url, used_id, used_name)) = resolve_alt_platform(&sources, cfg, track) {
+        return Ok((url, used_id, used_name, true));
     }
     Err(format!("全部 {} 个音源取流失败（{}）", sources.len(), errors.join("；")))
 }
@@ -2662,5 +3175,152 @@ mod tests {
         assert_eq!(res.used_source_name, "备用源");
         assert_eq!(res.url, "https://cdn.example.com/999.mp3");
         assert_eq!(res.track.id, "999");
+    }
+
+    #[test]
+    fn zzc_sign_matches_lx_desktop_reference() {
+        assert_eq!(zzc_sign("hello"), "zzcfa14dde89n1iwax0l5rimr0qwjexceiov4daaee8d6");
+        assert_eq!(
+            zzc_sign(r#"{"comm":{"ct":"11"},"query":"晴天"}"#),
+            "zzc30a4e70ruyjmacauvxdvgjyxtw0houpyue7f80c70"
+        );
+    }
+
+    #[test]
+    fn parses_qq_v2_kugou_v2_and_migu_shapes() {
+        let tx_v2 = r#"{"code":0,"music.search.SearchCgiService":{"code":0,"data":{"body":{"song":{"list":[{"id":97773,"mid":"0039MnYb0qxYhV","title":"晴天","singer":[{"name":"周杰伦"}],"album":{"name":"叶惠美"},"interval":269}]}}}}}"#;
+        let tx = parse_search_with_source(tx_v2, "tx").unwrap();
+        assert_eq!(tx[0].id, "0039MnYb0qxYhV");
+        assert_eq!(tx[0].name, "晴天");
+        assert_eq!(tx[0].artist, "周杰伦");
+        assert_eq!(tx[0].album, "叶惠美");
+        assert_eq!(tx[0].interval, "04:29");
+
+        let kg_v2 = r#"{"error_code":0,"data":{"lists":[{"FileHash":"deadbeef01","OriSongName":"<em>晴天</em>","Suffix":"(Live)","Singers":[{"name":"周杰伦"}],"AlbumName":"魔天伦","Duration":275}]}}"#;
+        let kg = parse_search_with_source(kg_v2, "kg").unwrap();
+        assert_eq!(kg[0].id, "deadbeef01");
+        assert_eq!(kg[0].name, "晴天 (Live)");
+        assert_eq!(kg[0].artist, "周杰伦");
+        assert_eq!(kg[0].album, "魔天伦");
+        assert_eq!(kg[0].interval, "04:35");
+
+        let mg_v1 = r#"{"code":"000000","songResultData":{"result":[{"id":"112","copyrightId":"60054701923","name":"晴天","singers":[{"name":"周杰伦"}],"albums":[{"name":"叶惠美"}]}]}}"#;
+        let mg = parse_search_with_source(mg_v1, "mg").unwrap();
+        assert_eq!(mg[0].id, "60054701923");
+        assert_eq!(mg[0].artist, "周杰伦");
+        assert_eq!(mg[0].album, "叶惠美");
+    }
+
+    #[test]
+    fn to_single_config_respects_global_quality_and_multiplatform_source() {
+        let mut cfg = MusicConfig::default();
+        cfg.source = "wy".into();
+        cfg.quality = "flac".into();
+        let src = MusicSource {
+            id: "js-1".into(),
+            mode: "lx_script".into(),
+            script_file: "test.js".into(),
+            platforms: vec!["kw".into(), "tx".into(), "wy".into()],
+            source: "kw".into(),
+            quality: "128k".into(),
+            enabled: true,
+            ..MusicSource::default()
+        };
+        let sc = src.to_single_config(&cfg);
+        assert_eq!(sc.source, "wy");
+        assert_eq!(sc.quality, "flac");
+    }
+
+    #[test]
+    fn scores_alt_platform_candidates() {
+        let orig = Track {
+            id: "1".into(),
+            name: "晴天".into(),
+            artist: "周杰伦".into(),
+            source: "wy".into(),
+            ..Track::default()
+        };
+        let good = Track {
+            id: "2".into(),
+            name: "晴天 (Live)".into(),
+            artist: "周杰伦 / Jay Chou".into(),
+            source: "tx".into(),
+            ..Track::default()
+        };
+        let wrong_artist = Track {
+            id: "3".into(),
+            name: "晴天".into(),
+            artist: "翻唱甲".into(),
+            source: "kw".into(),
+            ..Track::default()
+        };
+        let wrong_song = Track {
+            id: "4".into(),
+            name: "七里香".into(),
+            artist: "周杰伦".into(),
+            source: "kw".into(),
+            ..Track::default()
+        };
+        assert!(score_alt_track(&orig, &good) >= 60);
+        assert!(score_alt_track(&orig, &wrong_artist) < 60);
+        assert!(score_alt_track(&orig, &wrong_song) < 0);
+    }
+
+    #[test]
+    fn resolve_downgrades_quality_on_501_and_follows_redirect_probe() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{}", addr);
+        let redir_target = format!("{}/stream.mp3", base);
+        let redir_target_clone = redir_target.clone();
+
+        thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let raw = if req.contains("/flac") {
+                    let body = r#"{"code":501,"msg":"flac unsupported"}"#;
+                    format!(
+                        "HTTP/1.1 501 Not Implemented\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req.contains("/320k") {
+                    let body = format!(r#"{{"code":0,"data":"{}/redir"}}"#, base);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req.starts_with("GET /redir ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        redir_target_clone
+                    )
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nContent-Length: 2\r\nConnection: close\r\n\r\nID".to_string()
+                };
+                let _ = stream.write_all(raw.as_bytes());
+            }
+        });
+
+        let mut cfg = MusicConfig::default();
+        cfg.mode = "lx_source".into();
+        cfg.base = format!("http://{}", addr);
+        cfg.source = "kw".into();
+        cfg.quality = "flac".into();
+        let tr = Track {
+            id: "228908".into(),
+            name: "晴天".into(),
+            artist: "周杰伦".into(),
+            source: "kw".into(),
+            ..Track::default()
+        };
+        let resolved = resolve_single(&cfg, &tr).unwrap();
+        assert_eq!(resolved, redir_target);
     }
 }

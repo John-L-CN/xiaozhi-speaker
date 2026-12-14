@@ -6,7 +6,9 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
+import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -16,6 +18,7 @@ import com.xiaozhi.speaker.util.Logs;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -150,6 +153,10 @@ public final class LxScriptEngine {
                     finishResolve(reqKey, errorJson("JS 引擎已释放"));
                     return;
                 }
+                try {
+                    wv.onResume();
+                } catch (Throwable ignored) {
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
                     wv.evaluateJavascript(jsCall, null);
                 } else {
@@ -232,12 +239,27 @@ public final class LxScriptEngine {
             if (hostReady && webView != null) {
                 return true;
             }
-            final CountDownLatch curLatch = readyLatch;
             if (webView == null) {
+                readyLatch = new CountDownLatch(1);
+                hostReady = false;
                 main.post(this::initWebViewOnMain);
             }
             try {
-                return curLatch.await(waitMs, TimeUnit.MILLISECONDS) && hostReady;
+                boolean ok = readyLatch.await(waitMs, TimeUnit.MILLISECONDS) && hostReady;
+                if (!ok && !hostReady) {
+                    final WebView stale = webView;
+                    webView = null;
+                    readyLatch = new CountDownLatch(1);
+                    if (stale != null) {
+                        main.post(() -> {
+                            try {
+                                stale.destroy();
+                            } catch (Throwable ignored) {
+                            }
+                        });
+                    }
+                }
+                return ok;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return false;
@@ -262,9 +284,31 @@ public final class LxScriptEngine {
                 s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
             }
             wv.addJavascriptInterface(new JsBridge(), "_xzNative");
-            wv.setWebViewClient(new WebViewClient());
+            wv.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public boolean onConsoleMessage(ConsoleMessage cm) {
+                    if (cm != null && cm.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                        Logs.w(TAG, "js error L" + cm.lineNumber() + ": " + cm.message());
+                    }
+                    return true;
+                }
+            });
+            wv.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    if (!hostReady && view != null) {
+                        String ping = "if(window.__xzHost&&window._xzNative){try{_xzNative.onHostReady();}catch(_){}}";
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                            view.evaluateJavascript(ping, null);
+                        } else {
+                            view.loadUrl("javascript:" + ping);
+                        }
+                    }
+                }
+            });
             wv.layout(0, 0, 1, 1);
             webView = wv;
+            wv.onResume();
             wv.loadDataWithBaseURL(
                     "https://lx-local.invalid/",
                     HOST_HTML,
@@ -315,6 +359,10 @@ public final class LxScriptEngine {
                     WebView wv = webView;
                     if (wv == null) {
                         return;
+                    }
+                    try {
+                        wv.onResume();
+                    } catch (Throwable ignored) {
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
                         wv.evaluateJavascript(call, null);
@@ -407,11 +455,16 @@ public final class LxScriptEngine {
                     }
                     conn.setRequestProperty("Accept-Encoding", "gzip, identity");
 
-                    if (bodyBytes != null && !"GET".equals(method) && !"HEAD".equals(method)) {
-                        conn.setDoOutput(true);
-                        conn.setFixedLengthStreamingMode(bodyBytes.length);
-                        try (OutputStream os = conn.getOutputStream()) {
-                            os.write(bodyBytes);
+                    if (!"GET".equals(method) && !"HEAD".equals(method)) {
+                        if (bodyBytes != null) {
+                            conn.setDoOutput(true);
+                            conn.setFixedLengthStreamingMode(bodyBytes.length);
+                            try (OutputStream os = conn.getOutputStream()) {
+                                os.write(bodyBytes);
+                            }
+                        } else if ("POST".equals(method) || "PUT".equals(method)) {
+                            conn.setDoOutput(true);
+                            conn.setFixedLengthStreamingMode(0);
                         }
                     }
 
@@ -446,12 +499,15 @@ public final class LxScriptEngine {
                     InputStream rawStream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
                     String rawBody = "";
                     if (rawStream != null) {
-                        String ce = conn.getContentEncoding();
-                        InputStream decoded = (ce != null && ce.toLowerCase(Locale.ROOT).contains("gzip"))
-                                ? new GZIPInputStream(rawStream)
-                                : rawStream;
-                        byte[] data = readLimited(decoded, MAX_HTTP_BODY_BYTES);
-                        rawBody = new String(data, StandardCharsets.UTF_8);
+                        byte[] rawBytes = readLimited(rawStream, MAX_HTTP_BODY_BYTES);
+                        if (rawBytes.length >= 2 && rawBytes[0] == 0x1f && rawBytes[1] == (byte) 0x8b) {
+                            try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(rawBytes))) {
+                                rawBytes = readLimited(gz, MAX_HTTP_BODY_BYTES);
+                            } catch (Throwable gzErr) {
+                                Logs.w(TAG, "gzip decode fallback: " + gzErr.getMessage());
+                            }
+                        }
+                        rawBody = new String(rawBytes, StandardCharsets.UTF_8);
                     }
 
                     JSONObject out = new JSONObject();

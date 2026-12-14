@@ -158,6 +158,77 @@ pub fn get(url: &str, headers: &[(&str, String)], timeout_ms: u64) -> Result<Res
     }
 }
 
+fn resolve_redirect_url(base: &str, loc: &str) -> String {
+    let l = loc.trim();
+    if l.starts_with("http://") || l.starts_with("https://") {
+        return l.to_string();
+    }
+    let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
+    let scheme = &base[..scheme_end];
+    if l.starts_with("//") {
+        return format!("{}{}", &scheme[..scheme.len().saturating_sub(2)], l);
+    }
+    let after_scheme = &base[scheme_end..];
+    let origin_end = after_scheme
+        .find('/')
+        .map(|i| scheme_end + i)
+        .unwrap_or(base.len());
+    let origin = &base[..origin_end];
+    if l.starts_with('/') {
+        return format!("{}{}", origin, l);
+    }
+    let dir_end = base
+        .rfind('/')
+        .filter(|&i| i >= scheme_end)
+        .map(|i| i + 1)
+        .unwrap_or(base.len());
+    format!("{}{}", &base[..dir_end], l)
+}
+
+/// 探测音频流 URL（跟踪最多 5 次含跨协议在内的重定向，仅拉 0..1 字节），
+/// 返回 `(http_status, lowercase_content_type, final_direct_url)`。
+pub fn probe_audio_url(url: &str, timeout_ms: u64) -> Result<(u16, String, String), String> {
+    let t = Duration::from_millis(timeout_ms.max(500));
+    let ag = ureq::AgentBuilder::new()
+        .timeout_connect(t)
+        .timeout(t)
+        .redirects(0)
+        .user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        )
+        .build();
+    let mut cur = url.trim().to_string();
+    for _ in 0..=5 {
+        let req = ag.get(&cur).set("Range", "bytes=0-1");
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => return Err(transport_err(&e)),
+        };
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp.header("Location") else {
+                return Err(format!("重定向 HTTP {} 缺少 Location", status));
+            };
+            let next = resolve_redirect_url(&cur, loc);
+            if next.is_empty() || next == cur {
+                return Err("重定向地址无效".into());
+            }
+            cur = next;
+            continue;
+        }
+        let ctype = resp
+            .header("Content-Type")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut tiny = [0u8; 64];
+        let _ = resp.into_reader().take(64).read(&mut tiny);
+        return Ok((status, ctype, cur));
+    }
+    Err("音频地址重定向次数过多".into())
+}
+
 /// 同步 POST（原样发送字节，默认 `application/json`）。
 pub fn post_json(
     url: &str,

@@ -210,6 +210,16 @@ public class CaptionStrip extends LinearLayout {
         addLine(t, false);
     }
 
+    /** 空闲超时收起字幕卡片（保留历史消息，下次开口自动重新浮出）。 */
+    public void dismissIdle() {
+        replyStreaming = false;
+        partialUserOpen = false;
+        if (getVisibility() == View.GONE && hiding) {
+            return;
+        }
+        hide(false);
+    }
+
     /** 清空并淡出。 */
     public void clear() {
         replyStreaming = false;
@@ -217,7 +227,7 @@ public class CaptionStrip extends LinearLayout {
         lines.removeAllViews();
         views.clear();
         isUser.clear();
-        hide();
+        hide(true);
     }
 
     public boolean isEmpty() {
@@ -294,7 +304,7 @@ public class CaptionStrip extends LinearLayout {
         animate().alpha(1f).translationY(0f).setDuration(Theme.DUR).start();
     }
 
-    private void hide() {
+    private void hide(final boolean requireEmpty) {
         hiding = true;
         if (onVisibilityChange != null) {
             onVisibilityChange.run();
@@ -302,7 +312,7 @@ public class CaptionStrip extends LinearLayout {
         animate().alpha(0f).translationY(Ui.dp(6f)).setDuration(Theme.DUR).withEndAction(new Runnable() {
             @Override
             public void run() {
-                if (hiding && views.isEmpty()) {
+                if (hiding && (!requireEmpty || views.isEmpty())) {
                     setVisibility(View.GONE);
                     if (onVisibilityChange != null) {
                         onVisibilityChange.run();

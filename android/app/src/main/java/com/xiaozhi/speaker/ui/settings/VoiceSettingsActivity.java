@@ -121,7 +121,7 @@ public class VoiceSettingsActivity extends Activity {
                     }
                 });
 
-        float s = Prefs.getFloat(this, "wake.sensitivity", 0.5f);
+        float s = Prefs.getFloat(this, "wake.sensitivity", 0.62f);
         s = Math.max(0f, Math.min(1f, s));
         sensRow = wake.sliderRow(IconDraw.WAVE, "唤醒灵敏度", s, new IOSSlider.OnValueChange() {
             @Override
@@ -272,6 +272,15 @@ public class VoiceSettingsActivity extends Activity {
 
     private void buildMicSection() {
         SettingsSection mic = page.section("麦克风");
+
+        mic.switchRow(IconDraw.WAVE, "自动增益（远场 AGC）",
+                "自动抬升远距离或轻声说话的电平（最高 +30 dB 柔和限幅）",
+                Prefs.getBool(this, "audio.autoGain", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(VoiceSettingsActivity.this, "audio.autoGain", checked);
+                    }
+                });
 
         float gain = Prefs.getFloat(this, "audio.inputGain", 2.2f);
         gain = Math.max(0.5f, Math.min(4.0f, gain));
