@@ -316,8 +316,10 @@ public class SpeakerService extends Service {
         INSTANCE = this;
         RUNNING = true;
         Notifier.createChannel(this);
+        BootTrace.mark(this, "svc:notifier");
         // 本地技能执行器（单例）：持有音乐播放器，并顺手缓存最近一次天气事件
         SkillRouter.get(this);
+        BootTrace.mark(this, "svc:skillRouter");
         acquireWakeLock();
         tts = new TtsPlayer(this);
         tts.setOnSpoken(new TtsPlayer.OnSpoken() {
@@ -327,6 +329,7 @@ public class SpeakerService extends Service {
                 finishSpeaking(null, false);
             }
         });
+        BootTrace.mark(this, "svc:tts");
         xz = new XiaozhiAudio(this);
         xz.setOnFirstAudio(new XiaozhiAudio.OnFirstAudio() {
             @Override
@@ -355,6 +358,7 @@ public class SpeakerService extends Service {
         });
         // 上行：同一帧 PCM 在 uplink 打开时也喂给小智编码（关闭时它自己立刻返回）
         audio.setXiaozhi(xz);
+        BootTrace.mark(this, "svc:audio");
         CoreBridge.get().addListener(coreListener);
         Prefs.addListener(prefsListener);
         lastBookReady = isBookReady(Prefs.config(this));
@@ -384,6 +388,7 @@ public class SpeakerService extends Service {
             }
         };
         asrExec = Executors.newSingleThreadExecutor(atf);
+        BootTrace.mark(this, "svc:created");
         Logs.i(TAG, "created");
     }
 
