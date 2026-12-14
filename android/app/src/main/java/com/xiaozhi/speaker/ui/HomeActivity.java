@@ -3,8 +3,6 @@ package com.xiaozhi.speaker.ui;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.Context;
-import android.app.AlertDialog;
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
@@ -221,8 +219,6 @@ public class HomeActivity extends Activity {
         buildUi();
         BootTrace.mark(this, "home:buildUi");
         Ui.fullscreen(this);
-        // 尽早弹（晚于崩溃点就看不到上次的记录了）
-        showPrevBootIfCrashed();
         bindListeners();
 
         registerRx();
@@ -913,39 +909,6 @@ public class HomeActivity extends Activity {
             SpeakerService.stop(this);
         }
         syncChrome();
-    }
-
-    /**
-     * 上一轮启动没走完（进程被 native abort / LMK 杀掉）时，把崩溃前最后的步骤摊给用户看。
-     *
-     * <p>「打开就闪退、来不及导出日志」的场景下，这是唯一能拿到信息的途径：
-     * 用户截图这一屏就能告诉我们死在哪一步。
-     */
-    private void showPrevBootIfCrashed() {
-        final String prev;
-        try {
-            prev = BootTrace.previousIncomplete(this);
-        } catch (Throwable t) {
-            return;
-        }
-        if (prev == null || prev.length() == 0) {
-            return;
-        }
-        try {
-            new AlertDialog.Builder(this)
-                    .setTitle("上次启动未完成")
-                    .setMessage("上一次打开时进程异常退出。崩溃前最后执行的步骤：\n\n" + prev
-                            + "\n\n（完整记录在 文件管理 → Android/data/com.xiaozhi.speaker/files/diag/boot.log）")
-                    .setPositiveButton("知道了", new DialogInterface.OnClickListener() {
-                        @Override
-                        public void onClick(DialogInterface d, int w) {
-                            BootTrace.clear(HomeActivity.this);
-                        }
-                    })
-                    .setCancelable(false)
-                    .show();
-        } catch (Throwable ignored) {
-        }
     }
 
     private void ensureServiceOn() {
