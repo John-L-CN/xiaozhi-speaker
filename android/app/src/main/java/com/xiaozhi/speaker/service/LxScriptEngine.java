@@ -122,7 +122,8 @@ public final class LxScriptEngine {
         } catch (Throwable t) {
             return errorJson("读取 JS 音源脚本失败：" + t.getMessage());
         }
-        if (!ensureReady(Math.min(clampedTimeout, 9000))) {
+        // 首次初始化要编译 90KB+ 的脚本并预热 WebView，9s 在低端机上不够 → 放宽到 20s
+        if (!ensureReady(Math.min(clampedTimeout, 20000))) {
             return errorJson("WebView JS 引擎初始化超时，请重试");
         }
 
