@@ -462,9 +462,13 @@
       $("#weather-card-sub").textContent = `最高 ${Math.round(w.high || 0)}° · 最低 ${Math.round(w.low || 0)}°`;
     }
 
-    const tagPrefix = mus.isBook ? "[绘本] " : (mus.name ? "[音乐] " : "");
+    const tagPrefix = mus.isBook ? "[绘本] " : (mus.playlistName ? `[歌单《${mus.playlistName}》] ` : (mus.name ? "[音乐] " : ""));
     const idxText = mus.total > 1 && mus.index > 0 ? ` (${mus.index}/${mus.total})` : "";
-    $("#ov-music-state").textContent = (mus.text || "未播放") + idxText;
+    const modeSuffix = mus.playModeText ? ` · ${mus.playModeText}` : "";
+    $("#ov-music-state").textContent = (mus.text || "未播放") + modeSuffix + idxText;
+    if ($("#ov-m-mode")) {
+      $("#ov-m-mode").textContent = mus.playModeText || "顺序播放";
+    }
     $("#ov-music-title").textContent = mus.name
       ? (tagPrefix + mus.name + (mus.artist ? " - " + mus.artist : ""))
       : "暂无播放曲目";
@@ -595,6 +599,12 @@
     $("#ov-clear-err").addEventListener("click", () =>
       api("/api/error/clear", { method: "POST" }).then(() => toast("已清除错误记录")));
 
+    if ($("#ov-m-mode")) {
+      $("#ov-m-mode").addEventListener("click", () =>
+        api("/api/music/control", { method: "POST", json: { action: "cycleMode" } })
+          .then((r) => toast("播放模式：" + (r.playModeText || "")))
+          .catch((e) => toast(e.message)));
+    }
     $("#ov-m-prev").addEventListener("click", () =>
       api("/api/music/control", { method: "POST", json: { action: "prev" } }));
     $("#ov-m-back15").addEventListener("click", () =>
@@ -842,12 +852,20 @@
           return `
           <div class="sub-card">
             <div><div class="row-title">${esc(t.name)}</div><div class="row-sub">[${esc(pl)}] ${esc(t.artist || "未知歌手")}${dur}</div></div>
-            <button class="btn btn-sm btn-primary play-track-btn" data-idx="${idx}">播放</button>
+            <div class="btn-row">
+              <button class="btn btn-sm loop-track-btn" data-idx="${idx}">单曲循环</button>
+              <button class="btn btn-sm btn-primary play-track-btn" data-idx="${idx}">播放</button>
+            </div>
           </div>`;
         }).join("");
         $$(".play-track-btn", box).forEach((btn) => btn.addEventListener("click", () => {
           api("/api/music/play", { method: "POST", json: { track: tracks[parseInt(btn.dataset.idx, 10)] } })
             .then(() => toast("已开始播放"))
+            .catch((e) => toast(e.message));
+        }));
+        $$(".loop-track-btn", box).forEach((btn) => btn.addEventListener("click", () => {
+          api("/api/music/play", { method: "POST", json: { track: tracks[parseInt(btn.dataset.idx, 10)], playMode: "single" } })
+            .then(() => toast("已开始单曲循环"))
             .catch((e) => toast(e.message));
         }));
       } catch (e) {
@@ -860,6 +878,47 @@
       api("/api/music/play", { method: "POST", json: { query, source } })
         .then(() => toast("已开始播放")).catch((e) => toast(e.message));
     });
+    if ($("#btn-playlist-search")) {
+      $("#btn-playlist-search").addEventListener("click", async () => {
+        const keyword = $("#playlist-search-kw").value.trim();
+        const source = ($("#music-search-source") && $("#music-search-source").value) || "";
+        if (!keyword) return toast("请输入歌单关键词，如：睡前");
+        toast("正在模糊搜索歌单…");
+        try {
+          const res = await api("/api/music/playlists/search", { method: "POST", json: { keyword, source, limit: 5 } });
+          const playlists = res.playlists || [];
+          const box = $("#playlist-results");
+          if (!playlists.length) {
+            box.innerHTML = '<div class="stat-sub">没有找到匹配的歌单</div>';
+            return;
+          }
+          box.innerHTML = playlists.map((p, idx) => {
+            const pl = PLAT_LABELS[(p.source || "").toLowerCase()] || (p.source || "");
+            const meta = `[${esc(pl)}] ${p.trackCount || 0}首` + (p.author ? ` · ${esc(p.author)}` : "");
+            return `
+            <div class="sub-card">
+              <div><div class="row-title">${idx + 1}. ${esc(p.name)}</div><div class="row-sub">${meta}</div></div>
+              <div class="btn-row">
+                <button class="btn btn-sm play-pl-btn" data-idx="${idx}" data-mode="shuffle">随机播放</button>
+                <button class="btn btn-sm btn-primary play-pl-btn" data-idx="${idx}" data-mode="order">顺序播放</button>
+              </div>
+            </div>`;
+          }).join("");
+          $$(".play-pl-btn", box).forEach((btn) => btn.addEventListener("click", () => {
+            const p = playlists[parseInt(btn.dataset.idx, 10)];
+            const mode = btn.dataset.mode || "order";
+            toast("正在加载歌单曲目…");
+            api("/api/music/playlists/play", {
+              method: "POST",
+              json: { id: p.id, source: p.source, name: p.name, playMode: mode }
+            }).then(() => toast((mode === "shuffle" ? "随机播放歌单：" : "顺序播放歌单：") + p.name))
+              .catch((e) => toast(e.message));
+          }));
+        } catch (e) {
+          toast(e.message);
+        }
+      });
+    }
 
     // 天气
     $("#btn-weather-save").addEventListener("click", async () => {

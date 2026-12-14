@@ -102,6 +102,7 @@
                 </div>
               </div>
               <div class="btn-row" style="margin-top:10px;flex-wrap:wrap;">
+                <button class="btn btn-sm" id="ov-m-mode">顺序播放</button>
                 <button class="btn btn-sm" id="ov-m-prev">上一首</button>
                 <button class="btn btn-sm" id="ov-m-back15">-15s</button>
                 <button class="btn btn-sm btn-primary" id="ov-m-pause">暂停/继续</button>
@@ -528,6 +529,15 @@
               <button class="btn" id="btn-music-play-kw">直接搜播</button>
             </div>
             <div id="music-results" class="item-list" style="margin-top:12px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">搜歌单（支持模糊搜索 · 顺序 / 随机播放）</div>
+            <div class="btn-row">
+              <input type="text" id="playlist-search-kw" placeholder="输入主题或场景，如：睡前、助眠、开车、老歌" style="flex:1;">
+              <button class="btn btn-primary" id="btn-playlist-search">搜索歌单</button>
+            </div>
+            <div id="playlist-results" class="item-list" style="margin-top:12px;"></div>
           </div>
 
           <div class="card">

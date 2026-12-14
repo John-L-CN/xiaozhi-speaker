@@ -16,10 +16,12 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 
 /**
  * 音乐播放器（进程内单例，由 {@link SkillRouter} / 服务持有）。
@@ -56,6 +58,11 @@ public final class MusicPlayer {
     public static final int S_PLAYING = 4;
     public static final int S_PAUSED = 5;
 
+    /** 播放模式：order（顺序播放）/ single（单曲循环）/ shuffle（随机播放）。 */
+    public static final String MODE_ORDER = "order";
+    public static final String MODE_SINGLE = "single";
+    public static final String MODE_SHUFFLE = "shuffle";
+
     private static volatile MusicPlayer INSTANCE;
 
     /** 进程内单例：服务与 UI（设置页「播放」按钮）拿到的是同一个实例。 */
@@ -76,6 +83,9 @@ public final class MusicPlayer {
     private final Handler main = new Handler(Looper.getMainLooper());
     /** 搜索结果队列（元素是 track 的 JSON 对象）。 */
     private final List<JSONObject> queue = new ArrayList<>();
+    private final List<Integer> shuffleBag = new ArrayList<>();
+    private final List<Integer> shuffleHistory = new ArrayList<>();
+    private final Random rng = new Random();
 
     private MediaPlayer player;
     private int index;
@@ -89,6 +99,8 @@ public final class MusicPlayer {
     private volatile boolean prepared;
     private volatile int durationMs;
     private volatile int bufferedPercent;
+    private volatile String playMode = MODE_ORDER;
+    private volatile String playlistName = "";
     private String keyword = "";
     private String trackName = "";
     private String trackArtist = "";
@@ -131,6 +143,64 @@ public final class MusicPlayer {
 
     public boolean isPictureBook() {
         return "listenbook".equalsIgnoreCase(trackSource);
+    }
+
+    public String playMode() {
+        return playMode;
+    }
+
+    public String playlistName() {
+        return playlistName;
+    }
+
+    public String playModeText() {
+        String m = playMode;
+        if (MODE_SINGLE.equals(m)) {
+            return "单曲循环";
+        }
+        if (MODE_SHUFFLE.equals(m)) {
+            return "随机播放";
+        }
+        return "顺序播放";
+    }
+
+    public static String normalizePlayMode(String raw) {
+        if (raw == null) {
+            return MODE_ORDER;
+        }
+        String s = raw.trim().toLowerCase(Locale.US);
+        if ("single".equals(s) || "one".equals(s) || "loop".equals(s)
+                || "loop_one".equals(s) || "loop_single".equals(s)
+                || "repeat_one".equals(s) || "repeat-one".equals(s)
+                || "单曲".equals(s) || "单曲循环".equals(s)) {
+            return MODE_SINGLE;
+        }
+        if ("shuffle".equals(s) || "random".equals(s) || "rand".equals(s)
+                || "随机".equals(s) || "随机播放".equals(s)) {
+            return MODE_SHUFFLE;
+        }
+        return MODE_ORDER;
+    }
+
+    public synchronized String setPlayMode(String raw) {
+        String nextMode = normalizePlayMode(raw);
+        playMode = nextMode;
+        if (MODE_SHUFFLE.equals(nextMode)) {
+            rebuildShuffleBagLocked();
+        }
+        applyLooping();
+        broadcast();
+        return nextMode;
+    }
+
+    public synchronized String cyclePlayMode() {
+        if (MODE_ORDER.equals(playMode)) {
+            return setPlayMode(MODE_SINGLE);
+        }
+        if (MODE_SINGLE.equals(playMode)) {
+            return setPlayMode(MODE_SHUFFLE);
+        }
+        return setPlayMode(MODE_ORDER);
     }
 
     public int queueIndex() {
@@ -191,16 +261,27 @@ public final class MusicPlayer {
      * <p>若「直链」已配置且关键词为空，直接播直链（单曲循环/调试模式）。
      */
     public void playByQuery(String query) {
-        playByQueryInternal(query, "", false);
+        playByQueryInternal(query, "", "", false);
     }
 
     public void playByQuery(String query, String source) {
-        playByQueryInternal(query, source, false);
+        playByQueryInternal(query, source, "", false);
     }
 
-    private void playByQueryInternal(String query, String source, boolean isFallback) {
+    public void playByQuery(String query, String source, String requestedPlayMode) {
+        playByQueryInternal(query, source, requestedPlayMode, false);
+    }
+
+    private void playByQueryInternal(String query, String source, String requestedPlayMode, boolean isFallback) {
         String q = query == null ? "" : query.trim();
         singleFallbackTried = isFallback;
+        String reqMode = requestedPlayMode == null ? "" : requestedPlayMode.trim();
+        if (reqMode.length() > 0) {
+            playMode = normalizePlayMode(reqMode);
+        }
+        playlistName = "";
+        shuffleBag.clear();
+        shuffleHistory.clear();
         String direct = Prefs.getString(app, "music.directUrl", "");
         String mode = Prefs.getString(app, "music.mode", "lx_api");
         if (q.length() == 0) {
@@ -210,7 +291,7 @@ public final class MusicPlayer {
                 index = 0;
                 consecutiveErrors = 0;
                 announceNext = true;
-                playUrl(direct, "直链播放", "", "direct");
+                playUrl(direct, "直链播放", "", "direct", true);
                 return;
             }
             fail("没听清要放什么，可以说「放周杰伦的晴天」");
@@ -221,7 +302,7 @@ public final class MusicPlayer {
             index = 0;
             consecutiveErrors = 0;
             announceNext = true;
-            playUrl(direct, q, "", "direct");
+            playUrl(direct, q, "", "direct", true);
             return;
         }
         keyword = q;
@@ -238,6 +319,9 @@ public final class MusicPlayer {
             if (source != null && !source.trim().isEmpty()) {
                 req.put("source", source.trim());
             }
+            if (reqMode.length() > 0) {
+                req.put("playMode", normalizePlayMode(reqMode));
+            }
             SpeakerService.command(app, req.toString());
         } catch (Throwable t) {
             // JSON 组装失败/服务调度失败
@@ -246,7 +330,7 @@ public final class MusicPlayer {
         }
     }
 
-    /** 直接播放已搜索并取流成功的一首歌（MCP / {@code music_play_query} 统一走这里）。 */
+    /** 直接播放已搜索并取流成功的一首歌或歌单（MCP / {@code music_play_query} 统一走这里）。 */
     public void playResolved(JSONObject json, boolean announce) {
         if (json == null) {
             return;
@@ -257,25 +341,62 @@ public final class MusicPlayer {
         String artist = track != null ? track.optString("artist", "") : json.optString("artist", "");
         String src = track != null ? track.optString("source", "") : json.optString("source", "");
         String targetId = track != null ? track.optString("id", "") : "";
+        String plName = json.optString("playlist_name", json.optString("playlistName", "")).trim();
+        String reqMode = json.optString("play_mode", json.optString("playMode", "")).trim();
+
+        playlistName = plName;
+        if (reqMode.length() > 0) {
+            playMode = normalizePlayMode(reqMode);
+        } else if (plName.length() > 0 && MODE_SINGLE.equals(playMode)) {
+            // 切换到新歌单若未指定模式，不要沿用上一首的单曲循环
+            playMode = MODE_ORDER;
+        }
 
         queue.clear();
+        shuffleBag.clear();
+        shuffleHistory.clear();
         index = 0;
         JSONArray arr = json.optJSONArray("tracks");
+        int matchedIdx = -1;
         if (arr != null) {
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject item = arr.optJSONObject(i);
                 if (item != null) {
-                    if (targetId.length() > 0 && targetId.equals(item.optString("id", ""))) {
-                        index = queue.size();
+                    if (matchedIdx < 0 && targetId.length() > 0 && targetId.equals(item.optString("id", ""))
+                            && (src.isEmpty() || src.equalsIgnoreCase(item.optString("source", "")))) {
+                        matchedIdx = queue.size();
                     }
                     queue.add(item);
                 }
             }
+            if (matchedIdx < 0 && targetId.length() > 0) {
+                for (int i = 0; i < queue.size(); i++) {
+                    JSONObject item = queue.get(i);
+                    if (targetId.equals(item.optString("id", ""))) {
+                        matchedIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (matchedIdx < 0 && name.length() > 0) {
+                for (int i = 0; i < queue.size(); i++) {
+                    JSONObject item = queue.get(i);
+                    if (name.equals(item.optString("name", ""))
+                            && (artist.isEmpty() || artist.equals(item.optString("artist", "")))) {
+                        matchedIdx = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (matchedIdx >= 0) {
+            index = matchedIdx;
         }
         if (queue.isEmpty() && track != null) {
             queue.add(track);
             index = 0;
         }
+        rebuildShuffleBagLocked();
         if (src.isEmpty() && !queue.isEmpty()) {
             src = queue.get(Math.min(index, queue.size() - 1)).optString("source", "");
         }
@@ -285,8 +406,7 @@ public final class MusicPlayer {
         }
         boolean shouldAnnounce = announce || (state == S_SEARCHING && announceNext);
         consecutiveErrors = 0;
-        announceNext = shouldAnnounce;
-        playUrl(url, name, artist, src);
+        playUrl(url, name, artist, src, shouldAnnounce);
         announceNext = true;
     }
 
@@ -295,7 +415,10 @@ public final class MusicPlayer {
         if (track == null) {
             return;
         }
+        playlistName = "";
         queue.clear();
+        shuffleBag.clear();
+        shuffleHistory.clear();
         queue.add(track);
         index = 0;
         consecutiveErrors = 0;
@@ -304,27 +427,32 @@ public final class MusicPlayer {
         resolveCurrent();
     }
 
-    /** 下一首（循环；队列空时若是直链模式则重放直链）。 */
-    public void next() {
+    /** 下一首（按播放模式：随机从洗牌袋取、顺序/单曲切到下一首）。 */
+    public synchronized void next() {
         String direct = Prefs.getString(app, "music.directUrl", "");
         if (queue.isEmpty()) {
             if (direct.length() > 0) {
-                playUrl(direct, "直链播放", "", "direct");
+                playUrl(direct, "直链播放", "", "direct", false);
             } else {
                 stop();
             }
             return;
         }
-        index = (index + 1) % queue.size();
+        if (MODE_SHUFFLE.equals(playMode) && queue.size() > 1) {
+            index = nextShuffleIndex(shuffleBag, shuffleHistory, queue.size(), index, rng);
+        } else {
+            index = (index + 1) % queue.size();
+        }
+        announceNext = true;
         resolveCurrent();
     }
 
-    /** 上一首（队列空且配了直链则重播直链；单曲循环定位到开头）。 */
-    public void previous() {
+    /** 上一首（随机模式下优先回退历史；单曲/队列只有1首时回到开头）。 */
+    public synchronized void previous() {
         String direct = Prefs.getString(app, "music.directUrl", "");
         if (queue.isEmpty()) {
             if (direct.length() > 0) {
-                playUrl(direct, "直链播放", "", "direct");
+                playUrl(direct, "直链播放", "", "direct", false);
             } else {
                 stop();
             }
@@ -334,7 +462,12 @@ public final class MusicPlayer {
             seekTo(0);
             return;
         }
-        index = (index - 1 + queue.size()) % queue.size();
+        if (MODE_SHUFFLE.equals(playMode) && queue.size() > 1) {
+            index = prevShuffleIndex(shuffleHistory, queue.size(), index);
+        } else {
+            index = (index - 1 + queue.size()) % queue.size();
+        }
+        announceNext = true;
         resolveCurrent();
     }
 
@@ -417,7 +550,10 @@ public final class MusicPlayer {
         state = S_IDLE;
         releasePlayer();
         queue.clear();
+        shuffleBag.clear();
+        shuffleHistory.clear();
         index = 0;
+        playlistName = "";
         keyword = "";
         trackName = "";
         trackArtist = "";
@@ -442,6 +578,8 @@ public final class MusicPlayer {
             return;
         }
         queue.clear();
+        shuffleBag.clear();
+        shuffleHistory.clear();
         for (int i = 0; i < tracks.length(); i++) {
             JSONObject t = tracks.optJSONObject(i);
             if (t != null) {
@@ -452,7 +590,10 @@ public final class MusicPlayer {
             fail("搜索结果里没有可播放的曲目");
             return;
         }
-        index = 0;
+        index = MODE_SHUFFLE.equals(playMode) && queue.size() > 1
+                ? rng.nextInt(queue.size())
+                : 0;
+        rebuildShuffleBagLocked();
         resolveCurrent();
     }
 
@@ -485,10 +626,81 @@ public final class MusicPlayer {
                 src = cur.optString("source", "");
             }
         }
-        playUrl(url, name, artist, src);
+        playUrl(url, name, artist, src, announceNext);
+        announceNext = true;
     }
 
     // ---------------------------------------------------------------- 内部
+
+    private void rebuildShuffleBagLocked() {
+        refillShuffleBag(shuffleBag, queue.size(), index, rng);
+    }
+
+    static void refillShuffleBag(List<Integer> bag, int size, int currentIndex, Random random) {
+        bag.clear();
+        for (int i = 0; i < size; i++) {
+            if (size <= 1 || i != currentIndex) {
+                bag.add(i);
+            }
+        }
+        Collections.shuffle(bag, random);
+    }
+
+    static int nextShuffleIndex(List<Integer> bag, List<Integer> history, int size, int currentIndex, Random random) {
+        if (size <= 1) {
+            return 0;
+        }
+        history.add(currentIndex);
+        while (history.size() > 100) {
+            history.remove(0);
+        }
+        if (bag.isEmpty()) {
+            refillShuffleBag(bag, size, currentIndex, random);
+        }
+        if (bag.isEmpty()) {
+            return (currentIndex + 1) % size;
+        }
+        return bag.remove(bag.size() - 1);
+    }
+
+    static int prevShuffleIndex(List<Integer> history, int size, int currentIndex) {
+        if (size <= 1) {
+            return 0;
+        }
+        while (!history.isEmpty()) {
+            int prev = history.remove(history.size() - 1);
+            if (prev >= 0 && prev < size && prev != currentIndex) {
+                return prev;
+            }
+        }
+        return (currentIndex - 1 + size) % size;
+    }
+
+    private void applyLooping() {
+        MediaPlayer p = player;
+        if (p != null && prepared) {
+            try {
+                p.setLooping(MODE_SINGLE.equals(playMode));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void replaySingleTrack() {
+        if (Prefs.isValidHttpUrl(currentUrl)) {
+            playUrl(currentUrl, trackName, trackArtist, trackSource, false);
+        } else if (!queue.isEmpty()) {
+            announceNext = false;
+            resolveCurrent();
+        } else {
+            String direct = Prefs.getString(app, "music.directUrl", "");
+            if (direct.length() > 0) {
+                playUrl(direct, trackName.length() > 0 ? trackName : "直链播放", trackArtist, "direct", false);
+            } else {
+                stop();
+            }
+        }
+    }
 
     /** 把当前索引那一首丢给核心取流。 */
     private void resolveCurrent() {
@@ -505,7 +717,8 @@ public final class MusicPlayer {
         trackSource = t.optString("source", "");
         String preUrl = t.optString("url", "").trim();
         if (Prefs.isValidHttpUrl(preUrl)) {
-            playUrl(preUrl, trackName, trackArtist, trackSource);
+            playUrl(preUrl, trackName, trackArtist, trackSource, announceNext);
+            announceNext = true;
             return;
         }
         state = S_RESOLVING;
@@ -522,7 +735,7 @@ public final class MusicPlayer {
     }
 
     /** 网络流播放：setDataSource → prepareAsync → onPrepared 里 start。 */
-    private void playUrl(String url, String name, String artist, String source) {
+    private void playUrl(String url, String name, String artist, String source, boolean allowAnnounce) {
         if (url == null || url.length() == 0) {
             fail("播放地址是空的");
             return;
@@ -537,7 +750,7 @@ public final class MusicPlayer {
         state = S_PREPARING;
         broadcast();
 
-        if (announceNext && Prefs.getBool(app, "skills.announceTrack", true) && trackName.length() > 0) {
+        if (allowAnnounce && Prefs.getBool(app, "skills.announceTrack", true) && trackName.length() > 0) {
             // 播报歌名：走媒体流的系统 TTS，念完紧接着出声
             String say = "播放" + (trackArtist.length() > 0 ? trackArtist + "的" : "") + trackName;
             SkillTts.get(app).speak(say);
@@ -572,6 +785,10 @@ public final class MusicPlayer {
                         durationMs = 0;
                     }
                     try {
+                        try {
+                            mp.setLooping(MODE_SINGLE.equals(playMode));
+                        } catch (Throwable ignored) {
+                        }
                         mp.start();
                         consecutiveErrors = 0;
                         state = S_PLAYING;
@@ -589,8 +806,15 @@ public final class MusicPlayer {
                     if (g != gen) {
                         return;
                     }
-                    // 放完自动下一首（队列循环）
-                    next();
+                    if (MODE_SINGLE.equals(playMode)) {
+                        replaySingleTrack();
+                        return;
+                    }
+                    if (queue.size() > 1) {
+                        next();
+                    } else {
+                        stop();
+                    }
                 }
             });
             p.setOnErrorListener(new MediaPlayer.OnErrorListener() {
@@ -649,11 +873,15 @@ public final class MusicPlayer {
         }
     }
 
-    /** 单曲取流/播放出错时自动尝试下一首（最多连跳 3 首），单曲时按歌名做跨平台兜底。 */
+    /** 单曲取流/播放出错时自动尝试下一首（最多连跳 5 首），单曲时按歌名做跨平台兜底。 */
     private void handleTrackFailure(String msg) {
-        if (queue.size() > 1 && consecutiveErrors < 3 && index + 1 < queue.size()) {
+        if (queue.size() > 1 && consecutiveErrors < Math.min(5, queue.size() - 1)) {
             consecutiveErrors++;
-            index++;
+            if (MODE_SHUFFLE.equals(playMode)) {
+                index = nextShuffleIndex(shuffleBag, shuffleHistory, queue.size(), index, rng);
+            } else {
+                index = (index + 1) % queue.size();
+            }
             Logs.i(TAG, "skipping failed track (" + msg + "), retry index=" + index);
             resolveCurrent();
             return;
@@ -668,7 +896,7 @@ public final class MusicPlayer {
                     + (trackArtist != null && trackArtist.trim().length() > 0 ? (" " + trackArtist.trim()) : ""))
                     .trim();
             Logs.i(TAG, "single track failed (" + msg + "), fallback search-and-play: " + q);
-            playByQueryInternal(q, "", true);
+            playByQueryInternal(q, "", playMode, true);
             return;
         }
         fail(msg);
@@ -731,6 +959,9 @@ public final class MusicPlayer {
             j.put("artist", trackArtist);
             j.put("source", trackSource);
             j.put("isBook", isPictureBook());
+            j.put("playMode", playMode);
+            j.put("playModeText", playModeText());
+            j.put("playlistName", playlistName);
             j.put("index", queue.isEmpty() ? 0 : index + 1);
             j.put("total", queue.size());
             j.put("positionMs", currentPositionMs());

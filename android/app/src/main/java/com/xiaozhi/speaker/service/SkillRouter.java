@@ -134,9 +134,11 @@ public final class SkillRouter {
                     break;
                 case "musicPlay": {
                     String q = j.optString("query", "");
-                    music.playByQuery(q);
+                    String mode = j.optString("play_mode", j.optString("playMode", ""));
+                    music.playByQuery(q, "", mode);
                     if (!silent && q.length() == 0) {
-                        say("好的，放音乐");
+                        say(MusicPlayer.MODE_SINGLE.equals(MusicPlayer.normalizePlayMode(mode))
+                                && mode.length() > 0 ? "好的，单曲循环播放" : "好的，放音乐");
                     }
                     break;
                 }
@@ -164,6 +166,40 @@ public final class SkillRouter {
                         say("上一首");
                     }
                     break;
+                case "musicPlayMode": {
+                    String m = j.optString("mode", "order");
+                    music.setPlayMode(m);
+                    if (!silent) {
+                        say("已切换为" + music.playModeText());
+                    }
+                    break;
+                }
+                case "playlistSearch": {
+                    String q = j.optString("query", "");
+                    if (q.length() > 0) {
+                        JSONObject cmd = new JSONObject()
+                                .put("cmd", "music_playlist_search")
+                                .put("keyword", q)
+                                .put("limit", 5);
+                        SpeakerService.command(app, cmd.toString());
+                    }
+                    break;
+                }
+                case "playlistPlay": {
+                    JSONObject cmd = new JSONObject().put("cmd", "music_playlist_play");
+                    if (j.has("query") && !j.isNull("query")) {
+                        cmd.put("keyword", j.optString("query", ""));
+                    }
+                    if (j.has("index") && !j.isNull("index")) {
+                        cmd.put("index", j.optInt("index", 1));
+                    }
+                    String pm = j.optString("play_mode", j.optString("playMode", ""));
+                    if (pm.length() > 0) {
+                        cmd.put("playMode", pm);
+                    }
+                    SpeakerService.command(app, cmd.toString());
+                    break;
+                }
                 case "musicStop":
                     music.stop();
                     if (!silent) {

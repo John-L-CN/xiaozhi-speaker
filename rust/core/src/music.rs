@@ -390,6 +390,42 @@ pub struct FailoverPlay {
     pub switched: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub source: String,
+    pub track_count: u32,
+    pub play_count: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub desc: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaylistPlay {
+    pub playlist: Playlist,
+    pub track: Track,
+    pub url: String,
+    pub tracks: Vec<Track>,
+    pub play_mode: String,
+    pub used_source_id: String,
+    pub used_source_name: String,
+    pub switched: bool,
+}
+
+pub fn normalize_play_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "single" | "one" | "loop" | "loop_one" | "loop_single" | "repeat_one" | "repeat-one"
+        | "单曲" | "单曲循环" => Some("single"),
+        "shuffle" | "random" | "rand" | "随机" | "随机播放" => Some("shuffle"),
+        "order" | "list" | "seq" | "sequential" | "all" | "loop_all" | "loop_order"
+        | "顺序" | "顺序播放" | "列表循环" => Some("order"),
+        _ => None,
+    }
+}
+
 fn fnv1a64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
@@ -434,10 +470,14 @@ fn clean_text(s: &str) -> String {
         .replace("</em>", "")
         .replace("<EM>", "")
         .replace("</EM>", "")
+        .replace("\\u0026", "&")
+        .replace(" u0026 ", " & ")
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
         .replace("&apos;", "'")
         .replace("&#39;", "'")
+        .replace("&#46;", ".")
+        .replace("&#58;", ":")
         .replace("&quot;", "\"")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -760,7 +800,7 @@ pub fn parse_search_with_source(json: &str, default_source: &str) -> Result<Vec<
             "kw" => {
                 songmid = id.clone();
                 song_id = id.clone();
-                album_id = pick(item, &["ALBUMID", "albumId"]).unwrap_or_default();
+                album_id = pick(item, &["ALBUMID", "albumId", "albumid"]).unwrap_or_default();
             }
             "wy" => {
                 songmid = id.clone();
@@ -2188,6 +2228,885 @@ pub fn search_and_resolve(
     keyword: &str,
 ) -> Result<(Track, String, Vec<Track>), String> {
     search_and_resolve_with_failover(cfg, keyword).map(|r| (r.track, r.url, r.tracks))
+}
+
+fn pick_u64(v: &Value, keys: &[&str]) -> u64 {
+    for k in keys {
+        if let Some(x) = v.get(*k) {
+            if let Some(n) = x.as_u64() {
+                return n;
+            }
+            if let Some(n) = x.as_i64() {
+                if n >= 0 {
+                    return n as u64;
+                }
+            }
+            if let Some(s) = x.as_str() {
+                if let Ok(n) = s.trim().parse::<u64>() {
+                    return n;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// 将酷我搜索返回的单引号伪 JSON 转为合法双引号 JSON。
+pub fn normalize_kw_loose_json(raw: &str) -> String {
+    let trimmed = strip_jsonp(raw);
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    let mut chars = trimmed.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\\' {
+                if let Some(&nc) = chars.peek() {
+                    chars.next();
+                    if nc == '\'' {
+                        out.push('\'');
+                    } else if nc == '"' {
+                        out.push_str("\\\"");
+                    } else {
+                        out.push('\\');
+                        out.push(nc);
+                    }
+                } else {
+                    out.push_str("\\\\");
+                }
+            } else if c == '\'' {
+                in_single = false;
+                out.push('"');
+            } else if c == '"' {
+                out.push_str("\\\"");
+            } else {
+                out.push(c);
+            }
+        } else if in_double {
+            out.push(c);
+            if c == '\\' {
+                if let Some(nc) = chars.next() {
+                    out.push(nc);
+                }
+            } else if c == '"' {
+                in_double = false;
+            }
+        } else if c == '\'' {
+            in_single = true;
+            out.push('"');
+        } else if c == '"' {
+            in_double = true;
+            out.push('"');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 清洗模糊歌单搜索词（去掉口语寒暄与"关于/适合/歌单"等虚词，保留核心主题）。
+pub fn normalize_playlist_query(raw: &str) -> String {
+    let trim_punct = |s: &str| {
+        s.trim()
+            .trim_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '？' | '?' | '。' | '！' | '!' | '，' | ',' | '、' | '"' | '\'' | '“'
+                            | '”' | '‘' | '’' | '《' | '》' | '：' | ':'
+                    )
+            })
+            .trim()
+            .to_string()
+    };
+    let mut s = trim_punct(raw);
+    if s.is_empty() {
+        return String::new();
+    }
+    let prefixes = [
+        "你能帮我", "可以帮我", "能不能", "你可以", "请帮我", "帮我", "请你", "给我",
+        "我想", "我要", "我要搜", "搜一下", "搜一个", "搜几个", "搜一搜", "搜索", "找一下",
+        "找一个", "找几个", "查找", "推荐几个", "推荐一个", "推荐", "有没有", "有没有关于",
+        "随机播放", "顺序播放", "列表循环", "单曲循环", "随机", "顺序",
+        "来一个", "来几个", "来个", "放一个", "放个", "播放一个", "播放", "听一下", "想听",
+        "关于", "有关", "适合", "一个", "几个", "一些", "一张", "一份", "的",
+        "搜", "找", "查", "请", "听", "放",
+    ];
+    let suffixes = [
+        "的播放列表", "的音乐列表", "的歌单", "播放列表", "音乐列表", "歌单", "曲单",
+        "时候听的", "的音乐", "的歌曲", "的歌", "吧", "呢", "吗", "啊", "呀", "的",
+    ];
+    loop {
+        let before = s.clone();
+        s = trim_punct(&s);
+        for p in prefixes {
+            if let Some(rest) = s.strip_prefix(p) {
+                let r = trim_punct(rest);
+                if !r.is_empty() {
+                    s = r;
+                    break;
+                }
+            }
+        }
+        for sf in suffixes {
+            if let Some(rest) = s.strip_suffix(sf) {
+                let r = trim_punct(rest);
+                if !r.is_empty() {
+                    s = r;
+                    break;
+                }
+            }
+        }
+        s = trim_punct(&s);
+        if s == before {
+            break;
+        }
+    }
+    // 去掉中间残留的结构虚词，如 "睡前 关于 适合"
+    for noise in ["关于", "适合", "的时候听", "时候听", "的时候", "歌单", "播放列表"] {
+        let replaced = s.replace(noise, " ");
+        let compacted: String = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !compacted.is_empty() {
+            s = compacted;
+        }
+    }
+    let final_s = trim_punct(&s);
+    if final_s.is_empty() {
+        trim_punct(raw)
+    } else {
+        final_s
+    }
+}
+
+/// 基于场景/情绪同义词与分词，生成歌单模糊搜索候选词列表（主关键词优先）。
+pub fn expand_playlist_keywords(clean_kw: &str) -> Vec<String> {
+    let base = clean_kw.trim().to_string();
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = vec![base.clone()];
+    let push_unique = |list: &mut Vec<String>, item: &str| {
+        let t = item.trim();
+        if !t.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            list.push(t.to_string());
+        }
+    };
+
+    const GROUPS: [(&[&str], &[&str]); 10] = [
+        (&["睡前", "睡觉", "入睡", "失眠", "助眠", "催眠", "晚安", "哄睡"], &["睡前", "助眠", "轻音乐", "晚安"]),
+        (&["学习", "自习", "看书", "读书", "作业", "背书", "考研", "复习"], &["学习", "专注", "纯音乐", "轻音乐"]),
+        (&["工作", "办公", "敲代码", "编程", "写代码", "上班", "提神"], &["办公", "专注", "轻音乐", "提神"]),
+        (&["运动", "跑步", "健身", "锻炼", "燃脂", "有氧", "骑行"], &["跑步", "健身", "动感", "运动"]),
+        (&["开车", "自驾", "车载", "高速", "兜风", "路上"], &["车载", "开车", "兜风", "经典"]),
+        (&["放松", "解压", "减压", "舒缓", "治愈", "休息", "下午茶", "咖啡"], &["治愈", "减压", "舒缓", "轻音乐"]),
+        (&["伤感", "难过", "失恋", "深夜", "emo", "悲伤", "孤独"], &["伤感", "深夜", "治愈", "怀旧"]),
+        (&["开心", "快乐", "欢快", "派对", "聚会", "兴奋"], &["快乐", "欢快", "热歌", "节奏"]),
+        (&["宝宝", "儿童", "儿歌", "胎教", "摇篮曲", "小朋友", "童话"], &["儿歌", "宝宝", "哄睡", "摇篮曲"]),
+        (&["怀旧", "老歌", "经典", "80后", "90后", "粤语", "港乐"], &["经典老歌", "怀旧", "粤语经典"]),
+    ];
+
+    let low = base.to_ascii_lowercase();
+    for (triggers, syns) in GROUPS {
+        if triggers.iter().any(|t| low.contains(&t.to_ascii_lowercase())) {
+            for s in syns {
+                push_unique(&mut out, s);
+            }
+        }
+    }
+    for tok in base.split_whitespace() {
+        if tok.chars().count() >= 2 {
+            push_unique(&mut out, tok);
+        }
+    }
+    out
+}
+
+fn playlist_platform_order(cfg: &MusicConfig) -> Vec<&'static str> {
+    const ALL: [&str; 4] = ["tx", "wy", "kw", "kg"];
+    let allow = |p: &str| cfg.platforms.is_empty() || cfg.platforms.iter().any(|x| x == p);
+    let pref = cfg.source_norm();
+    let mut order = Vec::with_capacity(4);
+    for p in ALL {
+        if p == pref && allow(p) {
+            order.push(p);
+        }
+    }
+    for p in ALL {
+        if !order.contains(&p) && allow(p) {
+            order.push(p);
+        }
+    }
+    if order.is_empty() {
+        order.extend_from_slice(&ALL);
+    }
+    order
+}
+
+fn search_playlists_platform(
+    src: &str,
+    keyword: &str,
+    limit: u32,
+    timeout_ms: u64,
+) -> Result<Vec<Playlist>, String> {
+    let q = url_encode(keyword);
+    let n = limit.clamp(1, 20);
+    match src {
+        "tx" => {
+            let url = format!(
+                "http://c.y.qq.com/soso/fcgi-bin/client_music_search_songlist?page_no=0&num_per_page={}&format=json&query={}&remoteplace=txt.yqq.playlist&inCharset=utf8&outCharset=utf-8",
+                n, q
+            );
+            let headers = vec![
+                ("Referer", "http://y.qq.com/portal/search.html".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            let resp = http::get(&url, &headers, timeout_ms)
+                .map_err(|e| format!("tx 歌单搜索失败：{}", e))?;
+            if resp.status != 200 {
+                return Err(format!("tx 歌单搜索返回 HTTP {}", resp.status));
+            }
+            let text = resp.text();
+            let v: Value = serde_json::from_str(strip_jsonp(&text))
+                .map_err(|e| format!("tx 歌单解析失败：{}", e))?;
+            let arr = v
+                .get("data")
+                .and_then(|d| d.get("list"))
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| "tx 没有返回歌单列表".to_string())?;
+            let mut out = Vec::new();
+            for item in arr {
+                let Some(id) = pick(item, &["dissid", "tid"]) else {
+                    continue;
+                };
+                let Some(name) = pick(item, &["dissname", "name", "title"]) else {
+                    continue;
+                };
+                let author = item
+                    .get("creator")
+                    .and_then(|c| pick(c, &["name", "nickname"]))
+                    .unwrap_or_default();
+                let track_count = pick_u64(item, &["song_count", "songnum", "total"]) as u32;
+                let play_count = pick_u64(item, &["listennum", "playcount"]);
+                let desc = pick(item, &["introduction", "intro", "desc"]).unwrap_or_default();
+                if track_count == 0 {
+                    continue;
+                }
+                out.push(Playlist {
+                    id,
+                    name,
+                    author,
+                    source: "tx".into(),
+                    track_count,
+                    play_count,
+                    desc,
+                });
+            }
+            Ok(out)
+        }
+        "wy" => {
+            let url = format!(
+                "https://music.163.com/api/search/get/web?s={}&type=1000&limit={}&offset=0",
+                q, n
+            );
+            let headers = vec![
+                ("Referer", "https://music.163.com/".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            let resp = http::get(&url, &headers, timeout_ms)
+                .map_err(|e| format!("wy 歌单搜索失败：{}", e))?;
+            if resp.status != 200 {
+                return Err(format!("wy 歌单搜索返回 HTTP {}", resp.status));
+            }
+            let text = resp.text();
+            let v: Value = serde_json::from_str(strip_jsonp(&text))
+                .map_err(|e| format!("wy 歌单解析失败：{}", e))?;
+            let arr = v
+                .get("result")
+                .and_then(|r| r.get("playlists"))
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| "wy 没有返回歌单列表".to_string())?;
+            let mut out = Vec::new();
+            for item in arr {
+                let Some(id) = pick(item, &["id"]) else {
+                    continue;
+                };
+                let Some(name) = pick(item, &["name"]) else {
+                    continue;
+                };
+                let author = item
+                    .get("creator")
+                    .and_then(|c| pick(c, &["nickname", "name"]))
+                    .unwrap_or_default();
+                let track_count = pick_u64(item, &["trackCount"]) as u32;
+                let play_count = pick_u64(item, &["playCount"]);
+                let desc = pick(item, &["description"]).unwrap_or_default();
+                if track_count == 0 {
+                    continue;
+                }
+                out.push(Playlist {
+                    id,
+                    name,
+                    author,
+                    source: "wy".into(),
+                    track_count,
+                    play_count,
+                    desc,
+                });
+            }
+            Ok(out)
+        }
+        "kw" => {
+            let url = format!(
+                "http://search.kuwo.cn/r.s?all={}&pn=0&rn={}&rformat=json&encoding=utf8&ver=mbox&vipver=MUSIC_8.7.7.0_BCS37&plat=pc&devid=28156413&ft=playlist&pay=0&needliveshow=0",
+                q, n
+            );
+            let headers = vec![
+                ("Referer", "http://kuwo.cn/".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            let resp = http::get(&url, &headers, timeout_ms)
+                .map_err(|e| format!("kw 歌单搜索失败：{}", e))?;
+            if resp.status != 200 {
+                return Err(format!("kw 歌单搜索返回 HTTP {}", resp.status));
+            }
+            let normalized = normalize_kw_loose_json(&resp.text());
+            let v: Value = serde_json::from_str(&normalized)
+                .map_err(|e| format!("kw 歌单解析失败：{}", e))?;
+            let arr = v
+                .get("abslist")
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| "kw 没有返回歌单列表".to_string())?;
+            let mut out = Vec::new();
+            for item in arr {
+                let Some(id) = pick(item, &["playlistid", "DC_TARGETID"]) else {
+                    continue;
+                };
+                let Some(name) = pick(item, &["name"]) else {
+                    continue;
+                };
+                let author = pick(item, &["nickname"]).unwrap_or_default();
+                let track_count = pick_u64(item, &["songnum"]) as u32;
+                let play_count = pick_u64(item, &["playcnt"]);
+                let desc = pick(item, &["intro"]).unwrap_or_default();
+                if track_count == 0 {
+                    continue;
+                }
+                out.push(Playlist {
+                    id,
+                    name,
+                    author,
+                    source: "kw".into(),
+                    track_count,
+                    play_count,
+                    desc,
+                });
+            }
+            Ok(out)
+        }
+        "kg" => {
+            let url = format!(
+                "http://mobilecdnbj.kugou.com/api/v3/search/special?keyword={}&page=1&pagesize={}&showtype=1",
+                q, n
+            );
+            let headers = vec![
+                ("Referer", "https://www.kugou.com/".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            let resp = http::get(&url, &headers, timeout_ms)
+                .map_err(|e| format!("kg 歌单搜索失败：{}", e))?;
+            if resp.status != 200 {
+                return Err(format!("kg 歌单搜索返回 HTTP {}", resp.status));
+            }
+            let v: Value = serde_json::from_str(strip_jsonp(&resp.text()))
+                .map_err(|e| format!("kg 歌单解析失败：{}", e))?;
+            let arr = v
+                .get("data")
+                .and_then(|d| d.get("info"))
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| "kg 没有返回歌单列表".to_string())?;
+            let mut out = Vec::new();
+            for item in arr {
+                let Some(id) = pick(item, &["specialid"]) else {
+                    continue;
+                };
+                let Some(name) = pick(item, &["specialname", "name"]) else {
+                    continue;
+                };
+                let author = pick(item, &["nickname", "singername"]).unwrap_or_default();
+                let track_count = pick_u64(item, &["songcount"]) as u32;
+                let play_count = pick_u64(item, &["playcount"]);
+                let desc = pick(item, &["intro"]).unwrap_or_default();
+                if track_count == 0 {
+                    continue;
+                }
+                out.push(Playlist {
+                    id,
+                    name,
+                    author,
+                    source: "kg".into(),
+                    track_count,
+                    play_count,
+                    desc,
+                });
+            }
+            Ok(out)
+        }
+        _ => Err(format!("不支持歌单搜索的平台：{}", src)),
+    }
+}
+
+fn char_overlap_ratio(query: &str, text: &str) -> f64 {
+    let q_chars: Vec<char> = norm_match_token(query).chars().collect();
+    if q_chars.is_empty() {
+        return 0.0;
+    }
+    let t_norm = norm_match_token(text);
+    let hits = q_chars.iter().filter(|c| t_norm.contains(**c)).count();
+    hits as f64 / q_chars.len() as f64
+}
+
+/// 合并、去重并按关键词模糊相关性 + 热度排序歌单结果。
+pub fn merge_rank_playlists(items: Vec<Playlist>, query: &str, limit: usize) -> Vec<Playlist> {
+    let cap = limit.clamp(1, 20);
+    let clean_q = normalize_playlist_query(query);
+    let q_norm = norm_match_token(&clean_q);
+    let mut best_by_key: HashMap<String, Playlist> = HashMap::new();
+    let mut key_order: Vec<String> = Vec::new();
+    for p in items {
+        if p.id.trim().is_empty() || p.name.trim().is_empty() || p.track_count == 0 {
+            continue;
+        }
+        let title_norm = norm_match_token(&p.name);
+        let dedup_key = if title_norm.is_empty() {
+            format!("{}|{}", p.source.trim().to_ascii_lowercase(), p.id.trim())
+        } else {
+            title_norm
+        };
+        if let Some(existing) = best_by_key.get_mut(&dedup_key) {
+            if p.play_count > existing.play_count
+                || (p.play_count == existing.play_count && p.track_count > existing.track_count)
+            {
+                *existing = p;
+            }
+        } else {
+            key_order.push(dedup_key.clone());
+            best_by_key.insert(dedup_key, p);
+        }
+    }
+
+    let mut scored: Vec<(i64, u64, usize, Playlist)> = Vec::new();
+    for (order_idx, key) in key_order.into_iter().enumerate() {
+        let Some(p) = best_by_key.remove(&key) else {
+            continue;
+        };
+        let n_norm = norm_match_token(&p.name);
+        let d_norm = norm_match_token(&p.desc);
+        let mut sc = 0.0f64;
+        if !q_norm.is_empty() {
+            if n_norm.contains(&q_norm) {
+                sc += 65.0;
+            } else if d_norm.contains(&q_norm) {
+                sc += 30.0;
+            } else {
+                let overlap = char_overlap_ratio(&clean_q, &p.name)
+                    .max(char_overlap_ratio(&clean_q, &p.desc) * 0.7);
+                let sim = similar_str(&clean_q, &p.name);
+                sc += overlap * 35.0 + sim * 25.0;
+            }
+        }
+        if p.track_count >= 5 {
+            sc += 15.0;
+        }
+        if p.play_count > 0 {
+            sc += ((p.play_count as f64 + 1.0).log10() * 4.5).min(30.0);
+        }
+        scored.push(((sc * 100.0).round() as i64, p.play_count, order_idx, p));
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored.into_iter().take(cap).map(|x| x.3).collect()
+}
+
+fn search_playlists_concurrent(
+    platforms: &[&'static str],
+    keyword: &str,
+    per_limit: u32,
+    timeout_ms: u64,
+) -> (Vec<Playlist>, Vec<String>) {
+    if platforms.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let per_timeout = timeout_ms.clamp(2_500, 7_000);
+    let total_timeout = per_timeout.saturating_add(1_200);
+    let (tx, rx) = mpsc::channel();
+    for &plat in platforms {
+        let tx = tx.clone();
+        let kw = keyword.to_string();
+        std::thread::spawn(move || {
+            let res = search_playlists_platform(plat, &kw, per_limit, per_timeout);
+            let _ = tx.send((plat, res));
+        });
+    }
+    drop(tx);
+
+    let deadline = Instant::now() + Duration::from_millis(total_timeout);
+    let mut items = Vec::new();
+    let mut errors = Vec::new();
+    for _ in 0..platforms.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok((_plat, Ok(list))) => items.extend(list),
+            Ok((plat, Err(e))) => errors.push(format!("{}：{}", plat, e)),
+            Err(_) => break,
+        }
+    }
+    (items, errors)
+}
+
+/// 并发模糊搜索多平台歌单（自动清洗口语词并在结果不足时按场景同义词扩展）。
+pub fn search_playlists_fuzzy(
+    cfg: &MusicConfig,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<Playlist>, String> {
+    let cap = limit.clamp(1, 10);
+    let cleaned = normalize_playlist_query(raw_query);
+    if cleaned.is_empty() {
+        return Err("请说出想搜索的歌单关键词，比如睡前、助眠、跑步或经典老歌".into());
+    }
+    let platforms = playlist_platform_order(cfg);
+    let expanded = expand_playlist_keywords(&cleaned);
+    let primary = &expanded[0];
+    let (mut collected, mut errors) =
+        search_playlists_concurrent(&platforms, primary, (cap as u32).max(5), cfg.timeout_ms);
+
+    let mut ranked = merge_rank_playlists(collected.clone(), &cleaned, cap);
+    if ranked.len() < cap && expanded.len() > 1 {
+        let fb_plats: Vec<&'static str> = platforms.iter().copied().take(3).collect();
+        for fb_kw in expanded.iter().skip(1).take(2) {
+            let (more, errs) =
+                search_playlists_concurrent(&fb_plats, fb_kw, (cap as u32).max(5), cfg.timeout_ms);
+            collected.extend(more);
+            errors.extend(errs);
+            ranked = merge_rank_playlists(collected.clone(), &cleaned, cap);
+            if ranked.len() >= cap {
+                break;
+            }
+        }
+    }
+
+    if ranked.is_empty() {
+        if errors.is_empty() {
+            return Err(format!("没有找到和「{}」相关的歌单", cleaned));
+        }
+        return Err(format!("歌单搜索失败（{}）", errors.join("；")));
+    }
+    Ok(ranked)
+}
+
+fn parse_kg_special_tracks(body: &str, limit: usize) -> Result<Vec<Track>, String> {
+    let v: Value = serde_json::from_str(strip_jsonp(body))
+        .map_err(|e| format!("kg 歌单详情解析失败：{}", e))?;
+    let arr = v
+        .get("data")
+        .and_then(|d| d.get("info"))
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "kg 歌单里没有歌曲".to_string())?;
+    let mut out = Vec::new();
+    for item in arr.iter().take(limit) {
+        let hash = pick(item, &["hash", "FileHash"]).unwrap_or_default();
+        if hash.is_empty() {
+            continue;
+        }
+        let raw_title = pick(item, &["filename", "songname", "name"]).unwrap_or_default();
+        let (artist, name) = if let Some((a, n)) = raw_title.split_once(" - ") {
+            (clean_text(a), clean_text(n))
+        } else {
+            (pick_artist(item), clean_text(&raw_title))
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let mut quality_hashes = std::collections::BTreeMap::new();
+        for (q, keys) in [
+            ("128k", &["hash", "FileHash"][..]),
+            ("320k", &["320hash", "HQFileHash"][..]),
+            ("flac", &["sqhash", "SQFileHash"][..]),
+        ] {
+            if let Some(qh) = pick(item, keys) {
+                if is_nonzero_hash(&qh) {
+                    quality_hashes.insert(q.to_string(), qh);
+                }
+            }
+        }
+        out.push(Track {
+            id: hash.clone(),
+            name,
+            artist,
+            album: pick(item, &["remark", "album_name"]).unwrap_or_default(),
+            source: "kg".into(),
+            url: String::new(),
+            interval: pick_interval(item),
+            songmid: hash.clone(),
+            song_id: hash.clone(),
+            hash,
+            copyright_id: String::new(),
+            str_media_mid: String::new(),
+            album_id: pick(item, &["album_id", "AlbumID"]).unwrap_or_default(),
+            album_mid: String::new(),
+            quality_hashes,
+        });
+    }
+    if out.is_empty() {
+        Err("kg 歌单没有有效曲目".into())
+    } else {
+        Ok(out)
+    }
+}
+
+/// 按平台与歌单 ID 拉取歌单内歌曲列表（最多 `limit` 首）。
+pub fn fetch_playlist_tracks(
+    source: &str,
+    playlist_id: &str,
+    limit: u32,
+    timeout_ms: u64,
+) -> Result<Vec<Track>, String> {
+    let pid = playlist_id.trim();
+    if pid.is_empty() {
+        return Err("歌单 ID 不能为空".into());
+    }
+    let lim = limit.clamp(1, 50) as usize;
+    let src = normalize_source_code(source).unwrap_or(source);
+    let timeout = timeout_ms.clamp(3_000, 12_000);
+    match src {
+        "tx" => {
+            let url = format!(
+                "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid={}&loginUin=0&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0",
+                url_encode(pid)
+            );
+            let headers = vec![
+                ("Referer", format!("https://y.qq.com/n/yqq/playsquare/{}.html", pid)),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            if let Ok(resp) = http::get(&url, &headers, timeout) {
+                if resp.status == 200 {
+                    if let Ok(v) = serde_json::from_str::<Value>(strip_jsonp(&resp.text())) {
+                        if let Some(arr) = v
+                            .get("cdlist")
+                            .and_then(|c| c.as_array())
+                            .and_then(|c| c.first())
+                            .and_then(|d| d.get("songlist"))
+                            .and_then(|s| s.as_array())
+                        {
+                            let wrapped = serde_json::json!({ "songs": arr }).to_string();
+                            if let Ok(mut tracks) = parse_search_with_source(&wrapped, "tx") {
+                                tracks.truncate(lim);
+                                if !tracks.is_empty() {
+                                    return Ok(tracks);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 回落 QQ musicu 接口
+            let disstid_num: u64 = pid
+                .parse()
+                .map_err(|_| "tx 歌单详情拉取失败".to_string())?;
+            let body = serde_json::json!({
+                "comm": { "cv": 4747474, "ct": 24, "format": "json", "inCharset": "utf-8", "outCharset": "utf-8", "uin": 0 },
+                "req_0": {
+                    "module": "music.srfDissInfo.aiDissInfo",
+                    "method": "uniform_get_Dissinfo",
+                    "param": { "disstid": disstid_num, "userinfo": 1, "tag": 1, "song_begin": 0, "song_num": lim }
+                }
+            });
+            let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
+            let post_headers = vec![
+                ("Referer", "https://y.qq.com/".to_string()),
+                ("Content-Type", "application/json".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            let resp = http::post_json("https://u.y.qq.com/cgi-bin/musicu.fcg", &post_headers, &body_bytes, timeout)
+                .map_err(|e| format!("tx 歌单详情失败：{}", e))?;
+            let v: Value = serde_json::from_str(&resp.text())
+                .map_err(|e| format!("tx 歌单详情解析失败：{}", e))?;
+            let arr = v
+                .get("req_0")
+                .and_then(|r| r.get("data"))
+                .and_then(|d| d.get("songlist"))
+                .and_then(|s| s.as_array())
+                .ok_or_else(|| "tx 歌单里没有歌曲".to_string())?;
+            let wrapped = serde_json::json!({ "songs": arr }).to_string();
+            let mut tracks = parse_search_with_source(&wrapped, "tx")?;
+            tracks.truncate(lim);
+            Ok(tracks)
+        }
+        "wy" => {
+            let url = format!(
+                "https://music.163.com/api/v6/playlist/detail?id={}&n={}",
+                url_encode(pid),
+                lim
+            );
+            let headers = vec![
+                ("Referer", "https://music.163.com/".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            let resp = http::get(&url, &headers, timeout)
+                .map_err(|e| format!("wy 歌单详情失败：{}", e))?;
+            if resp.status != 200 {
+                return Err(format!("wy 歌单详情返回 HTTP {}", resp.status));
+            }
+            let v: Value = serde_json::from_str(strip_jsonp(&resp.text()))
+                .map_err(|e| format!("wy 歌单详情解析失败：{}", e))?;
+            let arr = v
+                .get("playlist")
+                .and_then(|p| p.get("tracks"))
+                .and_then(|s| s.as_array())
+                .ok_or_else(|| "wy 歌单里没有歌曲".to_string())?;
+            let wrapped = serde_json::json!({ "songs": arr }).to_string();
+            let mut tracks = parse_search_with_source(&wrapped, "wy")?;
+            tracks.truncate(lim);
+            Ok(tracks)
+        }
+        "kw" => {
+            let url = format!(
+                "http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid={}&pn=0&rn={}&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1",
+                url_encode(pid),
+                lim
+            );
+            let headers = vec![
+                ("Referer", "http://kuwo.cn/".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            let resp = http::get(&url, &headers, timeout)
+                .map_err(|e| format!("kw 歌单详情失败：{}", e))?;
+            if resp.status != 200 {
+                return Err(format!("kw 歌单详情返回 HTTP {}", resp.status));
+            }
+            let v: Value = serde_json::from_str(strip_jsonp(&resp.text()))
+                .map_err(|e| format!("kw 歌单详情解析失败：{}", e))?;
+            let arr = v
+                .get("musiclist")
+                .and_then(|s| s.as_array())
+                .ok_or_else(|| "kw 歌单里没有歌曲".to_string())?;
+            let wrapped = serde_json::json!({ "songs": arr }).to_string();
+            let mut tracks = parse_search_with_source(&wrapped, "kw")?;
+            tracks.truncate(lim);
+            Ok(tracks)
+        }
+        "kg" => {
+            let url = format!(
+                "http://mobilecdnbj.kugou.com/api/v3/special/song?specialid={}&page=1&pagesize={}&plat=2&version=9108",
+                url_encode(pid),
+                lim
+            );
+            let headers = vec![
+                ("Referer", "https://www.kugou.com/".to_string()),
+                ("User-Agent", CHROME_UA.to_string()),
+            ];
+            let resp = http::get(&url, &headers, timeout)
+                .map_err(|e| format!("kg 歌单详情失败：{}", e))?;
+            if resp.status != 200 {
+                return Err(format!("kg 歌单详情返回 HTTP {}", resp.status));
+            }
+            parse_kg_special_tracks(&resp.text(), lim)
+        }
+        _ => Err(format!("不支持读取该平台歌单：{}", src)),
+    }
+}
+
+/// 从缓存歌单列表按编号（1 起）或名称模糊匹配选中目标歌单。
+pub fn match_cached_playlist(
+    cache: &[Playlist],
+    index: Option<u32>,
+    query: &str,
+) -> Option<Playlist> {
+    if let Some(idx) = index {
+        if idx >= 1 && (idx as usize) <= cache.len() {
+            return Some(cache[(idx - 1) as usize].clone());
+        }
+    }
+    let clean_q = normalize_playlist_query(query);
+    let q_norm = norm_match_token(&clean_q);
+    if q_norm.is_empty() || cache.is_empty() {
+        return None;
+    }
+    let mut best: Option<(f64, &Playlist)> = None;
+    for p in cache {
+        let n_norm = norm_match_token(&p.name);
+        let score = if n_norm == q_norm {
+            1.5
+        } else if n_norm.contains(&q_norm) || q_norm.contains(&n_norm) {
+            1.1
+        } else {
+            similar_str(&clean_q, &p.name)
+                .max(char_overlap_ratio(&clean_q, &p.name) * 0.85)
+        };
+        if score >= 0.45 && best.map(|(b, _)| score > b).unwrap_or(true) {
+            best = Some((score, p));
+        }
+    }
+    best.map(|(_, p)| p.clone())
+}
+
+/// 拉取歌单曲目并用现有多音源取流首播第一首可播歌曲（随机模式会随机挑起始曲目）。
+pub fn play_playlist_with_failover(
+    cfg: &MusicConfig,
+    playlist: &Playlist,
+    play_mode: &str,
+) -> Result<PlaylistPlay, String> {
+    let mode = normalize_play_mode(play_mode).unwrap_or("order").to_string();
+    let mut tracks = fetch_playlist_tracks(&playlist.source, &playlist.id, 50, cfg.timeout_ms)?;
+    if tracks.is_empty() {
+        return Err(format!("歌单「{}」里没有可播放歌曲", playlist.name));
+    }
+    let n = tracks.len();
+    let start = if mode == "shuffle" && n > 1 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        (nanos as usize) % n
+    } else {
+        0
+    };
+
+    let tries = n.min(8);
+    let mut last_err = "歌单内歌曲均无法解析播放地址".to_string();
+    for offset in 0..tries {
+        let idx = (start + offset) % n;
+        match resolve_with_failover(cfg, &tracks[idx]) {
+            Ok((url, used_id, used_name, switched)) => {
+                tracks[idx].url = url.clone();
+                let first = tracks[idx].clone();
+                return Ok(PlaylistPlay {
+                    playlist: playlist.clone(),
+                    track: first,
+                    url,
+                    tracks,
+                    play_mode: mode,
+                    used_source_id: used_id,
+                    used_source_name: used_name,
+                    switched,
+                });
+            }
+            Err(e) => {
+                let fatal = is_source_fatal_err(&e);
+                last_err = e;
+                if fatal {
+                    return Err(last_err);
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 pub fn normalize_source_code(raw: &str) -> Option<&'static str> {
@@ -3772,5 +4691,78 @@ mod tests {
         assert_eq!(mg[0].copyright_id, "60054701923");
         assert_eq!(mg[0].song_id, "3790007");
         assert_eq!(mg[0].songmid, "3790007");
+    }
+
+    #[test]
+    fn normalizes_play_mode_and_kw_loose_json() {
+        assert_eq!(normalize_play_mode("单曲循环"), Some("single"));
+        assert_eq!(normalize_play_mode("loop_single"), Some("single"));
+        assert_eq!(normalize_play_mode("随机播放"), Some("shuffle"));
+        assert_eq!(normalize_play_mode("顺序播放"), Some("order"));
+        assert_eq!(normalize_play_mode("invalid"), None);
+
+        let kw = r#"{'abslist':[{'playlistid':'123','name':'Don\'t "Sleep" Night','nickname':'小强','songnum':'12','playcnt':'888'}]}"#;
+        let norm = normalize_kw_loose_json(kw);
+        let v: Value = serde_json::from_str(&norm).unwrap();
+        assert_eq!(v["abslist"][0]["playlistid"], "123");
+        assert_eq!(v["abslist"][0]["name"], r#"Don't "Sleep" Night"#);
+        assert_eq!(v["abslist"][0]["songnum"], "12");
+    }
+
+    #[test]
+    fn fuzzy_playlist_query_cleaning_expansion_and_ranking() {
+        assert_eq!(normalize_playlist_query("我要搜一个关于睡前的歌单"), "睡前");
+        assert_eq!(normalize_playlist_query("帮我找几个适合开车时候听的歌单吧！"), "开车");
+        let kws = expand_playlist_keywords("失眠睡前");
+        assert_eq!(kws[0], "失眠睡前");
+        assert!(kws.iter().any(|k| k == "助眠"));
+        assert!(kws.iter().any(|k| k == "晚安"));
+
+        let items = vec![
+            Playlist {
+                id: "1".into(),
+                name: "轻音助眠：睡前解压，一觉天明".into(),
+                author: "QQ".into(),
+                source: "tx".into(),
+                track_count: 30,
+                play_count: 500_000,
+                desc: "睡前轻音乐".into(),
+            },
+            Playlist {
+                id: "2".into(),
+                name: "摇滚现场精选".into(),
+                author: "NE".into(),
+                source: "wy".into(),
+                track_count: 25,
+                play_count: 900_000,
+                desc: "嗨爆全场".into(),
+            },
+            Playlist {
+                id: "3".into(),
+                name: "轻音助眠：睡前解压，一觉天明".into(),
+                author: "Dup".into(),
+                source: "kw".into(),
+                track_count: 20,
+                play_count: 1000,
+                desc: "".into(),
+            },
+        ];
+        let ranked = merge_rank_playlists(items, "睡前", 5);
+        assert_eq!(ranked.len(), 2, "同名歌单应合并去重");
+        assert_eq!(ranked[0].id, "1", "相关性更高的睡前歌单应排最前");
+        assert_eq!(match_cached_playlist(&ranked, Some(2), "").unwrap().id, "2");
+        assert_eq!(match_cached_playlist(&ranked, None, "那个助眠睡前").unwrap().id, "1");
+    }
+
+    #[test]
+    fn parses_kugou_playlist_tracks() {
+        let body = r#"{"data":{"info":[{"hash":"AAAA1111","320hash":"BBBB2222","sqhash":"000000","album_id":"99","filename":"周杰伦 - 晴天","duration":269}]}}"#;
+        let tracks = parse_kg_special_tracks(body, 10).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].artist, "周杰伦");
+        assert_eq!(tracks[0].name, "晴天");
+        assert_eq!(tracks[0].interval, "04:29");
+        assert_eq!(tracks[0].quality_hashes.get("320k").map(|s| s.as_str()), Some("BBBB2222"));
+        assert!(!tracks[0].quality_hashes.contains_key("flac"));
     }
 }

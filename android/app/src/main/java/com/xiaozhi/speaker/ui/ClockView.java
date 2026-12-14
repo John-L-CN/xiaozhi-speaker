@@ -205,7 +205,11 @@ public class ClockView extends View {
     protected void onDraw(Canvas canvas) {
         updateTextPaints();
         float cx = getWidth() / 2f;
-        float y = Theme.dp(2f) - pTime.getFontMetrics().ascent;
+        float timeH = pTime.getFontMetrics().descent - pTime.getFontMetrics().ascent;
+        float dateH = pDate.getFontMetrics().descent - pDate.getFontMetrics().ascent;
+        float contentH = timeH + Theme.dp(6f) + dateH;
+        float topOffset = Math.max(Theme.dp(2f), (getHeight() - contentH) * 0.5f);
+        float y = topOffset - pTime.getFontMetrics().ascent;
         pTime.setAlpha(Math.round(255 * timeAlpha));
         canvas.drawText(timeText, cx, y, pTime);
         float dy = y + pTime.getFontMetrics().descent + Theme.dp(6f) - pDate.getFontMetrics().ascent;

@@ -242,6 +242,12 @@ public final class WebApiHandler implements HttpServer.Handler {
             if ("/api/music/search".equals(path) && isPost(req)) {
                 return handleMusicSearch(req);
             }
+            if ("/api/music/playlists/search".equals(path) && isPost(req)) {
+                return handleMusicPlaylistSearch(req);
+            }
+            if ("/api/music/playlists/play".equals(path) && isPost(req)) {
+                return handleMusicPlaylistPlay(req);
+            }
             if ("/api/music/play".equals(path) && isPost(req)) {
                 return handleMusicPlay(req);
             }
@@ -489,6 +495,9 @@ public final class WebApiHandler implements HttpServer.Handler {
         music.put("artist", mp.currentArtist());
         music.put("source", mp.currentSource());
         music.put("isBook", mp.isPictureBook());
+        music.put("playMode", mp.playMode());
+        music.put("playModeText", mp.playModeText());
+        music.put("playlistName", mp.playlistName());
         music.put("index", mp.queueIndex());
         music.put("total", mp.queueTotal());
         music.put("positionMs", mp.currentPositionMs());
@@ -1277,11 +1286,66 @@ public final class WebApiHandler implements HttpServer.Handler {
         return ok(res);
     }
 
+    private HttpServer.Response handleMusicPlaylistSearch(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        String kw = body.optString("keyword", body.optString("query", "")).trim();
+        if (kw.length() == 0) {
+            return error(400, "请输入歌单关键词，如：睡前、助眠、开车");
+        }
+        String src = body.optString("source", "").trim();
+        int limit = clampInt(body.optInt("limit", 5), 1, 10);
+        ensureCoreNonMic();
+        long after = hub.currentCmdSeq("music_playlist_search");
+        JSONObject cmd = new JSONObject()
+                .put("cmd", "music_playlist_search")
+                .put("keyword", kw)
+                .put("limit", limit);
+        if (src.length() > 0) {
+            cmd.put("source", src);
+        }
+        CoreBridge.request(cmd.toString());
+        JSONObject res = hub.awaitCommandResult("music_playlist_search", after, 18_000L);
+        if (res == null) {
+            return error(504, "搜歌单超时，请检查网络连接");
+        }
+        if (!res.optBoolean("ok", false)) {
+            return error(400, res.optString("reply", res.optString("msg", "未找到相关歌单")));
+        }
+        return ok(res);
+    }
+
+    private HttpServer.Response handleMusicPlaylistPlay(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        ensureCoreNonMic();
+        JSONObject cmd = new JSONObject(body.toString());
+        cmd.put("cmd", "music_playlist_play");
+        long after = hub.currentCmdSeq("music_playlist_play");
+        CoreBridge.request(cmd.toString());
+        JSONObject res = hub.awaitCommandResult("music_playlist_play", after, 20_000L);
+        if (res == null) {
+            return error(504, "加载歌单超时，请稍后重试");
+        }
+        if (!res.optBoolean("ok", false)) {
+            return error(400, res.optString("reply", res.optString("msg", "歌单播放失败")));
+        }
+        if (!SpeakerService.isRunning() && res.has("url")) {
+            final JSONObject playObj = new JSONObject(res.toString());
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    MusicPlayer.get(app).playResolved(playObj, false);
+                }
+            });
+        }
+        return ok(res);
+    }
+
     private HttpServer.Response handleMusicPlay(HttpServer.Request req) throws JSONException {
         final JSONObject body = bodyJson(req);
         final JSONObject track = body.optJSONObject("track");
         final String query = body.optString("query", "").trim();
         final String source = body.optString("source", "").trim();
+        final String playMode = body.optString("playMode", "").trim();
         if (track == null && query.length() == 0
                 && Prefs.getString(app, "music.directUrl", "").length() == 0) {
             return error(400, "请提供歌曲或关键词");
@@ -1291,9 +1355,12 @@ public final class WebApiHandler implements HttpServer.Handler {
             public void run() {
                 MusicPlayer mp = MusicPlayer.get(app);
                 if (track != null) {
+                    if (playMode.length() > 0) {
+                        mp.setPlayMode(playMode);
+                    }
                     mp.playTrack(track);
                 } else {
-                    mp.playByQuery(query, source);
+                    mp.playByQuery(query, source, playMode);
                 }
             }
         });
@@ -1305,34 +1372,60 @@ public final class WebApiHandler implements HttpServer.Handler {
         final String action = body.optString("action", "").trim();
         final int posMs = body.optInt("positionMs", 0);
         final int deltaMs = body.optInt("deltaMs", 0);
+        final String reqMode = body.optString("playMode", body.optString("mode", "order")).trim();
         if (!"pause".equals(action) && !"resume".equals(action)
                 && !"next".equals(action) && !"prev".equals(action)
                 && !"stop".equals(action) && !"seek".equals(action)
-                && !"seekBy".equals(action)) {
+                && !"seekBy".equals(action) && !"mode".equals(action)
+                && !"cycleMode".equals(action) && !"loop_single".equals(action)
+                && !"loop_order".equals(action) && !"shuffle".equals(action)) {
             return error(400, "不支持的播放控制：" + action);
         }
-        main.post(new Runnable() {
-            @Override
-            public void run() {
-                MusicPlayer mp = MusicPlayer.get(app);
-                if ("pause".equals(action)) {
-                    mp.pause();
-                } else if ("resume".equals(action)) {
-                    mp.resume();
-                } else if ("next".equals(action)) {
-                    mp.next();
-                } else if ("prev".equals(action)) {
-                    mp.previous();
-                } else if ("seek".equals(action)) {
-                    mp.seekTo(posMs);
-                } else if ("seekBy".equals(action)) {
-                    mp.seekBy(deltaMs);
-                } else {
-                    mp.stop();
+        MusicPlayer mpNow = MusicPlayer.get(app);
+        String nextMode = mpNow.playMode();
+        String nextModeText = mpNow.playModeText();
+        if ("cycleMode".equals(action)) {
+            nextMode = mpNow.cyclePlayMode();
+            nextModeText = mpNow.playModeText();
+        } else if ("mode".equals(action)) {
+            nextMode = mpNow.setPlayMode(reqMode);
+            nextModeText = mpNow.playModeText();
+        } else if ("loop_single".equals(action)) {
+            nextMode = mpNow.setPlayMode(MusicPlayer.MODE_SINGLE);
+            nextModeText = mpNow.playModeText();
+        } else if ("loop_order".equals(action)) {
+            nextMode = mpNow.setPlayMode(MusicPlayer.MODE_ORDER);
+            nextModeText = mpNow.playModeText();
+        } else if ("shuffle".equals(action)) {
+            nextMode = mpNow.setPlayMode(MusicPlayer.MODE_SHUFFLE);
+            nextModeText = mpNow.playModeText();
+        } else {
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    MusicPlayer mp = MusicPlayer.get(app);
+                    if ("pause".equals(action)) {
+                        mp.pause();
+                    } else if ("resume".equals(action)) {
+                        mp.resume();
+                    } else if ("next".equals(action)) {
+                        mp.next();
+                    } else if ("prev".equals(action)) {
+                        mp.previous();
+                    } else if ("seek".equals(action)) {
+                        mp.seekTo(posMs);
+                    } else if ("seekBy".equals(action)) {
+                        mp.seekBy(deltaMs);
+                    } else {
+                        mp.stop();
+                    }
                 }
-            }
-        });
-        return ok(new JSONObject().put("action", action));
+            });
+        }
+        return ok(new JSONObject()
+                .put("action", action)
+                .put("playMode", nextMode)
+                .put("playModeText", nextModeText));
     }
 
     // ---------------------------------------------------------------- 天气
