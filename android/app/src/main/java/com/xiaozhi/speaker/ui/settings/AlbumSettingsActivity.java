@@ -171,7 +171,7 @@ public class AlbumSettingsActivity extends Activity {
         });
 
         SettingsRow restoreRow = sec.row(IconDraw.WEATHER_SUN, "恢复默认《星月夜》",
-                "内置梵高《星月夜》动态壁纸：先是一幅粗糙的像素画，约 2 秒后渐变为细腻油画（纯本地绘制，不联网）", false);
+                "使用内置梵高《星月夜》3D 动态景深 HTML 壁纸", false);
         Ui.clickable(restoreRow, new Runnable() {
             @Override
             public void run() {
