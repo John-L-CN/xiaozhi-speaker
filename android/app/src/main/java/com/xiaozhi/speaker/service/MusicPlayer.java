@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -15,7 +16,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * 音乐播放器（进程内单例，由 {@link SkillRouter} / 服务持有）。
@@ -80,6 +84,7 @@ public final class MusicPlayer {
     private int gen;
     /** 连续失败计数：队列里自动跳过不可播曲目，最多连跳 3 首。 */
     private int consecutiveErrors;
+    private boolean singleFallbackTried;
     private boolean announceNext = true;
     private volatile boolean prepared;
     private volatile int durationMs;
@@ -88,6 +93,7 @@ public final class MusicPlayer {
     private String trackName = "";
     private String trackArtist = "";
     private String trackSource = "";
+    private String currentUrl = "";
 
     private MusicPlayer(Context app) {
         this.app = app;
@@ -185,7 +191,12 @@ public final class MusicPlayer {
      * <p>若「直链」已配置且关键词为空，直接播直链（单曲循环/调试模式）。
      */
     public void playByQuery(String query) {
+        playByQueryInternal(query, false);
+    }
+
+    private void playByQueryInternal(String query, boolean isFallback) {
         String q = query == null ? "" : query.trim();
+        singleFallbackTried = isFallback;
         String direct = Prefs.getString(app, "music.directUrl", "");
         String mode = Prefs.getString(app, "music.mode", "lx_api");
         if (q.length() == 0) {
@@ -281,6 +292,7 @@ public final class MusicPlayer {
         queue.add(track);
         index = 0;
         consecutiveErrors = 0;
+        singleFallbackTried = false;
         announceNext = true;
         resolveCurrent();
     }
@@ -511,6 +523,7 @@ public final class MusicPlayer {
         trackName = name == null ? "" : name;
         trackArtist = artist == null ? "" : artist;
         trackSource = source == null ? "" : source;
+        currentUrl = url;
         gen++;
         final int g = gen;
         releasePlayer();
@@ -579,18 +592,18 @@ public final class MusicPlayer {
                     if (g != gen) {
                         return true;
                     }
-                    Logs.w(TAG, "media error what=" + what + " extra=" + extra);
+                    Logs.w(TAG, "media error what=" + what + " extra=" + extra + " host=" + safeHost(currentUrl));
                     handleTrackFailure("播放出错（网络或解码失败）");
                     return true;
                 }
             });
-            // 网络流：setDataSource 只记录地址，真正的连接在 prepareAsync 里异步发生
-            p.setDataSource(url);
+            // 网络流：传入浏览器 User-Agent 与平台匹配的 Referer，避免部分音源 CDN 返回 403/416
+            p.setDataSource(app, Uri.parse(url), buildMediaHeaders(url));
             player = p;
             p.prepareAsync();
         } catch (Throwable t) {
             // URL 非法 / 媒体框架忙 / 播放器数量耗尽
-            Logs.w(TAG, "setDataSource failed", t);
+            Logs.w(TAG, "setDataSource failed host=" + safeHost(url), t);
             try {
                 p.release();
             } catch (Throwable ignored) {
@@ -601,13 +614,49 @@ public final class MusicPlayer {
         }
     }
 
-    /** 单曲取流/播放出错时自动尝试下一首（最多连跳 3 首）。 */
+    private static Map<String, String> buildMediaHeaders(String url) {
+        Map<String, String> h = new HashMap<String, String>();
+        h.put("User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
+        String low = url == null ? "" : url.toLowerCase(Locale.ROOT);
+        if (low.contains("kuwo.cn")) {
+            h.put("Referer", "http://kuwo.cn/");
+        } else if (low.contains("qqmusic") || low.contains("y.qq.com") || low.contains("qq.com")) {
+            h.put("Referer", "https://y.qq.com/");
+        } else if (low.contains("126.net") || low.contains("163.com")) {
+            h.put("Referer", "https://music.163.com/");
+        } else if (low.contains("kugou.com")) {
+            h.put("Referer", "https://www.kugou.com/");
+        } else if (low.contains("migu.cn")) {
+            h.put("Referer", "https://m.music.migu.cn/");
+        }
+        return h;
+    }
+
+    private static String safeHost(String url) {
+        try {
+            String h = Uri.parse(url).getHost();
+            return h == null ? "" : h;
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** 单曲取流/播放出错时自动尝试下一首（最多连跳 3 首），单曲时按歌名做跨平台兜底。 */
     private void handleTrackFailure(String msg) {
         if (queue.size() > 1 && consecutiveErrors < 3 && index + 1 < queue.size()) {
             consecutiveErrors++;
             index++;
             Logs.i(TAG, "skipping failed track (" + msg + "), retry index=" + index);
             resolveCurrent();
+            return;
+        }
+        if (queue.size() == 1 && !singleFallbackTried && trackName != null && trackName.trim().length() > 0) {
+            String q = (trackName.trim()
+                    + (trackArtist != null && trackArtist.trim().length() > 0 ? (" " + trackArtist.trim()) : ""))
+                    .trim();
+            Logs.i(TAG, "single track failed (" + msg + "), fallback search-and-play: " + q);
+            playByQueryInternal(q, true);
             return;
         }
         fail(msg);

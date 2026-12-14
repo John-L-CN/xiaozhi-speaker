@@ -98,11 +98,12 @@ public class SpeakerService extends Service {
             AudioInput a = audio;
             if (a != null) {
                 a.setGain(Prefs.getFloat(SpeakerService.this, "audio.inputGain", 2.2f));
+                a.setAutoGain(Prefs.getBool(SpeakerService.this, "audio.autoGain", true));
                 a.setAec(Prefs.getBool(SpeakerService.this, "audio.aec", true));
                 boolean wakeOn = Prefs.getBool(SpeakerService.this, "wake.enabled", true);
                 a.setKws(wakeOn);
                 String words = LocalKws.wordsInput(SpeakerService.this);
-                float sens = Prefs.getFloat(SpeakerService.this, "wake.sensitivity", 0.5f);
+                float sens = Prefs.getFloat(SpeakerService.this, "wake.sensitivity", 0.62f);
                 if (!words.equals(LocalKws.get().inputWords())
                         || Math.abs(sens - LocalKws.get().inputSensitivity()) > 1e-4f) {
                     // 唤醒词/灵敏度改过：重载关键词（模型不重下），不用重启服务
@@ -437,6 +438,10 @@ public class SpeakerService extends Service {
             }
         }
         speaking = false;
+        AudioInput spkOut = audio;
+        if (spkOut != null) {
+            spkOut.setSpeaking("speaking".equals(curState));
+        }
         // 3) 关核心与事件泵
         try {
             CoreBridge.get().notifyPlayback(false);
@@ -671,6 +676,7 @@ public class SpeakerService extends Service {
         }
         try {
             a.setGain(Prefs.getFloat(this, "audio.inputGain", 2.2f));
+            a.setAutoGain(Prefs.getBool(this, "audio.autoGain", true));
             a.setAec(Prefs.getBool(this, "audio.aec", true));
             a.setKws(Prefs.getBool(this, "wake.enabled", true));
             a.start();
@@ -698,6 +704,7 @@ public class SpeakerService extends Service {
             if (a != null) {
                 a.setVoiceSession(!"sleep".equals(curState) && curState.length() > 0);
                 a.setKwsMuted("listening".equals(curState));
+                a.setSpeaking(speaking || "speaking".equals(curState));
             }
             if ("listening".equals(curState)) {
                 pauseMusicIfPlaying();
@@ -842,6 +849,10 @@ public class SpeakerService extends Service {
         // 先转发给 UI（字幕要立刻出现），再做播放侧动作
         broadcastEvent("speak_start", json.toString(), null);
         speaking = true;
+        AudioInput spkIn = audio;
+        if (spkIn != null) {
+            spkIn.setSpeaking(true);
+        }
         if ("opus".equals(engine)) {
             // 小智云端 Opus 下行：TtsPlayer 不参与，由 XiaozhiAudio 真正写出第一帧 PCM 时再 notifyPlayback(true)
             XiaozhiAudio a = xz;
@@ -882,6 +893,10 @@ public class SpeakerService extends Service {
             return;
         }
         speaking = false;
+        AudioInput spkOut = audio;
+        if (spkOut != null) {
+            spkOut.setSpeaking("speaking".equals(curState));
+        }
         XiaozhiAudio a = xz;
         if (a != null) {
             // speak_end / 打断 / stop_speak：暂停并丢弃残余帧

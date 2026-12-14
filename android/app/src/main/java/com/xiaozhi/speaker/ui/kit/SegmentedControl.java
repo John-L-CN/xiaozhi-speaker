@@ -41,8 +41,19 @@ public class SegmentedControl extends View {
             return;
         }
         selected = Math.max(0, Math.min(items.length - 1, idx));
-        animatePill();
-        invalidate();
+        if (va != null) {
+            va.cancel();
+            va = null;
+        }
+        if (pillW <= 0f || getWidth() <= 0) {
+            invalidate();
+        } else if (!notify) {
+            pillX = selected * pillW;
+            invalidate();
+        } else {
+            animatePill();
+            invalidate();
+        }
         if (notify && listener != null) {
             listener.onSelect(selected);
         }
@@ -60,6 +71,10 @@ public class SegmentedControl extends View {
     protected void onMeasure(int w, int h) {
         int width = MeasureSpec.getSize(w);
         setMeasuredDimension(width, Ui.dp(34));
+        if (va != null) {
+            va.cancel();
+            va = null;
+        }
         pillW = width / Math.max(1, items.length);
         pillX = selected * pillW;
     }

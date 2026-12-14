@@ -6,18 +6,18 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
-import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -44,28 +44,37 @@ import com.xiaozhi.speaker.ui.kit.Toast2;
 import com.xiaozhi.speaker.ui.kit.Ui;
 import com.xiaozhi.speaker.util.Perms;
 
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 背景壁纸设置：支持动态 HTML 网页（默认梵高《星月夜》）、视频循环、本地相册轮播与纯色背景。
+ * 背景壁纸设置：统一「相册选择」入口（使用系统文件选择器，支持外置 SD 卡与内部存储，
+ * 自动混排 HTML、视频与图片，不支持的格式默认跳过），并支持缩放模式、切换特效与画面特效。
  */
 public class AlbumSettingsActivity extends Activity {
 
-    private static final int REQ_FOLDER = 1201;
-    private static final int REQ_IMAGES = 1202;
-    private static final int REQ_PICK_HTML = 1203;
-    private static final int REQ_PICK_VIDEO = 1204;
-    private static final long MAX_HTML_BYTES = 8L * 1024L * 1024L;
-    private static final long MAX_VIDEO_BYTES = 64L * 1024L * 1024L;
+    private static final int REQ_TREE = 1201;
+    private static final int REQ_LEGACY_FOLDER = 1202;
+    private static final int REQ_IMAGES = 1203;
+    private static final int REQ_SINGLE_FILE = 1204;
+    private static final long MAX_IMPORT_BYTES = 64L * 1024L * 1024L;
 
-    private static final String[] MODES = {"html", "video", "photos", "none"};
-    private static final String[] MODE_LABELS = {"HTML 网页", "视频", "相册", "纯色"};
+    private static final String[] SCALE_MODES = {"cover", "fit_blur", "contain"};
+    private static final String[] SCALE_LABELS = {"裁剪铺满", "模糊填充", "完整居中"};
+
+    private static final String[] TRANS_MODES = {"fade", "slide", "zoom_fade", "push", "random", "none"};
+    private static final String[] TRANS_LABELS = {"淡入淡出", "左右滑动", "缩放淡入", "平滑推入", "随机特效", "无特效"};
+
+    private static final String[] MOTION_MODES = {"ken_burns", "zoom_in", "zoom_out", "float", "random", "none"};
+    private static final String[] MOTION_LABELS = {"经典推拉", "缓慢放大", "缓慢缩小", "轻柔漂浮", "随机特效", "静止不动"};
 
     private SettingsPage page;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -74,11 +83,12 @@ public class AlbumSettingsActivity extends Activity {
     private final Throttle intervalThrottle = new Throttle();
     private final Throttle dimThrottle = new Throttle();
 
-    private SettingsRow htmlRow;
-    private SettingsRow videoRow;
+    private IOSSwitch enableSwitch;
+    private SettingsRow currentSourceRow;
+    private SettingsRow transitionRow;
+    private SettingsRow motionRow;
     private SettingsRow intervalRow;
     private SettingsRow dimRow;
-    private SettingsRow folderRow;
     private LinearLayout previewBox;
     private TextView folderNote;
 
@@ -90,20 +100,19 @@ public class AlbumSettingsActivity extends Activity {
         page = new SettingsPage(this, "背景壁纸");
         setContentView(page);
 
-        buildModeSection();
-        buildHtmlSection();
-        buildVideoSection();
-        buildAlbumSection();
+        buildSourceSection();
+        buildScaleSection();
+        buildEffectsSection();
         buildPreviewSection();
 
-        page.note("默认内置梵高《星月夜》动态 3D 景深网页，自动按屏幕比例适配。");
-        page.note("本地导入的 HTML 或视频会复制到应用私有目录，重启设备仍可正常显示。");
+        page.note("使用系统文件选择器选择相册（支持外置 SD 卡 / U 盘），自动读取 HTML 网页、视频与图片；不支持的文件格式默认直接跳过。");
+        page.note("「模糊填充」模式下（例如竖屏照片），主体完整居中显示，周围背景为放大模糊后的当前画面。");
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        refreshSourceLabels();
+        refreshLabels();
         loadPreview();
     }
 
@@ -115,39 +124,87 @@ public class AlbumSettingsActivity extends Activity {
         super.onDestroy();
     }
 
-    // ---------------------------------------------------------------- 模式与遮罩
+    // ---------------------------------------------------------------- 相册与来源选择（统一入口）
 
-    private void buildModeSection() {
-        SettingsSection sec = page.section("显示模式");
+    private void buildSourceSection() {
+        SettingsSection sec = page.section("相册与壁纸选择");
 
-        sec.switchRow(IconDraw.PHOTO, "启用背景壁纸", "关闭后首页使用纯黑/浅灰简洁背景",
+        SettingsRow swRow = sec.switchRow(IconDraw.PHOTO, "启用背景壁纸",
+                "关闭后首页展示简洁纯色背景",
                 Prefs.getBool(this, "album.enabled", true), new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {
-                        Prefs.setBool(AlbumSettingsActivity.this, "album.enabled", checked);
+                        if (checked && "none".equals(Prefs.getString(AlbumSettingsActivity.this, "album.mode", "html"))) {
+                            Prefs.patch(AlbumSettingsActivity.this, "{\"album\":{\"enabled\":true,\"mode\":\"html\"}}");
+                        } else {
+                            Prefs.setBool(AlbumSettingsActivity.this, "album.enabled", checked);
+                        }
+                        refreshLabels();
+                        loadPreview();
+                    }
+                });
+        enableSwitch = findSwitch(swRow);
+
+        currentSourceRow = sec.valueRow(IconDraw.INFO, "当前背景", currentSourceLabel(), new Runnable() {
+            @Override
+            public void run() {
+                showQuickSourceMenu();
+            }
+        });
+
+        SettingsRow pickFolder = sec.row(IconDraw.FOLDER, "相册选择（文件夹）",
+                "支持 HTML、视频和图片；如果不支持，默认直接跳过", true);
+        Ui.clickable(pickFolder, new Runnable() {
+            @Override
+            public void run() {
+                openSystemFolderPicker();
+            }
+        });
+
+        SettingsRow pickFile = sec.row(IconDraw.PHOTO, "选择单个文件",
+                "从系统选择器挑单个 HTML 网页、视频或图片（不支持自动跳过）", true);
+        Ui.clickable(pickFile, new Runnable() {
+            @Override
+            public void run() {
+                openSingleFilePicker();
+            }
+        });
+
+        SettingsRow restoreRow = sec.row(IconDraw.WEATHER_SUN, "恢复默认《星月夜》",
+                "使用内置梵高《星月夜》3D 动态景深 HTML 壁纸", false);
+        Ui.clickable(restoreRow, new Runnable() {
+            @Override
+            public void run() {
+                Prefs.patch(AlbumSettingsActivity.this,
+                        "{\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\",\"folder\":\"\"}}");
+                if (enableSwitch != null) {
+                    enableSwitch.setChecked(true, false);
+                }
+                refreshLabels();
+                loadPreview();
+                Toast2.show(AlbumSettingsActivity.this, "已恢复默认《星月夜》动态背景");
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- 缩放方式与遮罩
+
+    private void buildScaleSection() {
+        SettingsSection sec = page.section("画面缩放与明暗");
+
+        String curScale = Prefs.getString(this, "album.scaleMode", "cover");
+        sec.segmentRow(IconDraw.WAVE, "缩放方式", SCALE_LABELS,
+                indexOf(SCALE_MODES, curScale), new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int index) {
+                        String m = SCALE_MODES[index];
+                        Prefs.setString(AlbumSettingsActivity.this, "album.scaleMode", m);
                     }
                 });
 
-        String cur = Prefs.getString(this, "album.mode", "html");
-        int sel = 0;
-        for (int i = 0; i < MODES.length; i++) {
-            if (MODES[i].equals(cur)) {
-                sel = i;
-                break;
-            }
-        }
-        sec.segmentRow(IconDraw.WAVE, "壁纸类型", MODE_LABELS, sel, new SegmentedControl.OnSelect() {
-            @Override
-            public void onSelect(int index) {
-                String m = MODES[index];
-                if ("none".equals(m)) {
-                    Prefs.patch(AlbumSettingsActivity.this, "{\"album\":{\"mode\":\"none\"}}");
-                } else {
-                    Prefs.patch(AlbumSettingsActivity.this,
-                            "{\"album\":{\"enabled\":true,\"mode\":\"" + m + "\"}}");
-                }
-            }
-        });
+        SettingsRow scaleHint = sec.row(IconDraw.INFO, "缩放说明",
+                "裁剪铺满：填满屏幕边缘略裁 · 模糊填充：主体居中，周边放大模糊填充 · 完整居中：完整留黑边", false);
+        scaleHint.setClickable(false);
 
         float dim = Prefs.getFloat(this, "album.dim", 0.22f);
         dim = Math.max(0f, Math.min(0.8f, dim));
@@ -169,82 +226,44 @@ public class AlbumSettingsActivity extends Activity {
         dimRow.subtitle(Math.round(dim * 100) + "% 遮罩");
     }
 
-    // ---------------------------------------------------------------- HTML 动态网页壁纸
+    // ---------------------------------------------------------------- 切换特效与画面特效
 
-    private void buildHtmlSection() {
-        SettingsSection sec = page.section("HTML 动态网页背景");
+    private void buildEffectsSection() {
+        SettingsSection sec = page.section("切换与画面特效");
 
-        htmlRow = sec.valueRow(IconDraw.CLOUD, "当前 HTML", htmlLabel(), new Runnable() {
-            @Override
-            public void run() {
-                showSourceDialog(true);
-            }
-        });
+        transitionRow = sec.valueRow(IconDraw.LIST, "照片切换特效",
+                TRANS_LABELS[indexOf(TRANS_MODES, Prefs.getString(this, "album.transition", "fade"))],
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        showChoiceDialog("选择照片切换特效", TRANS_MODES, TRANS_LABELS,
+                                Prefs.getString(AlbumSettingsActivity.this, "album.transition", "fade"),
+                                new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        transitionRow.value(TRANS_LABELS[indexOf(TRANS_MODES,
+                                                Prefs.getString(AlbumSettingsActivity.this, "album.transition", "fade"))]);
+                                    }
+                                }, "transition");
+                    }
+                });
 
-        SettingsRow pickHtml = sec.row(IconDraw.FOLDER, "导入本地 .html 文件",
-                "从设备存储挑选动态网页并自动等比适配", true);
-        Ui.clickable(pickHtml, new Runnable() {
-            @Override
-            public void run() {
-                openPicker("*/*", REQ_PICK_HTML);
-            }
-        });
-
-        SettingsRow restoreRow = sec.row(IconDraw.WEATHER_SUN, "恢复默认《星月夜》",
-                "切换回内置梵高《星月夜》3D 动态星空", false);
-        Ui.clickable(restoreRow, new Runnable() {
-            @Override
-            public void run() {
-                Prefs.patch(AlbumSettingsActivity.this,
-                        "{\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\"}}");
-                refreshSourceLabels();
-                Toast2.show(AlbumSettingsActivity.this, "已切换为默认《星月夜》HTML 背景");
-            }
-        });
-    }
-
-    // ---------------------------------------------------------------- 视频背景
-
-    private void buildVideoSection() {
-        SettingsSection sec = page.section("视频壁纸（静音循环）");
-
-        videoRow = sec.valueRow(IconDraw.INFO, "当前视频源", videoLabel(), new Runnable() {
-            @Override
-            public void run() {
-                showSourceDialog(false);
-            }
-        });
-
-        SettingsRow pickVideo = sec.row(IconDraw.FOLDER, "从设备选择视频",
-                "支持 MP4 / WebM，自动等比裁剪铺满屏幕", true);
-        Ui.clickable(pickVideo, new Runnable() {
-            @Override
-            public void run() {
-                openPicker("video/*", REQ_PICK_VIDEO);
-            }
-        });
-    }
-
-    // ---------------------------------------------------------------- 本地相册轮播
-
-    private void buildAlbumSection() {
-        SettingsSection sec = page.section("本地相册轮播");
-
-        folderRow = sec.valueRow(IconDraw.FOLDER, "照片文件夹", folderLabel(), new Runnable() {
-            @Override
-            public void run() {
-                if (!Perms.hasImages(AlbumSettingsActivity.this)) {
-                    Perms.ensure(AlbumSettingsActivity.this, REQ_IMAGES, "images");
-                }
-                try {
-                    startActivityForResult(new Intent(AlbumSettingsActivity.this,
-                            FolderPickerActivity.class), REQ_FOLDER);
-                } catch (android.content.ActivityNotFoundException e) {
-                    Toast2.show(AlbumSettingsActivity.this,
-                            "文件夹选择页没有在 AndroidManifest 里注册");
-                }
-            }
-        });
+        motionRow = sec.valueRow(IconDraw.WAVE, "画面自身特效",
+                MOTION_LABELS[indexOf(MOTION_MODES, Prefs.getString(this, "album.motion", "ken_burns"))],
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        showChoiceDialog("选择照片本身特效", MOTION_MODES, MOTION_LABELS,
+                                Prefs.getString(AlbumSettingsActivity.this, "album.motion", "ken_burns"),
+                                new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        motionRow.value(MOTION_LABELS[indexOf(MOTION_MODES,
+                                                Prefs.getString(AlbumSettingsActivity.this, "album.motion", "ken_burns"))]);
+                                    }
+                                }, "motion");
+                    }
+                });
 
         int iv = Prefs.getInt(this, "album.intervalSec", 20);
         iv = Math.max(5, Math.min(120, iv));
@@ -253,7 +272,7 @@ public class AlbumSettingsActivity extends Activity {
                     @Override
                     public void onChanged(float value, boolean fromUser) {
                         final int v = 5 + Math.round(value * 115f / 5f) * 5;
-                        intervalRow.subtitle(v + " 秒换一张");
+                        intervalRow.subtitle(v + " 秒换下一项");
                         intervalThrottle.submit(new Runnable() {
                             @Override
                             public void run() {
@@ -262,52 +281,102 @@ public class AlbumSettingsActivity extends Activity {
                         });
                     }
                 });
-        intervalRow.subtitle(iv + " 秒换一张");
+        intervalRow.subtitle(iv + " 秒换下一项");
 
-        sec.switchRow(IconDraw.LIST, "随机播放", "关掉后按文件名顺序播",
+        sec.switchRow(IconDraw.LIST, "随机顺序播放", "关掉后按文件名顺序轮播",
                 Prefs.getBool(this, "album.shuffle", true), new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {
                         Prefs.setBool(AlbumSettingsActivity.this, "album.shuffle", checked);
                     }
                 });
-
-        sec.switchRow(IconDraw.WAVE, "Ken Burns 推拉", "照片缓慢放大平移，老设备卡顿可关闭",
-                Prefs.getBool(this, "album.kenBurns", true), new IOSSwitch.OnCheckedChange() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        Prefs.setBool(AlbumSettingsActivity.this, "album.kenBurns", checked);
-                    }
-                });
     }
 
-    private void showSourceDialog(final boolean isHtml) {
+    private void showChoiceDialog(String title, final String[] codes, final String[] labels,
+                                  String curCode, final Runnable onPicked, final String prefField) {
+        int curIdx = indexOf(codes, curCode);
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setSingleChoiceItems(labels, curIdx, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        String code = codes[which];
+                        try {
+                            JSONObject alb = new JSONObject().put(prefField, code);
+                            if ("motion".equals(prefField)) {
+                                alb.put("kenBurns", !"none".equals(code));
+                            }
+                            Prefs.patch(AlbumSettingsActivity.this, new JSONObject().put("album", alb));
+                        } catch (Throwable ignored) {
+                        }
+                        if (onPicked != null) {
+                            onPicked.run();
+                        }
+                        dialog.dismiss();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showQuickSourceMenu() {
+        final String[] opts = {"系统相册选择（文件夹，支持 SD 卡）", "选择单个文件（HTML / 视频 / 图片）",
+                "输入网络网页或视频链接", "恢复默认《星月夜》"};
+        new AlertDialog.Builder(this)
+                .setTitle("更换背景壁纸来源")
+                .setItems(opts, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (which == 0) {
+                            openSystemFolderPicker();
+                        } else if (which == 1) {
+                            openSingleFilePicker();
+                        } else if (which == 2) {
+                            showUrlDialog();
+                        } else {
+                            Prefs.patch(AlbumSettingsActivity.this,
+                                    "{\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\",\"folder\":\"\"}}");
+                            refreshLabels();
+                            loadPreview();
+                            Toast2.show(AlbumSettingsActivity.this, "已恢复默认《星月夜》");
+                        }
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void showUrlDialog() {
         final EditText et = new EditText(this);
         et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         et.setSingleLine(true);
-        et.setText(Prefs.getString(this, isHtml ? "album.htmlSource" : "album.videoSource",
-                isHtml ? "builtin://starry_night" : ""));
-        et.setHint(isHtml ? "builtin://starry_night 或 https://..." : "https://.../*.mp4 或 local://...");
+        et.setHint("https://...（支持网页地址或 .mp4 视频直链）");
         new AlertDialog.Builder(this)
-                .setTitle(isHtml ? "设置 HTML / 网页地址" : "设置视频地址")
+                .setTitle("设置网络网页 / 视频地址")
                 .setView(et)
                 .setPositiveButton("应用", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         String val = et.getText() == null ? "" : et.getText().toString().trim();
-                        if (isHtml && val.length() == 0) {
-                            val = "builtin://starry_night";
+                        if (!Prefs.isValidHttpUrl(val)) {
+                            Toast2.show(AlbumSettingsActivity.this, "请输入完整的 http:// 或 https:// 地址");
+                            return;
                         }
+                        int kind = PhotoStore.classify(val, null);
+                        String mode = (kind == PhotoStore.KIND_VIDEO) ? "video" : "html";
                         try {
-                            org.json.JSONObject alb = new org.json.JSONObject();
+                            JSONObject alb = new JSONObject();
                             alb.put("enabled", true);
-                            alb.put("mode", isHtml ? "html" : "video");
-                            alb.put(isHtml ? "htmlSource" : "videoSource", val);
+                            alb.put("mode", mode);
+                            alb.put("video".equals(mode) ? "videoSource" : "htmlSource", val);
                             Prefs.patch(AlbumSettingsActivity.this,
-                                    new org.json.JSONObject().put("album", alb).toString());
-                            refreshSourceLabels();
-                            Toast2.show(AlbumSettingsActivity.this,
-                                    isHtml ? "已应用 HTML 背景" : "已应用视频背景");
+                                    new JSONObject().put("album", alb).toString());
+                            if (enableSwitch != null) {
+                                enableSwitch.setChecked(true, false);
+                            }
+                            refreshLabels();
+                            loadPreview();
+                            Toast2.show(AlbumSettingsActivity.this, "已应用在线背景");
                         } catch (Throwable ignored) {
                         }
                     }
@@ -316,73 +385,76 @@ public class AlbumSettingsActivity extends Activity {
                 .show();
     }
 
-    private void openPicker(String mime, int reqCode) {
+    private void openSystemFolderPicker() {
+        if (Build.VERSION.SDK_INT >= 21) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                startActivityForResult(intent, REQ_TREE);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!Perms.hasImages(this)) {
+            Perms.ensure(this, REQ_IMAGES, "images");
+        }
+        try {
+            startActivityForResult(new Intent(this, FolderPickerActivity.class), REQ_LEGACY_FOLDER);
+        } catch (Throwable t) {
+            Toast2.show(this, "设备未提供文件夹选择器");
+        }
+    }
+
+    private void openSingleFilePicker() {
         try {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
-            i.setType(mime);
-            startActivityForResult(i, reqCode);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            i.setType("*/*");
+            startActivityForResult(i, REQ_SINGLE_FILE);
         } catch (Throwable t) {
-            Toast2.show(this, "设备未提供文件选择器");
+            Toast2.show(this, "设备未提供系统文件选择器");
         }
     }
 
-    private void refreshSourceLabels() {
-        if (htmlRow != null) {
-            htmlRow.value(htmlLabel());
+    private void refreshLabels() {
+        if (currentSourceRow != null) {
+            currentSourceRow.value(currentSourceLabel());
         }
-        if (videoRow != null) {
-            videoRow.value(videoLabel());
+        if (transitionRow != null) {
+            transitionRow.value(TRANS_LABELS[indexOf(TRANS_MODES, Prefs.getString(this, "album.transition", "fade"))]);
         }
-        if (folderRow != null) {
-            folderRow.value(folderLabel());
+        if (motionRow != null) {
+            motionRow.value(MOTION_LABELS[indexOf(MOTION_MODES, Prefs.getString(this, "album.motion", "ken_burns"))]);
+        }
+        if (enableSwitch != null) {
+            enableSwitch.setChecked(Prefs.getBool(this, "album.enabled", true), false);
         }
     }
 
-    private String htmlLabel() {
-        String s = Prefs.getString(this, "album.htmlSource", "builtin://starry_night").trim();
-        if (s.length() == 0 || "builtin://starry_night".equals(s)) {
-            return "默认 · 梵高《星月夜》";
+    private String currentSourceLabel() {
+        boolean on = Prefs.getBool(this, "album.enabled", true);
+        String m = Prefs.getString(this, "album.mode", "html");
+        if (!on || "none".equals(m)) {
+            return "已关闭（纯色）";
         }
-        if (s.startsWith("local://")) {
-            return s.substring("local://".length());
+        if ("html".equals(m)) {
+            return PhotoStore.friendlySourceLabel(this, Prefs.getString(this, "album.htmlSource", "builtin://starry_night"));
         }
-        return shortPath(s);
+        if ("video".equals(m)) {
+            return PhotoStore.friendlySourceLabel(this, Prefs.getString(this, "album.videoSource", ""));
+        }
+        return PhotoStore.friendlySourceLabel(this, Prefs.getString(this, "album.folder", ""));
     }
 
-    private String videoLabel() {
-        String s = Prefs.getString(this, "album.videoSource", "").trim();
-        if (s.length() == 0) {
-            return "未选择";
-        }
-        if (s.startsWith("local://")) {
-            return s.substring("local://".length());
-        }
-        return shortPath(s);
-    }
-
-    private String folderLabel() {
-        String f = Prefs.getString(this, "album.folder", "");
-        if (f.length() == 0) {
-            return "未选择";
-        }
-        return shortPath(f);
-    }
-
-    private static String shortPath(String p) {
-        String[] parts = p.split("/");
-        if (parts.length <= 3) {
-            return p;
-        }
-        return "…/" + parts[parts.length - 2] + "/" + parts[parts.length - 1];
-    }
-
-    // ---------------------------------------------------------------- 预览
+    // ---------------------------------------------------------------- 内容预览
 
     private void buildPreviewSection() {
         previewBox = Ui.column(this);
         LinearLayout head = Ui.row(this);
-        TextView t = Ui.text(this, "相册预览", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
+        TextView t = Ui.text(this, "内容预览", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         head.addView(t, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         folderNote = Ui.text(this, "", Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
         head.addView(folderNote);
@@ -403,71 +475,122 @@ public class AlbumSettingsActivity extends Activity {
         while (previewBox.getChildCount() > 1) {
             previewBox.removeViewAt(1);
         }
-        String folder = Prefs.getString(this, "album.folder", "");
-        if (folder.length() == 0) {
-            folderNote.setText("未选择文件夹");
-            previewBox.addView(hint("仅「相册」模式需要选择照片目录"), belowHead());
+        boolean enabled = Prefs.getBool(this, "album.enabled", true);
+        String mode = Prefs.getString(this, "album.mode", "html");
+        if (!enabled || "none".equals(mode)) {
+            folderNote.setText("已停用");
+            previewBox.addView(hint("背景壁纸已关闭，首页展示纯色底"), belowHead());
             return;
         }
-        if (!Perms.hasImages(this)) {
-            folderNote.setText("缺少相册权限");
-            previewBox.addView(hint("需要存储/相册权限才能读缩略图"), belowHead());
+        final String sourceSpec;
+        if ("html".equals(mode)) {
+            sourceSpec = Prefs.getString(this, "album.htmlSource", "builtin://starry_night");
+        } else if ("video".equals(mode)) {
+            sourceSpec = Prefs.getString(this, "album.videoSource", "");
+        } else {
+            sourceSpec = Prefs.getString(this, "album.folder", "");
+        }
+        if (sourceSpec.trim().length() == 0) {
+            folderNote.setText("未选择");
+            previewBox.addView(hint("点击「相册选择」挑一个文件夹，支持图片、视频和 HTML"), belowHead());
             return;
         }
-        folderNote.setText("读取中…");
-        final String dir = folder;
+        boolean needsLegacyPerm = !sourceSpec.startsWith("content://")
+                && !sourceSpec.startsWith("builtin://")
+                && !sourceSpec.startsWith("local://")
+                && !sourceSpec.startsWith("http://")
+                && !sourceSpec.startsWith("https://");
+        if (needsLegacyPerm && !Perms.hasImages(this)) {
+            folderNote.setText("缺少存储权限");
+            previewBox.addView(hint("建议使用「相册选择（系统文件选择器）」，或授予读取权限"), belowHead());
+            return;
+        }
+
+        folderNote.setText("扫描中…");
         bg.execute(new Runnable() {
             @Override
             public void run() {
-                final List<String> paths = PhotoStore.list(AlbumSettingsActivity.this, dir);
-                final int n = Math.min(6, paths.size());
+                final List<PhotoStore.MediaItem> items = PhotoStore.listMedia(AlbumSettingsActivity.this, sourceSpec);
+                int imgC = 0, vidC = 0, htmlC = 0;
+                for (PhotoStore.MediaItem it : items) {
+                    if (it.kind == PhotoStore.KIND_IMAGE) {
+                        imgC++;
+                    } else if (it.kind == PhotoStore.KIND_VIDEO) {
+                        vidC++;
+                    } else if (it.kind == PhotoStore.KIND_HTML) {
+                        htmlC++;
+                    }
+                }
+                final int n = Math.min(8, items.size());
                 final Bitmap[] bmps = new Bitmap[n];
                 for (int i = 0; i < n; i++) {
-                    bmps[i] = PhotoStore.load(paths.get(i), 220, 220);
+                    PhotoStore.MediaItem it = items.get(i);
+                    if (it.kind == PhotoStore.KIND_IMAGE) {
+                        bmps[i] = PhotoStore.loadBitmap(AlbumSettingsActivity.this, it.uri, 220, 220);
+                    } else if (it.kind == PhotoStore.KIND_VIDEO) {
+                        bmps[i] = PhotoStore.loadVideoFrame(AlbumSettingsActivity.this, it.uri);
+                    }
                 }
-                final String[] names = new String[n];
-                for (int i = 0; i < n; i++) {
-                    names[i] = paths.get(i);
-                }
+                final int fImg = imgC, fVid = vidC, fHtml = htmlC;
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
-                        showThumbs(bmps, names, paths.size());
+                        showPreviewItems(items, bmps, fImg, fVid, fHtml);
                     }
                 });
             }
         });
     }
 
-    private void showThumbs(Bitmap[] bmps, String[] paths, int total) {
+    private void showPreviewItems(List<PhotoStore.MediaItem> items, Bitmap[] bmps, int imgC, int vidC, int htmlC) {
         if (previewBox == null) {
             return;
         }
         while (previewBox.getChildCount() > 1) {
             previewBox.removeViewAt(1);
         }
-        folderNote.setText(total + " 张图片");
-        if (bmps.length == 0) {
-            previewBox.addView(hint("这个文件夹里没有图片（jpg/png/webp/bmp）"), belowHead());
+        if (items.isEmpty()) {
+            folderNote.setText("0 项可用");
+            previewBox.addView(hint("所选目录里没有支持的图片、视频或 HTML（其它文件已自动跳过）"), belowHead());
             return;
         }
+        List<String> parts = new ArrayList<String>();
+        if (imgC > 0) parts.add("图片 " + imgC);
+        if (vidC > 0) parts.add("视频 " + vidC);
+        if (htmlC > 0) parts.add("HTML " + htmlC);
+        String summary = "共 " + items.size() + " 项";
+        if (!parts.isEmpty()) {
+            StringBuilder sb = new StringBuilder(summary).append("（");
+            for (int i = 0; i < parts.size(); i++) {
+                if (i > 0) sb.append(" · ");
+                sb.append(parts.get(i));
+            }
+            sb.append("）");
+            summary = sb.toString();
+        }
+        folderNote.setText(summary);
+
         HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
         LinearLayout strip = Ui.row(this);
         strip.setPadding(0, 0, Ui.dp(16), 0);
         for (int i = 0; i < bmps.length; i++) {
-            final String p = paths[i];
+            final PhotoStore.MediaItem item = items.get(i);
             ThumbView tv = new ThumbView(this);
-            tv.setBitmap(bmps[i]);
+            String badge = item.kind == PhotoStore.KIND_VIDEO ? "视频"
+                    : (item.kind == PhotoStore.KIND_HTML ? "HTML" : "");
+            tv.setMedia(bmps[i], badge, item.name);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.dp(88), Ui.dp(88));
             lp.rightMargin = Ui.dp(8);
             strip.addView(tv, lp);
-            Ui.clickable(tv, new Runnable() {
-                @Override
-                public void run() {
-                    previewImage(p);
-                }
-            });
+            if (item.kind == PhotoStore.KIND_IMAGE) {
+                Ui.clickable(tv, new Runnable() {
+                    @Override
+                    public void run() {
+                        previewImage(item.uri);
+                    }
+                });
+            }
         }
         hs.addView(strip, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
@@ -486,7 +609,7 @@ public class AlbumSettingsActivity extends Activity {
         return Ui.text(this, text, Theme.T_SUB, Theme.TEXT_FAINT, Theme.regular());
     }
 
-    private void previewImage(String path) {
+    private void previewImage(final String uri) {
         final Dialog d = new Dialog(this);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         FrameLayout box = new FrameLayout(this);
@@ -495,8 +618,7 @@ public class AlbumSettingsActivity extends Activity {
         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
         box.addView(iv, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        TextView close = Ui.text(this, "点任意位置关闭", Theme.T_SUB, Theme.TEXT_FAINT,
-                Theme.regular());
+        TextView close = Ui.text(this, "点任意位置关闭", Theme.T_SUB, Theme.TEXT_FAINT, Theme.regular());
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         clp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
@@ -510,8 +632,7 @@ public class AlbumSettingsActivity extends Activity {
         d.show();
         w = d.getWindow();
         if (w != null) {
-            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT);
+            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
         }
         Ui.clickable(box, new Runnable() {
             @Override
@@ -522,7 +643,7 @@ public class AlbumSettingsActivity extends Activity {
         bg.execute(new Runnable() {
             @Override
             public void run() {
-                final Bitmap bmp = PhotoStore.load(path, 1280, 1280);
+                final Bitmap bmp = PhotoStore.loadBitmap(AlbumSettingsActivity.this, uri, 1280, 1280);
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
@@ -539,16 +660,21 @@ public class AlbumSettingsActivity extends Activity {
 
     private static final class ThumbView extends View {
         private Bitmap bmp;
+        private String badge = "";
+        private String title = "";
         private final Path clip = new Path();
         private final RectF rect = new RectF();
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         ThumbView(Context c) {
             super(c);
             setWillNotDraw(false);
         }
 
-        void setBitmap(Bitmap b) {
-            bmp = b;
+        void setMedia(Bitmap b, String badge, String title) {
+            this.bmp = b;
+            this.badge = badge == null ? "" : badge;
+            this.title = title == null ? "" : title;
             invalidate();
         }
 
@@ -572,12 +698,29 @@ public class AlbumSettingsActivity extends Activity {
                 canvas.drawBitmap(bmp, null, dst, null);
             } else {
                 canvas.drawColor(Theme.CARD_HI);
+                if (title.length() > 0) {
+                    paint.setColor(Theme.TEXT_DIM);
+                    paint.setTextSize(Theme.sp(10f));
+                    paint.setTextAlign(Paint.Align.CENTER);
+                    String show = title.length() > 8 ? title.substring(0, 7) + "…" : title;
+                    canvas.drawText(show, w * 0.5f, h * 0.68f, paint);
+                }
+            }
+            if (badge.length() > 0) {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xB8000000);
+                RectF bgRect = Ui.rect(Ui.dp(6), Ui.dp(6), Ui.dp(6 + badge.length() * 10 + 10), Ui.dp(23));
+                canvas.drawRoundRect(bgRect, Ui.dp(6), Ui.dp(6), paint);
+                paint.setColor(0xFFFFFFFF);
+                paint.setTextSize(Theme.sp(9.5f));
+                paint.setTextAlign(Paint.Align.CENTER);
+                canvas.drawText(badge, bgRect.centerX(), bgRect.centerY() + Ui.dp(3.3f), paint);
             }
             canvas.restore();
         }
     }
 
-    // ---------------------------------------------------------------- 结果
+    // ---------------------------------------------------------------- 选择器结果
 
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
@@ -585,51 +728,96 @@ public class AlbumSettingsActivity extends Activity {
         if (res != RESULT_OK || data == null) {
             return;
         }
-        if (req == REQ_FOLDER) {
+        if (req == REQ_TREE) {
+            Uri uri = data.getData();
+            if (uri != null) {
+                if (Build.VERSION.SDK_INT >= 19) {
+                    try {
+                        getContentResolver().takePersistableUriPermission(
+                                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                applyFolderSource(uri.toString(), "已选择系统相册目录（支持 HTML / 视频 / 图片）");
+            }
+        } else if (req == REQ_LEGACY_FOLDER) {
             String path = data.getStringExtra("path");
             if (path != null && path.length() > 0) {
-                Prefs.patch(this, "{\"album\":{\"enabled\":true,\"mode\":\"photos\",\"folder\":"
-                        + org.json.JSONObject.quote(path) + "}}");
-                folderRow.value(folderLabel());
-                loadPreview();
-                Toast2.show(this, "已切换为相册背景");
+                applyFolderSource(path, "已切换为相册目录");
             }
-        } else if (req == REQ_PICK_HTML || req == REQ_PICK_VIDEO) {
-            final Uri uri = data.getData();
+        } else if (req == REQ_SINGLE_FILE) {
+            Uri uri = data.getData();
             if (uri != null) {
-                importUriBackground(uri, req == REQ_PICK_HTML);
+                handleSingleFilePicked(uri);
             }
         }
     }
 
-    private void importUriBackground(final Uri uri, final boolean isHtml) {
-        Toast2.show(this, isHtml ? "正在导入 HTML 壁纸…" : "正在导入视频壁纸…");
+    private void applyFolderSource(String source, String toastMsg) {
+        try {
+            JSONObject alb = new JSONObject();
+            alb.put("enabled", true);
+            alb.put("mode", "photos");
+            alb.put("folder", source);
+            Prefs.patch(this, new JSONObject().put("album", alb));
+            refreshLabels();
+            loadPreview();
+            Toast2.show(this, toastMsg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void handleSingleFilePicked(final Uri uri) {
+        String name = PhotoStore.queryDisplayName(this, uri);
+        String mime = "";
+        try {
+            mime = getContentResolver().getType(uri);
+        } catch (Throwable ignored) {
+        }
+        final int kind = PhotoStore.classify(name.length() > 0 ? name : uri.toString(), mime);
+        if (kind == 0) {
+            Toast2.show(this, "不支持该文件格式，已自动跳过（仅支持 HTML / 视频 / 图片）");
+            return;
+        }
+        boolean persisted = false;
+        if (Build.VERSION.SDK_INT >= 19) {
+            try {
+                getContentResolver().takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                persisted = true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (persisted) {
+            applyFolderSource(uri.toString(), "已应用背景文件（重启不丢）");
+            return;
+        }
+        Toast2.show(this, "正在导入背景文件…");
+        final String origName = name;
         bg.execute(new Runnable() {
             @Override
             public void run() {
-                String origName = queryDisplayName(uri);
-                String ext = isHtml ? ".html" : pickVideoExt(origName);
-                final String fileName = (isHtml ? "html_" : "video_") + System.currentTimeMillis() + ext;
+                String ext = guessExt(origName, kind);
+                final String fileName = "bg_" + System.currentTimeMillis() + ext;
                 File dir = new File(getFilesDir(), "backgrounds");
                 if (!dir.exists()) {
                     dir.mkdirs();
                 }
                 File dst = new File(dir, fileName);
-                long limit = isHtml ? MAX_HTML_BYTES : MAX_VIDEO_BYTES;
                 boolean ok = false;
                 String err = "";
                 try (InputStream in = getContentResolver().openInputStream(uri);
                      FileOutputStream out = new FileOutputStream(dst)) {
                     if (in == null) {
-                        err = "无法打开所选文件";
+                        err = "无法读取所选文件";
                     } else {
                         byte[] buf = new byte[16384];
                         long total = 0;
                         int n;
                         while ((n = in.read(buf)) > 0) {
                             total += n;
-                            if (total > limit) {
-                                err = "文件过大，超过上限（" + (limit / (1024 * 1024)) + " MB）";
+                            if (total > MAX_IMPORT_BYTES) {
+                                err = "文件超过 64MB 上限";
                                 break;
                             }
                             out.write(buf, 0, n);
@@ -652,48 +840,27 @@ public class AlbumSettingsActivity extends Activity {
                                     "导入失败：" + (msg == null ? "未知错误" : msg));
                             return;
                         }
-                        try {
-                            org.json.JSONObject alb = new org.json.JSONObject();
-                            alb.put("enabled", true);
-                            alb.put("mode", isHtml ? "html" : "video");
-                            alb.put(isHtml ? "htmlSource" : "videoSource", "local://" + fileName);
-                            Prefs.patch(AlbumSettingsActivity.this,
-                                    new org.json.JSONObject().put("album", alb).toString());
-                            refreshSourceLabels();
-                            Toast2.show(AlbumSettingsActivity.this,
-                                    isHtml ? "HTML 壁纸已导入并启用" : "视频壁纸已导入并启用");
-                        } catch (Throwable ignored) {
-                        }
+                        applyFolderSource("local://" + fileName, "已导入并启用壁纸");
                     }
                 });
             }
         });
     }
 
-    private String queryDisplayName(Uri uri) {
-        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
-            if (c != null && c.moveToFirst()) {
-                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                if (idx >= 0) {
-                    return c.getString(idx);
-                }
+    private static String guessExt(String name, int kind) {
+        if (name != null) {
+            int dot = name.lastIndexOf('.');
+            if (dot >= 0 && dot + 1 < name.length() && name.length() - dot <= 8) {
+                return name.substring(dot).toLowerCase(Locale.ROOT);
             }
-        } catch (Throwable ignored) {
         }
-        return "";
-    }
-
-    private static String pickVideoExt(String name) {
-        if (name == null) {
+        if (kind == PhotoStore.KIND_VIDEO) {
             return ".mp4";
         }
-        String low = name.toLowerCase(Locale.ROOT);
-        for (String ext : new String[]{".mp4", ".webm", ".mkv", ".mov", ".m4v"}) {
-            if (low.endsWith(ext)) {
-                return ext;
-            }
+        if (kind == PhotoStore.KIND_HTML) {
+            return ".html";
         }
-        return ".mp4";
+        return ".jpg";
     }
 
     @Override
@@ -704,7 +871,31 @@ public class AlbumSettingsActivity extends Activity {
         }
     }
 
-    /** 滑块节流：~60ms 一次，松手后补最后一次。 */
+    private static IOSSwitch findSwitch(View v) {
+        if (v instanceof IOSSwitch) {
+            return (IOSSwitch) v;
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                IOSSwitch s = findSwitch(g.getChildAt(i));
+                if (s != null) {
+                    return s;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int indexOf(String[] arr, String target) {
+        for (int i = 0; i < arr.length; i++) {
+            if (arr[i].equals(target)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
     private static final class Throttle {
         private final Handler h = new Handler(Looper.getMainLooper());
         private long last;

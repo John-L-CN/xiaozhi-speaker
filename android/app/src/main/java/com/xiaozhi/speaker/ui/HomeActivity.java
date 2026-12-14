@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
+import android.graphics.drawable.ColorDrawable;
 import android.media.AudioManager;
 import android.media.ToneGenerator;
 import android.os.Build;
@@ -54,6 +55,8 @@ public class HomeActivity extends Activity {
     private static final int L_LAND_PLAYER = 2;
     private static final int L_LAND_CAPTION = 3;
     private static final int L_PORTRAIT_ACTIVE = 4;
+    private static final long CAPTION_IDLE_HIDE_MS = 10_000L;
+    private static final long PLAYER_PAUSE_HIDE_MS = 15_000L;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable tick = new Runnable() {
@@ -94,6 +97,25 @@ public class HomeActivity extends Activity {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
     };
+    private final Runnable hideCaptionIdle = new Runnable() {
+        @Override
+        public void run() {
+            if (StatusOrb.SLEEP.equals(orbState) && captions != null) {
+                captions.dismissIdle();
+                updateStageLayout(false);
+            }
+        }
+    };
+    private final Runnable hidePlayerPaused = new Runnable() {
+        @Override
+        public void run() {
+            if (MusicPlayer.get(HomeActivity.this).isPaused() && applePlayer != null) {
+                playerPausedHidden = true;
+                applePlayer.setVisibility(View.GONE);
+                updateStageLayout(false);
+            }
+        }
+    };
 
     private FrameLayout root;
     private AlbumView album;
@@ -123,6 +145,7 @@ public class HomeActivity extends Activity {
     private String orbState = StatusOrb.SLEEP;
     private boolean appliedDark;
     private boolean siriEffectsOn = true;
+    private boolean playerPausedHidden;
     private int lastLayoutMode = -1;
 
     private final Prefs.Listener prefsListener = new Prefs.Listener() {
@@ -179,7 +202,8 @@ public class HomeActivity extends Activity {
         super.onCreate(savedInstanceState);
         Theme.apply(this);
         appliedDark = Theme.isDark();
-        Theme.applySystemBars(this);
+        getWindow().setBackgroundDrawable(new ColorDrawable(Theme.BG));
+        Ui.fullscreen(this);
         buildUi();
         bindListeners();
 
@@ -573,6 +597,16 @@ public class HomeActivity extends Activity {
             }
 
             @Override
+            public boolean onSingleTapConfirmed(MotionEvent e) {
+                if (playerPausedHidden && MusicPlayer.get(HomeActivity.this).isPaused()) {
+                    playerPausedHidden = false;
+                    syncNowPlaying();
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
             public boolean onDoubleTap(MotionEvent e) {
                 toggleChrome();
                 return true;
@@ -886,11 +920,21 @@ public class HomeActivity extends Activity {
         if (siriOverlay != null) {
             siriOverlay.setState(orbState);
         }
+        ui.removeCallbacks(hideCaptionIdle);
         if (StatusOrb.WAKED.equals(orbState) || StatusOrb.LISTENING.equals(orbState)) {
             captions.markNewTurn();
+        } else if (StatusOrb.SLEEP.equals(orbState)) {
+            scheduleCaptionAutoHideIfSleeping();
         }
         syncMicDbLoop();
         syncChrome();
+    }
+
+    private void scheduleCaptionAutoHideIfSleeping() {
+        ui.removeCallbacks(hideCaptionIdle);
+        if (StatusOrb.SLEEP.equals(orbState) && captions != null && captions.getVisibility() == View.VISIBLE) {
+            ui.postDelayed(hideCaptionIdle, CAPTION_IDLE_HIDE_MS);
+        }
     }
 
     private void syncMicDbLoop() {
@@ -908,7 +952,21 @@ public class HomeActivity extends Activity {
 
     private void syncNowPlaying() {
         MusicPlayer mp = MusicPlayer.get(this);
-        applePlayer.render(mp);
+        ui.removeCallbacks(hidePlayerPaused);
+        if (!mp.isActive()) {
+            playerPausedHidden = false;
+            applePlayer.render(mp);
+        } else if (mp.isPaused()) {
+            if (playerPausedHidden) {
+                applePlayer.setVisibility(View.GONE);
+            } else {
+                applePlayer.render(mp);
+                ui.postDelayed(hidePlayerPaused, PLAYER_PAUSE_HIDE_MS);
+            }
+        } else {
+            playerPausedHidden = false;
+            applePlayer.render(mp);
+        }
         updateStageLayout(false);
         ui.removeCallbacks(progressTick);
         if (mp.isPlaying()) {
@@ -939,16 +997,20 @@ public class HomeActivity extends Activity {
                 orb.setConnectionStatus(o.optString("state", ""), o.optString("msg", ""));
             }
         } else if ("music_state".equals(type)) {
+            playerPausedHidden = false;
             syncNowPlaying();
         } else if ("asr_partial".equals(type)) {
+            ui.removeCallbacks(hideCaptionIdle);
             if (subtitlesOn() && o != null) {
                 captions.showPartialUser(o.optString("text", ""));
             }
         } else if ("asr_final".equals(type)) {
+            ui.removeCallbacks(hideCaptionIdle);
             if (subtitlesOn() && o != null) {
                 captions.addUser(o.optString("text", ""));
             }
         } else if ("reply_delta".equals(type)) {
+            ui.removeCallbacks(hideCaptionIdle);
             if (subtitlesOn() && o != null) {
                 captions.appendReply(o.optString("text", ""));
             }
@@ -956,6 +1018,7 @@ public class HomeActivity extends Activity {
             if (subtitlesOn() && o != null) {
                 captions.finalizeReply(o.optString("text", ""));
             }
+            scheduleCaptionAutoHideIfSleeping();
         } else if ("weather".equals(type)) {
             if (o != null) {
                 hasWeather = true;
@@ -975,11 +1038,26 @@ public class HomeActivity extends Activity {
     }
 
     private void resetScreenTimer() {
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         ui.removeCallbacks(screenOff);
+        boolean keepOn = Prefs.getBool(this, "ui.keepScreenOn", true);
         int min = Prefs.getInt(this, "ui.screenOffMin", 0);
-        if (min > 0) {
-            ui.postDelayed(screenOff, min * 60000L);
+        if (keepOn) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            return;
+        }
+        if (min <= 0) {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            return;
+        }
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        ui.postDelayed(screenOff, min * 60000L);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            Ui.fullscreen(this);
         }
     }
 
@@ -997,6 +1075,7 @@ public class HomeActivity extends Activity {
             recreate();
             return;
         }
+        Ui.fullscreen(this);
         ui.removeCallbacks(tick);
         ui.post(tick);
         album.resume();
@@ -1007,9 +1086,11 @@ public class HomeActivity extends Activity {
         updateOverlays();
         syncChrome();
         syncNowPlaying();
+        scheduleCaptionAutoHideIfSleeping();
         syncMicDbLoop();
         syncWebHint();
         updateStageLayout(true);
+        resetScreenTimer();
     }
 
     @Override
@@ -1019,6 +1100,8 @@ public class HomeActivity extends Activity {
         ui.removeCallbacks(progressTick);
         ui.removeCallbacks(micDbTick);
         ui.removeCallbacks(screenOff);
+        ui.removeCallbacks(hideCaptionIdle);
+        ui.removeCallbacks(hidePlayerPaused);
         if (siriOverlay != null) {
             siriOverlay.pause();
         }

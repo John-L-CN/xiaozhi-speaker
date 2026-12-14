@@ -28,11 +28,11 @@ public final class Prefs {
 
     /** 与 rust/core/src/config.rs 的 Default 实现保持一致。 */
     private static final String DEFAULTS = "{"
-            + "\"wake\":{\"enabled\":true,\"threshold\":0.62,\"sensitivity\":0.5,\"cooldownMs\":1200,"
+            + "\"wake\":{\"enabled\":true,\"threshold\":0.604,\"sensitivity\":0.62,\"cooldownMs\":1200,"
             + "\"words\":[\"小智小智\",\"小智同学\",\"你好小智\"]},"
             + "\"dialog\":{\"continuous\":true,\"followupMs\":6000,\"maxTurns\":12,\"bargeIn\":\"keyword\","
             + "\"bargeRatio\":1.55,\"bargeMinMs\":200,\"bargeGraceMs\":350},"
-            + "\"audio\":{\"inputGain\":2.2,\"aec\":true,\"sampleRate\":16000},"
+            + "\"audio\":{\"inputGain\":2.2,\"autoGain\":true,\"aec\":true,\"sampleRate\":16000},"
             + "\"asr\":{\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
             + "\"llm\":{\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"gpt-4o-mini\","
             + "\"systemPrompt\":\"你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
@@ -41,8 +41,9 @@ public final class Prefs {
             + "\"voice\":\"alloy\",\"speed\":1.0,\"rate\":0.5},"
             + "\"weather\":{\"city\":\"北京\",\"lat\":39.9042,\"lon\":116.4074,\"refreshMin\":30,\"unit\":\"c\"},"
             + "\"ui\":{\"subtitles\":true,\"captionLines\":6,\"clock24h\":true,\"brightness\":0.85,"
-            + "\"nightDim\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\",\"theme\":\"dark\",\"siriEffects\":true},"
-            + "\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\",\"videoSource\":\"\",\"folder\":\"\",\"intervalSec\":20,\"shuffle\":true,"
+            + "\"nightDim\":true,\"keepScreenOn\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\",\"theme\":\"dark\",\"siriEffects\":true},"
+            + "\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\",\"videoSource\":\"\",\"folder\":\"\","
+            + "\"scaleMode\":\"cover\",\"transition\":\"fade\",\"motion\":\"ken_burns\",\"intervalSec\":20,\"shuffle\":true,"
             + "\"kenBurns\":true,\"dim\":0.22},"
             + "\"music\":{\"mode\":\"lx_api\",\"source\":\"kw\",\"quality\":\"320k\",\"sourceName\":\"\",\"apiKey\":\"\","
             + "\"base\":\"\",\"searchPath\":\"/search?keyword={keyword}&source={source}&page=1&limit={limit}\","
@@ -65,8 +66,9 @@ public final class Prefs {
      * 3 = 端侧仅保留三组唤醒词，识别默认走小智云端 Opus（低配老设备免 43MB 模型与识别超时）
      * 4 = 升级打断回声门默认值、清洗异常洛雪音源地址并迁移多音源/绘本默认结构
      * 5 = 提升默认麦克风增益至 ×2.2 与更容易打断、开启 Siri 动效/增大字幕、默认开启星月夜 HTML 背景
+     * 6 = 开启远场自适应 AGC、默认屏幕常亮、壁纸缩放/切换/画面特效字段、提高默认唤醒灵敏度至 0.62
      */
-    private static final int MIG_VERSION = 5;
+    private static final int MIG_VERSION = 6;
 
     private Prefs() {
     }
@@ -296,6 +298,33 @@ public final class Prefs {
                             alb.put("videoSource", "");
                         }
                         alb.put("dim", 0.22);
+                    }
+                }
+            }
+            if (mig < 6) {
+                JSONObject aud = cfg.optJSONObject("audio");
+                if (aud != null && !aud.has("autoGain")) {
+                    aud.put("autoGain", true);
+                }
+                JSONObject wk = cfg.optJSONObject("wake");
+                if (wk != null && Math.abs(wk.optDouble("sensitivity", 0.62) - 0.5) < 0.005) {
+                    wk.put("sensitivity", 0.62);
+                    wk.put("threshold", 0.604);
+                }
+                JSONObject u = cfg.optJSONObject("ui");
+                if (u != null && !u.has("keepScreenOn")) {
+                    u.put("keepScreenOn", true);
+                }
+                JSONObject alb = cfg.optJSONObject("album");
+                if (alb != null) {
+                    if (!alb.has("scaleMode")) {
+                        alb.put("scaleMode", "cover");
+                    }
+                    if (!alb.has("transition")) {
+                        alb.put("transition", "fade");
+                    }
+                    if (!alb.has("motion")) {
+                        alb.put("motion", alb.optBoolean("kenBurns", true) ? "ken_burns" : "none");
                     }
                 }
             }

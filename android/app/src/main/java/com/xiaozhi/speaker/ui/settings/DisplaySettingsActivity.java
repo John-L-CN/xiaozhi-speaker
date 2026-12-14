@@ -16,7 +16,9 @@ import com.xiaozhi.speaker.ui.kit.SettingsPage;
 import com.xiaozhi.speaker.ui.kit.SettingsRow;
 import com.xiaozhi.speaker.ui.kit.SettingsSection;
 import com.xiaozhi.speaker.ui.kit.Theme;
+import com.xiaozhi.speaker.ui.kit.Toast2;
 import com.xiaozhi.speaker.ui.kit.Ui;
+import com.xiaozhi.speaker.util.LauncherHelper;
 
 import java.util.Locale;
 
@@ -36,6 +38,9 @@ public class DisplaySettingsActivity extends Activity {
     private SettingsRow lineRow;
     private SettingsRow brightRow;
     private SettingsRow offRow;
+    private IOSSwitch keepOnSwitch;
+    private IOSSwitch launcherSwitch;
+    private SettingsRow homeChooserRow;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -49,9 +54,16 @@ public class DisplaySettingsActivity extends Activity {
         buildCaptionSection();
         buildScreenSection();
         buildClockSection();
+        buildLauncherSection();
 
-        page.note("字幕只在有对话时出现，行数越多越占地方；极简白底与纯黑深色适配老旧屏幕高对比。");
-        page.note("亮度是实时预览，松手就记住；息屏时间设成「常亮」时屏幕不会自己关。");
+        page.note("字幕只在有对话时出现，不说话约 10 秒自动隐藏；暂停音乐约 15 秒后播放控件也会收起，点屏幕即可唤出。");
+        page.note("亮度是实时预览；关闭「屏幕常亮」后将遵循息屏时间或系统休眠策略。");
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshLauncherRows();
     }
 
     // ---------------------------------------------------------------- 外观主题
@@ -150,6 +162,15 @@ public class DisplaySettingsActivity extends Activity {
                 });
         brightRow.subtitle(Math.round(b * 100) + "%");
 
+        SettingsRow keepRow = sec.switchRow(IconDraw.SUN, "屏幕常亮", "首页展示时钟与壁纸时保持屏幕始终点亮",
+                Prefs.getBool(this, "ui.keepScreenOn", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(DisplaySettingsActivity.this, "ui.keepScreenOn", checked);
+                    }
+                });
+        keepOnSwitch = findSwitch(keepRow);
+
         sec.switchRow(IconDraw.MOON, "夜间自动变暗", "夜里把画面压暗，避免刺眼",
                 Prefs.getBool(this, "ui.nightDim", true), new IOSSwitch.OnCheckedChange() {
                     @Override
@@ -171,6 +192,11 @@ public class DisplaySettingsActivity extends Activity {
                     }
                 }
                 Prefs.setInt(DisplaySettingsActivity.this, "ui.screenOffMin", next);
+                boolean keep = next <= 0;
+                Prefs.setBool(DisplaySettingsActivity.this, "ui.keepScreenOn", keep);
+                if (keepOnSwitch != null) {
+                    keepOnSwitch.setChecked(keep, false);
+                }
                 offRow.value(offLabel(next));
             }
         });
@@ -205,6 +231,77 @@ public class DisplaySettingsActivity extends Activity {
                                 CLOCK_STYLES[index]);
                     }
                 });
+    }
+
+    // ---------------------------------------------------------------- 系统桌面
+
+    private void buildLauncherSection() {
+        SettingsSection sec = page.section("系统桌面");
+        SettingsRow swRow = sec.switchRow(IconDraw.INFO, "接管系统桌面（设为开机主屏）",
+                "开启后可作为设备主屏幕，按 Home 键直接回到小智音箱",
+                LauncherHelper.isLauncherEnabled(this), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        LauncherHelper.setLauncherEnabled(DisplaySettingsActivity.this, checked);
+                        refreshLauncherRows();
+                        if (checked) {
+                            Toast2.show(DisplaySettingsActivity.this, "请在系统弹窗中选择小智音箱为默认桌面");
+                            LauncherHelper.openHomeChooser(DisplaySettingsActivity.this);
+                        } else {
+                            Toast2.show(DisplaySettingsActivity.this, "已取消桌面接管，恢复原系统桌面");
+                        }
+                    }
+                });
+        launcherSwitch = findSwitch(swRow);
+
+        homeChooserRow = sec.valueRow(IconDraw.GEAR, "默认主屏幕状态", "", new Runnable() {
+            @Override
+            public void run() {
+                if (!LauncherHelper.isLauncherEnabled(DisplaySettingsActivity.this)) {
+                    LauncherHelper.setLauncherEnabled(DisplaySettingsActivity.this, true);
+                    refreshLauncherRows();
+                }
+                if (!LauncherHelper.openHomeChooser(DisplaySettingsActivity.this)) {
+                    Toast2.show(DisplaySettingsActivity.this, "请到系统设置 -> 应用 -> 默认应用中切换主屏幕");
+                }
+            }
+        });
+        refreshLauncherRows();
+    }
+
+    private void refreshLauncherRows() {
+        boolean enabled = LauncherHelper.isLauncherEnabled(this);
+        if (launcherSwitch != null) {
+            launcherSwitch.setChecked(enabled, false);
+        }
+        if (homeChooserRow != null) {
+            if (!enabled) {
+                homeChooserRow.value("未开启");
+                homeChooserRow.subtitle("开启上方开关后点击此处去设为默认桌面");
+            } else if (LauncherHelper.isDefaultLauncher(this)) {
+                homeChooserRow.value("已是默认桌面");
+                homeChooserRow.subtitle("点击可切换回系统原本桌面");
+            } else {
+                homeChooserRow.value("去设默认 →");
+                homeChooserRow.subtitle("点击立即打开系统默认桌面选择器");
+            }
+        }
+    }
+
+    private static IOSSwitch findSwitch(android.view.View v) {
+        if (v instanceof IOSSwitch) {
+            return (IOSSwitch) v;
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                IOSSwitch s = findSwitch(g.getChildAt(i));
+                if (s != null) {
+                    return s;
+                }
+            }
+        }
+        return null;
     }
 
     @Override

@@ -126,6 +126,7 @@ public class MusicSettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        syncInputsFromPrefs();
         refreshSummary();
         renderSources();
         updateBookSummary();
@@ -836,7 +837,41 @@ public class MusicSettingsActivity extends Activity {
 
     private void patchPrefsField(String key, String value) {
         try {
-            Prefs.patch(this, new JSONObject().put("music", new JSONObject().put(key, value)));
+            JSONObject curMusic = Prefs.config(this).optJSONObject("music");
+            JSONObject patch = new JSONObject().put(key, value);
+            if (curMusic != null) {
+                String activeId = curMusic.optString("activeSourceId", "");
+                JSONArray srcs = curMusic.optJSONArray("sources");
+                if (activeId.length() > 0 && srcs != null) {
+                    JSONArray nextSrcs = new JSONArray();
+                    boolean changed = false;
+                    for (int i = 0; i < srcs.length(); i++) {
+                        JSONObject orig = srcs.optJSONObject(i);
+                        if (orig == null) {
+                            continue;
+                        }
+                        JSONObject copy = new JSONObject(orig.toString());
+                        if (activeId.equals(copy.optString("id", ""))) {
+                            String mode = copy.optString("mode", "");
+                            JSONArray plats = copy.optJSONArray("platforms");
+                            boolean multiPlatScript = "lx_script".equals(mode)
+                                    && (plats == null || plats.length() != 1);
+                            if ("quality".equals(key)) {
+                                copy.put("quality", value);
+                                changed = true;
+                            } else if ("source".equals(key) && !multiPlatScript && !"direct".equals(mode)) {
+                                copy.put("source", value);
+                                changed = true;
+                            }
+                        }
+                        nextSrcs.put(copy);
+                    }
+                    if (changed) {
+                        patch.put("sources", nextSrcs);
+                    }
+                }
+            }
+            Prefs.patch(this, new JSONObject().put("music", patch));
         } catch (Throwable ignored) {
         }
     }

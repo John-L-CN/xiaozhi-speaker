@@ -134,4 +134,33 @@ public class WebConfigHelperTest {
         assertEquals("clip.mp4", WebConfigHelper.safeBackgroundFileName("../clip", "video"));
         assertEquals("loop.webm", WebConfigHelper.safeBackgroundFileName("loop.webm", "video"));
     }
+
+    @Test
+    public void sanitizesAutoGainKeepScreenOnAndAlbumScaleEffects() throws Exception {
+        JSONObject patch = new JSONObject()
+                .put("audio", new JSONObject().put("autoGain", false))
+                .put("ui", new JSONObject().put("keepScreenOn", false))
+                .put("album", new JSONObject()
+                        .put("mode", "auto")
+                        .put("scaleMode", "fit_blur")
+                        .put("transition", "zoom_fade")
+                        .put("motion", "zoom_in"));
+        JSONObject clean = WebConfigHelper.sanitizePatch(patch, new JSONObject());
+        assertEquals(false, clean.getJSONObject("audio").getBoolean("autoGain"));
+        assertEquals(false, clean.getJSONObject("ui").getBoolean("keepScreenOn"));
+        JSONObject alb = clean.getJSONObject("album");
+        assertEquals("auto", alb.getString("mode"));
+        assertEquals("fit_blur", alb.getString("scaleMode"));
+        assertEquals("zoom_fade", alb.getString("transition"));
+        assertEquals("zoom_in", alb.getString("motion"));
+
+        JSONObject bad = new JSONObject().put("album", new JSONObject()
+                .put("scaleMode", "stretch_bad")
+                .put("transition", "warp")
+                .put("motion", "spin"));
+        JSONObject norm = WebConfigHelper.sanitizePatch(bad, new JSONObject());
+        assertEquals("cover", norm.getJSONObject("album").getString("scaleMode"));
+        assertEquals("fade", norm.getJSONObject("album").getString("transition"));
+        assertEquals("ken_burns", norm.getJSONObject("album").getString("motion"));
+    }
 }

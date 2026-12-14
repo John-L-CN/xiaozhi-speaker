@@ -39,10 +39,10 @@ impl Default for VadConfig {
             sample_rate: 16000,
             frame_ms: 20,
             noise_adapt: 0.05,
-            speech_ratio: 3.2,
+            speech_ratio: 2.4,
             min_speech_ms: 120,
             hangover_ms: 500,
-            abs_floor_db: -50.0,
+            abs_floor_db: -56.0,
         }
     }
 }

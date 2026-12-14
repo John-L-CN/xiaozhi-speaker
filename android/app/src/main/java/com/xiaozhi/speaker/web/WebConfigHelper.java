@@ -76,8 +76,13 @@ public final class WebConfigHelper {
         }
 
         JSONObject audio = p.optJSONObject("audio");
-        if (audio != null && audio.has("inputGain")) {
-            audio.put("inputGain", round(clamp(audio.optDouble("inputGain", 2.2), 0.5, 4.0), 2));
+        if (audio != null) {
+            if (audio.has("inputGain")) {
+                audio.put("inputGain", round(clamp(audio.optDouble("inputGain", 2.2), 0.5, 4.0), 2));
+            }
+            if (audio.has("autoGain")) {
+                audio.put("autoGain", audio.optBoolean("autoGain", true));
+            }
         }
 
         JSONObject llm = p.optJSONObject("llm");
@@ -138,6 +143,9 @@ public final class WebConfigHelper {
             if (ui.has("brightness")) {
                 ui.put("brightness", round(clamp(ui.optDouble("brightness", 0.85), 0.3, 1.0), 3));
             }
+            if (ui.has("keepScreenOn")) {
+                ui.put("keepScreenOn", ui.optBoolean("keepScreenOn", true));
+            }
             if (ui.has("screenOffMin")) {
                 ui.put("screenOffMin", clampInt(ui.optInt("screenOffMin", 0), 0, 120));
             }
@@ -162,7 +170,7 @@ public final class WebConfigHelper {
             if (album.has("mode")) {
                 String am = album.optString("mode", "html").trim().toLowerCase(Locale.US);
                 if (!"html".equals(am) && !"video".equals(am)
-                        && !"photos".equals(am) && !"none".equals(am)) {
+                        && !"photos".equals(am) && !"auto".equals(am) && !"none".equals(am)) {
                     am = "html";
                 }
                 album.put("mode", am);
@@ -172,6 +180,29 @@ public final class WebConfigHelper {
             }
             if (album.has("videoSource")) {
                 album.put("videoSource", album.optString("videoSource", "").trim());
+            }
+            if (album.has("scaleMode")) {
+                String sm = album.optString("scaleMode", "cover").trim().toLowerCase(Locale.US);
+                if (!"fit_blur".equals(sm) && !"contain".equals(sm)) {
+                    sm = "cover";
+                }
+                album.put("scaleMode", sm);
+            }
+            if (album.has("transition")) {
+                String tr = album.optString("transition", "fade").trim().toLowerCase(Locale.US);
+                if (!"slide".equals(tr) && !"zoom_fade".equals(tr)
+                        && !"push".equals(tr) && !"random".equals(tr) && !"none".equals(tr)) {
+                    tr = "fade";
+                }
+                album.put("transition", tr);
+            }
+            if (album.has("motion")) {
+                String mo = album.optString("motion", "ken_burns").trim().toLowerCase(Locale.US);
+                if (!"zoom_in".equals(mo) && !"zoom_out".equals(mo)
+                        && !"float".equals(mo) && !"random".equals(mo) && !"none".equals(mo)) {
+                    mo = "ken_burns";
+                }
+                album.put("motion", mo);
             }
             if (album.has("intervalSec")) {
                 album.put("intervalSec", clampInt(album.optInt("intervalSec", 20), 5, 120));

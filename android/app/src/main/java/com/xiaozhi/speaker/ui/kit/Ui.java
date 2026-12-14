@@ -156,10 +156,26 @@ public final class Ui {
         }
     }
 
-    /** 全屏（时钟/响铃页用）。 */
+    /** 沉浸式全屏（隐藏状态栏、导航栏与小白条，支持刘海/挖孔屏与 Android 11+ 手势呼出）。 */
     @SuppressWarnings("deprecation")
     public static void fullscreen(android.app.Activity a) {
+        if (a == null) {
+            return;
+        }
         android.view.Window w = a.getWindow();
+        if (w == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            Api28.shortEdges(w);
+        }
+        if (Build.VERSION.SDK_INT >= 21) {
+            Api21.transparentBars(w);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            Api30.hideBars(w);
+            return;
+        }
         w.addFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN);
         int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                 | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
@@ -170,6 +186,38 @@ public final class Ui {
             flags |= View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
         }
         w.getDecorView().setSystemUiVisibility(flags);
+    }
+
+    private static final class Api21 {
+        static void transparentBars(android.view.Window w) {
+            w.clearFlags(android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                    | android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+            w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            w.setStatusBarColor(0x00000000);
+            w.setNavigationBarColor(0x00000000);
+        }
+    }
+
+    private static final class Api28 {
+        static void shortEdges(android.view.Window w) {
+            android.view.WindowManager.LayoutParams lp = w.getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            w.setAttributes(lp);
+        }
+    }
+
+    private static final class Api30 {
+        static void hideBars(android.view.Window w) {
+            w.setDecorFitsSystemWindows(false);
+            android.view.WindowInsetsController ctrl = w.getInsetsController();
+            if (ctrl != null) {
+                ctrl.hide(android.view.WindowInsets.Type.statusBars()
+                        | android.view.WindowInsets.Type.navigationBars());
+                ctrl.setSystemBarsBehavior(
+                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        }
     }
 
     public static void bg(View v, Drawable d) {

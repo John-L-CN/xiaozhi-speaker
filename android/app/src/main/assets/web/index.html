@@ -310,6 +310,13 @@
             <div class="card-title">麦克风与音频采集</div>
             <div class="row">
               <div class="row-info">
+                <div class="row-title">自动增益（远场 AGC）</div>
+                <div class="row-sub">自动抬升远距离/轻声语音至清晰电平（最高 +30 dB 柔和限幅）</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="audio.autoGain"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
                 <div class="row-title">输入增益</div>
                 <div class="row-sub" id="audio-gain-label">×2.20</div>
               </div>
@@ -635,6 +642,13 @@
               <input type="range" min="0.3" max="1" step="0.05" data-cfg="ui.brightness">
             </div>
             <div class="row">
+              <div class="row-info">
+                <div class="row-title">屏幕常亮</div>
+                <div class="row-sub">首页展示时钟与壁纸时保持屏幕持续点亮</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="ui.keepScreenOn"><span class="slider"></span></label>
+            </div>
+            <div class="row">
               <div class="row-info"><div class="row-title">夜间自动变暗</div></div>
               <label class="switch"><input type="checkbox" data-cfg="ui.nightDim"><span class="slider"></span></label>
             </div>
@@ -705,6 +719,39 @@
                 <div class="row-sub" id="album-dim-label">22%</div>
               </div>
               <input type="range" min="0" max="0.8" step="0.05" data-cfg="album.dim">
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">画面缩放方式</div>
+                <div class="row-sub">模糊填充：主体完整居中，周边使用放大模糊后的当前画面</div>
+              </div>
+              <div class="seg" data-seg="album.scaleMode">
+                <button data-val="cover">裁剪铺满</button>
+                <button data-val="fit_blur">模糊填充</button>
+                <button data-val="contain">完整居中</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">照片切换特效</div></div>
+              <select data-cfg="album.transition" style="width:140px;">
+                <option value="fade">淡入淡出</option>
+                <option value="slide">左右滑动</option>
+                <option value="zoom_fade">缩放淡入</option>
+                <option value="push">平滑推入</option>
+                <option value="random">随机特效</option>
+                <option value="none">无特效</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">画面自身特效</div></div>
+              <select data-cfg="album.motion" style="width:140px;">
+                <option value="ken_burns">经典推拉</option>
+                <option value="zoom_in">缓慢放大</option>
+                <option value="zoom_out">缓慢缩小</option>
+                <option value="float">轻柔漂浮</option>
+                <option value="random">随机特效</option>
+                <option value="none">静止不动</option>
+              </select>
             </div>
             <div class="row">
               <div class="row-info"><div class="row-title">随机播放</div></div>

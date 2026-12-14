@@ -44,6 +44,8 @@ public final class AudioInput {
     private volatile boolean active;        // 当前是否真的在读
     private volatile AudioRecord rec;       // 当前实例（供 stop 打断阻塞读）
     private volatile float gain = 1f;
+    private volatile boolean autoGainOn = true;
+    private final AutoGain autoGain = new AutoGain();
     private volatile boolean aecWanted = true;
     private volatile boolean voiceSession;
     private volatile boolean kwsMuted;
@@ -70,6 +72,8 @@ public final class AudioInput {
         }
         want = true;
         gain = clampGain(Prefs.getFloat(app, "audio.inputGain", 2.2f));
+        autoGainOn = Prefs.getBool(app, "audio.autoGain", true);
+        autoGain.reset();
         aecWanted = Prefs.getBool(app, "audio.aec", true);
         kwsOn = Prefs.getBool(app, "wake.enabled", true);
         Thread t = new Thread(new Runnable() {
@@ -117,9 +121,24 @@ public final class AudioInput {
         return levelDb;
     }
 
-    /** 设置输入增益（0.5~2.0），下一帧生效。 */
+    /** 设置输入增益（0.5~4.0），下一帧生效。 */
     public void setGain(float g) {
         gain = clampGain(g);
+    }
+
+    /** 是否启用远场自适应自动增益（AGC）。 */
+    public void setAutoGain(boolean on) {
+        if (autoGainOn != on) {
+            autoGainOn = on;
+            if (!on) {
+                autoGain.reset();
+            }
+        }
+    }
+
+    /** TTS 播报期间冻结 AGC 步进，防止外放回声破坏回声门比例。 */
+    public void setSpeaking(boolean speaking) {
+        autoGain.setFrozen(speaking);
     }
 
     /** 设置是否启用硬件回声消除（正在通话链路时立即重开切换）。 */
@@ -228,6 +247,9 @@ public final class AudioInput {
                         }
                         filled = 0;
                         applyGain(FRAME);
+                        if (autoGainOn) {
+                            autoGain.process(frame, FRAME);
+                        }
                         if (paused) {
                             continue;
                         }
@@ -314,14 +336,14 @@ public final class AudioInput {
         }
     }
 
-    /** 打开 AudioRecord：通话会话时优先 VOICE_COMMUNICATION（HAL AEC/NS/AGC），待机时走 VOICE_RECOGNITION/MIC。 */
+    /** 打开 AudioRecord：通话会话时优先 VOICE_COMMUNICATION（HAL AEC/NS/AGC），待机优先 MIC 避免 VOICE_RECOGNITION 过度衰减远场拾音。 */
     private AudioRecord openRecord(boolean useVoiceComm, int[] outSource) {
         int minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         // 至少容纳两帧，避免 HAL 供给抖动导致 read 结果不足
         int bufBytes = Math.max(minBuf > 0 ? minBuf : FRAME * 2, FRAME * 2 * 2);
         int[] candidates = useVoiceComm
-                ? new int[]{MediaRecorder.AudioSource.VOICE_COMMUNICATION, MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC}
-                : new int[]{MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC};
+                ? new int[]{MediaRecorder.AudioSource.VOICE_COMMUNICATION, MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.DEFAULT, MediaRecorder.AudioSource.VOICE_RECOGNITION}
+                : new int[]{MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.DEFAULT, MediaRecorder.AudioSource.VOICE_RECOGNITION};
         for (int src : candidates) {
             AudioRecord r = tryOpen(src, bufBytes);
             if (r != null) {

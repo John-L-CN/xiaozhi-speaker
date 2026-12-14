@@ -340,7 +340,7 @@
   }
 
   function updateSliderLabels() {
-    const sens = parseFloat($('[data-cfg="wake.sensitivity"]').value || "0.5");
+    const sens = parseFloat($('[data-cfg="wake.sensitivity"]').value || "0.62");
     $("#wake-sens-label").textContent = "灵敏度 " + sens.toFixed(2) + " · 阈值 " + (0.74 - 0.22 * sens).toFixed(3);
     const gain = parseFloat($('[data-cfg="audio.inputGain"]').value || "2.2");
     $("#audio-gain-label").textContent = "×" + gain.toFixed(2);
