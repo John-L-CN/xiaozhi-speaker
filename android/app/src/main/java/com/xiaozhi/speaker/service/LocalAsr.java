@@ -2,7 +2,6 @@ package com.xiaozhi.speaker.service;
 
 import android.content.Context;
 import android.os.Build;
-import android.util.Log;
 
 import com.k2fsa.sherpa.onnx.FeatureConfig;
 import com.k2fsa.sherpa.onnx.OfflineModelConfig;
@@ -13,6 +12,7 @@ import com.k2fsa.sherpa.onnx.OfflineStream;
 import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig;
 
 import com.xiaozhi.speaker.core.CoreBridge;
+import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONObject;
 
@@ -127,7 +127,7 @@ public final class LocalAsr {
             try {
                 r.release();
             } catch (Throwable t) {
-                Log.w(TAG, "recognizer release failed", t);
+                Logs.w(TAG, "recognizer release failed", t);
             }
         }
     }
@@ -177,7 +177,7 @@ public final class LocalAsr {
                 return text.trim();
             } catch (Throwable t) {
                 // 识别期异常（内存不足/模型被删/指针失效）→ 标记不可用，由调用方回落云端
-                Log.e(TAG, "recognize failed", t);
+                Logs.e(TAG, "recognize failed", t);
                 setUnavailable("识别失败：" + t.getClass().getSimpleName());
                 return null;
             } finally {
@@ -220,7 +220,7 @@ public final class LocalAsr {
         } catch (Throwable t) {
             ok = false;
             why = describe(t);
-            Log.w(TAG, "local asr unavailable: " + why, t);
+            Logs.w(TAG, "local asr unavailable: " + why, t);
         }
 
         synchronized (lock) {
@@ -230,7 +230,7 @@ public final class LocalAsr {
                 recognizer = built;
                 ready = true;
                 reason = "";
-                Log.i(TAG, "local asr ready, model=" + AsrModelManager.MODEL_NAME);
+                Logs.i(TAG, "local asr ready, model=" + AsrModelManager.MODEL_NAME);
             } else {
                 if (built != null) {
                     try {
@@ -297,7 +297,7 @@ public final class LocalAsr {
             j.put("reason", r);
             CoreBridge.request(j.toString());
         } catch (Throwable t) {
-            Log.w(TAG, "report asr_ready failed", t);
+            Logs.w(TAG, "report asr_ready failed", t);
             reported = -1;
         }
     }

@@ -3,7 +3,7 @@ package com.xiaozhi.speaker.service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.util.Log;
+import com.xiaozhi.speaker.util.Logs;
 
 /**
  * 倒计时到点接收器：响铃 → 拉全屏界面 → 用系统 TTS 念一句「时间到」。
@@ -45,7 +45,7 @@ public class TimerReceiver extends BroadcastReceiver {
             AlarmSoundService.start(context, id);
         } catch (Throwable t) {
             // 后台启动受限/系统禁止；界面仍会拉起，用户可从界面点停止
-            Log.w(TAG, "start sound service failed", t);
+            Logs.w(TAG, "start sound service failed", t);
         }
 
         // 2) 全屏界面（带 timer_label 的 extra；RingActivity 读不到就显示「闹钟」）
@@ -58,7 +58,7 @@ public class TimerReceiver extends BroadcastReceiver {
             context.startActivity(ring);
         } catch (Throwable t) {
             // Android 10+ 禁止后台启动 Activity，或 RingActivity 未打进包
-            Log.w(TAG, "launch RingActivity failed", t);
+            Logs.w(TAG, "launch RingActivity failed", t);
         }
 
         // 3) 念一句（系统 TTS，媒体流；引擎不可用则静默）
@@ -66,14 +66,14 @@ public class TimerReceiver extends BroadcastReceiver {
             String say = label.length() > 0 ? "时间到，" + label : "时间到";
             SkillTts.get(context).speak(say);
         } catch (Throwable t) {
-            Log.w(TAG, "tts announce failed", t);
+            Logs.w(TAG, "tts announce failed", t);
         }
 
         // 4) 清掉登记簿里这一条，免得「取消计时」还去取消一个已经响过的
         try {
             SkillRouter.onTimerFired(context, id);
         } catch (Throwable t) {
-            Log.w(TAG, "timer bookkeeping failed", t);
+            Logs.w(TAG, "timer bookkeeping failed", t);
         }
     }
 }

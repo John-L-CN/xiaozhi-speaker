@@ -6,9 +6,9 @@ import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.speech.tts.TextToSpeech;
-import android.util.Log;
 
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.Logs;
 
 import java.util.Locale;
 
@@ -83,7 +83,7 @@ final class SkillTts {
                 tts.stop();
             } catch (Throwable t) {
                 // 引擎已被系统回收
-                Log.w(TAG, "tts stop failed", t);
+                Logs.w(TAG, "tts stop failed", t);
             }
         }
     }
@@ -100,7 +100,7 @@ final class SkillTts {
                 p.shutdown();
             } catch (Throwable t) {
                 // 未初始化成功时 shutdown 会抛
-                Log.w(TAG, "tts shutdown failed", t);
+                Logs.w(TAG, "tts shutdown failed", t);
             }
         }
         synchronized (SkillTts.class) {
@@ -124,7 +124,7 @@ final class SkillTts {
             tts = p;
         } catch (Throwable t) {
             // 设备没有 TTS 引擎（精简系统）：静默
-            Log.w(TAG, "TextToSpeech create failed", t);
+            Logs.w(TAG, "TextToSpeech create failed", t);
             failed = true;
             pending = null;
         }
@@ -132,7 +132,7 @@ final class SkillTts {
 
     private void handleInit(int status) {
         if (status != TextToSpeech.SUCCESS) {
-            Log.w(TAG, "tts init status=" + status);
+            Logs.w(TAG, "tts init status=" + status);
             failed = true;
             ready = false;
             TextToSpeech p = tts;
@@ -154,7 +154,7 @@ final class SkillTts {
                 tts.setLanguage(Locale.getDefault());
             }
         } catch (Throwable t) {
-            Log.w(TAG, "setLanguage failed", t);
+            Logs.w(TAG, "setLanguage failed", t);
         }
         try {
             if (Build.VERSION.SDK_INT >= 21) {
@@ -162,7 +162,7 @@ final class SkillTts {
             }
         } catch (Throwable t) {
             // 少数 ROM 不支持 setAudioAttributes，退回默认流
-            Log.w(TAG, "setAudioAttributes failed", t);
+            Logs.w(TAG, "setAudioAttributes failed", t);
         }
         ready = true;
         String t = pending;
@@ -190,11 +190,11 @@ final class SkillTts {
                 ret = tts.speak(text, TextToSpeech.QUEUE_FLUSH, params);
             }
             if (ret != TextToSpeech.SUCCESS) {
-                Log.w(TAG, "tts speak returned " + ret);
+                Logs.w(TAG, "tts speak returned " + ret);
             }
         } catch (Throwable t) {
             // 引擎崩溃/繁忙：丢这一句，技能本身已经执行完了
-            Log.w(TAG, "tts speak failed", t);
+            Logs.w(TAG, "tts speak failed", t);
         }
     }
 

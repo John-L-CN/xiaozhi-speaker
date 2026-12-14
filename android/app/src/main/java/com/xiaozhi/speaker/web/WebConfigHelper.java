@@ -211,6 +211,68 @@ public final class WebConfigHelper {
         }
     }
 
+    /** 导出日志时把这些键名的非空字符串值替换成占位符，避免把密钥一起发出去。 */
+    private static final String SECRET_PLACEHOLDER = "***已隐藏***";
+
+    private static final String[] SECRET_KEYS = {
+            "apikey", "api_key", "token", "secret", "password", "pin", "accesskey", "accesstoken"
+    };
+
+    /**
+     * 导出专用脱敏：递归把 apiKey / token / password 等字段打码。
+     * 与 {@link #maskConfigForRead} 的区别是这里面向「会把文件发给别人」的场景。
+     */
+    public static JSONObject maskSecretsForExport(JSONObject cfg) {
+        try {
+            JSONObject copy = new JSONObject(cfg == null ? "{}" : cfg.toString());
+            scrub(copy);
+            return copy;
+        } catch (JSONException e) {
+            return new JSONObject();
+        }
+    }
+
+    private static void scrub(Object node) throws JSONException {
+        if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            java.util.Iterator<String> keys = o.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                Object v = o.opt(k);
+                boolean secretName = isSecretKey(k);
+                if (v instanceof String) {
+                    String s = (String) v;
+                    if (secretName && s.length() > 0) {
+                        o.put(k, SECRET_PLACEHOLDER);
+                    }
+                } else if (v instanceof JSONObject || v instanceof JSONArray) {
+                    scrub(v);
+                }
+            }
+        } else if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) {
+                Object v = a.opt(i);
+                if (v instanceof JSONObject || v instanceof JSONArray) {
+                    scrub(v);
+                }
+            }
+        }
+    }
+
+    private static boolean isSecretKey(String key) {
+        if (key == null) {
+            return false;
+        }
+        String k = key.replace("_", "").replace("-", "").toLowerCase(Locale.US);
+        for (String s : SECRET_KEYS) {
+            if (k.equals(s)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 清洗上传相册图片文件名：仅保留安全字符与支持的图片扩展名，防止路径穿越。 */
     public static String safeUploadFileName(String raw) {
         String name = raw == null ? "" : raw.trim();

@@ -8,10 +8,10 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
-import android.util.Log;
 
 import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.service.Notifier;
+import com.xiaozhi.speaker.util.Logs;
 
 /**
  * 独立轻量前台服务：保持内置 Web 后台在息屏/未开启语音聆听时仍可稳定响应局域网请求。
@@ -52,7 +52,7 @@ public class WebAdminService extends Service {
                 app.startService(i);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "start WebAdminService rejected (http server still runs in app process)", t);
+            Logs.w(TAG, "start WebAdminService rejected (http server still runs in app process)", t);
         }
     }
 
@@ -105,7 +105,7 @@ public class WebAdminService extends Service {
                 startForeground(Notifier.ID_WEB, n);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "enterForeground failed", t);
+            Logs.w(TAG, "enterForeground failed", t);
         }
     }
 

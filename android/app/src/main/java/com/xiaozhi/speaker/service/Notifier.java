@@ -6,9 +6,9 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
-import android.util.Log;
 
 import com.xiaozhi.speaker.R;
+import com.xiaozhi.speaker.util.Logs;
 
 /**
  * 前台服务通知构件：常驻聆听通知与闹钟通知共用。
@@ -49,7 +49,7 @@ public final class Notifier {
             }
         } catch (Throwable t) {
             // 极少数 ROM 的 NotificationManager 被裁剪/被系统禁用通知时抛异常，忽略即可
-            Log.w(TAG, "createChannel failed", t);
+            Logs.w(TAG, "createChannel failed", t);
         }
     }
 
@@ -70,7 +70,7 @@ public final class Notifier {
                 nm.notify(ID_LISTEN, build(c, text));
             }
         } catch (Throwable t) {
-            Log.w(TAG, "update failed", t);
+            Logs.w(TAG, "update failed", t);
         }
     }
 
@@ -104,7 +104,7 @@ public final class Notifier {
             b.addAction(0, "停止", sp);
         } catch (Throwable t) {
             // 个别 ROM 在无通知权限时会拒绝包 notification 内容，退化为最简通知
-            Log.w(TAG, "buildAlarm detail failed", t);
+            Logs.w(TAG, "buildAlarm detail failed", t);
         }
         return finish(b);
     }
@@ -128,7 +128,7 @@ public final class Notifier {
             open.setClassName(c.getPackageName(), "com.xiaozhi.speaker.ui.settings.WebSettingsActivity");
             b.setContentIntent(PendingIntent.getActivity(c, 2, open, immu()));
         } catch (Throwable t) {
-            Log.w(TAG, "buildWebAdmin detail failed", t);
+            Logs.w(TAG, "buildWebAdmin detail failed", t);
         }
         return finish(b);
     }
@@ -159,7 +159,7 @@ public final class Notifier {
             stop.setAction(SpeakerService.ACTION_STOP);
             b.addAction(0, "停止", PendingIntent.getService(c, 1, stop, immu()));
         } catch (Throwable t) {
-            Log.w(TAG, "buildListening detail failed", t);
+            Logs.w(TAG, "buildListening detail failed", t);
         }
         return finish(b);
     }

@@ -13,10 +13,10 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Vibrator;
-import android.util.Log;
 
 import com.xiaozhi.speaker.data.Alarm;
 import com.xiaozhi.speaker.data.AlarmStore;
+import com.xiaozhi.speaker.util.Logs;
 
 import java.util.Locale;
 
@@ -96,11 +96,11 @@ public class AlarmSoundService extends Service {
             }
         } catch (Throwable t) {
             // Android 12+ 后台启动前台服务被拒；或闹钟触发时被 ROM 的省电策略拦截
-            Log.w(TAG, "start rejected, fallback to startService", t);
+            Logs.w(TAG, "start rejected, fallback to startService", t);
             try {
                 c.startService(i);
             } catch (Throwable t2) {
-                Log.w(TAG, "startService also rejected", t2);
+                Logs.w(TAG, "startService also rejected", t2);
             }
         }
     }
@@ -113,7 +113,7 @@ public class AlarmSoundService extends Service {
         try {
             c.stopService(new Intent(c, AlarmSoundService.class));
         } catch (Throwable t) {
-            Log.w(TAG, "stopService failed", t);
+            Logs.w(TAG, "stopService failed", t);
         }
     }
 
@@ -133,7 +133,7 @@ public class AlarmSoundService extends Service {
         boolean fg = enterForeground();
         if (!fg) {
             // 不是前台也不会立刻死，只是可能被回收；铃声能响多久算多久
-            Log.w(TAG, "foreground rejected, ringing as plain service");
+            Logs.w(TAG, "foreground rejected, ringing as plain service");
         }
         if (intent != null) {
             String id = intent.getStringExtra(EXTRA_ID);
@@ -218,7 +218,7 @@ public class AlarmSoundService extends Service {
             a = AlarmStore.get(this, id);
         } catch (Throwable t) {
             // alarms.json 损坏/IO 失败：按默认参数响铃，总比不响强
-            Log.w(TAG, "read alarm failed", t);
+            Logs.w(TAG, "read alarm failed", t);
         }
         fadeSec = a == null ? 20 : a.fadeSec;
         boolean wantVibrate = a == null || a.vibrate;
@@ -260,7 +260,7 @@ public class AlarmSoundService extends Service {
                 tone = new android.media.ToneGenerator(AudioManager.STREAM_ALARM, 90);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "tone init failed", t);
+            Logs.w(TAG, "tone init failed", t);
             return;
         }
         toneRunning = true;
@@ -285,7 +285,7 @@ public class AlarmSoundService extends Service {
     /** setDataSource/prepare 属于 IO，放工作线程；start 之后才走主线程渐强。 */
     private void prepareAndPlay(final Uri uri) {
         if (uri == null) {
-            Log.w(TAG, "no ringtone uri available");
+            Logs.w(TAG, "no ringtone uri available");
             return;
         }
         Thread t = new Thread(new Runnable() {
@@ -305,7 +305,7 @@ public class AlarmSoundService extends Service {
                     p.prepare();
                 } catch (Throwable t) {
                     // 铃声文件丢失 / 无 SD 卡读取权限 / 媒体框架忙 / 该 ROM 没带闹钟铃声
-                    Log.w(TAG, "prepare failed", t);
+                    Logs.w(TAG, "prepare failed", t);
                     try {
                         p.release();
                     } catch (Throwable ignored) {
@@ -338,7 +338,7 @@ public class AlarmSoundService extends Service {
                             fp.start();
                         } catch (Throwable t) {
                             // 音频焦点被抢占（通话中）或设备无扬声器
-                            Log.w(TAG, "start failed", t);
+                            Logs.w(TAG, "start failed", t);
                             return;
                         }
                         main.postDelayed(fadeTick, FADE_STEP_MS);
@@ -361,7 +361,7 @@ public class AlarmSoundService extends Service {
             v.vibrate(new long[]{0, 800, 600, 800}, 0);
         } catch (Throwable t) {
             // 无 VIBRATE 权限 / 无马达 / 系统震动被关闭
-            Log.w(TAG, "vibrate failed", t);
+            Logs.w(TAG, "vibrate failed", t);
         }
     }
 
@@ -381,7 +381,7 @@ public class AlarmSoundService extends Service {
             }
         } catch (Throwable t) {
             // 通知权限被关，通知发不出但不影响响铃
-            Log.w(TAG, "notify failed", t);
+            Logs.w(TAG, "notify failed", t);
         }
     }
 
@@ -397,7 +397,7 @@ public class AlarmSoundService extends Service {
         } catch (Throwable t) {
             // Android 14 要求 manifest 声明 foregroundServiceType；未声明时这里会抛
             // MissingForegroundServiceTypeException，退化为普通服务继续响铃
-            Log.w(TAG, "startForeground failed", t);
+            Logs.w(TAG, "startForeground failed", t);
             try {
                 startForeground(Notifier.ID_ALARM, Notifier.buildAlarm(this, alarmId, "闹钟响铃中"));
                 return true;

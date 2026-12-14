@@ -581,3 +581,62 @@ input[type="range"] {
   .content { padding: 14px 14px 64px; }
   .topbar { padding: 10px 14px; }
 }
+
+/* ── 运行日志 ── */
+.log-view {
+  margin-top: 12px;
+  max-height: 520px;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.log-row {
+  display: grid;
+  grid-template-columns: 88px 14px 132px 1fr;
+  gap: 6px;
+  padding: 1px 0;
+}
+
+.log-time { color: var(--text-faint); }
+.log-lvl { font-weight: 600; text-align: center; }
+.log-tag {
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.log-msg { color: var(--text); }
+.log-row.lvl-d .log-lvl { color: var(--text-faint); }
+.log-row.lvl-v .log-lvl,
+.log-row.lvl-v .log-msg { color: var(--text-faint); }
+.log-row.lvl-w .log-lvl,
+.log-row.lvl-w .log-msg { color: var(--orange); }
+.log-row.lvl-e .log-lvl,
+.log-row.lvl-e .log-msg { color: var(--red); }
+.log-stack {
+  margin-top: 2px;
+  color: var(--text-dim);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 860px) {
+  .log-view { font-size: 11.5px; padding: 8px; }
+  .log-row {
+    display: block;
+    padding: 4px 0;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .log-time { margin-right: 6px; }
+  .log-lvl { display: inline; margin-right: 6px; }
+  .log-tag { display: inline; margin-right: 8px; }
+  .log-msg { display: block; margin-top: 2px; }
+}

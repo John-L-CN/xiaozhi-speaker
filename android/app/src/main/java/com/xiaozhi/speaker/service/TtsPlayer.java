@@ -9,9 +9,9 @@ import android.os.Looper;
 import android.os.Process;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
-import android.util.Log;
 
 import com.xiaozhi.speaker.core.CoreBridge;
+import com.xiaozhi.speaker.util.Logs;
 
 import java.util.HashMap;
 import java.util.Locale;
@@ -85,7 +85,7 @@ public final class TtsPlayer {
                 ensureTrackLocked(16000);
             }
             if (track == null) {
-                Log.w(TAG, "no usable AudioTrack at " + sr + "Hz");
+                Logs.w(TAG, "no usable AudioTrack at " + sr + "Hz");
                 postDone("cloud", g);
                 return;
             }
@@ -93,7 +93,7 @@ public final class TtsPlayer {
                 track.play();
             } catch (Throwable t) {
                 // AudioTrack 状态异常（上一次 flush 后未 play / 被系统回收）
-                Log.w(TAG, "track.play failed", t);
+                Logs.w(TAG, "track.play failed", t);
                 postDone("cloud", g);
                 return;
             }
@@ -241,7 +241,7 @@ public final class TtsPlayer {
                         track.write(pcm, 0, n);
                     } catch (Throwable t) {
                         // track 被 pause/flush 或系统抢占，本段音频放弃
-                        Log.w(TAG, "track.write failed", t);
+                        Logs.w(TAG, "track.write failed", t);
                         break;
                     }
                 }
@@ -288,7 +288,7 @@ public final class TtsPlayer {
             return true;
         } catch (Throwable t) {
             // AudioTrack 数量耗尽 / 参数非法
-            Log.w(TAG, "new AudioTrack(" + sr + ") failed", t);
+            Logs.w(TAG, "new AudioTrack(" + sr + ") failed", t);
             return false;
         }
     }
@@ -370,13 +370,13 @@ public final class TtsPlayer {
                 @Override
                 public void onError(String utteranceId) {
                     // 引擎内部错误（数据缺失/音色不支持）也必须关掉回声门
-                    Log.w(TAG, "tts onError " + utteranceId);
+                    Logs.w(TAG, "tts onError " + utteranceId);
                     postDone("system", parseGen(utteranceId));
                 }
             });
         } catch (Throwable t) {
             // 设备没有可用的 TTS 引擎（精简 ROM 删掉 Pico/SVOX），构造即抛
-            Log.w(TAG, "TextToSpeech create failed", t);
+            Logs.w(TAG, "TextToSpeech create failed", t);
             ttsFailed = true;
             tts = null;
             failPendingLocked();
@@ -387,7 +387,7 @@ public final class TtsPlayer {
         synchronized (lock) {
             if (status != TextToSpeech.SUCCESS) {
                 // 引擎存在但初始化失败（数据包未装/被禁用）
-                Log.w(TAG, "tts init status=" + status);
+                Logs.w(TAG, "tts init status=" + status);
                 ttsFailed = true;
                 ttsReady = false;
                 if (tts != null) {
@@ -435,7 +435,7 @@ public final class TtsPlayer {
             }
         } catch (Throwable t) {
             // speak 在引擎崩溃后会抛异常
-            Log.w(TAG, "tts speak failed", t);
+            Logs.w(TAG, "tts speak failed", t);
             postDone("system", g);
         }
     }
@@ -475,7 +475,7 @@ public final class TtsPlayer {
                     try {
                         cb.onSpoken(engine);
                     } catch (Throwable t) {
-                        Log.w(TAG, "onSpoken callback crash", t);
+                        Logs.w(TAG, "onSpoken callback crash", t);
                     }
                 }
             }

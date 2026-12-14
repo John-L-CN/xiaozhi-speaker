@@ -8,7 +8,6 @@ import android.graphics.RectF;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
@@ -23,6 +22,7 @@ import com.xiaozhi.speaker.ui.kit.SettingsSection;
 import com.xiaozhi.speaker.ui.kit.Theme;
 import com.xiaozhi.speaker.ui.kit.Toast2;
 import com.xiaozhi.speaker.ui.kit.Ui;
+import com.xiaozhi.speaker.util.Logs;
 
 /**
  * 「端侧语音识别」设置页：引擎状态、模型安装情况、占用空间、下载/取消/删除。
@@ -379,7 +379,7 @@ public class LocalAsrSettingsActivity extends Activity {
             }
         } catch (Throwable t) {
             // 极旧 ROM 的 Dialog 主题问题：退化成直接删
-            Log.w(TAG, "dialog failed, delete directly", t);
+            Logs.w(TAG, "dialog failed, delete directly", t);
             mgr.deleteAll();
             refresh();
         }

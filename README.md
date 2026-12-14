@@ -23,6 +23,7 @@
 | 本地技能 | 音量增减/静音、报时/日期/天气、播报 Web 后台地址、停止播报——全部本地解析，零延迟、断网可用 |
 | 语音服务 | **小智 AI 官方云端**（OTA → WebSocket → Opus）：激活码绑定（含「Device activated」成功态）、**端侧 ASR 默认**（模型随 APK 内置，录音不出设备）、字幕取自 `tts.sentence_start`；未连接时退回自定义 LLM/TTS 端点 |
 | Web 后台管理 | **无屏/无触摸设备专用**：内置局域网 HTTP/1.1 管理服务（默认 `8080` 端口、支持 mDNS `xiaozhi-speaker` 与可选 PIN 密码），手机/电脑浏览器可设置全部参数、查看激活码与实时字幕、上传相册、编辑 10 种闹钟规则及导出备份；也可说「后台地址是什么」语音播报 IP |
+| 运行日志 | Web 后台「运行日志」页实时查看/过滤设备日志（内存 3000 条环 + 512 KB 滚动落盘），可一键导出 **TXT 报告**或 **ZIP 诊断包**（设备信息、运行状态、脱敏配置、核心事件流、线程堆栈、logcat 尽力采集）；崩溃堆栈自动落盘，无需插线抓 `adb logcat` |
 
 ## 界面
 
@@ -40,6 +41,17 @@
 
 更多见 [`docs/screenshots/`](docs/screenshots/)，验证过程与实测结论见 [`docs/QA.md`](docs/QA.md)。
 
+## 排障：导出运行日志
+
+设备挂在墙上、不方便插线抓日志时，用浏览器打开后台 → **运行日志**页：
+
+- **导出日志（TXT）**：单文件报告，直接贴给开发者即可；
+- **下载诊断包（ZIP）**：`report.txt` + `status.json` / `config.json`（密钥已打码）/ `events.json` + `logs/app.log` + `threads.txt` + `logcat.txt`；
+- 页面内可按级别 / TAG / 关键字过滤，日志每 1.5 秒增量刷新；「清空设备日志」清内存与落盘文件。
+
+日志链路：业务代码统一走 `util/Logs`（与 `android.util.Log` 同名 API，logcat 照旧输出），
+另外进内存环（3000 条）与 `files/logs/app.log`（512 KB 滚动），未捕获异常自动带堆栈落盘。
+
 ## 目录
 
 ```
@@ -52,6 +64,7 @@ android/                     Android 工程（Gradle 8.9 + AGP 8.7.3，minSdk 19
     ui/alarm/                闹钟列表 / 编辑 / 响铃
     service/                 前台服务、音频采集与播放、闹钟调度
     web/                     内置局域网 HTTP/1.1 服务端、PIN 鉴权、mDNS 与 REST API
+    util/                    日志中心（内存环 + 滚动落盘 + 崩溃兜底）
     data/                    配置、闹钟、相册
   app/src/main/assets/web/   离线苹果风单页管理后台（HTML/CSS/JS）
 rust/core/src/

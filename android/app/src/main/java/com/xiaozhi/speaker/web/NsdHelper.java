@@ -3,7 +3,7 @@ package com.xiaozhi.speaker.web;
 import android.content.Context;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
-import android.util.Log;
+import com.xiaozhi.speaker.util.Logs;
 
 /**
  * 局域网 mDNS / Bonjour 广播（_http._tcp. xiaozhi-speaker），方便浏览器/局域网工具发现无屏设备。
@@ -40,12 +40,12 @@ public final class NsdHelper {
             NsdManager.RegistrationListener l = new NsdManager.RegistrationListener() {
                 @Override
                 public void onServiceRegistered(NsdServiceInfo nsdServiceInfo) {
-                    Log.i(TAG, "mDNS registered: " + nsdServiceInfo.getServiceName() + " :" + port);
+                    Logs.i(TAG, "mDNS registered: " + nsdServiceInfo.getServiceName() + " :" + port);
                 }
 
                 @Override
                 public void onRegistrationFailed(NsdServiceInfo serviceInfo, int errorCode) {
-                    Log.w(TAG, "mDNS register failed code=" + errorCode);
+                    Logs.w(TAG, "mDNS register failed code=" + errorCode);
                 }
 
                 @Override
@@ -60,7 +60,7 @@ public final class NsdHelper {
             this.listener = l;
             mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, l);
         } catch (Throwable t) {
-            Log.w(TAG, "mDNS unavailable", t);
+            Logs.w(TAG, "mDNS unavailable", t);
             listener = null;
         }
     }
