@@ -54,7 +54,12 @@ public final class LxScriptEngine {
 
     private static final String TAG = "XZSxScript";
     private static final int MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
-    private static final int MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
+    /**
+     * 单次响应体上限。JSON 接口几百 KB 就顶天了，给到 2MB 只会让并发时堆内存翻几倍
+     * （24 路并发 × 2MB 字节数组 + 同尺寸 String ≈ 上百 MB，低内存机直接被 LMK 杀掉，
+     * 表现就是「点歌闪退」）。
+     */
+    private static final int MAX_HTTP_BODY_BYTES = 512 * 1024;
     private static final int MAX_REDIRECTS = 6;
 
     private static volatile LxScriptEngine instance;
@@ -74,7 +79,11 @@ public final class LxScriptEngine {
 
     private final Context appCtx;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService netPool = Executors.newFixedThreadPool(24);
+    /**
+     * 子源请求线程池。洛雪脚本一次取链会并发打十几个子源，24 路全放开在手机上
+     * 既容易触发上游限流，也会把内存顶到 LMK 阈值；5 路足够（单次取链最慢 2~3 秒）。
+     */
+    private final ExecutorService netPool = Executors.newFixedThreadPool(5);
     private final AtomicInteger resolveSeq = new AtomicInteger(0);
     private final ConcurrentHashMap<String, PendingResolve> pendingResolves = new ConcurrentHashMap<>();
 
@@ -274,6 +283,18 @@ public final class LxScriptEngine {
             return;
         }
         try {
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                Logs.w(TAG, "initWebView 必须在主线程，已忽略");
+                readyLatch.countDown();
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 28) {
+                try {
+                    // 同进程内多 WebView 实例需要唯一数据目录（API 28+ 要求）
+                    WebView.setDataDirectorySuffix("lxengine");
+                } catch (Throwable ignored) {
+                }
+            }
             WebView wv = new WebView(appCtx);
             WebSettings s = wv.getSettings();
             s.setJavaScriptEnabled(true);

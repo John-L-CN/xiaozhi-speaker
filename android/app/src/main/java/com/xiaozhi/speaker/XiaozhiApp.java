@@ -2,6 +2,9 @@ package com.xiaozhi.speaker;
 
 import android.app.Application;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
+
 import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.web.WebAdminServer;
@@ -17,11 +20,42 @@ public class XiaozhiApp extends Application {
     public void onCreate() {
         super.onCreate();
         Logs.init(this);
+        installCrashLogger();
         Logs.i("XZApp", "进程启动 pid=" + android.os.Process.myPid()
                 + "，机型 " + android.os.Build.MODEL + "，Android " + android.os.Build.VERSION.RELEASE);
         WebStateHub.get(this).ensureStarted();
         if (Prefs.getBool(this, "web.enabled", true)) {
             WebAdminServer.get(this).syncFromPrefs();
         }
+    }
+
+    /**
+     * 未捕获异常先写进 app.log 再交给系统默认处理。
+     *
+     * <p>默认的未捕获异常处理器会直接把进程打死，日志里什么都不留，
+     * 用户导出日志时只能看到「日志到此为止」。这里先把栈落盘，
+     * 下一次「导出日志」就能看到真正的崩溃点。
+     */
+    private void installCrashLogger() {
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread th, Throwable ex) {
+                try {
+                    StringWriter sw = new StringWriter();
+                    ex.printStackTrace(new PrintWriter(sw));
+                    String stack = sw.toString();
+                    if (stack.length() > 4000) {
+                        stack = stack.substring(0, 4000) + "…";
+                    }
+                    Logs.e("XZCrash", "未捕获异常 @" + th.getName() + "\n" + stack);
+                    Logs.flush();
+                } catch (Throwable ignored) {
+                }
+                if (prev != null) {
+                    prev.uncaughtException(th, ex);
+                }
+            }
+        });
     }
 }
