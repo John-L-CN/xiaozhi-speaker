@@ -216,6 +216,83 @@ pub fn fetch(lat: f64, lon: f64, city: &str) -> Result<Weather, String> {
     parse_forecast(&json, city)
 }
 
+/// 解析 IP 定位 JSON（兼容 ip-api.com 与 ipwho.is）。
+pub fn parse_ip_locate(v: &serde_json::Value) -> Result<(f64, f64, String), String> {
+    if v.get("status").and_then(|s| s.as_str()) == Some("fail")
+        || v.get("success").and_then(|s| s.as_bool()) == Some(false)
+    {
+        let msg = v
+            .get("message")
+            .and_then(|x| x.as_str())
+            .unwrap_or("定位服务返回失败");
+        return Err(msg.to_string());
+    }
+    let lat = v
+        .get("lat")
+        .or_else(|| v.get("latitude"))
+        .and_then(|x| x.as_f64())
+        .ok_or_else(|| "定位结果缺少纬度".to_string())?;
+    let lon = v
+        .get("lon")
+        .or_else(|| v.get("longitude"))
+        .and_then(|x| x.as_f64())
+        .ok_or_else(|| "定位结果缺少经度".to_string())?;
+    let city = ["city", "regionName", "region", "country"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(|x| x.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()))
+        .unwrap_or("当前位置")
+        .to_string();
+    Ok((lat, lon, city))
+}
+
+/// 根据出口 IP 定位经纬度与中文城市名（无需权限或 API Key，作 GPS/无定位服务设备兜底）。
+pub fn ip_locate() -> Result<(f64, f64, String), String> {
+    let endpoints = [
+        "http://ip-api.com/json/?lang=zh-CN",
+        "https://ipwho.is/?lang=zh-CN",
+    ];
+    let mut last_err = "网络定位不可用".to_string();
+    for url in endpoints {
+        match http::get(url, &[], 8_000) {
+            Ok(resp) if resp.status < 400 => match resp.json().and_then(|v| parse_ip_locate(&v)) {
+                Ok(res) => return Ok(res),
+                Err(e) => last_err = e,
+            },
+            Ok(resp) => last_err = format!("定位服务返回 HTTP {}", resp.status),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// 解析 Nominatim 逆地理编码 JSON 提取城市名。
+pub fn parse_reverse_geocode(v: &serde_json::Value) -> Option<String> {
+    let addr = v.get("address")?;
+    for k in ["city", "town", "municipality", "county", "state", "province"] {
+        if let Some(s) = addr.get(k).and_then(|x| x.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 坐标反查城市中文名（OpenStreetMap Nominatim 免费接口）。
+pub fn reverse_geocode(lat: f64, lon: f64) -> Option<String> {
+    let url = format!(
+        "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={}&lon={}&zoom=10&accept-language=zh-CN",
+        lat, lon
+    );
+    let resp = http::get(&url, &[], 8_000).ok()?;
+    if resp.status >= 400 {
+        return None;
+    }
+    let v = resp.json().ok()?;
+    parse_reverse_geocode(&v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +424,23 @@ mod tests {
     #[test]
     fn geocode_rejects_empty_city_without_network() {
         assert!(geocode("   ").unwrap_err().contains("城市名为空"));
+    }
+
+    #[test]
+    fn parses_ip_locate_variants_and_reverse_geocode() {
+        let a = json!({"status":"success","lat":31.23,"lon":121.47,"city":"上海","regionName":"上海市"});
+        let (lat, lon, c) = parse_ip_locate(&a).unwrap();
+        assert!((lat - 31.23).abs() < 1e-6);
+        assert!((lon - 121.47).abs() < 1e-6);
+        assert_eq!(c, "上海");
+
+        let b = json!({"success":true,"latitude":22.54,"longitude":114.06,"city":"深圳"});
+        let (lat2, lon2, c2) = parse_ip_locate(&b).unwrap();
+        assert!((lat2 - 22.54).abs() < 1e-6);
+        assert!((lon2 - 114.06).abs() < 1e-6);
+        assert_eq!(c2, "深圳");
+
+        let rev = json!({"address":{"suburb":"黄浦区","city":"上海市","country":"中国"}});
+        assert_eq!(parse_reverse_geocode(&rev).as_deref(), Some("上海市"));
     }
 }

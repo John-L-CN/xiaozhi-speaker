@@ -7,7 +7,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.location.Address;
+import android.location.Geocoder;
 import android.location.Location;
+import android.location.LocationListener;
 import android.location.LocationManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -19,7 +22,6 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.ui.kit.IOSSlider;
@@ -36,6 +38,7 @@ import org.json.JSONObject;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -119,9 +122,11 @@ public class WeatherSettingsActivity extends Activity {
             }
         });
 
-        sec.valueRow(IconDraw.WEATHER_SUN, "用当前定位", "取最近一次已知位置的经纬度", new Runnable() {
+        SettingsRow locateRow = sec.row(IconDraw.WEATHER_SUN, "自动获取位置",
+                "优先系统定位，无 GPS 时自动按网络 IP 定位", true);
+        locateRow.setOnClickListener(new android.view.View.OnClickListener() {
             @Override
-            public void run() {
+            public void onClick(android.view.View v) {
                 useLocation();
             }
         });
@@ -133,14 +138,26 @@ public class WeatherSettingsActivity extends Activity {
             Toast2.show(this, "先写一个城市名");
             return;
         }
-        Prefs.setString(this, "weather.city", city);
+        patchCityOnly(city);
         Toast2.show(this, "已设为「" + city + "」");
         renderStored();
     }
 
+    private void patchCityOnly(String city) {
+        try {
+            // 手动改城市时必须把旧经纬度清零，Rust 才会重新做地理编码而不是继续用旧坐标
+            JSONObject w = new JSONObject()
+                    .put("city", city)
+                    .put("lat", 0d)
+                    .put("lon", 0d);
+            Prefs.patch(this, new JSONObject().put("weather", w));
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void useLocation() {
         if (!declared(Manifest.permission.ACCESS_COARSE_LOCATION)) {
-            Toast2.show(this, "安装包未声明定位权限，请直接输入城市");
+            locateByIp();
             return;
         }
         if (Build.VERSION.SDK_INT >= 23
@@ -150,36 +167,166 @@ public class WeatherSettingsActivity extends Activity {
                     Manifest.permission.ACCESS_FINE_LOCATION}, REQ_LOC);
             return;
         }
+        Location best = findLastKnown();
+        if (best != null) {
+            applyCoords(best.getLatitude(), best.getLongitude());
+            return;
+        }
+        requestSingleOrFallbackIp();
+    }
+
+    private Location findLastKnown() {
         Location best = null;
+        long now = System.currentTimeMillis();
         try {
             LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
             if (lm != null) {
-                String[] providers = {LocationManager.NETWORK_PROVIDER,
-                        LocationManager.GPS_PROVIDER, LocationManager.PASSIVE_PROVIDER};
+                String[] providers = {LocationManager.GPS_PROVIDER,
+                        LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER};
                 for (String p : providers) {
                     try {
                         Location l = lm.getLastKnownLocation(p);
-                        if (l != null && (best == null || l.getTime() > best.getTime())) {
+                        // 跳过 15 分钟前的陈旧缓存，避免遮蔽新的 GPS/IP 定位结果
+                        if (l == null || l.getTime() <= 0
+                                || Math.abs(now - l.getTime()) > 15L * 60L * 1000L) {
+                            continue;
+                        }
+                        if (best == null || l.getTime() > best.getTime()) {
                             best = l;
                         }
                     } catch (Throwable ignored) {
                     }
                 }
             }
-        } catch (Throwable t) {
-            best = null;
+        } catch (Throwable ignored) {
         }
-        if (best == null) {
-            Toast2.show(this, "暂时没拿到位置，稍后再试或直接输入城市");
+        return best;
+    }
+
+    @SuppressWarnings("MissingPermission")
+    private void requestSingleOrFallbackIp() {
+        LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        if (lm == null) {
+            locateByIp();
             return;
         }
-        final double lat = best.getLatitude();
-        final double lon = best.getLongitude();
-        Prefs.patch(this, "{\"weather\":{\"lat\":" + String.format(Locale.US, "%.5f", lat)
-                + ",\"lon\":" + String.format(Locale.US, "%.5f", lon) + "}}");
-        Toast2.show(this, "已取到坐标，正在按位置刷新");
-        renderStored();
-        refreshNow();
+        java.util.List<String> enabled = new java.util.ArrayList<String>();
+        for (String p : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+            try {
+                if (lm.isProviderEnabled(p)) {
+                    enabled.add(p);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (enabled.isEmpty()) {
+            locateByIp();
+            return;
+        }
+        Toast2.show(this, "正在获取当前位置…");
+        final boolean[] done = {false};
+        final LocationListener listener = new LocationListener() {
+            @Override
+            public void onLocationChanged(Location loc) {
+                if (done[0] || loc == null) {
+                    return;
+                }
+                done[0] = true;
+                try {
+                    lm.removeUpdates(this);
+                } catch (Throwable ignored) {
+                }
+                applyCoords(loc.getLatitude(), loc.getLongitude());
+            }
+
+            @Override
+            public void onStatusChanged(String p, int s, Bundle e) {
+            }
+
+            @Override
+            public void onProviderEnabled(String p) {
+            }
+
+            @Override
+            public void onProviderDisabled(String p) {
+            }
+        };
+        int requested = 0;
+        for (String p : enabled) {
+            try {
+                lm.requestSingleUpdate(p, listener, Looper.getMainLooper());
+                requested++;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (requested == 0) {
+            locateByIp();
+            return;
+        }
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (done[0] || isFinishing()) {
+                    return;
+                }
+                done[0] = true;
+                try {
+                    lm.removeUpdates(listener);
+                } catch (Throwable ignored) {
+                }
+                locateByIp();
+            }
+        }, 2500L);
+    }
+
+    private void applyCoords(final double lat, final double lon) {
+        Toast2.show(this, "已取到坐标，正在识别城市…");
+        bg.execute(new Runnable() {
+            @Override
+            public void run() {
+                String geoCity = reverseGeoAndroid(lat, lon);
+                try {
+                    JSONObject req = new JSONObject()
+                            .put("cmd", "weather_locate")
+                            .put("lat", lat)
+                            .put("lon", lon);
+                    if (geoCity != null && geoCity.length() > 0) {
+                        req.put("city", geoCity);
+                    }
+                    SpeakerService.command(WeatherSettingsActivity.this, req.toString());
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    private String reverseGeoAndroid(double lat, double lon) {
+        try {
+            if (!Geocoder.isPresent()) {
+                return "";
+            }
+            Geocoder g = new Geocoder(this, Locale.CHINA);
+            List<Address> list = g.getFromLocation(lat, lon, 1);
+            if (list == null || list.isEmpty()) {
+                return "";
+            }
+            Address a = list.get(0);
+            String c = a.getLocality();
+            if (c == null || c.trim().length() == 0) {
+                c = a.getSubAdminArea();
+            }
+            if (c == null || c.trim().length() == 0) {
+                c = a.getAdminArea();
+            }
+            return c == null ? "" : c.trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private void locateByIp() {
+        Toast2.show(this, "正在按网络 IP 自动定位…");
+        SpeakerService.command(this, "{\"cmd\":\"weather_locate\"}");
     }
 
     /** 权限是否在 AndroidManifest 里声明过（没声明时 requestPermissions 会直接失败）。 */
@@ -222,9 +369,10 @@ public class WeatherSettingsActivity extends Activity {
                 });
         refreshRow.subtitle("每 " + min + " 分钟更新一次");
 
-        sec.valueRow(IconDraw.BOLT, "立即刷新", "向核心发 weather_refresh", new Runnable() {
+        SettingsRow nowRow = sec.row(IconDraw.BOLT, "立即刷新", "按当前城市立即获取最新天气", true);
+        nowRow.setOnClickListener(new android.view.View.OnClickListener() {
             @Override
-            public void run() {
+            public void onClick(android.view.View v) {
                 saveCityQuiet();
                 refreshNow();
             }
@@ -234,36 +382,14 @@ public class WeatherSettingsActivity extends Activity {
     private void saveCityQuiet() {
         String city = cityInput.getText().toString().trim();
         if (city.length() > 0 && !city.equals(Prefs.getString(this, "weather.city", ""))) {
-            Prefs.setString(this, "weather.city", city);
+            patchCityOnly(city);
         }
     }
 
     private void refreshNow() {
         Toast2.show(this, "正在刷新天气…");
-        bg.execute(new Runnable() {
-            @Override
-            public void run() {
-                final String raw = CoreBridge.request("{\"cmd\":\"weather_refresh\"}");
-                boolean ok = true;
-                String msg = "";
-                try {
-                    JSONObject o = new JSONObject(raw);
-                    ok = o.optBoolean("ok", true);
-                    msg = o.optString("msg", "");
-                } catch (Exception ignored) {
-                }
-                if (!ok) {
-                    final String m = msg;
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            Toast2.show(WeatherSettingsActivity.this,
-                                    m.length() > 0 ? m : "刷新失败，稍后再试");
-                        }
-                    });
-                }
-            }
-        });
+        // 通过服务串行排队，确保先跑完 Prefs.patch 下发的 set_config，再按新城市刷新
+        SpeakerService.command(this, "{\"cmd\":\"weather_refresh\"}");
     }
 
     // ---------------------------------------------------------------- 最近结果
@@ -321,17 +447,29 @@ public class WeatherSettingsActivity extends Activity {
                 if (!SpeakerService.ACTION_EVENT.equals(i.getAction())) {
                     return;
                 }
-                if (!"weather".equals(i.getStringExtra("type"))) {
+                final String type = i.getStringExtra("type");
+                final String raw = i.getStringExtra("json");
+                if (raw == null) {
                     return;
                 }
                 try {
-                    final JSONObject o = new JSONObject(i.getStringExtra("json"));
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            onWeather(o);
-                        }
-                    });
+                    final JSONObject o = new JSONObject(raw);
+                    if ("weather".equals(type)) {
+                        ui.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                onWeather(o);
+                            }
+                        });
+                    } else if ("cmd_result".equals(type)
+                            && "weather_locate".equals(o.optString("cmd", ""))) {
+                        ui.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                onLocateResult(o);
+                            }
+                        });
+                    }
                 } catch (Exception ignored) {
                 }
             }
@@ -367,8 +505,32 @@ public class WeatherSettingsActivity extends Activity {
         if (granted) {
             useLocation();
         } else {
-            Toast2.show(this, "没给定位权限，请直接输入城市");
+            locateByIp();
         }
+    }
+
+    private void onLocateResult(JSONObject o) {
+        if (!o.optBoolean("ok", false)) {
+            String msg = o.optString("msg", "");
+            Toast2.show(this, msg.length() > 0 ? msg : "定位失败，请手动输入城市");
+            return;
+        }
+        String city = o.optString("city", "").trim();
+        double lat = o.optDouble("lat", 0d);
+        double lon = o.optDouble("lon", 0d);
+        if (city.length() > 0) {
+            cityInput.setText(city);
+        }
+        try {
+            JSONObject w = new JSONObject()
+                    .put("city", city.length() > 0 ? city : Prefs.getString(this, "weather.city", ""))
+                    .put("lat", lat)
+                    .put("lon", lon);
+            Prefs.patch(this, new JSONObject().put("weather", w));
+        } catch (Throwable ignored) {
+        }
+        onWeather(o);
+        Toast2.show(this, city.length() > 0 ? "已定位到「" + city + "」" : "已更新定位");
     }
 
     /** 滑块节流：~60ms 一次，松手后补最后一次。 */

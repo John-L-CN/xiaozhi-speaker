@@ -200,7 +200,7 @@ public class WeatherView extends LinearLayout {
             int ic = WeatherView.iconFor(wmo);
             int color = wmo < 0 ? Theme.TEXT_DIM : ((WeatherView) getParent()).colorFor(wmo);
             float sz = Math.min(getWidth(), getHeight());
-            IconDraw.draw(canvas, ic, getWidth() / 2f, getHeight() / 2f, sz, color, 1.8f);
+            IconDraw.draw(canvas, ic, getWidth() / 2f, getHeight() / 2f, sz, color, 1.5f);
         }
     }
 }

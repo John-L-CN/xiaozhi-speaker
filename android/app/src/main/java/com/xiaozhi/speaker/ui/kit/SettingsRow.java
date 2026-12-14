@@ -45,7 +45,7 @@ public class SettingsRow extends LinearLayout {
             protected void onDraw(Canvas canvas) {
                 if (iconId > 0) {
                     IconDraw.draw(canvas, iconId, getWidth() / 2f, getHeight() / 2f,
-                            Math.min(getWidth(), getHeight()) * 0.85f, iconColor, 1.6f);
+                            Math.min(getWidth(), getHeight()) * 0.85f, iconColor, 1.45f);
                 }
             }
         };
@@ -72,7 +72,7 @@ public class SettingsRow extends LinearLayout {
         value = Ui.text(c, "", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         value.setSingleLine(true);
         value.setEllipsize(TextUtils.TruncateAt.END);
-        value.setMaxWidth(Ui.dp(180));
+        value.setMaxWidth(Ui.dp(140));
         value.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         value.setVisibility(View.GONE);
         rightSlot.addView(value);
@@ -81,7 +81,7 @@ public class SettingsRow extends LinearLayout {
             @Override
             protected void onDraw(Canvas canvas) {
                 IconDraw.draw(canvas, IconDraw.CHEVRON_R, getWidth() / 2f, getHeight() / 2f,
-                        Ui.dp(14), Theme.TEXT_FAINT, 2f);
+                        Ui.dp(14), Theme.TEXT_FAINT, 1.7f);
             }
         };
         chevron.setWillNotDraw(false);

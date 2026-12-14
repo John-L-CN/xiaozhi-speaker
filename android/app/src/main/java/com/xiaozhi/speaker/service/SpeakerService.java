@@ -592,8 +592,58 @@ public class SpeakerService extends Service {
         if ("skill".equals(type) || "musicResult".equals(type) || "music_result".equals(type)
                 || "musicUrl".equals(type) || "music_url".equals(type)) {
             SkillRouter.get(this).onEvent(type, json);
+        } else if ("cmd_result".equals(type) && json.optBoolean("ok", false)
+                && "weather_locate".equals(json.optString("cmd", ""))) {
+            persistLocatedWeather(json);
         }
         broadcastEvent(type, json.toString(), null);
+    }
+
+    /** weather_locate 异步完成后顺手落盘，避免用户离开天气设置页就丢失新定位。 */
+    private void persistLocatedWeather(final JSONObject json) {
+        final String city = json.optString("city", "").trim();
+        final double lat = json.optDouble("lat", 0d);
+        final double lon = json.optDouble("lon", 0d);
+        if (city.length() == 0 && Math.abs(lat) < 0.01 && Math.abs(lon) < 0.01) {
+            return;
+        }
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject cur = Prefs.config(SpeakerService.this).optJSONObject("weather");
+                    String curCity = cur == null ? "" : cur.optString("city", "").trim();
+                    double curLat = cur == null ? 0d : cur.optDouble("lat", 0d);
+                    double curLon = cur == null ? 0d : cur.optDouble("lon", 0d);
+                    String nextCity = city.length() > 0 ? city : curCity;
+                    if (nextCity.equals(curCity) && Math.abs(lat - curLat) <= 1e-4
+                            && Math.abs(lon - curLon) <= 1e-4) {
+                        return;
+                    }
+                    JSONObject w = new JSONObject()
+                            .put("city", nextCity)
+                            .put("lat", lat)
+                            .put("lon", lon);
+                    Prefs.patch(SpeakerService.this, new JSONObject().put("weather", w));
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    /** music_import 成功后顺手落盘，保证服务/调试入口导入的音源设置也同步回 Prefs。 */
+    private void persistImportedMusic(JSONObject musicObj) {
+        if (musicObj == null) {
+            return;
+        }
+        try {
+            JSONObject cur = Prefs.config(this).optJSONObject("music");
+            if (cur != null && cur.toString().equals(musicObj.toString())) {
+                return;
+            }
+            Prefs.patch(this, new JSONObject().put("music", musicObj));
+        } catch (Throwable ignored) {
+        }
     }
 
     private void onSpeakStart(JSONObject json) {
@@ -740,6 +790,15 @@ public class SpeakerService extends Service {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
+                            if (cmd.contains("\"music_import\"")) {
+                                try {
+                                    JSONObject res = new JSONObject(r);
+                                    if (res.optBoolean("ok", false) && res.has("music")) {
+                                        persistImportedMusic(res.optJSONObject("music"));
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
                             broadcastEvent("cmd_result", r, cmd);
                             if (cmd.contains("\"diag\"")) {
                                 try {
