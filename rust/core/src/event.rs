@@ -32,6 +32,8 @@ pub enum Event {
         url: String,
         #[serde(default)]
         tracks: Vec<crate::music::Track>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        switched_source_id: String,
     },
     BargeIn { mode: String, score: f32 },
     Enroll { stage: String, ok: bool, msg: String },

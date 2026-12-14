@@ -39,10 +39,10 @@ impl Default for VadConfig {
             sample_rate: 16000,
             frame_ms: 20,
             noise_adapt: 0.05,
-            speech_ratio: 2.2,
+            speech_ratio: 3.2,
             min_speech_ms: 120,
             hangover_ms: 500,
-            abs_floor_db: -62.0,
+            abs_floor_db: -50.0,
         }
     }
 }
@@ -185,6 +185,11 @@ impl Vad {
     pub fn reset(&mut self) {
         self.noise_db = -120.0;
         self.primed = false;
+        self.clear_speech();
+    }
+
+    /// 只清语音激活/迟滞状态，保留已标定的噪声底（用于从播报进入追问或开始新一轮聆听）。
+    pub fn clear_speech(&mut self) {
         self.in_speech = false;
         self.speech_ms = 0;
         self.silent_ms = 0;
@@ -327,5 +332,20 @@ mod tests {
         v.reset();
         assert!(!v.is_speech());
         assert_eq!(v.noise_db(), -120.0);
+    }
+
+    #[test]
+    fn clear_speech_keeps_noise_floor() {
+        let mut v = Vad::new(VadConfig::default());
+        v.push(&vec![0.0005f32; 320]);
+        let noise_before = v.noise_db();
+        let sp = sine(300.0, 0.5, 16000.0, 320 * 20);
+        for f in frames(&sp, 320) {
+            v.push(f);
+        }
+        assert!(v.is_speech());
+        v.clear_speech();
+        assert!(!v.is_speech());
+        assert_eq!(v.noise_db(), noise_before);
     }
 }

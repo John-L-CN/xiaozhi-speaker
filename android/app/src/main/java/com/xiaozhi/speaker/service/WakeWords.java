@@ -44,19 +44,14 @@ public final class WakeWords {
         }
     }
 
-    /** 内置三组唤醒词的音素表（含常见吞音/平翘舌变体，命中率更高）。 */
+    /** 内置三组唤醒词的音素表（保留完整带韵母发音及平翘舌变体，抑制过短音素误唤醒）。 */
     private static final String[][] PRESETS = {
             {"小智小智", "x iǎo zh ì x iǎo zh ì @小智小智\n"
-                    + "x iǎo zh x iǎo zh @小智小智\n"
-                    + "x iǎo z ì x iǎo z ì @小智小智\n"
-                    + "x iǎo z x iǎo z @小智小智"},
+                    + "x iǎo z ì x iǎo z ì @小智小智"},
             {"小智同学", "x iǎo zh ì t óng x ué @小智同学\n"
-                    + "x iǎo zh t óng x ué @小智同学\n"
                     + "x iǎo z ì t óng x ué @小智同学"},
             {"你好小智", "n ǐ h ǎo x iǎo zh ì @你好小智\n"
-                    + "n ǐ h ǎo x iǎo zh @你好小智\n"
-                    + "n ǐ h ǎo x iǎo z ì @你好小智\n"
-                    + "n ǐ h ǎo x iǎo z @你好小智"},
+                    + "n ǐ h ǎo x iǎo z ì @你好小智"},
     };
 
     public static int clampThreshold(int percent) {

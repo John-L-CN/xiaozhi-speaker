@@ -5,6 +5,7 @@
 //! 设计原则：所有算法模块都能在 host 上 `cargo test`，不依赖 Android。
 
 pub mod alarm;
+pub mod book;
 pub mod civil;
 pub mod holiday;
 pub mod config;

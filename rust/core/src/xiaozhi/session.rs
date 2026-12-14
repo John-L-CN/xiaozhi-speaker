@@ -299,7 +299,7 @@ fn connect_ws_and_hello(
                 }
                 _ => {}
             },
-            Some(WsEvent::Binary(_)) | Some(WsEvent::Closed(_)) => {
+            Some(WsEvent::Binary(_)) | Some(WsEvent::Closed { .. }) => {
                 return Err("握手期间连接被关闭".into())
             }
             None => {}
@@ -503,7 +503,9 @@ fn pump(ctx: &Ctx, rx: &Receiver<Cmd>, mut conn: WsConn, initial: Option<Cmd>) {
         // 2) 读一帧（最多 100ms）
         match conn.read() {
             Ok(Some(WsEvent::Binary(b))) => {
-                ctx.shared.push_tts_opus(b);
+                if ctx.shared.is_playing() {
+                    ctx.shared.push_tts_opus(b);
+                }
             }
             Ok(Some(WsEvent::Text(t))) => {
                 if !handle_text(ctx, &t) {
@@ -511,8 +513,9 @@ fn pump(ctx: &Ctx, rx: &Receiver<Cmd>, mut conn: WsConn, initial: Option<Cmd>) {
                     return;
                 }
             }
-            Ok(Some(WsEvent::Closed(why))) => {
-                push_status(ctx, "disconnected", &why);
+            Ok(Some(WsEvent::Closed { code: _, reason })) => {
+                push_status(ctx, "disconnected", &reason);
+                ctx.audio.lock().unwrap().on_server_session_end(&ctx.shared);
                 return;
             }
             Ok(None) => {}
@@ -558,11 +561,15 @@ fn handle_cmd(ctx: &Ctx, conn: &mut WsConn, c: Cmd) -> Result<(), String> {
 fn handle_text(ctx: &Ctx, raw: &str) -> bool {
     match proto::parse(raw) {
         ServerEvent::Stt(text) => {
+            let is_bye = crate::skills::is_goodbye_command(&text);
             if !text.trim().is_empty() {
                 ctx.shared.push_event(Event::AsrFinal { text });
             }
             ctx.shared.push_event(Event::XiaozhiUplink { on: false });
             let mut a = ctx.audio.lock().unwrap();
+            if is_bye {
+                a.end_after_playback = true;
+            }
             if a.state == State::Listening {
                 a.rec.clear();
                 a.had_speech = false;
@@ -580,6 +587,7 @@ fn handle_text(ctx: &Ctx, raw: &str) -> bool {
                 rate: 0.0,
             });
             let mut a = ctx.audio.lock().unwrap();
+            a.server_ended_turn = false;
             a.set_state(&ctx.shared, State::Speaking);
         }
         ServerEvent::TtsSentence(text) => {
@@ -595,10 +603,13 @@ fn handle_text(ctx: &Ctx, raw: &str) -> bool {
             });
         }
         ServerEvent::TtsStop => {
-            // 只发流结束信号：Java 端 XiaozhiAudio 把已收到的 Opus 全部播完后再回调 notifyPlayback(false) → SpeakEnd，
-            // 避免服务端提前 TtsStop 把尾音 flush 截断。
-            ctx.shared.push_event(Event::XiaozhiUplink { on: false });
-            ctx.shared.push_event(Event::SpeakStreamEnd);
+            let is_speaking = { ctx.audio.lock().unwrap().state == State::Speaking };
+            if is_speaking {
+                // 只发流结束信号：Java 端 XiaozhiAudio 把已收到的 Opus 全部播完后再回调 notifyPlayback(false) → SpeakEnd，
+                // 避免服务端提前 TtsStop 把尾音 flush 截断；非 Speaking 时忽略迟到的 tts stop，以免误关新打断后的上行。
+                ctx.shared.push_event(Event::XiaozhiUplink { on: false });
+                ctx.shared.push_event(Event::SpeakStreamEnd);
+            }
         }
         ServerEvent::Llm { text, emotion } => {
             if !text.is_empty() || !emotion.is_empty() {
@@ -632,6 +643,7 @@ fn handle_text(ctx: &Ctx, raw: &str) -> bool {
                 level: "info".into(),
                 msg: "服务端结束会话".into(),
             });
+            ctx.audio.lock().unwrap().on_server_session_end(&ctx.shared);
             return false;
         }
         ServerEvent::Hello { .. } | ServerEvent::Unknown(_) => {}

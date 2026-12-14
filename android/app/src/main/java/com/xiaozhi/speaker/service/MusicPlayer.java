@@ -374,6 +374,11 @@ public final class MusicPlayer {
         JSONObject t = queue.get(index);
         trackName = t.optString("name", "");
         trackArtist = t.optString("artist", "");
+        String preUrl = t.optString("url", "").trim();
+        if (Prefs.isValidHttpUrl(preUrl)) {
+            playUrl(preUrl, trackName, trackArtist);
+            return;
+        }
         state = S_RESOLVING;
         broadcast();
         try {

@@ -2,6 +2,7 @@ package com.xiaozhi.speaker.service;
 
 import android.content.Context;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
@@ -44,6 +45,11 @@ public final class AudioInput {
     private volatile AudioRecord rec;       // 当前实例（供 stop 打断阻塞读）
     private volatile float gain = 1f;
     private volatile boolean aecWanted = true;
+    private volatile boolean voiceSession;
+    private volatile boolean kwsMuted;
+    private volatile boolean reopenRequested;
+    private int previousAudioMode = AudioManager.MODE_INVALID;
+    private boolean audioModeOwned;
     private volatile float levelDb = -120f; // 最近一帧 dBFS，UI 自检用
     private volatile XiaozhiAudio xz;      // 小智上行（uplink 关闭时它自己立刻返回）
     /** 端侧唤醒词引擎（sherpa KWS）：开着才喂帧，模型没就绪时内部直接返回。 */
@@ -116,9 +122,31 @@ public final class AudioInput {
         gain = clampGain(g);
     }
 
-    /** 设置是否启用硬件回声消除（下一次重连生效）。 */
+    /** 设置是否启用硬件回声消除（正在通话链路时立即重开切换）。 */
     public void setAec(boolean on) {
-        aecWanted = on;
+        if (this.aecWanted == on) {
+            return;
+        }
+        this.aecWanted = on;
+        if (want) {
+            reopenRequested = true;
+        }
+    }
+
+    /** 对话会话态（listening/thinking/speaking/followup）：开启通话降噪链路以启用 HAL AEC/NS。 */
+    public void setVoiceSession(boolean active) {
+        if (this.voiceSession == active) {
+            return;
+        }
+        this.voiceSession = active;
+        if (aecWanted && want) {
+            reopenRequested = true;
+        }
+    }
+
+    /** 聆听上行期间静音本地 KWS，避免不必要的识别。 */
+    public void setKwsMuted(boolean muted) {
+        this.kwsMuted = muted;
     }
 
     /** 挂上小智上行通路：同一帧 PCM 在 uplink 打开时也会被编码成 Opus 推给核心。 */
@@ -149,129 +177,229 @@ public final class AudioInput {
             // 极少数 ROM 限制 setpriority，失败只影响调度及时性
         }
         int fails = 0;
-        while (want) {
-            AudioRecord r = null;
-            AcousticEchoCanceler aec = null;
-            boolean cleanExit = false;
-            try {
-                r = openRecord();
-                if (r == null) {
-                    throw new IllegalStateException("openRecord returned null");
+        try {
+            while (want) {
+                reopenRequested = false;
+                boolean useVoiceComm = aecWanted && voiceSession;
+                if (useVoiceComm) {
+                    enterVoiceAudioMode();
+                } else {
+                    restoreAudioMode();
                 }
-                rec = r;
-                aec = attachAec(r);
-                // startRecording 在状态不符时抛 IllegalStateException（getRecordingState 是 API 24+，不用）
-                r.startRecording();
-                active = true;
-                int streak = 0;
-                // 攒满 320 采样再喂：Rust 的 VAD/KWS 严格按 20 ms 帧切分，半帧会打乱节拍
-                int filled = 0;
-                while (want) {
-                    int n;
-                    try {
-                        n = r.read(frame, filled, FRAME - filled);
-                    } catch (Throwable t) {
-                        // 设备被抢占/拔耳机等导致 read 抛异常 → 走重连
-                        throw new IllegalStateException("read threw", t);
+
+                AudioRecord r = null;
+                AcousticEchoCanceler aec = null;
+                boolean cleanExit = false;
+                boolean switchExit = false;
+                int[] openedSource = new int[]{-1};
+                try {
+                    r = openRecord(useVoiceComm, openedSource);
+                    if (r == null) {
+                        throw new IllegalStateException("openRecord returned null");
                     }
-                    if (n < 0) {
-                        // 返回负数 = 采集链路断开（USB 麦拔出、HAL 重启），必须重连
-                        throw new IllegalStateException("read=" + n);
+                    rec = r;
+                    aec = attachAec(r, openedSource[0]);
+                    Logs.i(TAG, "AudioRecord opened source=" + sourceName(openedSource[0])
+                            + " voiceComm=" + useVoiceComm + " aecEffect=" + (aec != null));
+                    // startRecording 在状态不符时抛 IllegalStateException（getRecordingState 是 API 24+，不用）
+                    r.startRecording();
+                    active = true;
+                    int streak = 0;
+                    // 攒满 320 采样再喂：Rust 的 VAD/KWS 严格按 20 ms 帧切分，半帧会打乱节拍
+                    int filled = 0;
+                    while (want && !reopenRequested) {
+                        int n;
+                        try {
+                            n = r.read(frame, filled, FRAME - filled);
+                        } catch (Throwable t) {
+                            // 设备被抢占/拔耳机等导致 read 抛异常 → 走重连
+                            throw new IllegalStateException("read threw", t);
+                        }
+                        if (n < 0) {
+                            // 返回负数 = 采集链路断开（USB 麦拔出、HAL 重启），必须重连
+                            throw new IllegalStateException("read=" + n);
+                        }
+                        if (n == 0) {
+                            continue;
+                        }
+                        filled += n;
+                        if (filled < FRAME) {
+                            continue;
+                        }
+                        filled = 0;
+                        applyGain(FRAME);
+                        if (paused) {
+                            continue;
+                        }
+                        bridge.pushPcm(frame, FRAME);
+                        // 小智云端 ASR：同一帧（已应用增益）也走 Opus 上行；未开 uplink 时内部直接返回
+                        XiaozhiAudio z = xz;
+                        if (z != null) {
+                            z.feedMic(frame, FRAME);
+                        }
+                        // 端侧唤醒词：同一帧喂 sherpa KWS；命中后由核心决定唤醒还是唤醒词打断
+                        if (kwsOn && !kwsMuted) {
+                            LocalKws.get().feedAndDispatch(frame, FRAME);
+                        }
+                        updateLevel(FRAME);
+                        // 连续读满 ~1 秒视为链路稳定，清零重试计数
+                        if (++streak >= 50) {
+                            fails = 0;
+                        }
                     }
-                    if (n == 0) {
-                        continue;
+                    if (want && reopenRequested) {
+                        switchExit = true;
+                    } else {
+                        cleanExit = true;
                     }
-                    filled += n;
-                    if (filled < FRAME) {
-                        continue;
+                } catch (Throwable t) {
+                    Logs.w(TAG, "capture retry #" + (fails + 1), t);
+                } finally {
+                    active = false;
+                    rec = null;
+                    if (aec != null) {
+                        try {
+                            aec.setEnabled(false);
+                        } catch (Throwable ignored) {
+                            // audiofx 在某些设备上已失效，release 前禁用失败不影响释放
+                        }
+                        try {
+                            aec.release();
+                        } catch (Throwable ignored) {
+                            // 重复 release 或 effect 已被系统回收
+                        }
                     }
-                    filled = 0;
-                    applyGain(FRAME);
-                    if (paused) {
-                        continue;
-                    }
-                    bridge.pushPcm(frame, FRAME);
-                    // 小智云端 ASR：同一帧（已应用增益）也走 Opus 上行；未开 uplink 时内部直接返回
-                    XiaozhiAudio z = xz;
-                    if (z != null) {
-                        z.feedMic(frame, FRAME);
-                    }
-                    // 端侧唤醒词：同一帧喂 sherpa KWS；命中后由核心决定唤醒还是唤醒词打断
-                    if (kwsOn) {
-                        LocalKws.get().feedAndDispatch(frame, FRAME);
-                    }
-                    updateLevel(FRAME);
-                    // 连续读满 ~1 秒视为链路稳定，清零重试计数
-                    if (++streak >= 50) {
-                        fails = 0;
+                    if (r != null) {
+                        try {
+                            r.stop();
+                        } catch (Throwable ignored) {
+                            // 未进入 RECORDING 状态时 stop 会抛异常
+                        }
+                        try {
+                            r.release();
+                        } catch (Throwable ignored) {
+                            // 已释放
+                        }
                     }
                 }
-                cleanExit = true;
-            } catch (Throwable t) {
-                Logs.w(TAG, "capture retry #" + (fails + 1), t);
-            } finally {
-                active = false;
-                rec = null;
-                if (aec != null) {
-                    try {
-                        aec.setEnabled(false);
-                    } catch (Throwable ignored) {
-                        // audiofx 在某些设备上已失效，release 前禁用失败不影响释放
-                    }
-                    try {
-                        aec.release();
-                    } catch (Throwable ignored) {
-                        // 重复 release 或 effect 已被系统回收
-                    }
+                if (!want) {
+                    break;
                 }
-                if (r != null) {
-                    try {
-                        r.stop();
-                    } catch (Throwable ignored) {
-                        // 未进入 RECORDING 状态时 stop 会抛异常
+                if (switchExit) {
+                    fails = 0;
+                    continue;
+                }
+                if (cleanExit) {
+                    break;
+                }
+                fails++;
+                if (fails > MAX_RETRY) {
+                    if (cb != null) {
+                        cb.onError("麦克风采集连续失败，请检查录音权限或麦克风是否被占用");
                     }
-                    try {
-                        r.release();
-                    } catch (Throwable ignored) {
-                        // 已释放
-                    }
+                    break;
+                }
+                // 退避：1s / 2s / 5s / 5s / 5s
+                long delayMs = fails == 1 ? 1000L : (fails == 2 ? 2000L : 5000L);
+                try {
+                    Thread.sleep(delayMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
                 }
             }
-            if (!want) {
-                break;
-            }
-            if (cleanExit) {
-                break;
-            }
-            fails++;
-            if (fails > MAX_RETRY) {
-                if (cb != null) {
-                    cb.onError("麦克风采集连续失败，请检查录音权限或麦克风是否被占用");
-                }
-                break;
-            }
-            // 退避：1s / 2s / 5s / 5s / 5s
-            long delayMs = fails == 1 ? 1000L : (fails == 2 ? 2000L : 5000L);
-            try {
-                Thread.sleep(delayMs);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
+        } finally {
+            restoreAudioMode();
+            active = false;
         }
-        active = false;
     }
 
-    /** 打开 AudioRecord：优先 VOICE_RECOGNITION（带 AGC/降噪通路），失败回退 MIC。 */
-    private AudioRecord openRecord() {
+    /** 打开 AudioRecord：通话会话时优先 VOICE_COMMUNICATION（HAL AEC/NS/AGC），待机时走 VOICE_RECOGNITION/MIC。 */
+    private AudioRecord openRecord(boolean useVoiceComm, int[] outSource) {
         int minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         // 至少容纳两帧，避免 HAL 供给抖动导致 read 结果不足
         int bufBytes = Math.max(minBuf > 0 ? minBuf : FRAME * 2, FRAME * 2 * 2);
-        AudioRecord r = tryOpen(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufBytes);
-        if (r == null) {
-            r = tryOpen(MediaRecorder.AudioSource.MIC, bufBytes);
+        int[] candidates = useVoiceComm
+                ? new int[]{MediaRecorder.AudioSource.VOICE_COMMUNICATION, MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC}
+                : new int[]{MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC};
+        for (int src : candidates) {
+            AudioRecord r = tryOpen(src, bufBytes);
+            if (r != null) {
+                if (outSource != null && outSource.length > 0) {
+                    outSource[0] = src;
+                }
+                return r;
+            }
         }
-        return r;
+        return null;
+    }
+
+    private static String sourceName(int src) {
+        if (src == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
+            return "VOICE_COMMUNICATION";
+        }
+        if (src == MediaRecorder.AudioSource.VOICE_RECOGNITION) {
+            return "VOICE_RECOGNITION";
+        }
+        if (src == MediaRecorder.AudioSource.MIC) {
+            return "MIC";
+        }
+        return String.valueOf(src);
+    }
+
+    private void enterVoiceAudioMode() {
+        if (audioModeOwned) {
+            return;
+        }
+        AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) {
+            return;
+        }
+        try {
+            int cur = am.getMode();
+            if (cur == AudioManager.MODE_IN_COMMUNICATION || cur == AudioManager.MODE_IN_CALL) {
+                return;
+            }
+            previousAudioMode = cur;
+            am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            audioModeOwned = true;
+            @SuppressWarnings("deprecation")
+            boolean hasExternal = am.isWiredHeadsetOn() || am.isBluetoothA2dpOn() || am.isBluetoothScoOn();
+            if (!hasExternal) {
+                am.setSpeakerphoneOn(true);
+            }
+            Logs.i(TAG, "音频模式 -> IN_COMMUNICATION（原 " + cur + "）");
+        } catch (Throwable t) {
+            audioModeOwned = false;
+            previousAudioMode = AudioManager.MODE_INVALID;
+            Logs.w(TAG, "切通话音频模式失败", t);
+        }
+    }
+
+    private void restoreAudioMode() {
+        if (!audioModeOwned) {
+            return;
+        }
+        audioModeOwned = false;
+        int target = previousAudioMode;
+        previousAudioMode = AudioManager.MODE_INVALID;
+        if (target == AudioManager.MODE_INVALID) {
+            target = AudioManager.MODE_NORMAL;
+        }
+        AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) {
+            return;
+        }
+        try {
+            am.setSpeakerphoneOn(false);
+        } catch (Throwable ignored) {
+        }
+        try {
+            am.setMode(target);
+            Logs.i(TAG, "音频模式还原 -> " + target);
+        } catch (Throwable t) {
+            Logs.w(TAG, "还原音频模式失败", t);
+        }
     }
 
     private AudioRecord tryOpen(int source, int bufBytes) {
@@ -296,9 +424,9 @@ public final class AudioInput {
         return null;
     }
 
-    /** 配置开启且有硬件支持时挂 AcousticEchoCanceler（API 16+，必须 release）。 */
-    private AcousticEchoCanceler attachAec(AudioRecord r) {
-        if (!aecWanted) {
+    /** 非 VOICE_COMMUNICATION 回退链路且硬件支持时挂 AcousticEchoCanceler 兜底。 */
+    private AcousticEchoCanceler attachAec(AudioRecord r, int openedSource) {
+        if (!aecWanted || openedSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
             return null;
         }
         try {

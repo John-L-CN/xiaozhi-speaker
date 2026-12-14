@@ -19,6 +19,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::alarm::{Alarm, Ctx as AlarmCtx};
+use crate::book::{self, BookPlayRequest};
 use crate::civil;
 use crate::holiday::{self, Holidays};
 use crate::config::Config;
@@ -220,10 +221,13 @@ pub struct AudioPath {
     pub had_speech: bool,
     listen_deadline: u64,
     pub followup_deadline: u64,
+    followup_guard_until_ms: u64,
     last_wake_ms: u64,
     gate: EchoGate,
     pub(crate) state: State,
     thinking_since_ms: u64,
+    pub server_ended_turn: bool,
+    pub end_after_playback: bool,
     level_db: f32,
     pub session: Session,
     /// 小智会话（云端 ASR 模式下由音频线程直接控制 uplink）
@@ -264,10 +268,13 @@ impl AudioPath {
             had_speech: false,
             listen_deadline: 0,
             followup_deadline: 0,
+            followup_guard_until_ms: 0,
             last_wake_ms: 0,
-            gate: EchoGate::new(1.45, 320, 260),
+            gate: EchoGate::new(1.85, 320, 500),
             state: State::Sleep,
             thinking_since_ms: 0,
+            server_ended_turn: false,
+            end_after_playback: false,
             level_db: -90.0,
             session: Session::default(),
             xz: None,
@@ -398,7 +405,10 @@ impl AudioPath {
                 }
             }
             State::Followup => {
-                if vf.is_speech && vf.speech_ms >= 120 {
+                if now < self.followup_guard_until_ms {
+                    return;
+                }
+                if vf.is_speech && vf.speech_ms >= 200 {
                     self.begin_listen(shared, now, false);
                     self.rec.extend_from_slice(frame);
                     self.had_speech = true;
@@ -481,6 +491,8 @@ impl AudioPath {
     }
 
     fn interrupt(&mut self, shared: &Shared, mode: &str, score: f32, now: u64) {
+        let baseline = self.gate.baseline_db();
+        let thr = self.gate.threshold_db();
         if let Some(xz) = &self.xz {
             xz.send(XzCmd::Abort);
         }
@@ -489,6 +501,13 @@ impl AudioPath {
         shared.clear_tts_opus();
         shared.playing.store(false, Ordering::SeqCst);
         self.gate.end();
+        shared.push_event(Event::Log {
+            level: "info".into(),
+            msg: format!(
+                "触发打断({})：level={:.1}dB baseline={:.1}dB thr={:.1}dB",
+                mode, self.level_db, baseline, thr
+            ),
+        });
         shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
         shared.push_event(Event::SpeakEnd { interrupted: true });
         self.begin_listen(shared, now, false);
@@ -529,6 +548,9 @@ impl AudioPath {
     fn begin_listen(&mut self, shared: &Shared, now: u64, from_wake: bool) {
         self.rec.clear();
         self.had_speech = false;
+        self.server_ended_turn = false;
+        self.end_after_playback = false;
+        self.vad.clear_speech();
         self.listen_deadline = now + LISTEN_TIMEOUT_MS;
         self.kws.reset();
         if from_wake {
@@ -608,24 +630,48 @@ impl AudioPath {
         let _ = tx.send(Job::Utterance(pcm));
     }
 
+    /// 服务端通知会话结束或关闭连接：若仍在播报告别语则等播完即回 Sleep，否则立刻回 Sleep。
+    pub fn on_server_session_end(&mut self, shared: &Shared) {
+        self.server_ended_turn = true;
+        if self.state == State::Speaking {
+            shared.push_event(Event::SpeakStreamEnd);
+        } else {
+            self.rec.clear();
+            self.had_speech = false;
+            self.vad.clear_speech();
+            shared.push_event(Event::XiaozhiUplink { on: false });
+            self.set_state(shared, State::Sleep);
+        }
+    }
+
     fn on_playback_start(&mut self) {
         self.gate.begin(now_ms());
     }
 
     fn on_playback_end(&mut self, shared: &Shared) {
         self.gate.end();
+        let stop_now = self.server_ended_turn || self.end_after_playback;
+        self.server_ended_turn = false;
+        self.end_after_playback = false;
         if self.state != State::Speaking {
             return;
         }
         shared.playing.store(false, Ordering::SeqCst);
         shared.push_event(Event::SpeakEnd { interrupted: false });
-        let continuous = self.cfg.dialog.continuous && self.session.turns < self.cfg.dialog.max_turns.max(1);
+        let continuous =
+            !stop_now && self.cfg.dialog.continuous && self.session.turns < self.cfg.dialog.max_turns.max(1);
         if continuous {
-            self.followup_deadline = now_ms() + self.cfg.dialog.followup_ms as u64;
+            let now = now_ms();
+            self.vad.clear_speech();
+            self.followup_guard_until_ms = now + 400;
+            self.followup_deadline = now + 400 + self.cfg.dialog.followup_ms as u64;
             self.rec.clear();
             self.had_speech = false;
             self.set_state(shared, State::Followup);
         } else {
+            self.rec.clear();
+            self.had_speech = false;
+            self.vad.clear_speech();
             self.set_state(shared, State::Sleep);
         }
     }
@@ -865,22 +911,67 @@ impl Brain {
         self.handle_text(text);
     }
 
+    fn apply_failover_switch(&self, switched: bool, used_id: &str, used_name: &str) {
+        if !switched || used_id.trim().is_empty() {
+            return;
+        }
+        {
+            let mut a = self.audio.lock().unwrap();
+            a.cfg.music.active_source_id = used_id.to_string();
+            a.cfg.music.sync_legacy_from_active();
+        }
+        self.shared.push_event(Event::Log {
+            level: "warn".into(),
+            msg: format!("主音源不可用，已自动切换至「{}」", used_name),
+        });
+    }
+
     /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 小智。
     fn handle_text(&self, text: String) {
         let cfg = self.cfg();
         self.shared.push_event(Event::AsrFinal { text: text.clone() });
 
-        // 本地技能优先：倒计时/音量/音乐/报时这类操作要求零延迟、断网可用，
-        // 命中就直接交给 Java 执行，不再走云端大模型。
+        // 本地技能优先：倒计时/音量/音乐/绘本/报时这类操作要求零延迟或直达音箱本地接口，
+        // 命中就直接执行，不再走云端大模型。
         if cfg.skills.enabled {
             let intent = skills::parse(&text);
-            if intent.is_local() {
-                self.shared.push_event(Event::Skill {
-                    intent: serde_json::to_value(&intent).unwrap_or(json!({})),
-                });
-                // 播一句确认语由 Java 用系统 TTS 完成；这里只把状态收回到等待追问
-                self.after_turn(&cfg);
-                return;
+            match &intent {
+                skills::Intent::BookPlay { query, random } => {
+                    if cfg.book.ready() {
+                        let req = BookPlayRequest {
+                            query: query.clone().unwrap_or_default(),
+                            random: *random || query.is_none(),
+                            ..BookPlayRequest::default()
+                        };
+                        match book::resolve_play(&cfg.book, &req) {
+                            Ok(r) => {
+                                self.shared.push_event(Event::MusicPlay {
+                                    track: r.track,
+                                    url: r.url,
+                                    tracks: r.tracks,
+                                    switched_source_id: String::new(),
+                                });
+                                self.to_sleep();
+                            }
+                            Err(e) => {
+                                let msg = format!("绘本播放失败，{}", e);
+                                self.shared.push_event(Event::error("book", &e));
+                                self.speak(&cfg, &msg);
+                            }
+                        }
+                        return;
+                    }
+                    // 未配置/未启用家庭绘本馆时继续走云端小智
+                }
+                _ if intent.is_local() => {
+                    self.shared.push_event(Event::Skill {
+                        intent: serde_json::to_value(&intent).unwrap_or(json!({})),
+                    });
+                    // 播一句确认语由 Java 用系统 TTS 完成；这里只把状态收回到等待追问
+                    self.after_turn(&cfg);
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -1093,11 +1184,14 @@ impl Brain {
                     return;
                 }
                 let cfg = self.cfg();
-                match music::search(&cfg.music, &kw) {
-                    Ok(tracks) => self.shared.push_event(Event::MusicResult {
-                        keyword: kw,
-                        tracks: serde_json::to_value(&tracks).unwrap_or(json!([])),
-                    }),
+                match music::search_with_failover(&cfg.music, &kw) {
+                    Ok((tracks, used_id, used_name, switched)) => {
+                        self.apply_failover_switch(switched, &used_id, &used_name);
+                        self.shared.push_event(Event::MusicResult {
+                            keyword: kw,
+                            tracks: serde_json::to_value(&tracks).unwrap_or(json!([])),
+                        });
+                    }
                     Err(e) => {
                         self.shared.push_event(Event::MusicResult {
                             keyword: kw,
@@ -1113,14 +1207,17 @@ impl Brain {
                     args.get("track").cloned().unwrap_or(json!({})),
                 )
                 .unwrap_or_default();
-                match music::resolve(&cfg.music, &track) {
-                    Ok(url) => self.shared.push_event(Event::MusicUrl {
-                        ok: true,
-                        url,
-                        name: track.name,
-                        artist: track.artist,
-                        msg: String::new(),
-                    }),
+                match music::resolve_with_failover(&cfg.music, &track) {
+                    Ok((url, used_id, used_name, switched)) => {
+                        self.apply_failover_switch(switched, &used_id, &used_name);
+                        self.shared.push_event(Event::MusicUrl {
+                            ok: true,
+                            url,
+                            name: track.name,
+                            artist: track.artist,
+                            msg: String::new(),
+                        });
+                    }
                     Err(e) => self.shared.push_event(Event::MusicUrl {
                         ok: false,
                         url: String::new(),
@@ -1133,9 +1230,16 @@ impl Brain {
             "music_play_query" => {
                 let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
                 let cfg = self.cfg();
-                match music::search_and_resolve(&cfg.music, &kw) {
-                    Ok((track, url, tracks)) => {
-                        self.shared.push_event(Event::MusicPlay { track, url, tracks });
+                match music::search_and_resolve_with_failover(&cfg.music, &kw) {
+                    Ok(res) => {
+                        self.apply_failover_switch(res.switched, &res.used_source_id, &res.used_source_name);
+                        let switched_source_id = if res.switched { res.used_source_id } else { String::new() };
+                        self.shared.push_event(Event::MusicPlay {
+                            track: res.track,
+                            url: res.url,
+                            tracks: res.tracks,
+                            switched_source_id,
+                        });
                     }
                     Err(e) => {
                         self.shared.push_event(Event::MusicUrl {
@@ -1146,6 +1250,109 @@ impl Brain {
                             msg: e.clone(),
                         });
                         self.shared.push_event(Event::error("music", e));
+                    }
+                }
+            }
+            "music_source_test" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let cfg = self.cfg();
+                match music::test_source(&cfg.music, &id) {
+                    Ok(reply) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({ "id": id, "reply": reply }),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "id": id, "reply": e }),
+                    }),
+                }
+            }
+            "book_test" => {
+                let mut bcfg = self.cfg().book;
+                if let Some(u) = args.get("baseUrl").and_then(|v| v.as_str()) {
+                    bcfg.base_url = u.trim().to_string();
+                }
+                if let Some(t) = args.get("token").and_then(|v| v.as_str()) {
+                    bcfg.token = t.trim().to_string();
+                }
+                match book::test_connection(&bcfg) {
+                    Ok((count, reply)) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({ "count": count, "reply": reply }),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": e }),
+                    }),
+                }
+            }
+            "book_list" => {
+                let cfg = self.cfg();
+                let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as u32;
+                match book::list_books(&cfg.book, &kw, limit) {
+                    Ok(books) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({
+                            "count": books.len(),
+                            "books": books,
+                            "reply": format!("共获取 {} 本绘本", books.len())
+                        }),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": e }),
+                    }),
+                }
+            }
+            "book_play" => {
+                let cfg = self.cfg();
+                let req = BookPlayRequest {
+                    query: args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+                    album: args.get("album").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+                    chapter: args.get("chapter").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+                    album_id: args.get("albumId").or_else(|| args.get("album_id")).and_then(|v| v.as_u64()).unwrap_or(0),
+                    chapter_id: args.get("chapterId").or_else(|| args.get("chapter_id")).and_then(|v| v.as_u64()).unwrap_or(0),
+                    index: args.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    random: args.get("random").and_then(|v| v.as_bool()).unwrap_or(false),
+                    resume: args.get("resume").and_then(|v| v.as_bool()).unwrap_or(false),
+                };
+                match book::resolve_play(&cfg.book, &req) {
+                    Ok(r) => {
+                        self.shared.push_event(Event::MusicPlay {
+                            track: r.track.clone(),
+                            url: r.url.clone(),
+                            tracks: r.tracks.clone(),
+                            switched_source_id: String::new(),
+                        });
+                        self.shared.push_event(Event::CmdResult {
+                            cmd: cmd.into(),
+                            ok: true,
+                            data: json!({
+                                "album": r.album_title,
+                                "chapter": r.chapter_title,
+                                "index": r.chapter_index,
+                                "totalChapters": r.total_chapters,
+                                "track": r.track,
+                                "url": r.url,
+                                "tracks": r.tracks,
+                                "reply": format!("正在播放《{}》- {}", r.album_title, r.chapter_title),
+                            }),
+                        });
+                    }
+                    Err(e) => {
+                        self.shared.push_event(Event::error("book", &e));
+                        self.shared.push_event(Event::CmdResult {
+                            cmd: cmd.into(),
+                            ok: false,
+                            data: json!({ "reply": e }),
+                        });
                     }
                 }
             }
@@ -1696,25 +1903,42 @@ impl Engine {
                 .to_string()
             }
             "simulate_text" => {
-                // 调试/文字指令入口：跳过 ASR，直接把文本喂给技能解析，
-                // 命中就发 skill 事件，未命中就发 chat 事件（不真的去请求云端）。
+                // 调试/文字指令入口：跳过 ASR，直接把文本喂给技能解析
                 let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 if text.is_empty() {
                     return json!({ "ok": false, "msg": "text 为空" }).to_string();
                 }
                 let intent = skills::parse(&text);
-                if intent.is_local() {
-                    self.shared.push_event(Event::Skill {
-                        intent: serde_json::to_value(&intent).unwrap_or(json!({})),
-                    });
-                } else {
+                let mut handled_local = false;
+                match &intent {
+                    skills::Intent::BookPlay { query, random } => {
+                        if self.audio.lock().unwrap().cfg.book.ready() {
+                            handled_local = true;
+                            let _ = self.tx.send(Job::Cmd(
+                                "book_play".into(),
+                                json!({
+                                    "query": query.clone().unwrap_or_default(),
+                                    "random": *random || query.is_none(),
+                                }),
+                            ));
+                        }
+                    }
+                    _ if intent.is_local() => {
+                        handled_local = true;
+                        self.shared.push_event(Event::Skill {
+                            intent: serde_json::to_value(&intent).unwrap_or(json!({})),
+                        });
+                    }
+                    _ => {}
+                }
+                if !handled_local {
                     self.shared.push_event(Event::AsrFinal { text: text.clone() });
                     self.shared.push_event(Event::Log {
                         level: "info".into(),
                         msg: format!("非本地技能，交给云端：{}", text),
                     });
                 }
-                json!({ "ok": true, "local": intent.is_local() }).to_string()
+                json!({ "ok": true, "local": handled_local }).to_string()
             }
             "diag" => {
                 let a = self.audio.lock().unwrap();
@@ -1739,13 +1963,15 @@ impl Engine {
             }
             "music_import" => {
                 let raw = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
-                match music::parse_import_config(raw, &self.cfg.music) {
-                    Ok(m) => {
-                        let mut cfg = self.cfg.clone();
-                        cfg.music = m.clone();
+                let mut cfg = self.audio.lock().unwrap().cfg.clone();
+                match music::parse_import_sources(raw, &cfg.music) {
+                    Ok(sources) => {
+                        let count = cfg.music.upsert_sources(sources);
+                        let m = cfg.music.clone();
                         self.set_config(cfg);
                         json!({
                             "ok": true,
+                            "count": count,
                             "music": m,
                         })
                         .to_string()
@@ -1753,7 +1979,81 @@ impl Engine {
                     Err(e) => json!({ "ok": false, "msg": e }).to_string(),
                 }
             }
-            "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "music_search" | "music_resolve" | "music_play_query" => {
+            "music_source_select" => {
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let mut cfg = self.audio.lock().unwrap().cfg.clone();
+                match cfg.music.select_source(id) {
+                    Ok(()) => {
+                        let m = cfg.music.clone();
+                        self.set_config(cfg);
+                        json!({ "ok": true, "music": m }).to_string()
+                    }
+                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+                }
+            }
+            "music_source_delete" => {
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let mut cfg = self.audio.lock().unwrap().cfg.clone();
+                match cfg.music.delete_source(id) {
+                    Ok(()) => {
+                        let m = cfg.music.clone();
+                        self.set_config(cfg);
+                        json!({ "ok": true, "music": m }).to_string()
+                    }
+                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+                }
+            }
+            "music_source_toggle" => {
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let enabled = v.get("enabled").and_then(|x| x.as_bool());
+                let mut cfg = self.audio.lock().unwrap().cfg.clone();
+                match cfg.music.toggle_source(id, enabled) {
+                    Ok(now_on) => {
+                        let m = cfg.music.clone();
+                        self.set_config(cfg);
+                        json!({ "ok": true, "enabled": now_on, "music": m }).to_string()
+                    }
+                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+                }
+            }
+            "music_source_move" => {
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let delta = v.get("delta").and_then(|x| x.as_i64()).map(|d| d as i32).unwrap_or_else(|| {
+                    match v.get("direction").and_then(|x| x.as_str()).unwrap_or("") {
+                        "up" => -1,
+                        "down" => 1,
+                        _ => 0,
+                    }
+                });
+                let mut cfg = self.audio.lock().unwrap().cfg.clone();
+                match cfg.music.move_source(id, delta) {
+                    Ok(()) => {
+                        let m = cfg.music.clone();
+                        self.set_config(cfg);
+                        json!({ "ok": true, "music": m }).to_string()
+                    }
+                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+                }
+            }
+            "music_source_save" => {
+                let src_val = v.get("source").cloned().unwrap_or_else(|| v.clone());
+                let src: music::MusicSource = match serde_json::from_value(src_val) {
+                    Ok(s) => s,
+                    Err(e) => return json!({ "ok": false, "msg": format!("参数错误：{}", e) }).to_string(),
+                };
+                let mut cfg = self.audio.lock().unwrap().cfg.clone();
+                match cfg.music.save_source(src) {
+                    Ok(saved) => {
+                        let m = cfg.music.clone();
+                        self.set_config(cfg);
+                        json!({ "ok": true, "source": saved, "music": m }).to_string()
+                    }
+                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+                }
+            }
+            "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "music_search"
+            | "music_resolve" | "music_play_query" | "music_source_test" | "book_test"
+            | "book_list" | "book_play" => {
                 let _ = self.tx.send(Job::Cmd(cmd.clone(), v.clone()));
                 json!({ "ok": true, "queued": true }).to_string()
             }

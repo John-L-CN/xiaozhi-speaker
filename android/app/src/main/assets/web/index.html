@@ -307,7 +307,7 @@
             </div>
             <div class="row">
               <div class="row-info">
-                <div class="row-title">硬件回声消除（AEC）</div>
+                <div class="row-title">通信模式硬件回声消除与降噪（HAL AEC）</div>
                 <div class="row-sub" id="audio-aec-sub">检测设备支持中…</div>
               </div>
               <label class="switch"><input type="checkbox" data-cfg="audio.aec"><span class="slider"></span></label>
@@ -381,7 +381,7 @@
             <div class="row">
               <div class="row-info">
                 <div class="row-title">回声门倍数（bargeRatio）</div>
-                <div class="row-sub" id="dlg-ratio-label">×1.45（越大越保守）</div>
+                <div class="row-sub" id="dlg-ratio-label">×1.85（平衡）</div>
               </div>
               <input type="range" min="1.15" max="2.60" step="0.05" data-cfg="dialog.bargeRatio">
             </div>
@@ -405,15 +405,45 @@
         <!-- 5. 音乐与技能 -->
         <section class="tab-pane hidden" data-pane="music">
           <div class="card">
-            <div class="card-title">洛雪音乐源配置</div>
+            <div class="card-title">家庭绘本馆（ListenBook 直连）</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">启用绘本语音点播</div>
+                <div class="row-sub">配置后直接说「播放小猪佩奇绘本」或「随便放一本绘本」即可播放 MP3 并自动连播</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="book.enabled"><span class="slider"></span></label>
+            </div>
+            <div class="grid-2" style="margin-top:12px;">
+              <div class="field"><div class="field-label">绘本服务地址（book.baseUrl）</div><input type="url" data-cfg="book.baseUrl" placeholder="http://192.168.1.21:3002"></div>
+              <div class="field"><div class="field-label">访问 Token（可选）</div><input type="password" data-cfg="book.token" autocomplete="new-password" placeholder="未启用鉴权可留空"></div>
+              <div class="field"><div class="field-label">请求超时毫秒（1000–120000）</div><input type="number" min="1000" max="120000" data-cfg="book.timeoutMs"></div>
+            </div>
+            <div class="btn-row" style="margin-top:12px;">
+              <button class="btn btn-primary" id="btn-book-save">保存绘本配置</button>
+              <button class="btn" id="btn-book-test">测试连接</button>
+              <button class="btn" id="btn-book-refresh">刷新书库</button>
+              <button class="btn" id="btn-book-random">随便放一本</button>
+            </div>
+            <div class="btn-row" style="margin-top:10px;">
+              <input type="text" id="book-play-kw" placeholder="输入绘本或故事名，如：小猪佩奇 下雪了" style="flex:1;">
+              <button class="btn btn-primary" id="btn-book-play">搜播绘本</button>
+            </div>
+            <div id="book-status" class="stat-sub" style="margin-top:8px;">尚未检测绘本服务</div>
+            <div id="book-list" class="item-list" style="margin-top:10px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">洛雪音乐源配置（支持多源 · 自动故障切换）</div>
             <div class="field">
-              <div class="field-label"><span>一键粘贴 / 上传洛雪音源 JSON</span></div>
-              <textarea id="music-import-json" placeholder='{"name":"自定义源","apiUrl":"https://...","apiKey":"","source":"kw","quality":"320k"}'></textarea>
+              <div class="field-label"><span>一键粘贴 / 上传洛雪音源（支持 .js / .json）</span></div>
+              <textarea id="music-import-json" placeholder='支持粘贴洛雪自定义源明文 .js 脚本或 JSON，例如 {"name":"自定义源","apiUrl":"https://...","apiKey":"","source":"kw","quality":"320k"}'></textarea>
             </div>
             <div class="btn-row" style="margin-bottom:14px;">
-              <button class="btn btn-primary" id="btn-music-import">解析并导入音源 JSON</button>
-              <label class="btn">选择 JSON 文件<input type="file" id="music-import-file" accept=".json,.txt" class="hidden"></label>
+              <button class="btn btn-primary" id="btn-music-import">解析并导入洛雪源（.js / .json）</button>
+              <label class="btn">选择 .js / .json 文件<input type="file" id="music-import-file" accept=".js,.json,.txt" class="hidden"></label>
             </div>
+            <div class="field-label" style="margin-top:4px;"><span>已导入音源列表（失效自动切换下一个）</span></div>
+            <div id="music-source-list" class="item-list" style="margin:8px 0 14px;"></div>
             <div class="row">
               <div class="row-info"><div class="row-title">默认平台</div></div>
               <div class="seg" data-seg="music.source">
@@ -451,7 +481,8 @@
               <div class="field"><div class="field-label">搜索条数上限</div><input type="number" min="1" max="30" data-cfg="music.limit"></div>
             </div>
             <div class="btn-row" style="margin-top:12px;">
-              <button class="btn btn-primary" id="btn-save-music">保存音乐配置</button>
+              <button class="btn btn-primary" id="btn-save-music">保存当前源并同步</button>
+              <button class="btn" id="btn-add-music-source">新增到音源列表</button>
             </div>
           </div>
 

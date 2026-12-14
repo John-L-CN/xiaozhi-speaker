@@ -1,4 +1,4 @@
-//! 音乐源（兼容洛雪音乐生态：聚合 HTTP API、洛雪自定义源及内置平台搜索）。
+//! 音乐源（兼容洛雪音乐生态：多源管理、自动故障切换、自定义源 JS/JSON 导入及内置搜索）。
 //!
 //! 支持三种工作模式：
 //! - `lx_api`：聚合 HTTP 服务（如 `lx-music-api-server`），同时提供搜索与取流接口；
@@ -6,10 +6,217 @@
 //!   搭配内置酷我 / 酷狗 / 网易云搜索，自动降级跨平台选曲；
 //! - `direct`：直链模式（测试或自建静态电台流）。
 
+use std::collections::HashMap;
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::net::http;
+
+const DEFAULT_SEARCH_PATH: &str = "/search?keyword={keyword}&source={source}&page=1&limit={limit}";
+const DEFAULT_URL_PATH: &str = "/url?id={id}&source={source}&quality={quality}";
+
+/// 校验 HTTP/HTTPS 地址是否合法（必须含有效主机名或 IP，禁止 `"http:"`、`http://${host}` 等残缺模板）。
+pub fn is_valid_http_url(raw: &str) -> bool {
+    let u = raw.trim();
+    if u.is_empty() {
+        return false;
+    }
+    if u.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '$' | '{' | '}' | '<' | '>' | '\\')
+    }) {
+        return false;
+    }
+    let after = if let Some(s) = u.strip_prefix("http://") {
+        s
+    } else if let Some(s) = u.strip_prefix("https://") {
+        s
+    } else {
+        return false;
+    };
+    let authority = after.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return false;
+        };
+        let host = &authority[1..end];
+        if host.is_empty()
+            || !host.contains(':')
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return false;
+        }
+        let rest = &authority[end + 1..];
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return false;
+        };
+        return !port_str.is_empty()
+            && port_str.chars().all(|c| c.is_ascii_digit())
+            && port_str.parse::<u16>().map(|p| p >= 1).unwrap_or(false);
+    }
+
+    let host = if let Some((h, port_str)) = authority.split_once(':') {
+        if h.is_empty() || h.contains(':') || port_str.is_empty() {
+            return false;
+        }
+        if !port_str.chars().all(|c| c.is_ascii_digit())
+            || !port_str.parse::<u16>().map(|p| p >= 1).unwrap_or(false)
+        {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || !host.contains('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MusicSource {
+    pub id: String,
+    pub name: String,
+    pub mode: String,
+    pub base: String,
+    pub api_key: String,
+    pub search_path: String,
+    pub url_path: String,
+    pub direct_url: String,
+    pub source: String,
+    pub quality: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+impl Default for MusicSource {
+    fn default() -> Self {
+        MusicSource {
+            id: String::new(),
+            name: String::new(),
+            mode: "lx_source".into(),
+            base: String::new(),
+            api_key: String::new(),
+            search_path: DEFAULT_SEARCH_PATH.into(),
+            url_path: DEFAULT_URL_PATH.into(),
+            direct_url: String::new(),
+            source: String::new(),
+            quality: String::new(),
+            enabled: true,
+            note: String::new(),
+        }
+    }
+}
+
+impl MusicSource {
+    pub fn mode_norm(&self) -> &str {
+        match self.mode.trim() {
+            "lx_source" => "lx_source",
+            "direct" => "direct",
+            _ => "lx_api",
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        if self.mode_norm() == "direct" {
+            is_valid_http_url(&self.direct_url)
+        } else {
+            is_valid_http_url(&self.base) || is_valid_http_url(&self.direct_url)
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        let n = self.name.trim();
+        if !n.is_empty() {
+            return n.to_string();
+        }
+        let b = self.base.trim();
+        if !b.is_empty() {
+            return b.to_string();
+        }
+        let d = self.direct_url.trim();
+        if !d.is_empty() {
+            return d.to_string();
+        }
+        "未命名音源".into()
+    }
+
+    fn normalize_urls(&mut self) {
+        self.base = self.base.trim().trim_end_matches('/').to_string();
+        self.direct_url = self.direct_url.trim().to_string();
+        self.name = self.name.trim().to_string();
+        self.api_key = self.api_key.trim().to_string();
+        if self.search_path.trim().is_empty() {
+            self.search_path = DEFAULT_SEARCH_PATH.into();
+        } else {
+            self.search_path = self.search_path.trim().to_string();
+        }
+        if self.url_path.trim().is_empty() {
+            self.url_path = DEFAULT_URL_PATH.into();
+        } else {
+            self.url_path = self.url_path.trim().to_string();
+        }
+        self.mode = self.mode_norm().into();
+    }
+
+    fn to_single_config(&self, global: &MusicConfig) -> MusicConfig {
+        let source = if self.source.trim().is_empty() {
+            global.source_norm().to_string()
+        } else {
+            self.source.trim().to_string()
+        };
+        let quality = if self.quality.trim().is_empty() {
+            global.quality_norm().to_string()
+        } else {
+            self.quality.trim().to_string()
+        };
+        MusicConfig {
+            mode: self.mode_norm().into(),
+            source,
+            quality,
+            source_name: self.display_name(),
+            api_key: self.api_key.clone(),
+            base: self.base.trim().trim_end_matches('/').to_string(),
+            search_path: if self.search_path.trim().is_empty() {
+                global.search_path.clone()
+            } else {
+                self.search_path.clone()
+            },
+            url_path: if self.url_path.trim().is_empty() {
+                global.url_path.clone()
+            } else {
+                self.url_path.clone()
+            },
+            direct_url: self.direct_url.trim().to_string(),
+            timeout_ms: global.timeout_ms,
+            limit: global.limit,
+            sources: Vec::new(),
+            active_source_id: self.id.clone(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -34,6 +241,12 @@ pub struct MusicConfig {
     pub direct_url: String,
     pub timeout_ms: u64,
     pub limit: u32,
+    /// 多音源列表（启用中的音源按顺序参与故障切换）
+    #[serde(default)]
+    pub sources: Vec<MusicSource>,
+    /// 当前首选音源 ID
+    #[serde(default)]
+    pub active_source_id: String,
 }
 
 impl Default for MusicConfig {
@@ -45,11 +258,13 @@ impl Default for MusicConfig {
             source_name: String::new(),
             api_key: String::new(),
             base: String::new(),
-            search_path: "/search?keyword={keyword}&source={source}&page=1&limit={limit}".into(),
-            url_path: "/url?id={id}&source={source}&quality={quality}".into(),
+            search_path: DEFAULT_SEARCH_PATH.into(),
+            url_path: DEFAULT_URL_PATH.into(),
             direct_url: String::new(),
             timeout_ms: 15_000,
             limit: 8,
+            sources: Vec::new(),
+            active_source_id: String::new(),
         }
     }
 }
@@ -74,6 +289,40 @@ impl Track {
             format!("{} - {}", self.name, self.artist)
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct FailoverPlay {
+    pub track: Track,
+    pub url: String,
+    pub tracks: Vec<Track>,
+    pub used_source_id: String,
+    pub used_source_name: String,
+    pub switched: bool,
+}
+
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn make_source_id(base: &str, direct_url: &str, name: &str, existing: &[MusicSource]) -> String {
+    let seed = format!("{}|{}|{}", base.trim(), direct_url.trim(), name.trim());
+    let base_id = format!("src-{:08x}", (fnv1a64(&seed) & 0xffff_ffff) as u32);
+    if existing.iter().all(|s| s.id != base_id) {
+        return base_id;
+    }
+    for idx in 1..1000 {
+        let cand = format!("{}-{}", base_id, idx);
+        if existing.iter().all(|s| s.id != cand) {
+            return cand;
+        }
+    }
+    format!("{}-x", base_id)
 }
 
 /// 极简 URL 编码（对搜索关键词、id 做 UTF-8 百分号编码）。
@@ -238,8 +487,8 @@ pub fn parse_url(json: &str) -> Result<String, String> {
                 .map(|s| s.to_string())
         });
     match cand {
-        Some(u) if u.starts_with("http://") || u.starts_with("https://") => Ok(u),
-        Some(u) if !u.is_empty() => Err("返回的播放地址不是 http 链接".into()),
+        Some(u) if is_valid_http_url(&u) => Ok(u.trim().to_string()),
+        Some(u) if !u.trim().is_empty() => Err("返回的播放地址不是有效的 http 链接".into()),
         _ => {
             let server_msg = pick(&v, &["msg", "message", "error"]);
             match server_msg {
@@ -314,11 +563,248 @@ impl MusicConfig {
         join(&self.base, &path)
     }
 
-    pub fn ready(&self) -> bool {
-        if self.mode_norm() == "direct" {
-            return !self.direct_url.trim().is_empty();
+    fn legacy_as_source(&self) -> Option<MusicSource> {
+        let src = MusicSource {
+            id: "legacy".into(),
+            name: self.source_name.trim().to_string(),
+            mode: self.mode_norm().into(),
+            base: self.base.trim().trim_end_matches('/').to_string(),
+            api_key: self.api_key.clone(),
+            search_path: self.search_path.clone(),
+            url_path: self.url_path.clone(),
+            direct_url: self.direct_url.trim().to_string(),
+            source: self.source.clone(),
+            quality: self.quality.clone(),
+            enabled: true,
+            note: String::new(),
+        };
+        if src.is_ready() {
+            Some(src)
+        } else {
+            None
         }
-        !self.direct_url.trim().is_empty() || !self.base.trim().is_empty()
+    }
+
+    /// 按故障切换顺序返回所有可用的音源列表（首选音源排最前）。
+    pub fn effective_sources(&self) -> Vec<MusicSource> {
+        if !self.sources.is_empty() {
+            let mut out = Vec::new();
+            let active = self.active_source_id.trim();
+            if !active.is_empty() {
+                if let Some(s) = self
+                    .sources
+                    .iter()
+                    .find(|s| s.id == active && s.enabled && s.is_ready())
+                {
+                    out.push(s.clone());
+                }
+            }
+            for s in &self.sources {
+                if s.enabled && s.is_ready() && (active.is_empty() || s.id != active) {
+                    out.push(s.clone());
+                }
+            }
+            return out;
+        }
+        self.legacy_as_source().into_iter().collect()
+    }
+
+    pub fn ready(&self) -> bool {
+        !self.effective_sources().is_empty()
+    }
+
+    /// 把当前首选音源的字段镜像回顶层兼容字段。
+    pub fn sync_legacy_from_active(&mut self) {
+        if self.sources.is_empty() {
+            self.active_source_id.clear();
+            self.source_name.clear();
+            self.base.clear();
+            self.api_key.clear();
+            self.direct_url.clear();
+            return;
+        }
+        let idx = self
+            .sources
+            .iter()
+            .position(|s| s.id == self.active_source_id && s.enabled && s.is_ready())
+            .or_else(|| {
+                self.sources
+                    .iter()
+                    .position(|s| s.id == self.active_source_id)
+            })
+            .or_else(|| {
+                self.sources
+                    .iter()
+                    .position(|s| s.enabled && s.is_ready())
+            })
+            .unwrap_or(0);
+        let s = self.sources[idx].clone();
+        self.active_source_id = s.id.clone();
+        self.mode = s.mode_norm().into();
+        self.source_name = s.name.clone();
+        self.base = s.base.trim().trim_end_matches('/').to_string();
+        self.api_key = s.api_key.clone();
+        if !s.search_path.trim().is_empty() {
+            self.search_path = s.search_path.clone();
+        }
+        if !s.url_path.trim().is_empty() {
+            self.url_path = s.url_path.clone();
+        }
+        self.direct_url = s.direct_url.trim().to_string();
+        if !s.source.trim().is_empty() {
+            self.source = s.source.clone();
+        }
+        if !s.quality.trim().is_empty() {
+            self.quality = s.quality.clone();
+        }
+    }
+
+    /// 批量合入导入的音源（去重并设为首选），返回导入条数。
+    pub fn upsert_sources(&mut self, incoming: Vec<MusicSource>) -> usize {
+        if self.sources.is_empty() {
+            if let Some(mut legacy) = self.legacy_as_source() {
+                legacy.id = make_source_id(&legacy.base, &legacy.direct_url, &legacy.name, &[]);
+                self.sources.push(legacy);
+            }
+        }
+        let mut first_id: Option<String> = None;
+        let mut count = 0usize;
+        for mut src in incoming {
+            src.normalize_urls();
+            src.enabled = true;
+            if !src.is_ready() {
+                continue;
+            }
+            let matched = if !src.id.trim().is_empty() {
+                self.sources.iter().position(|s| s.id == src.id)
+            } else {
+                self.sources.iter().position(|s| {
+                    s.mode_norm() == src.mode_norm()
+                        && s.base.trim().trim_end_matches('/') == src.base
+                        && s.direct_url.trim() == src.direct_url
+                        && s.url_path.trim() == src.url_path
+                })
+            };
+            let assigned_id = if let Some(idx) = matched {
+                let keep_id = self.sources[idx].id.clone();
+                if src.name.is_empty() {
+                    src.name = self.sources[idx].name.clone();
+                }
+                src.id = keep_id.clone();
+                self.sources[idx] = src;
+                keep_id
+            } else {
+                if src.id.trim().is_empty() {
+                    src.id = make_source_id(&src.base, &src.direct_url, &src.name, &self.sources);
+                }
+                let id = src.id.clone();
+                self.sources.push(src);
+                id
+            };
+            if first_id.is_none() {
+                first_id = Some(assigned_id);
+            }
+            count += 1;
+        }
+        if let Some(fid) = first_id {
+            self.active_source_id = fid;
+        }
+        self.sync_legacy_from_active();
+        count
+    }
+
+    pub fn select_source(&mut self, id: &str) -> Result<(), String> {
+        let Some(pos) = self.sources.iter().position(|s| s.id == id) else {
+            return Err("未找到指定的音源".into());
+        };
+        self.sources[pos].enabled = true;
+        self.active_source_id = id.to_string();
+        self.sync_legacy_from_active();
+        Ok(())
+    }
+
+    pub fn delete_source(&mut self, id: &str) -> Result<(), String> {
+        let Some(pos) = self.sources.iter().position(|s| s.id == id) else {
+            return Err("未找到指定的音源".into());
+        };
+        self.sources.remove(pos);
+        if self.active_source_id == id {
+            self.active_source_id.clear();
+        }
+        self.sync_legacy_from_active();
+        Ok(())
+    }
+
+    pub fn toggle_source(&mut self, id: &str, enabled: Option<bool>) -> Result<bool, String> {
+        let Some(s) = self.sources.iter_mut().find(|s| s.id == id) else {
+            return Err("未找到指定的音源".into());
+        };
+        let next = enabled.unwrap_or(!s.enabled);
+        s.enabled = next;
+        self.sync_legacy_from_active();
+        Ok(next)
+    }
+
+    pub fn move_source(&mut self, id: &str, delta: i32) -> Result<(), String> {
+        let Some(pos) = self.sources.iter().position(|s| s.id == id) else {
+            return Err("未找到指定的音源".into());
+        };
+        if delta == 0 || self.sources.len() <= 1 {
+            return Ok(());
+        }
+        let target = if delta < 0 {
+            pos.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            (pos + delta as usize).min(self.sources.len() - 1)
+        };
+        if target != pos {
+            let item = self.sources.remove(pos);
+            self.sources.insert(target, item);
+            self.sync_legacy_from_active();
+        }
+        Ok(())
+    }
+
+    pub fn save_source(&mut self, mut src: MusicSource) -> Result<MusicSource, String> {
+        if self.sources.is_empty() {
+            if let Some(mut legacy) = self.legacy_as_source() {
+                legacy.id = make_source_id(&legacy.base, &legacy.direct_url, &legacy.name, &[]);
+                self.sources.push(legacy);
+            }
+        }
+        src.normalize_urls();
+        if src.mode_norm() == "direct" {
+            if !is_valid_http_url(&src.direct_url) {
+                return Err("直链地址无效，请填写完整的 http:// 或 https:// 音频地址".into());
+            }
+        } else if !is_valid_http_url(&src.base) {
+            return Err("音乐源地址无效，请填写完整的 http:// 或 https:// 服务地址".into());
+        }
+        if !src.source.trim().is_empty() {
+            if let Some(code) = normalize_source_code(&src.source) {
+                src.source = code.into();
+            }
+        }
+        if !src.quality.trim().is_empty() {
+            if let Some(q) = normalize_quality_code(&src.quality) {
+                src.quality = q.into();
+            }
+        }
+        if !src.id.trim().is_empty() {
+            if let Some(pos) = self.sources.iter().position(|s| s.id == src.id) {
+                self.sources[pos] = src.clone();
+                if self.active_source_id.is_empty() {
+                    self.active_source_id = src.id.clone();
+                }
+                self.sync_legacy_from_active();
+                return Ok(src);
+            }
+        }
+        src.id = make_source_id(&src.base, &src.direct_url, &src.name, &self.sources);
+        self.sources.push(src.clone());
+        self.active_source_id = src.id.clone();
+        self.sync_legacy_from_active();
+        Ok(src)
     }
 
     fn headers(&self) -> Vec<(&'static str, String)> {
@@ -403,15 +889,10 @@ fn search_builtin(cfg: &MusicConfig, keyword: &str) -> Result<Vec<Track>, String
     Err(last_err)
 }
 
-/// 搜索（同步，调用方应在工作线程）。
-pub fn search(cfg: &MusicConfig, keyword: &str) -> Result<Vec<Track>, String> {
-    let kw = keyword.trim();
-    if kw.is_empty() {
-        return Err("搜索关键词为空".into());
-    }
+fn search_single(cfg: &MusicConfig, kw: &str) -> Result<Vec<Track>, String> {
     if cfg.mode_norm() == "direct" {
-        if cfg.direct_url.trim().is_empty() {
-            return Err("直链模式下请填写音频直链".into());
+        if !is_valid_http_url(&cfg.direct_url) {
+            return Err("直链模式下请填写有效的音频直链".into());
         }
         return Ok(vec![Track {
             id: "direct".into(),
@@ -422,10 +903,13 @@ pub fn search(cfg: &MusicConfig, keyword: &str) -> Result<Vec<Track>, String> {
         }]);
     }
     if cfg.mode_norm() == "lx_source" {
+        if !is_valid_http_url(&cfg.base) {
+            return Err("自定义源服务地址无效".into());
+        }
         return search_builtin(cfg, kw);
     }
-    if cfg.base.trim().is_empty() {
-        return Err("没有配置音乐源地址".into());
+    if !is_valid_http_url(&cfg.base) {
+        return Err("没有配置有效的音乐源地址".into());
     }
     let url = cfg.search_url(kw);
     let headers = cfg.headers();
@@ -436,21 +920,23 @@ pub fn search(cfg: &MusicConfig, keyword: &str) -> Result<Vec<Track>, String> {
     parse_search_with_source(&resp.text(), cfg.source_norm())
 }
 
-/// 取播放地址。
-pub fn resolve(cfg: &MusicConfig, track: &Track) -> Result<String, String> {
-    if cfg.mode_norm() == "direct" || (cfg.base.trim().is_empty() && !cfg.direct_url.trim().is_empty()) {
+fn resolve_single(cfg: &MusicConfig, track: &Track) -> Result<String, String> {
+    // 已自带有效播放直链（如家庭绘本馆 / 支持搜索返直链的服务）直接返回
+    if !track.url.trim().is_empty() && is_valid_http_url(&track.url) {
+        return Ok(track.url.trim().to_string());
+    }
+    if cfg.mode_norm() == "direct"
+        || (cfg.base.trim().is_empty() && !cfg.direct_url.trim().is_empty())
+    {
         let u = cfg.direct_url.trim();
-        return if u.is_empty() {
-            Err("直链模式下请填写音频直链".into())
-        } else {
+        return if is_valid_http_url(u) {
             Ok(u.to_string())
+        } else {
+            Err("直链模式下请填写有效的音频直链".into())
         };
     }
-    if !track.url.is_empty() {
-        return Ok(track.url.clone());
-    }
-    if cfg.base.trim().is_empty() {
-        return Err("没有配置音乐源地址".into());
+    if !is_valid_http_url(&cfg.base) {
+        return Err("没有配置有效的音乐源地址".into());
     }
     if track.id.is_empty() {
         return Err("这首歌没有 id，无法取流".into());
@@ -463,24 +949,181 @@ pub fn resolve(cfg: &MusicConfig, track: &Track) -> Result<String, String> {
     parse_url(&resp.text())
 }
 
-/// 搜索并自动尝试解析前 5 首可用歌曲，跳过 VIP / 无版权 / 空链接曲目。
-pub fn search_and_resolve(
+fn is_source_fatal_err(err: &str) -> bool {
+    err.contains("HTTP 5")
+        || err.contains("HTTP 401")
+        || err.contains("HTTP 403")
+        || err.contains("没有配置有效")
+        || err.contains("服务地址无效")
+        || err.starts_with("请求失败")
+        || err.contains("timed out")
+        || err.contains("Connection refused")
+}
+
+fn search_and_resolve_single(
     cfg: &MusicConfig,
-    keyword: &str,
+    kw: &str,
 ) -> Result<(Track, String, Vec<Track>), String> {
-    let tracks = search(cfg, keyword)?;
+    let tracks = search_single(cfg, kw)?;
     let mut last_err = "没有可播放的歌曲链接".to_string();
     for track in tracks.iter().take(5) {
-        match resolve(cfg, track) {
+        match resolve_single(cfg, track) {
             Ok(url) => {
                 let mut resolved = track.clone();
                 resolved.url = url.clone();
                 return Ok((resolved, url, tracks));
             }
-            Err(e) => last_err = e,
+            Err(e) => {
+                let fatal = is_source_fatal_err(&e);
+                last_err = e;
+                if fatal {
+                    break;
+                }
+            }
         }
     }
     Err(last_err)
+}
+
+/// 搜索（启用多源故障切换，返回 `(tracks, used_source_id, used_source_name, switched)`）。
+pub fn search_with_failover(
+    cfg: &MusicConfig,
+    keyword: &str,
+) -> Result<(Vec<Track>, String, String, bool), String> {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return Err("搜索关键词为空".into());
+    }
+    let sources = cfg.effective_sources();
+    if sources.is_empty() {
+        return Err("没有可用的音乐源，请先导入或配置音源地址".into());
+    }
+    let mut errors = Vec::new();
+    for (idx, src) in sources.iter().enumerate() {
+        let sc = src.to_single_config(cfg);
+        match search_single(&sc, kw) {
+            Ok(tracks) => return Ok((tracks, src.id.clone(), src.display_name(), idx > 0)),
+            Err(e) => errors.push(format!("{}：{}", src.display_name(), e)),
+        }
+    }
+    Err(format!("全部 {} 个音源均失败（{}）", sources.len(), errors.join("；")))
+}
+
+/// 取流（启用多源故障切换，返回 `(url, used_source_id, used_source_name, switched)`）。
+pub fn resolve_with_failover(
+    cfg: &MusicConfig,
+    track: &Track,
+) -> Result<(String, String, String, bool), String> {
+    if !track.url.trim().is_empty() && is_valid_http_url(&track.url) {
+        return Ok((
+            track.url.trim().to_string(),
+            cfg.active_source_id.clone(),
+            cfg.source_name.clone(),
+            false,
+        ));
+    }
+    let sources = cfg.effective_sources();
+    if sources.is_empty() {
+        return Err("没有可用的音乐源，请先导入或配置音源地址".into());
+    }
+    let mut errors = Vec::new();
+    for (idx, src) in sources.iter().enumerate() {
+        let sc = src.to_single_config(cfg);
+        match resolve_single(&sc, track) {
+            Ok(url) => return Ok((url, src.id.clone(), src.display_name(), idx > 0)),
+            Err(e) => errors.push(format!("{}：{}", src.display_name(), e)),
+        }
+    }
+    Err(format!("全部 {} 个音源取流失败（{}）", sources.len(), errors.join("；")))
+}
+
+/// 搜索并取流（启用多源自动切换）。
+pub fn search_and_resolve_with_failover(
+    cfg: &MusicConfig,
+    keyword: &str,
+) -> Result<FailoverPlay, String> {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return Err("搜索关键词为空".into());
+    }
+    let sources = cfg.effective_sources();
+    if sources.is_empty() {
+        return Err("没有可用的音乐源，请先导入或配置音源地址".into());
+    }
+    let mut errors = Vec::new();
+    for (idx, src) in sources.iter().enumerate() {
+        let sc = src.to_single_config(cfg);
+        match search_and_resolve_single(&sc, kw) {
+            Ok((track, url, tracks)) => {
+                return Ok(FailoverPlay {
+                    track,
+                    url,
+                    tracks,
+                    used_source_id: src.id.clone(),
+                    used_source_name: src.display_name(),
+                    switched: idx > 0,
+                });
+            }
+            Err(e) => errors.push(format!("{}：{}", src.display_name(), e)),
+        }
+    }
+    Err(format!("全部 {} 个音源均失败（{}）", sources.len(), errors.join("；")))
+}
+
+/// 测试单个音源连通性与取流是否可用。
+pub fn test_source(cfg: &MusicConfig, source_id: &str) -> Result<String, String> {
+    let target = if !source_id.trim().is_empty() {
+        cfg.sources
+            .iter()
+            .find(|s| s.id == source_id.trim())
+            .cloned()
+            .ok_or_else(|| "未找到要测试的音源".to_string())?
+    } else if !cfg.sources.is_empty() {
+        cfg.sources
+            .iter()
+            .find(|s| s.id == cfg.active_source_id)
+            .cloned()
+            .unwrap_or_else(|| cfg.sources[0].clone())
+    } else {
+        cfg.legacy_as_source()
+            .ok_or_else(|| "当前没有已配置的音源".to_string())?
+    };
+
+    if !target.is_ready() {
+        return Err(format!("音源「{}」的地址无效", target.display_name()));
+    }
+    let started = Instant::now();
+    let mut sc = target.to_single_config(cfg);
+    sc.timeout_ms = sc.timeout_ms.min(10_000);
+    if sc.mode_norm() == "direct" {
+        let resp = http::get(&sc.direct_url, &[], sc.timeout_ms)?;
+        let ms = started.elapsed().as_millis();
+        if resp.status >= 400 {
+            return Err(format!("直链返回 HTTP {}", resp.status));
+        }
+        return Ok(format!("{} 直链连通正常（HTTP {}，{} ms）", target.display_name(), resp.status, ms));
+    }
+    let (track, _url, _tracks) = search_and_resolve_single(&sc, "晴天")?;
+    let ms = started.elapsed().as_millis();
+    Ok(format!("{} 可用（{} ms，试取《{}》成功）", target.display_name(), ms, track.display()))
+}
+
+/// 搜索（同步，调用方应在工作线程；自动走多源故障切换）。
+pub fn search(cfg: &MusicConfig, keyword: &str) -> Result<Vec<Track>, String> {
+    search_with_failover(cfg, keyword).map(|(tracks, _, _, _)| tracks)
+}
+
+/// 取播放地址（自动走多源故障切换）。
+pub fn resolve(cfg: &MusicConfig, track: &Track) -> Result<String, String> {
+    resolve_with_failover(cfg, track).map(|(url, _, _, _)| url)
+}
+
+/// 搜索并自动尝试解析前 5 首可用歌曲，同时在多音源间自动故障切换。
+pub fn search_and_resolve(
+    cfg: &MusicConfig,
+    keyword: &str,
+) -> Result<(Track, String, Vec<Track>), String> {
+    search_and_resolve_with_failover(cfg, keyword).map(|r| (r.track, r.url, r.tracks))
 }
 
 fn normalize_source_code(raw: &str) -> Option<&'static str> {
@@ -527,221 +1170,784 @@ fn split_endpoint_url(raw_url: &str) -> (String, Option<String>, Option<String>)
     (u.to_string(), None, None)
 }
 
-fn pick_import_obj(v: &Value) -> Option<&Value> {
-    let endpoint_keys = ["base", "baseUrl", "base_url", "api", "apiUrl", "api_url", "server", "host", "endpoint", "url", "directUrl", "direct_url"];
-    if let Some(arr) = v.as_array() {
-        return arr.iter().find(|item| {
-            item.is_object() && pick(item, &endpoint_keys).is_some()
-        }).or_else(|| arr.iter().find(|item| item.is_object()));
+fn source_from_json_obj(
+    obj: &Value,
+    root: &Value,
+    defaults: &MusicConfig,
+) -> Result<MusicSource, String> {
+    let mut src = MusicSource::default();
+    src.source = defaults.source_norm().to_string();
+    src.quality = defaults.quality_norm().to_string();
+
+    if let Some(id) = pick(obj, &["id"]) {
+        src.id = id;
     }
-    if v.is_object() {
+    if let Some(name) = pick(obj, &["sourceName", "name", "title", "author", "description"])
+        .or_else(|| pick(root, &["sourceName", "name", "title"]))
+    {
+        src.name = name;
+    }
+    if let Some(key) = pick(
+        obj,
+        &[
+            "apiKey",
+            "api_key",
+            "key",
+            "requestKey",
+            "request_key",
+            "X-Request-Key",
+            "x-request-key",
+            "secretKey",
+            "token",
+            "authKey",
+        ],
+    )
+    .or_else(|| {
+        obj.get("headers")
+            .and_then(|h| pick(h, &["X-Request-Key", "x-request-key", "Authorization"]))
+    }) {
+        src.api_key = key;
+    }
+    if let Some(en) = obj.get("enabled").and_then(|x| x.as_bool()) {
+        src.enabled = en;
+    }
+
+    let explicit_mode = pick(obj, &["mode", "type"]);
+    let explicit_search = pick(obj, &["searchPath", "search_path", "searchUrl", "search_url"]);
+    let explicit_url = pick(obj, &["urlPath", "url_path", "playPath", "play_path"]);
+    let explicit_direct = pick(obj, &["directUrl", "direct_url", "streamUrl"]);
+    let endpoint = pick(
+        obj,
+        &[
+            "base",
+            "baseUrl",
+            "base_url",
+            "api",
+            "apiUrl",
+            "api_url",
+            "server",
+            "host",
+            "endpoint",
+            "url",
+        ],
+    );
+
+    if let Some(d) = &explicit_direct {
+        if !is_valid_http_url(d) {
+            return Err("直链地址必须为有效的 http:// 或 https:// 链接".into());
+        }
+        src.direct_url = d.clone();
+    }
+    if let Some(ep) = &endpoint {
+        if explicit_mode.as_deref() == Some("direct")
+            || (explicit_direct.is_none() && is_direct_audio_url(ep))
+        {
+            if !is_valid_http_url(ep) {
+                return Err("音频直链必须为有效的 http:// 或 https:// 链接".into());
+            }
+            src.direct_url = ep.clone();
+            src.mode = "direct".into();
+        } else {
+            let (base, sp, up) = split_endpoint_url(ep);
+            if !is_valid_http_url(&base) {
+                return Err(format!("音乐源地址无效（{}），必须包含完整的协议与域名/IP", base));
+            }
+            src.base = base;
+            if let Some(s) = sp {
+                src.search_path = s;
+            }
+            if let Some(u) = up {
+                src.url_path = u;
+            }
+        }
+    }
+    if let Some(sp) = explicit_search {
+        src.search_path = sp;
+    }
+    if let Some(up) = explicit_url {
+        src.url_path = up;
+    }
+    if let Some(s) = pick(obj, &["source", "platform", "defaultSource"])
+        .and_then(|s| normalize_source_code(&s).map(|x| x.to_string()))
+    {
+        src.source = s;
+    } else if let Some(srcs) = obj.get("sources") {
+        if let Some(map) = srcs.as_object() {
+            if let Some(k) = ["kw", "wy", "tx", "kg", "mg"]
+                .iter()
+                .find(|k| map.contains_key(**k))
+            {
+                src.source = (*k).to_string();
+            }
+        } else if let Some(arr) = srcs.as_array() {
+            if let Some(found) = arr
+                .iter()
+                .filter_map(|x| x.as_str())
+                .find_map(normalize_source_code)
+            {
+                src.source = found.to_string();
+            }
+        }
+    }
+    if let Some(q) = pick(obj, &["quality", "br", "bitrate"])
+        .and_then(|x| normalize_quality_code(&x).map(|s| s.to_string()))
+    {
+        src.quality = q;
+    }
+
+    if let Some(m) = explicit_mode {
+        src.mode = match m.trim().to_ascii_lowercase().as_str() {
+            "direct" => "direct".into(),
+            "lx_api" | "api" => "lx_api".into(),
+            _ => "lx_source".into(),
+        };
+    } else if !src.direct_url.trim().is_empty() && src.base.trim().is_empty() {
+        src.mode = "direct".into();
+    } else if obj.get("searchPath").is_some()
+        || obj.get("search_path").is_some()
+        || obj.get("searchUrl").is_some()
+        || !src.search_path.starts_with(DEFAULT_SEARCH_PATH)
+    {
+        src.mode = "lx_api".into();
+    } else if !src.base.trim().is_empty() {
+        src.mode = "lx_source".into();
+    }
+
+    if !src.is_ready() {
+        return Err("JSON 中未包含有效接口地址（如 apiUrl / base / url）".into());
+    }
+    Ok(src)
+}
+
+fn collect_json_source_objs<'a>(root: &'a Value) -> Vec<&'a Value> {
+    if let Some(arr) = root.as_array() {
+        return arr.iter().filter(|x| x.is_object()).collect();
+    }
+    if root.is_object() {
+        if let Some(arr) = root.get("sources").and_then(|x| x.as_array()) {
+            let objs: Vec<&Value> = arr.iter().filter(|x| x.is_object()).collect();
+            if !objs.is_empty() {
+                return objs;
+            }
+        }
         for wrap in ["music", "config", "data"] {
-            if let Some(sub) = v.get(wrap) {
-                if sub.is_object() && pick(sub, &endpoint_keys).is_some() {
-                    return Some(sub);
+            if let Some(sub) = root.get(wrap) {
+                if let Some(arr) = sub.as_array() {
+                    let objs: Vec<&Value> = arr.iter().filter(|x| x.is_object()).collect();
+                    if !objs.is_empty() {
+                        return objs;
+                    }
+                }
+                if let Some(arr) = sub.get("sources").and_then(|x| x.as_array()) {
+                    let objs: Vec<&Value> = arr.iter().filter(|x| x.is_object()).collect();
+                    if !objs.is_empty() {
+                        return objs;
+                    }
+                }
+                if sub.is_object() {
+                    let endpoint_keys = [
+                        "base", "baseUrl", "base_url", "api", "apiUrl", "api_url", "server", "host",
+                        "endpoint", "url", "directUrl", "direct_url",
+                    ];
+                    if pick(sub, &endpoint_keys).is_some() {
+                        return vec![sub];
+                    }
                 }
             }
         }
-        return Some(v);
+        return vec![root];
+    }
+    Vec::new()
+}
+
+fn extract_jsdoc_tag(raw: &str, tag: &str) -> Option<String> {
+    let needle = format!("@{}", tag);
+    for line in raw.lines() {
+        let Some(pos) = line.find(&needle) else {
+            continue;
+        };
+        let after = &line[pos + needle.len()..];
+        let trimmed = after
+            .trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：')
+            .trim_end_matches("*/")
+            .trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
     }
     None
 }
 
-fn pick_quoted_http(text: &str) -> Option<String> {
-    for quote in ['"', '\'', '`'] {
-        let mut rest = text;
-        while let Some(start) = rest.find(quote) {
-            let after = &rest[start + 1..];
-            if let Some(end) = after.find(quote) {
+fn strip_js_comments(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let n = chars.len();
+    #[derive(Copy, Clone, PartialEq)]
+    enum Mode {
+        Normal,
+        Single,
+        Double,
+        Backtick,
+        LineComment,
+        BlockComment,
+    }
+    let mut mode = Mode::Normal;
+    while i < n {
+        let c = chars[i];
+        let next = if i + 1 < n { Some(chars[i + 1]) } else { None };
+        match mode {
+            Mode::Normal => {
+                if c == '/' && next == Some('/') {
+                    mode = Mode::LineComment;
+                    i += 2;
+                    continue;
+                }
+                if c == '/' && next == Some('*') {
+                    mode = Mode::BlockComment;
+                    i += 2;
+                    continue;
+                }
+                match c {
+                    '\'' => mode = Mode::Single,
+                    '"' => mode = Mode::Double,
+                    '`' => mode = Mode::Backtick,
+                    _ => {}
+                }
+                out.push(c);
+            }
+            Mode::Single => {
+                out.push(c);
+                if c == '\\' && next.is_some() {
+                    out.push(next.unwrap());
+                    i += 2;
+                    continue;
+                }
+                if c == '\'' || c == '\n' {
+                    mode = Mode::Normal;
+                }
+            }
+            Mode::Double => {
+                out.push(c);
+                if c == '\\' && next.is_some() {
+                    out.push(next.unwrap());
+                    i += 2;
+                    continue;
+                }
+                if c == '"' || c == '\n' {
+                    mode = Mode::Normal;
+                }
+            }
+            Mode::Backtick => {
+                out.push(c);
+                if c == '\\' && next.is_some() {
+                    out.push(next.unwrap());
+                    i += 2;
+                    continue;
+                }
+                if c == '`' {
+                    mode = Mode::Normal;
+                }
+            }
+            Mode::LineComment => {
+                if c == '\n' {
+                    out.push('\n');
+                    mode = Mode::Normal;
+                }
+            }
+            Mode::BlockComment => {
+                if c == '\n' {
+                    out.push('\n');
+                }
+                if c == '*' && next == Some('/') {
+                    mode = Mode::Normal;
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn unquote_js_str(expr: &str) -> Option<String> {
+    let e = expr.trim();
+    if e.len() < 2 {
+        return None;
+    }
+    let first = e.chars().next()?;
+    let last = e.chars().last()?;
+    if matches!(first, '\'' | '"' | '`') && first == last {
+        let inner = &e[1..e.len() - 1];
+        if first == '`' && inner.contains("${") {
+            return None;
+        }
+        return Some(inner.trim().to_string());
+    }
+    None
+}
+
+fn is_js_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn resolve_js_expr(expr: &str, vars: &HashMap<String, String>) -> Option<String> {
+    let mut e = expr.trim().trim_end_matches(&[';', ','][..]).trim();
+    // 去掉行尾注释或逗号后空格
+    if let Some(s) = unquote_js_str(e) {
+        return Some(s);
+    }
+    if is_js_ident(e) {
+        return vars.get(e).cloned();
+    }
+    // 简单拼接：A + 'literal' + B
+    if e.contains('+') {
+        let mut combined = String::new();
+        for part in e.split('+') {
+            let p = part.trim();
+            if let Some(s) = unquote_js_str(p) {
+                combined.push_str(&s);
+            } else if is_js_ident(p) {
+                combined.push_str(vars.get(p)?);
+            } else {
+                return None;
+            }
+        }
+        return Some(combined);
+    }
+    e = e.trim();
+    let _ = e;
+    None
+}
+
+fn collect_js_vars(code: &str) -> (Vec<(String, String)>, HashMap<String, String>) {
+    let mut list = Vec::new();
+    let mut map = HashMap::new();
+    for line in code.lines() {
+        let t = line.trim().trim_end_matches(';').trim_end_matches(',');
+        if t.is_empty() {
+            continue;
+        }
+        // const/let/var NAME = expr
+        for kw in ["const ", "let ", "var ", "export const ", "export let "] {
+            if let Some(rest) = t.strip_prefix(kw) {
+                if let Some((lhs, rhs)) = rest.split_once('=') {
+                    let name = lhs.trim();
+                    if is_js_ident(name) {
+                        if let Some(val) = resolve_js_expr(rhs, &map) {
+                            map.insert(name.to_string(), val.clone());
+                            list.push((name.to_string(), val));
+                        }
+                    }
+                }
+            }
+        }
+        // key: 'val' / 'X-Request-Key': KEY
+        if let Some((lhs, rhs)) = t.split_once(':') {
+            let lhs_trim = lhs.trim();
+            let clean_key = lhs_trim
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(lhs_trim)
+                .trim_matches(&['\'', '"'][..]);
+            if !clean_key.is_empty() && !clean_key.contains(' ') && !rhs.contains('?') {
+                if let Some(val) = resolve_js_expr(rhs, &map) {
+                    map.entry(clean_key.to_string()).or_insert_with(|| val.clone());
+                    list.push((clean_key.to_string(), val));
+                }
+            }
+        }
+    }
+    (list, map)
+}
+
+fn subst_template_literal(tpl: &str, vars: &HashMap<String, String>) -> String {
+    let mut cur = tpl.to_string();
+    for _ in 0..3 {
+        let mut next = String::with_capacity(cur.len());
+        let mut rest = cur.as_str();
+        let mut changed = false;
+        while let Some(start) = rest.find("${") {
+            next.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
+                next.push_str(&rest[start..]);
+                rest = "";
+                break;
+            };
+            let expr = after[..end].trim();
+            let norm = expr
+                .split('.')
+                .last()
+                .unwrap_or(expr)
+                .trim();
+            if let Some(val) = vars.get(expr) {
+                next.push_str(val);
+                changed = true;
+            } else if matches!(norm, "source" | "type" | "s" | "platform") {
+                next.push_str("{source}");
+            } else if matches!(
+                norm,
+                "id" | "musicId" | "music_id" | "songId" | "song_id" | "songmid" | "hash" | "rid" | "mid"
+            ) {
+                next.push_str("{id}");
+            } else if matches!(norm, "quality" | "br" | "q" | "level") {
+                next.push_str("{quality}");
+            } else if matches!(norm, "keyword" | "kw" | "key" | "qWord") {
+                next.push_str("{keyword}");
+            } else {
+                next.push_str(&rest[start..start + 2 + end + 1]);
+            }
+            rest = &after[end + 1..];
+        }
+        next.push_str(rest);
+        cur = next;
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
+fn url_host(url: &str) -> &str {
+    let after = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or("");
+    let auth = after.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if auth.starts_with('[') {
+        auth
+    } else {
+        auth.split(':').next().unwrap_or("")
+    }
+}
+
+fn is_ignored_non_api_url(url: &str) -> bool {
+    let host = url_host(url).to_ascii_lowercase();
+    if host.is_empty() {
+        return true;
+    }
+    const BLOCKED_DOMAINS: [&str; 14] = [
+        "github.com",
+        "raw.githubusercontent.com",
+        "gitee.com",
+        "music.163.com",
+        "y.qq.com",
+        "kuwo.cn",
+        "kugou.com",
+        "migu.cn",
+        "qq.com",
+        "w3.org",
+        "mozilla.org",
+        "jsdelivr.net",
+        "unpkg.com",
+        "cdnjs.cloudflare.com",
+    ];
+    if BLOCKED_DOMAINS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{}", d)))
+    {
+        return true;
+    }
+    host.contains("lxmusic") || host.contains("folltoshe")
+}
+
+fn extract_backtick_literals(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = code.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            let mut j = i + 1;
+            let mut s = String::new();
+            while j < chars.len() {
+                if chars[j] == '\\' && j + 1 < chars.len() {
+                    s.push(chars[j + 1]);
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '`' {
+                    out.push(s);
+                    break;
+                }
+                s.push(chars[j]);
+                j += 1;
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn detect_js_platform(code: &str) -> Option<&'static str> {
+    if let Some(pos) = code.find("sources") {
+        let tail = &code[pos..code.len().min(pos + 600)];
+        for code_id in ["kw", "wy", "tx", "kg", "mg"] {
+            let pat_sq = format!("'{}'", code_id);
+            let pat_dq = format!("\"{}\"", code_id);
+            let pat_key = format!("{}:", code_id);
+            if tail.contains(&pat_sq) || tail.contains(&pat_dq) || tail.contains(&pat_key) {
+                return Some(code_id);
+            }
+        }
+    }
+    None
+}
+
+fn try_candidate_endpoint(cand: &str, name: &str, api_key: &str, platform: &str, defaults: &MusicConfig) -> Option<MusicSource> {
+    let c = cand.trim();
+    if is_ignored_non_api_url(c) {
+        return None;
+    }
+    if is_direct_audio_url(c) && is_valid_http_url(c) {
+        return Some(MusicSource {
+            name: if name.is_empty() { "导入音频直链".into() } else { name.into() },
+            mode: "direct".into(),
+            direct_url: c.to_string(),
+            source: platform.into(),
+            quality: defaults.quality_norm().into(),
+            enabled: true,
+            ..MusicSource::default()
+        });
+    }
+    let (base, sp, up) = split_endpoint_url(c);
+    if !is_valid_http_url(&base) {
+        return None;
+    }
+    let mode = if sp.is_some() { "lx_api" } else { "lx_source" };
+    Some(MusicSource {
+        name: if name.is_empty() { "导入脚本音源".into() } else { name.into() },
+        mode: mode.into(),
+        base,
+        api_key: api_key.to_string(),
+        search_path: sp.unwrap_or_else(|| DEFAULT_SEARCH_PATH.into()),
+        url_path: up.unwrap_or_else(|| DEFAULT_URL_PATH.into()),
+        source: platform.into(),
+        quality: defaults.quality_norm().into(),
+        enabled: true,
+        ..MusicSource::default()
+    })
+}
+
+fn looks_obfuscated_js(raw: &str) -> bool {
+    raw.contains("_0x")
+        || raw.contains("eval(")
+        || raw.contains("Function(")
+        || raw.contains("fromCharCode")
+        || raw.lines().any(|l| l.len() > 2000)
+}
+
+fn parse_js_script(raw: &str, defaults: &MusicConfig) -> Result<Vec<MusicSource>, String> {
+    let name = extract_jsdoc_tag(raw, "name")
+        .or_else(|| extract_jsdoc_tag(raw, "description"))
+        .or_else(|| extract_jsdoc_tag(raw, "author"))
+        .unwrap_or_default();
+    let code = strip_js_comments(raw);
+    let (var_list, vars) = collect_js_vars(&code);
+
+    let mut api_key = String::new();
+    for (k, v) in &var_list {
+        let low = k.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "api_key"
+                | "apikey"
+                | "secret_key"
+                | "secretkey"
+                | "request_key"
+                | "requestkey"
+                | "x-request-key"
+                | "x_request_key"
+                | "auth_key"
+                | "authkey"
+                | "key"
+                | "token"
+        ) && !v.is_empty()
+        {
+            api_key = v.clone();
+            break;
+        }
+    }
+
+    let platform = detect_js_platform(&code).unwrap_or(defaults.source_norm());
+
+    // 1. 模板字面量（包含 /url/ 或 /search? 或可完整替换变量的 URL）
+    for tpl in extract_backtick_literals(&code) {
+        let resolved = subst_template_literal(&tpl, &vars);
+        if (resolved.contains("/url/") || resolved.contains("/url?") || resolved.contains("/search?"))
+            || is_valid_http_url(&resolved)
+        {
+            if let Some(src) = try_candidate_endpoint(&resolved, &name, &api_key, platform, defaults) {
+                return Ok(vec![src]);
+            }
+        }
+    }
+
+    // 2. 拼接表达式 `VAR + '/url/...'` 等
+    for line in code.lines() {
+        if !line.contains('+') {
+            continue;
+        }
+        let expr = line
+            .split_once('=')
+            .map(|(_, r)| r)
+            .or_else(|| line.split_once('(').map(|(_, r)| r.split(')').next().unwrap_or(r)))
+            .unwrap_or(line);
+        if let Some(val) = resolve_js_expr(expr, &vars) {
+            if let Some(src) = try_candidate_endpoint(&val, &name, &api_key, platform, defaults) {
+                return Ok(vec![src]);
+            }
+        }
+    }
+
+    // 3. 命名 endpoint 变量
+    for (k, v) in &var_list {
+        let low = k.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "api_url"
+                | "apiurl"
+                | "base_url"
+                | "baseurl"
+                | "server_url"
+                | "serverurl"
+                | "music_api"
+                | "musicapi"
+                | "endpoint"
+                | "api"
+                | "base"
+                | "server"
+                | "host"
+                | "url"
+        ) {
+            if let Some(src) = try_candidate_endpoint(v, &name, &api_key, platform, defaults) {
+                return Ok(vec![src]);
+            }
+        }
+    }
+
+    // 4. 一般引号字符串（跳过 metadata/header 行和非 API 域名，严格校验 is_valid_http_url）
+    for line in code.lines() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("homepage")
+            || low.contains("update")
+            || low.contains("referer")
+            || low.contains("origin")
+            || low.contains("user-agent")
+            || low.contains("favicon")
+        {
+            continue;
+        }
+        for quote in ['"', '\''] {
+            let mut rest = line;
+            while let Some(start) = rest.find(quote) {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find(quote) else {
+                    break;
+                };
                 let cand = after[..end].trim();
-                if (cand.starts_with("http://") || cand.starts_with("https://"))
-                    && !cand.contains("github.com")
-                    && !cand.contains("lxmusic")
-                {
-                    return Some(cand.to_string());
+                if cand.starts_with("http://") || cand.starts_with("https://") {
+                    if let Some(src) = try_candidate_endpoint(cand, &name, &api_key, platform, defaults) {
+                        return Ok(vec![src]);
+                    }
                 }
                 rest = &after[end + 1..];
-            } else {
-                break;
             }
         }
     }
-    None
+
+    if looks_obfuscated_js(raw) {
+        Err("该 JS 音源脚本经过混淆加密或运行时动态拼接地址，无法静态提取真实网址。请改用明文脚本、JSON 配置，或查看脚本地址后手动添加。".into())
+    } else {
+        Err("未在脚本/文本中找到有效的 http(s) 接口地址（如 API_URL 或 /url 接口），请改用 JSON 配置或手动填写地址。".into())
+    }
 }
 
-/// 从导入的 JSON 文件（或自定义源脚本文本）解析出 {@link MusicConfig}。
-pub fn parse_import_config(raw: &str, current: &MusicConfig) -> Result<MusicConfig, String> {
+/// 从导入的 JSON 或洛雪 `.js` 自定义源脚本文本解析出一条或多条 {@link MusicSource}。
+pub fn parse_import_sources(
+    raw: &str,
+    defaults: &MusicConfig,
+) -> Result<Vec<MusicSource>, String> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err("导入的文件内容为空".into());
     }
-    let mut cfg = current.clone();
     match serde_json::from_str::<Value>(trimmed) {
         Ok(root) => {
-            let obj = pick_import_obj(&root)
-                .ok_or_else(|| "JSON 中未找到音乐源对象".to_string())?;
-            if let Some(name) = pick(obj, &["sourceName", "name", "title", "author", "description"])
-                .or_else(|| pick(&root, &["sourceName", "name", "title"]))
-            {
-                cfg.source_name = name;
+            let objs = collect_json_source_objs(&root);
+            if objs.is_empty() {
+                return Err("JSON 中未找到音乐源对象".into());
             }
-            if let Some(key) = pick(
-                obj,
-                &[
-                    "apiKey",
-                    "api_key",
-                    "key",
-                    "requestKey",
-                    "request_key",
-                    "X-Request-Key",
-                    "x-request-key",
-                    "secretKey",
-                    "token",
-                    "authKey",
-                ],
-            )
-            .or_else(|| {
-                obj.get("headers")
-                    .and_then(|h| pick(h, &["X-Request-Key", "x-request-key", "Authorization"]))
-            }) {
-                cfg.api_key = key;
-            }
-
-            let explicit_mode = pick(obj, &["mode", "type"]);
-            let explicit_search = pick(obj, &["searchPath", "search_path", "searchUrl", "search_url"]);
-            let explicit_url = pick(obj, &["urlPath", "url_path", "playPath", "play_path"]);
-            let explicit_direct = pick(obj, &["directUrl", "direct_url", "streamUrl"]);
-            let endpoint = pick(
-                obj,
-                &[
-                    "base",
-                    "baseUrl",
-                    "base_url",
-                    "api",
-                    "apiUrl",
-                    "api_url",
-                    "server",
-                    "host",
-                    "endpoint",
-                    "url",
-                ],
-            );
-
-            if let Some(d) = &explicit_direct {
-                cfg.direct_url = d.clone();
-            }
-            if let Some(ep) = &endpoint {
-                if !ep.starts_with("http://") && !ep.starts_with("https://") {
-                    return Err("音乐源地址必须以 http:// 或 https:// 开头".into());
-                }
-                if explicit_mode.as_deref() == Some("direct")
-                    || (explicit_direct.is_none() && is_direct_audio_url(ep))
-                {
-                    cfg.direct_url = ep.clone();
-                    cfg.mode = "direct".into();
-                } else {
-                    let (base, sp, up) = split_endpoint_url(ep);
-                    cfg.base = base;
-                    if let Some(s) = sp {
-                        cfg.search_path = s;
-                    }
-                    if let Some(u) = up {
-                        cfg.url_path = u;
+            let mut out = Vec::new();
+            let mut first_err: Option<String> = None;
+            for obj in objs {
+                match source_from_json_obj(obj, &root, defaults) {
+                    Ok(s) => out.push(s),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
                     }
                 }
             }
-            if let Some(sp) = explicit_search {
-                cfg.search_path = sp;
+            if out.is_empty() {
+                Err(first_err.unwrap_or_else(|| "JSON 中未包含有效接口地址".into()))
+            } else {
+                Ok(out)
             }
-            if let Some(up) = explicit_url {
-                cfg.url_path = up;
-            }
-            if let Some(src) = pick(obj, &["source", "platform", "defaultSource"])
-                .and_then(|s| normalize_source_code(&s).map(|x| x.to_string()))
-            {
-                cfg.source = src;
-            } else if let Some(srcs) = obj.get("sources") {
-                if let Some(map) = srcs.as_object() {
-                    if let Some(k) = ["kw", "wy", "tx", "kg", "mg"].iter().find(|k| map.contains_key(**k)) {
-                        cfg.source = (*k).to_string();
-                    }
-                } else if let Some(arr) = srcs.as_array() {
-                    if let Some(found) = arr
-                        .iter()
-                        .filter_map(|x| x.as_str())
-                        .find_map(normalize_source_code)
-                    {
-                        cfg.source = found.to_string();
-                    }
-                }
-            }
-            if let Some(q) = pick(obj, &["quality", "br", "bitrate"])
-                .and_then(|x| normalize_quality_code(&x).map(|s| s.to_string()))
-            {
-                cfg.quality = q;
-            }
-            if let Some(ms) = obj.get("timeoutMs").and_then(|x| x.as_u64()) {
-                cfg.timeout_ms = ms.clamp(1_000, 120_000);
-            }
-
-            if let Some(m) = explicit_mode {
-                cfg.mode = match m.trim().to_ascii_lowercase().as_str() {
-                    "direct" => "direct".into(),
-                    "lx_api" | "api" => "lx_api".into(),
-                    _ => "lx_source".into(),
-                };
-            } else if !cfg.direct_url.trim().is_empty() && cfg.base.trim().is_empty() {
-                cfg.mode = "direct".into();
-            } else if obj.get("searchPath").is_some()
-                || obj.get("search_path").is_some()
-                || obj.get("searchUrl").is_some()
-            {
-                cfg.mode = "lx_api".into();
-            } else if !cfg.base.trim().is_empty() {
-                // 没有自带搜索接口的 JSON 默认走 lx_source（搭配内置搜歌即导即用）
-                cfg.mode = "lx_source".into();
-            }
-
-            if !cfg.ready() {
-                return Err("JSON 中未包含有效接口地址（如 apiUrl / base / url）".into());
-            }
-            Ok(cfg)
         }
-        Err(_) => {
-            // 兼容常见文本/自定义源配置里直接含 API URL 与 key
-            if let Some(url) = pick_quoted_http(trimmed) {
-                let (base, sp, up) = split_endpoint_url(&url);
-                cfg.base = base;
-                if let Some(s) = sp {
-                    cfg.search_path = s;
-                }
-                if let Some(u) = up {
-                    cfg.url_path = u;
-                }
-                cfg.mode = if is_direct_audio_url(&url) {
-                    cfg.direct_url = url;
-                    "direct".into()
-                } else {
-                    "lx_source".into()
-                };
-                if cfg.source_name.is_empty() {
-                    cfg.source_name = "导入脚本音源".into();
-                }
-                return Ok(cfg);
-            }
-            Err("文件不是有效的 JSON 音源配置".into())
-        }
+        Err(_) => parse_js_script(trimmed, defaults),
     }
+}
+
+/// 从导入的 JSON 文件或自定义源脚本文本解析并合入 {@link MusicConfig}。
+pub fn parse_import_config(raw: &str, current: &MusicConfig) -> Result<MusicConfig, String> {
+    let sources = parse_import_sources(raw, current)?;
+    let mut cfg = current.clone();
+    let added = cfg.upsert_sources(sources);
+    if added == 0 {
+        return Err("未解析出有效的音乐源".into());
+    }
+    Ok(cfg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
     fn encodes_chinese() {
         assert_eq!(url_encode("周杰伦"), "%E5%91%A8%E6%9D%B0%E4%BC%A6");
         assert_eq!(url_encode("a b"), "a%20b");
+    }
+
+    #[test]
+    fn validates_http_urls_strictly() {
+        assert!(is_valid_http_url("http://192.168.1.21:3002"));
+        assert!(is_valid_http_url("https://ts.niuj.de5.net:18443/api/lx"));
+        assert!(is_valid_http_url("http://localhost:8080/test"));
+        assert!(is_valid_http_url("http://[::1]:3000/url"));
+
+        assert!(!is_valid_http_url(""));
+        assert!(!is_valid_http_url("http:"));
+        assert!(!is_valid_http_url("http://"));
+        assert!(!is_valid_http_url("https://"));
+        assert!(!is_valid_http_url("http:///url"));
+        assert!(!is_valid_http_url("http://${host}/url"));
+        assert!(!is_valid_http_url("https://lx.example.com/url/{source}"));
+        assert!(!is_valid_http_url("http://example.com:0"));
+        assert!(!is_valid_http_url("http://example.com:99999"));
     }
 
     #[test]
@@ -782,9 +1988,9 @@ mod tests {
 
     #[test]
     fn parses_url_shapes_and_server_errors() {
-        assert_eq!(parse_url(r#"{"data":"http://a/b.mp3"}"#).unwrap(), "http://a/b.mp3");
-        assert_eq!(parse_url(r#"{"data":{"url":"https://x/y.mp3"}}"#).unwrap(), "https://x/y.mp3");
-        assert_eq!(parse_url(r#"{"code":0,"url":"http://z/a.flac"}"#).unwrap(), "http://z/a.flac");
+        assert_eq!(parse_url(r#"{"data":"http://a.b/b.mp3"}"#).unwrap(), "http://a.b/b.mp3");
+        assert_eq!(parse_url(r#"{"data":{"url":"https://x.y/y.mp3"}}"#).unwrap(), "https://x.y/y.mp3");
+        assert_eq!(parse_url(r#"{"code":0,"url":"http://z.z/a.flac"}"#).unwrap(), "http://z.z/a.flac");
         let err = parse_url(r#"{"code":500,"msg":"无效的请求源"}"#).unwrap_err();
         assert!(err.contains("无效的请求源"));
     }
@@ -848,6 +2054,7 @@ mod tests {
         assert_eq!(c1.source, "wy");
         assert_eq!(c1.quality, "flac");
         assert_eq!(c1.mode, "lx_source");
+        assert_eq!(c1.sources.len(), 1);
 
         // 2) 聚合 API 包装格式 & JSON 数组
         let j2 = r#"[{"title":"聚合服务","base":"http://192.168.1.9:3000/","searchPath":"/search?keyword={keyword}&source={source}"}]"#;
@@ -863,5 +2070,169 @@ mod tests {
 
         // 4) 空串/无效报错
         assert!(parse_import_config("not valid", &cur).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_and_obfuscated_urls() {
+        let cur = MusicConfig::default();
+        assert!(parse_import_config(r#"{"name":"坏源","base":"http:"}"#, &cur).is_err());
+        assert!(parse_import_config(r#"{"name":"坏源2","base":"http://"}"#, &cur).is_err());
+        assert!(parse_import_config(r#"if (u.startsWith("http://")) { return false; }"#, &cur).is_err());
+
+        let obf = "/* @name 混淆源 */\nvar _0x1234 = ['http://']; eval(function(p,a,c,k){});";
+        let err = parse_import_config(obf, &cur).unwrap_err();
+        assert!(err.contains("混淆") || err.contains("静态提取"));
+    }
+
+    #[test]
+    fn imports_lx_js_script_with_jsdoc_and_template_literal() {
+        let cur = MusicConfig::default();
+        let js = r#"
+        /*!
+         * @name 六音测试源
+         * @description 家庭测试脚本
+         * @homepage https://github.com/someone/repo
+         */
+        const { request, on, EVENT_NAMES } = globalThis.lx
+        if (!url.startsWith('http://')) {}
+        const API_URL = 'https://api.example.com'
+        const API_KEY = 'k123'
+        const headers = {
+          'Referer': 'https://music.163.com/',
+          'X-Request-Key': API_KEY
+        }
+        const handleGetMusicUrl = (source, musicInfo, quality) => {
+          const songId = musicInfo.songmid
+          return httpFetch(`${API_URL}/url/${source}/${songId}/${quality}`, { headers })
+        }
+        register({
+          sources: { kw: {}, wy: {} }
+        })
+        "#;
+        let out = parse_import_config(js, &cur).unwrap();
+        assert_eq!(out.source_name, "六音测试源");
+        assert_eq!(out.base, "https://api.example.com");
+        assert_eq!(out.url_path, "/url/{source}/{id}/{quality}");
+        assert_eq!(out.api_key, "k123");
+        assert_eq!(out.mode, "lx_source");
+    }
+
+    #[test]
+    fn imports_multiple_sources_and_manages_lifecycle() {
+        let mut cfg = MusicConfig::default();
+        cfg = parse_import_config(
+            r#"{"name":"源A","apiUrl":"https://a.example.com/url/{source}/{id}/{quality}"}"#,
+            &cfg,
+        )
+        .unwrap();
+        cfg = parse_import_config(
+            r#"{"name":"源B","apiUrl":"https://b.example.com/url/{source}/{id}/{quality}"}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(cfg.sources.len(), 2);
+        let id_a = cfg.sources[0].id.clone();
+        let id_b = cfg.sources[1].id.clone();
+        assert_eq!(cfg.active_source_id, id_b);
+        assert_eq!(cfg.base, "https://b.example.com");
+
+        // 重复导入源 A 不会新建第 3 条，而是切为当前源
+        cfg = parse_import_config(
+            r#"{"name":"源A更新","apiUrl":"https://a.example.com/url/{source}/{id}/{quality}"}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(cfg.sources.len(), 2);
+        assert_eq!(cfg.active_source_id, id_a);
+        assert_eq!(cfg.source_name, "源A更新");
+
+        // 上移源 B、禁用、删除
+        cfg.move_source(&id_b, -1).unwrap();
+        assert_eq!(cfg.sources[0].id, id_b);
+        assert!(!cfg.toggle_source(&id_a, Some(false)).unwrap());
+        assert_eq!(cfg.effective_sources().len(), 1);
+        cfg.select_source(&id_b).unwrap();
+        assert_eq!(cfg.base, "https://b.example.com");
+        cfg.delete_source(&id_b).unwrap();
+        assert_eq!(cfg.sources.len(), 1);
+    }
+
+    fn spawn_mock_http(
+        responses: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for (path_prefix, status_line, body) in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let req = String::from_utf8_lossy(&buf);
+                    let resp_body = if path_prefix.is_empty() || req.contains(path_prefix) {
+                        body
+                    } else {
+                        r#"{"error":"unexpected path"}"#
+                    };
+                    let raw = format!(
+                        "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status_line,
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(raw.as_bytes());
+                }
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    #[test]
+    fn failover_switches_to_second_source_on_failure() {
+        let bad_base = spawn_mock_http(vec![(
+            "/search",
+            "HTTP/1.1 500 Internal Server Error",
+            r#"{"msg":"server down"}"#,
+        )]);
+        let good_base = spawn_mock_http(vec![
+            (
+                "/search",
+                "HTTP/1.1 200 OK",
+                r#"{"data":[{"id":"999","name":"晴天","artist":"周杰伦"}]}"#,
+            ),
+            (
+                "/url",
+                "HTTP/1.1 200 OK",
+                r#"{"code":0,"data":"https://cdn.example.com/999.mp3"}"#,
+            ),
+        ]);
+
+        let mut cfg = MusicConfig::default();
+        cfg.sources = vec![
+            MusicSource {
+                id: "src-bad".into(),
+                name: "坏源".into(),
+                mode: "lx_api".into(),
+                base: bad_base,
+                enabled: true,
+                ..MusicSource::default()
+            },
+            MusicSource {
+                id: "src-good".into(),
+                name: "备用源".into(),
+                mode: "lx_api".into(),
+                base: good_base,
+                enabled: true,
+                ..MusicSource::default()
+            },
+        ];
+        cfg.active_source_id = "src-bad".into();
+        cfg.sync_legacy_from_active();
+
+        let res = search_and_resolve_with_failover(&cfg, "晴天").unwrap();
+        assert!(res.switched);
+        assert_eq!(res.used_source_id, "src-good");
+        assert_eq!(res.used_source_name, "备用源");
+        assert_eq!(res.url, "https://cdn.example.com/999.mp3");
+        assert_eq!(res.track.id, "999");
     }
 }

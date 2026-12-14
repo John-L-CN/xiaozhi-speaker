@@ -17,7 +17,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum WsEvent {
     Text(String),
     Binary(Vec<u8>),
-    Closed(String),
+    Closed { code: Option<u16>, reason: String },
 }
 
 pub struct WsConn {
@@ -124,7 +124,10 @@ impl WsConn {
     /// 读一帧。超时返回 Ok(None)，对端关闭返回 Ok(Some(Closed))。
     pub fn read(&mut self) -> Result<Option<WsEvent>, String> {
         if self.closed {
-            return Ok(Some(WsEvent::Closed("已关闭".into())));
+            return Ok(Some(WsEvent::Closed {
+                code: None,
+                reason: "已关闭".into(),
+            }));
         }
         loop {
             match self.ws.read() {
@@ -136,12 +139,16 @@ impl WsConn {
                 Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
                 Ok(Message::Close(frame)) => {
                     self.closed = true;
+                    let code = frame.as_ref().map(|f| u16::from(f.code));
                     let why = frame.map(|f| f.reason.to_string()).unwrap_or_default();
-                    return Ok(Some(WsEvent::Closed(if why.is_empty() {
-                        "对端关闭".into()
-                    } else {
-                        why
-                    })));
+                    return Ok(Some(WsEvent::Closed {
+                        code,
+                        reason: if why.is_empty() {
+                            "对端关闭".into()
+                        } else {
+                            why
+                        },
+                    }));
                 }
                 Err(tungstenite::Error::Io(e))
                     if e.kind() == std::io::ErrorKind::WouldBlock
@@ -152,7 +159,10 @@ impl WsConn {
                 Err(tungstenite::Error::ConnectionClosed)
                 | Err(tungstenite::Error::AlreadyClosed) => {
                     self.closed = true;
-                    return Ok(Some(WsEvent::Closed("连接已断开".into())));
+                    return Ok(Some(WsEvent::Closed {
+                        code: None,
+                        reason: "连接已断开".into(),
+                    }));
                 }
                 Err(e) => {
                     self.closed = true;

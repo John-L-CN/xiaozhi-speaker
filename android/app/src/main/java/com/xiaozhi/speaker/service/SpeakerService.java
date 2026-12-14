@@ -16,6 +16,7 @@ import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.util.Perms;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.lang.reflect.Method;
@@ -76,6 +77,7 @@ public class SpeakerService extends Service {
     private volatile boolean coreInitStarted;
     private volatile boolean speaking;
     private volatile String curState = "sleep";
+    private volatile boolean lastBookReady;
     private JSONObject pendingMusicPlay;
     private Runnable pendingMusicFallback;
 
@@ -105,6 +107,26 @@ public class SpeakerService extends Service {
                         || Math.abs(sens - LocalKws.get().inputSensitivity()) > 1e-4f) {
                     // 唤醒词/灵敏度改过：重载关键词（模型不重下），不用重启服务
                     LocalKws.get().reload(SpeakerService.this);
+                }
+            }
+            if ("local".equals(Prefs.getString(SpeakerService.this, "xiaozhi.asrMode", "cloud"))
+                    && AsrModelManager.get(SpeakerService.this).isInstalled()
+                    && !LocalAsr.get().isReady()) {
+                LocalAsr.get().init(SpeakerService.this);
+            }
+            boolean bookReady = isBookReady(cfg);
+            if (bookReady != lastBookReady) {
+                lastBookReady = bookReady;
+                if (coreReady && Prefs.getBool(SpeakerService.this, "xiaozhi.enabled", true)) {
+                    enqueueCmd("{\"cmd\":\"xz_disconnect\"}");
+                    main.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (coreReady && Prefs.getBool(SpeakerService.this, "xiaozhi.enabled", true)) {
+                                enqueueCmd("{\"cmd\":\"xz_connect\"}");
+                            }
+                        }
+                    }, 400L);
                 }
             }
         }
@@ -228,6 +250,14 @@ public class SpeakerService extends Service {
             }
         });
         xz = new XiaozhiAudio(this);
+        xz.setOnFirstAudio(new XiaozhiAudio.OnFirstAudio() {
+            @Override
+            public void onFirstAudio() {
+                if (speaking) {
+                    CoreBridge.get().notifyPlayback(true);
+                }
+            }
+        });
         xz.setOnDrained(new XiaozhiAudio.OnDrained() {
             @Override
             public void onDrained() {
@@ -249,6 +279,7 @@ public class SpeakerService extends Service {
         audio.setXiaozhi(xz);
         CoreBridge.get().addListener(coreListener);
         Prefs.addListener(prefsListener);
+        lastBookReady = isBookReady(Prefs.config(this));
         try {
             if (Prefs.getBool(this, "web.enabled", true)) {
                 com.xiaozhi.speaker.web.WebAdminService.sync(this);
@@ -420,6 +451,11 @@ public class SpeakerService extends Service {
             if (ok) {
                 // 端侧唤醒词引擎（sherpa KWS，固定 3 组唤醒词）：结果经 kws_ready 回报核心
                 LocalKws.get().init(this);
+                if ("local".equals(Prefs.getString(this, "xiaozhi.asrMode", "cloud"))
+                        && AsrModelManager.get(this).isInstalled()
+                        && !LocalAsr.get().isReady()) {
+                    LocalAsr.get().init(this);
+                }
                 if (Prefs.getBool(this, "xiaozhi.enabled", true)) {
                     CoreBridge.request("{\"cmd\":\"xz_connect_auto\"}");
                 }
@@ -457,9 +493,70 @@ public class SpeakerService extends Service {
         });
     }
 
+    private static boolean isBookReady(JSONObject cfg) {
+        if (cfg == null) {
+            return false;
+        }
+        JSONObject book = cfg.optJSONObject("book");
+        return book != null && book.optBoolean("enabled", false)
+                && Prefs.isValidHttpUrl(book.optString("baseUrl", ""));
+    }
+
+    private void persistSwitchedMusicSource(final String sourceId) {
+        if (sourceId == null || sourceId.length() == 0) {
+            return;
+        }
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject cur = Prefs.config(SpeakerService.this).optJSONObject("music");
+                    if (cur == null || sourceId.equals(cur.optString("activeSourceId", ""))) {
+                        return;
+                    }
+                    JSONArray arr = cur.optJSONArray("sources");
+                    if (arr == null) {
+                        return;
+                    }
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject s = arr.optJSONObject(i);
+                        if (s != null && sourceId.equals(s.optString("id", ""))) {
+                            JSONObject patch = new JSONObject()
+                                    .put("activeSourceId", sourceId)
+                                    .put("mode", s.optString("mode", "lx_source"))
+                                    .put("sourceName", s.optString("name", ""))
+                                    .put("base", s.optString("base", ""))
+                                    .put("apiKey", s.optString("apiKey", ""))
+                                    .put("directUrl", s.optString("directUrl", ""));
+                            if (s.optString("searchPath", "").length() > 0) {
+                                patch.put("searchPath", s.optString("searchPath", ""));
+                            }
+                            if (s.optString("urlPath", "").length() > 0) {
+                                patch.put("urlPath", s.optString("urlPath", ""));
+                            }
+                            if (s.optString("source", "").length() > 0) {
+                                patch.put("source", s.optString("source", ""));
+                            }
+                            if (s.optString("quality", "").length() > 0) {
+                                patch.put("quality", s.optString("quality", ""));
+                            }
+                            Prefs.patch(SpeakerService.this, new JSONObject().put("music", patch));
+                            return;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
     private void onMusicPlayEvent(final JSONObject json) {
         if (json == null) {
             return;
+        }
+        String switchedId = json.optString("switched_source_id", "").trim();
+        if (switchedId.length() > 0) {
+            persistSwitchedMusicSource(switchedId);
         }
         main.post(new Runnable() {
             @Override
@@ -531,6 +628,11 @@ public class SpeakerService extends Service {
         }
         if ("state".equals(type)) {
             curState = json.optString("state", "");
+            AudioInput a = audio;
+            if (a != null) {
+                a.setVoiceSession(!"sleep".equals(curState) && curState.length() > 0);
+                a.setKwsMuted("listening".equals(curState));
+            }
             if ("listening".equals(curState)) {
                 pauseMusicIfPlaying();
             }
@@ -674,11 +776,8 @@ public class SpeakerService extends Service {
         // 先转发给 UI（字幕要立刻出现），再做播放侧动作
         broadcastEvent("speak_start", json.toString(), null);
         speaking = true;
-        // 先把「正在播报」告诉 Rust（回声门标定），再出声：
-        // 这样无 AEC 设备第一帧回声就被当作参考，不会被自己的声音打断
-        CoreBridge.get().notifyPlayback(true);
         if ("opus".equals(engine)) {
-            // 小智云端 Opus 下行：TtsPlayer 不参与（不建 AudioTrack），由 XiaozhiAudio 解码播放
+            // 小智云端 Opus 下行：TtsPlayer 不参与，由 XiaozhiAudio 真正写出第一帧 PCM 时再 notifyPlayback(true)
             XiaozhiAudio a = xz;
             if (a == null || !a.startPlayback(sampleRate)) {
                 Logs.w(TAG, "opus playback unavailable");
@@ -686,6 +785,8 @@ public class SpeakerService extends Service {
             }
             return;
         }
+        // 非 Opus 模式先开回声门再出声
+        CoreBridge.get().notifyPlayback(true);
         TtsPlayer p = tts;
         if (p == null) {
             finishSpeaking(null, true);
@@ -743,12 +844,12 @@ public class SpeakerService extends Service {
         broadcastEvent("speak_end", j.toString(), null);
         boolean itr = j.optBoolean("interrupted", interrupted);
         if (!itr) {
-            main.post(new Runnable() {
+            main.postDelayed(new Runnable() {
                 @Override
                 public void run() {
                     flushPendingMusicPlay();
                 }
-            });
+            }, 150L);
         } else {
             main.post(new Runnable() {
                 @Override

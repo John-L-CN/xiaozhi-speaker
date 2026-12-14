@@ -23,6 +23,8 @@ pub enum Intent {
     MusicResume,
     MusicNext,
     MusicStop,
+    /// 播放绘本/故事（ListenBook）
+    BookPlay { query: Option<String>, random: bool },
     /// 音量
     VolumeUp,
     VolumeDown,
@@ -264,6 +266,43 @@ const STOP_WORDS: [&str; 10] = [
     "停止", "别说了", "闭嘴", "安静", "不用了", "结束", "退下", "别唱了", "暂停播放", "取消播放",
 ];
 
+/// 判断云端 STT 文本是否属于让音箱退下/结束对话的指令。
+pub fn is_goodbye_command(text: &str) -> bool {
+    let clean: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"，。！？、,.!?~～".contains(*c))
+        .collect();
+    if clean.is_empty() {
+        return false;
+    }
+    if clean.contains("退下") && !clean.contains("别退下") && !clean.contains("不要退下") {
+        return true;
+    }
+    if clean.chars().count() > 16
+        || clean.contains("怎么")
+        || clean.contains("为什么")
+        || clean.contains("什么")
+        || clean.contains('啥')
+    {
+        return false;
+    }
+    const GOODBYE_WORDS: [&str; 11] = [
+        "再见",
+        "拜拜",
+        "晚安",
+        "结束对话",
+        "关闭对话",
+        "退出对话",
+        "不用了",
+        "没事了",
+        "别听",
+        "休息吧",
+        "回待机",
+    ];
+    GOODBYE_WORDS.iter().any(|w| clean.contains(w))
+}
+
 /// 把一句话解析成意图。匹配不到就返回 `Chat`（交给小智）。
 pub fn parse(text: &str) -> Intent {
     let raw = text.trim();
@@ -337,16 +376,32 @@ pub fn parse(text: &str) -> Intent {
         }
     }
 
-    // 5) 音乐
+    // 5) 音乐 / 绘本播放控制
     if t.contains("暂停") {
         return Intent::MusicPause;
     }
     if t.contains("继续") && (t.contains("播") || t.contains("放") || t.contains("听")) {
         return Intent::MusicResume;
     }
-    if t.contains("下一首") || t.contains("换一首") || t.contains("切歌") {
+    if t.contains("下一首") || t.contains("换一首") || t.contains("切歌") || t.contains("下一集") {
         return Intent::MusicNext;
     }
+
+    // 绘本 / 故事直达（需排在音乐关键字“播放/放”之前）
+    let is_book = t.contains("绘本")
+        || ((t.contains("故事") || t.contains("有声书"))
+            && (t.contains("听")
+                || t.contains("放")
+                || t.contains("播")
+                || t.contains("讲")
+                || t.contains("来")));
+    if is_book {
+        let random = t.contains("随便") || t.contains("随机") || t.contains("任意");
+        let query = extract_book_query(&t);
+        let final_random = random || query.is_none();
+        return Intent::BookPlay { query, random: final_random };
+    }
+
     if t.contains("放") && (t.contains("歌") || t.contains("音乐") || t.contains("曲"))
         || t.contains("来一首")
         || t.contains("来点音乐")
@@ -404,6 +459,24 @@ fn extract_timer_label(t: &str) -> String {
         }
     }
     "倒计时".into()
+}
+
+/// "播放小猪佩奇下雪了绘本" → Some("小猪佩奇下雪了")；"随便放一本绘本" → None
+fn extract_book_query(t: &str) -> Option<String> {
+    let mut s = t.to_string();
+    for w in [
+        "帮我", "请", "我想", "我要", "给我", "播放", "放一本", "放个", "放", "讲一本", "讲个", "讲",
+        "听一本", "听个", "听", "来一本", "来个", "来点", "随便", "随机", "任意", "一本", "一个",
+        "绘本", "有声书", "故事", "好吗", "吧", "。",
+    ] {
+        s = s.replace(w, "");
+    }
+    let s = s.trim_matches(|c: char| c.is_whitespace() || c == '的').trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 /// "播放周杰伦的晴天" → Some("周杰伦的晴天")
@@ -536,5 +609,41 @@ mod tests {
         }
         assert!(!parse("给我讲个笑话").is_local());
         assert!(parse("倒计时十分钟").is_local());
+    }
+
+    #[test]
+    fn book_intents() {
+        assert_eq!(
+            parse("播放小猪佩奇下雪了绘本"),
+            Intent::BookPlay { query: Some("小猪佩奇下雪了".into()), random: false }
+        );
+        assert_eq!(
+            parse("随便放一本绘本"),
+            Intent::BookPlay { query: None, random: true }
+        );
+        assert_eq!(
+            parse("听故事小熊维尼"),
+            Intent::BookPlay { query: Some("小熊维尼".into()), random: false }
+        );
+        assert_eq!(
+            parse("讲个故事"),
+            Intent::BookPlay { query: None, random: true }
+        );
+        assert!(matches!(parse("给我讲个笑话"), Intent::Chat { .. }));
+        assert_eq!(
+            parse("播放晴天"),
+            Intent::MusicPlay { query: Some("晴天".into()) }
+        );
+    }
+
+    #[test]
+    fn detects_goodbye_commands() {
+        assert!(is_goodbye_command("退下吧。"));
+        assert!(is_goodbye_command("让你退下了，你怎么还在聆听？"));
+        assert!(is_goodbye_command("再见"));
+        assert!(is_goodbye_command("拜拜！"));
+        assert!(is_goodbye_command("没事了，休息吧"));
+        assert!(!is_goodbye_command("为什么还不说再见呢请问"));
+        assert!(!is_goodbye_command("播放周杰伦的晴天"));
     }
 }
