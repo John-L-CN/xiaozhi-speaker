@@ -56,6 +56,8 @@ public class HomeActivity extends Activity {
     private static final int L_LAND_CAPTION = 3;
     private static final int L_PORTRAIT_ACTIVE = 4;
     private static final long CAPTION_IDLE_HIDE_MS = 10_000L;
+    /** 主屏控件（坞栏/天气/状态球/Web 提示）无操作后自动隐藏的默认时长。 */
+    private static final long CHROME_IDLE_HIDE_MS = 5_000L;
     private static final long PLAYER_PAUSE_HIDE_MS = 15_000L;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -97,6 +99,15 @@ public class HomeActivity extends Activity {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
     };
+    private final Runnable hideChromeIdle = new Runnable() {
+        @Override
+        public void run() {
+            if (chromeShown) {
+                setChromeVisible(false);
+            }
+        }
+    };
+
     private final Runnable hideCaptionIdle = new Runnable() {
         @Override
         public void run() {
@@ -603,6 +614,11 @@ public class HomeActivity extends Activity {
                     syncNowPlaying();
                     return true;
                 }
+                // 单击屏幕：把自动隐藏的控件叫回来（再闲置会自动收起）
+                if (!chromeShown) {
+                    setChromeVisible(true);
+                    return true;
+                }
                 return false;
             }
 
@@ -616,6 +632,9 @@ public class HomeActivity extends Activity {
             @Override
             public boolean onTouch(View v, MotionEvent e) {
                 resetScreenTimer();
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN && !chromeShown) {
+                    setChromeVisible(true);
+                }
                 return gestures.onTouchEvent(e);
             }
         });
@@ -770,6 +789,7 @@ public class HomeActivity extends Activity {
         syncWebHint();
         updateStageLayout(true);
         resetScreenTimer();
+        scheduleChromeAutoHide();
     }
 
     private void syncWebHint() {
@@ -853,11 +873,40 @@ public class HomeActivity extends Activity {
     }
 
     private void toggleChrome() {
-        chromeShown = !chromeShown;
-        chrome.setChromeVisible(chromeShown, true);
-        weather.setVisibility(chromeShown ? View.VISIBLE : View.INVISIBLE);
-        orb.setVisibility(chromeShown ? View.VISIBLE : View.INVISIBLE);
+        setChromeVisible(!chromeShown);
+    }
+
+    /** 统一收口主屏控件的显隐（双击切换 / 闲置自动隐藏 / 触摸唤回都走这里）。 */
+    private void setChromeVisible(boolean visible) {
+        chromeShown = visible;
+        if (chrome != null) {
+            chrome.setChromeVisible(visible, true);
+        }
+        if (weather != null) {
+            weather.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+        }
+        if (orb != null) {
+            orb.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+        }
         syncWebHint();
+        if (visible) {
+            scheduleChromeAutoHide();
+        } else {
+            ui.removeCallbacks(hideChromeIdle);
+        }
+    }
+
+    /** 重新计时：闲置 autoHideMs（默认 5s，0 = 不自动隐藏）后收起控件。 */
+    private void scheduleChromeAutoHide() {
+        ui.removeCallbacks(hideChromeIdle);
+        if (!chromeShown) {
+            return;
+        }
+        int ms = Prefs.getInt(this, "ui.autoHideMs", (int) CHROME_IDLE_HIDE_MS);
+        if (ms <= 0) {
+            return;
+        }
+        ui.postDelayed(hideChromeIdle, Math.max(1_500, Math.min(ms, 60_000)));
     }
 
     private void open(Class<?> cls) {
@@ -928,6 +977,12 @@ public class HomeActivity extends Activity {
         }
         syncMicDbLoop();
         syncChrome();
+        // 说话/聆听时把控件亮出来，方便用户看到状态与按钮
+        if (!StatusOrb.SLEEP.equals(orbState) && !chromeShown) {
+            setChromeVisible(true);
+        } else {
+            scheduleChromeAutoHide();
+        }
     }
 
     private void scheduleCaptionAutoHideIfSleeping() {

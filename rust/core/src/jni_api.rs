@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use jni::objects::{JByteArray, JClass, JShortArray, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JClass, JShortArray, JString, JValue};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 
@@ -12,6 +12,8 @@ use crate::engine::Engine;
 
 static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
 static JVM: OnceLock<JavaVM> = OnceLock::new();
+/// CoreBridge 单例的全局引用：取流时用它调实例方法（见 resolveLxScriptFromCore 注释）
+static BRIDGE_OBJ: OnceLock<GlobalRef> = OnceLock::new();
 
 
 fn jni_resolve_lx_script(
@@ -42,13 +44,15 @@ fn jni_resolve_lx_script(
         .map_err(|e| format!("构造音质参数失败：{}", e))?;
     let t_ms = timeout_ms.clamp(1_000, 60_000) as jint;
 
-    // 历史坑：这里原本把缓存的 GlobalRef(JClass) 手动转成 JClass 再传进去，
-    // 结果在某些 ART 版本上 class 句柄失效，ART 直接在 GetStaticMethodID 里
-    // abort（日志：Primitive char conversion on invalid type）→ 点歌必闪退。
-    // 改成传类名字符串，让 jni 自己在当前栈帧里 FindClass，句柄永远有效。
-    let call_res = env.call_static_method(
-        "com/xiaozhi/speaker/core/CoreBridge",
-        "resolveLxScript",
+    // 取流跑在 attach 的原生线程上：这里既不能用 FindClass（会走 boot classloader，
+    // 真机上 ClassNotFoundException），也不能用缓存的 jclass 去 GetStaticMethodID
+    // （部分 ART 会直接 abort）。用缓存的**实例**引用调实例方法最稳。
+    let bridge = BRIDGE_OBJ
+        .get()
+        .ok_or_else(|| "CoreBridge 实例引用未就绪，无法执行 JS 音源".to_string())?;
+    let call_res = env.call_method(
+        bridge.as_obj(),
+        "resolveLxScriptFromCore",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
         &[
             JValue::Object(&j_file),
@@ -114,6 +118,18 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeInit(
 ) -> jboolean {
     if let Ok(vm) = env.get_java_vm() {
         let _ = JVM.set(vm);
+    }
+    // 缓存 CoreBridge 单例实例（INSTANCE 字段），供原生线程取流时调用
+    if BRIDGE_OBJ.get().is_none() {
+        if let Ok(v) = env.get_static_field(&_class, "INSTANCE", "Lcom/xiaozhi/speaker/core/CoreBridge;") {
+            if let Ok(obj) = v.l() {
+                if !obj.is_null() {
+                    if let Ok(g) = env.new_global_ref(&obj) {
+                        let _ = BRIDGE_OBJ.set(g);
+                    }
+                }
+            }
+        }
     }
     crate::music::set_script_resolver(jni_resolve_lx_script);
     let dir: String = env.get_string(&files_dir).map(|s| s.into()).unwrap_or_default();

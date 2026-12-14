@@ -174,6 +174,22 @@ public final class WebConfigHelper {
                 }
                 ui.put("theme", th);
             }
+            if (ui.has("clockScale")) {
+                ui.put("clockScale", round(clamp(ui.optDouble("clockScale", 1.0), 0.6, 1.8), 2));
+            }
+            if (ui.has("clockAlign")) {
+                String a = ui.optString("clockAlign", "center").trim();
+                if (!"left".equals(a) && !"right".equals(a) && !"center".equals(a)) {
+                    a = "center";
+                }
+                ui.put("clockAlign", a);
+            }
+            if (ui.has("clockOffsetY")) {
+                ui.put("clockOffsetY", clampInt(ui.optInt("clockOffsetY", 0), -60, 60));
+            }
+            if (ui.has("autoHideMs")) {
+                ui.put("autoHideMs", clampInt(ui.optInt("autoHideMs", 5000), 0, 60000));
+            }
         }
 
         JSONObject album = p.optJSONObject("album");

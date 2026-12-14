@@ -42,6 +42,7 @@ public final class Prefs {
             + "\"voice\":\"alloy\",\"speed\":1.0,\"rate\":0.5},"
             + "\"weather\":{\"city\":\"北京\",\"lat\":39.9042,\"lon\":116.4074,\"refreshMin\":30,\"unit\":\"c\"},"
             + "\"ui\":{\"subtitles\":true,\"captionLines\":6,\"clock24h\":true,\"brightness\":0.85,"
+            + "\"clockScale\":1.0,\"clockAlign\":\"center\",\"clockOffsetY\":0,\"autoHideMs\":5000,"
             + "\"nightDim\":true,\"keepScreenOn\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\",\"theme\":\"dark\",\"siriEffects\":true},"
             + "\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\",\"videoSource\":\"\",\"folder\":\"\","
             + "\"scaleMode\":\"cover\",\"transition\":\"fade\",\"motion\":\"ken_burns\",\"intervalSec\":20,\"shuffle\":true,"
@@ -69,7 +70,7 @@ public final class Prefs {
      * 5 = 提升默认麦克风增益至 ×2.2 与更容易打断、开启 Siri 动效/增大字幕、默认开启星月夜 HTML 背景
      * 6 = 开启远场自适应 AGC、默认屏幕常亮、壁纸缩放/切换/画面特效字段、提高默认唤醒灵敏度至 0.62
      */
-    private static final int MIG_VERSION = 7;
+    private static final int MIG_VERSION = 8;
 
     private Prefs() {
     }
@@ -338,6 +339,24 @@ public final class Prefs {
                     }
                     if (!wk7.has("kwsScore")) {
                         wk7.put("kwsScore", 2.5);
+                    }
+                }
+            }
+            if (mig < 8) {
+                // 1.9.0：主屏控件 5 秒自动隐藏 + 时钟大小/位置可调
+                JSONObject ui8 = cfg.optJSONObject("ui");
+                if (ui8 != null) {
+                    if (!ui8.has("clockScale")) {
+                        ui8.put("clockScale", 1.0);
+                    }
+                    if (!ui8.has("clockAlign")) {
+                        ui8.put("clockAlign", "center");
+                    }
+                    if (!ui8.has("clockOffsetY")) {
+                        ui8.put("clockOffsetY", 0);
+                    }
+                    if (!ui8.has("autoHideMs")) {
+                        ui8.put("autoHideMs", 5000);
                     }
                 }
             }

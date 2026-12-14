@@ -146,6 +146,11 @@
 - `bargeAutoFallback`（默认 `true`）：标定后若回声峰值比环境噪声底高 24dB 以上
   （基本可断定没有可用的硬件 AEC），`any` 自动降级为 `keyword`，主页提示一次。
   关掉后强行保留 `any`，但无 AEC 设备仍可能被自己的外放触发。
+- `ui.clockScale`：时钟大小 0.6~1.8（1.0 = 自适应基准字号），主屏与 Web 后台共用。
+- `ui.clockAlign`：时钟水平位置 `left` / `center` / `right`。
+- `ui.clockOffsetY`：时钟上下偏移 -60~60（dp，正数向下）。
+- `ui.autoHideMs`：主屏控件（坞栏/天气/状态球/Web 提示）无操作后自动隐藏的毫秒数，
+  默认 5000；`0` = 不自动隐藏；点屏幕或双击可唤回。范围 0~60000。
 - `wake.sensitivity` 0..1：UI 滑块，映射为 DTW 兜底用的 `threshold = 0.74 - 0.22 * sensitivity`
   （同时把 `wake.kwsThreshold` 置 0，让端侧 KWS 重新按灵敏度自动换算）。
 - `wake.kwsThreshold` / `wake.kwsScore`：端侧 sherpa KWS 的 `#门限` / `:加权`，见上文唤醒词小节。
