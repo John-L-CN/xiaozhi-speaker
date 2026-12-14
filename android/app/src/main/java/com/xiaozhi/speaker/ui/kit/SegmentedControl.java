@@ -103,13 +103,19 @@ public class SegmentedControl extends View {
         float h = getHeight();
         r.set(0, 0, getWidth(), h);
         p.setStyle(Paint.Style.FILL);
-        p.setColor(0x1FFFFFFF);
+        p.setColor(Theme.CONTROL_BG);
         canvas.drawRoundRect(r, h / 2f, h / 2f, p);
 
         if (items.length > 0) {
+            float pillRad = (h - Ui.dp(4)) / 2f;
             r.set(pillX + Ui.dp(2), Ui.dp(2), pillX + pillW - Ui.dp(2), h - Ui.dp(2));
-            p.setColor(0x33FFFFFF);
-            canvas.drawRoundRect(r, (h - Ui.dp(4)) / 2f, (h - Ui.dp(4)) / 2f, p);
+            p.setColor(Theme.CONTROL_PILL);
+            canvas.drawRoundRect(r, pillRad, pillRad, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f, Ui.dp(0.6f)));
+            p.setColor(Theme.STROKE);
+            canvas.drawRoundRect(r, pillRad, pillRad, p);
+            p.setStyle(Paint.Style.FILL);
             p.setTextAlign(Paint.Align.CENTER);
             float avail = Math.max(1f, pillW - Ui.dp(10));
             for (int i = 0; i < items.length; i++) {

@@ -112,7 +112,7 @@ public class IOSSlider extends View {
         float trackH = Ui.dp(4);
         r.set(left(), cy - trackH / 2f, right(), cy + trackH / 2f);
         p.setStyle(Paint.Style.FILL);
-        p.setColor(0x33FFFFFF);
+        p.setColor(Theme.CONTROL_BG);
         canvas.drawRoundRect(r, trackH / 2f, trackH / 2f, p);
 
         float cx = left() + (right() - left()) * value;
@@ -121,10 +121,15 @@ public class IOSSlider extends View {
         canvas.drawRoundRect(r, trackH / 2f, trackH / 2f, p);
 
         float knobR = Ui.dp(10) * knobScale;
-        p.setColor(0x40000000);
-        canvas.drawCircle(cx, cy + Ui.dp(1), knobR + Ui.dp(1.2f), p);
-        p.setColor(0xFFFFFFFF);
+        p.setColor(0x28000000);
+        canvas.drawCircle(cx, cy + Ui.dp(1), knobR + Ui.dp(1f), p);
+        p.setColor(Theme.KNOB);
         canvas.drawCircle(cx, cy, knobR, p);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(Math.max(1f, Ui.dp(0.6f)));
+        p.setColor(Theme.STROKE);
+        canvas.drawCircle(cx, cy, knobR, p);
+        p.setStyle(Paint.Style.FILL);
 
         if (showValue) {
             p.setColor(Theme.TEXT_DIM);

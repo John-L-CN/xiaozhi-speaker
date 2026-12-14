@@ -2,12 +2,10 @@ package com.xiaozhi.speaker.ui;
 
 import android.animation.ObjectAnimator;
 import android.animation.PropertyValuesHolder;
-import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
-import android.graphics.RadialGradient;
 import android.graphics.Shader;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -41,7 +39,6 @@ public class AlbumView extends FrameLayout {
 
     private final ImageView layerA;
     private final ImageView layerB;
-    private final Glow glow;
     private final Backdrop backdrop;
     private android.graphics.Bitmap bmpA;
     private android.graphics.Bitmap bmpB;
@@ -81,9 +78,6 @@ public class AlbumView extends FrameLayout {
         setClipChildren(true);
         setClipToPadding(true);
         setBackgroundColor(Theme.BG);
-
-        glow = new Glow(c);
-        addView(glow, full());
 
         layerA = imageLayer(c);
         layerB = imageLayer(c);
@@ -126,6 +120,7 @@ public class AlbumView extends FrameLayout {
 
     /** 配置变化后重新应用（相册开关/文件夹/间隔/随机/Ken Burns/暗化）。 */
     public void onConfigChanged() {
+        setBackgroundColor(Theme.BG);
         if (released) {
             return;
         }
@@ -152,7 +147,6 @@ public class AlbumView extends FrameLayout {
         gen++;
         ui.removeCallbacksAndMessages(null);
         stopKenBurns();
-        glow.stop();
         HandlerThread wt = workerThread;
         workerThread = null;
         worker = null;
@@ -209,7 +203,7 @@ public class AlbumView extends FrameLayout {
         final boolean allowed = albumOn;
         final Handler w = worker;
         if (w == null) {
-            showGlow(true);
+            backdrop.invalidate();
             return;
         }
         w.post(new Runnable() {
@@ -248,8 +242,6 @@ public class AlbumView extends FrameLayout {
         }
         ui.removeCallbacks(advance);
         if (paths.isEmpty()) {
-            // 文件夹为空 / 相册关闭：淡出旧图，露出兜底光晕
-            showGlow(true);
             fadeLayers();
             front = null;
             return;
@@ -263,7 +255,7 @@ public class AlbumView extends FrameLayout {
         }
         ui.removeCallbacks(advance);
         if (!albumOn || paths.isEmpty()) {
-            showGlow(true);
+            backdrop.invalidate();
             return;
         }
         if (paths.size() == 1) {
@@ -332,9 +324,7 @@ public class AlbumView extends FrameLayout {
         // 让入场层压住另一层，但始终在暗化遮罩之下
         removeView(target);
         addView(target, Math.max(0, getChildCount() - 1));
-        if (glow.getVisibility() == VISIBLE) {
-            fadeGlowOut();
-        }
+        backdrop.invalidate();
         target.animate().cancel();
         target.setImageBitmap(bmp);
         target.setAlpha(0f);
@@ -403,107 +393,14 @@ public class AlbumView extends FrameLayout {
         }
     }
 
-    /** 相册被清空/关闭时，把两层图淡出，露出兜底光晕。 */
     private void fadeLayers() {
         stopKenBurns();
         layerA.animate().alpha(0f).setDuration(800).start();
         layerB.animate().alpha(0f).setDuration(800).start();
+        backdrop.invalidate();
     }
 
-    private void showGlow(boolean visible) {
-        if (visible) {
-            glow.setVisibility(VISIBLE);
-            glow.animate().alpha(1f).setDuration(600).start();
-        }
-    }
-
-    private void fadeGlowOut() {
-        glow.animate().alpha(0f).setDuration(900).withEndAction(new Runnable() {
-            @Override
-            public void run() {
-                glow.setVisibility(GONE);
-            }
-        }).start();
-    }
-
-    // ---- 兜底背景：深色渐变 + 呼吸光晕 ----
-
-    private final class Glow extends View {
-
-        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final ValueAnimator pulseAnim;
-        private Shader base;
-        private Shader halo;
-        private Shader halo2;
-        private float pulse = 0.5f;
-
-        Glow(Context c) {
-            super(c);
-            pulseAnim = ValueAnimator.ofFloat(0f, 1f);
-            pulseAnim.setDuration(6400);
-            pulseAnim.setRepeatCount(ValueAnimator.INFINITE);
-            pulseAnim.setRepeatMode(ValueAnimator.REVERSE);
-            pulseAnim.setInterpolator(new AccelerateDecelerateInterpolator());
-            pulseAnim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-                @Override
-                public void onAnimationUpdate(ValueAnimator a) {
-                    pulse = (Float) a.getAnimatedValue();
-                    invalidate();
-                }
-            });
-            pulseAnim.start();
-        }
-
-        void stop() {
-            pulseAnim.cancel();
-        }
-
-        @Override
-        protected void onSizeChanged(int w, int h, int ow, int oh) {
-            super.onSizeChanged(w, h, ow, oh);
-            if (w <= 0 || h <= 0) {
-                return;
-            }
-            base = new LinearGradient(0, 0, 0, h,
-                    Theme.mix(Theme.BG_ELEV, Theme.BG, 0.15f), Theme.BG, Shader.TileMode.CLAMP);
-            float r = Math.min(w, h) * 0.95f;
-            halo = new RadialGradient(w * 0.68f, h * 0.42f, r,
-                    Theme.alpha(Theme.ACCENT, 0.26f), Theme.alpha(Theme.ACCENT, 0f),
-                    Shader.TileMode.CLAMP);
-            halo2 = new RadialGradient(w * 0.18f, h * 0.86f, r * 0.85f,
-                    Theme.alpha(Theme.PURPLE, 0.13f), Theme.alpha(Theme.PURPLE, 0f),
-                    Shader.TileMode.CLAMP);
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            int w = getWidth();
-            int h = getHeight();
-            if (w <= 0 || h <= 0) {
-                return;
-            }
-            p.setStyle(Paint.Style.FILL);
-            p.setAlpha(255);
-            if (base == null) {
-                p.setShader(null);
-                p.setColor(Theme.BG);
-                canvas.drawRect(0, 0, w, h, p);
-                return;
-            }
-            p.setShader(base);
-            canvas.drawRect(0, 0, w, h, p);
-            p.setShader(halo);
-            p.setAlpha(Math.round(255 * (0.42f + 0.58f * pulse)));
-            canvas.drawRect(0, 0, w, h, p);
-            p.setShader(halo2);
-            p.setAlpha(Math.round(255 * (0.30f + 0.55f * (1f - pulse))));
-            canvas.drawRect(0, 0, w, h, p);
-            p.setShader(null);
-            p.setAlpha(255);
-        }
-    }
-
-    // ---- 暗化遮罩 + 上下渐隐（保证白色文字在任意照片上可读） ----
+    // ---- 暗化遮罩 + 上下渐隐（仅相册有图时启用，空态保持纯色低功耗底面） ----
 
     private final class Backdrop extends View {
 
@@ -537,6 +434,9 @@ public class AlbumView extends FrameLayout {
 
         @Override
         protected void onDraw(Canvas canvas) {
+            if (!albumOn || paths.isEmpty()) {
+                return;
+            }
             int w = getWidth();
             int h = getHeight();
             if (w <= 0 || h <= 0) {

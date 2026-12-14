@@ -129,7 +129,8 @@ public class AlarmEditActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        Ui.immersive(this);
+        Theme.apply(this);
+        Theme.applySystemBars(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         h24 = Prefs.getBool(this, "ui.clock24h", true);
 
@@ -437,7 +438,7 @@ public class AlarmEditActivity extends Activity {
             ampmBtn.setClickable(true);
             ampmBtn.setMinWidth(Ui.dp(56));
             ampmBtn.setMinHeight(Ui.dp(44));
-            Ui.pressable(ampmBtn, 12, 0x00000000, 0x14FFFFFF);
+            Ui.pressable(ampmBtn, 12, 0x00000000, Theme.PRESS_OVERLAY);
             Ui.clickable(ampmBtn, new Runnable() {
                 @Override
                 public void run() {
@@ -507,7 +508,7 @@ public class AlarmEditActivity extends Activity {
     private View buildAddButton() {
         SoftCard card = new SoftCard(this);
         card.radius(Theme.R_CARD);
-        card.fill(0x14FFFFFF);
+        card.fill(Theme.CONTROL_BG);
         card.noShadow();
         card.noBorder();
         card.setPadding(Ui.dp(14), 0, Ui.dp(14), 0);
@@ -1484,7 +1485,7 @@ public class AlarmEditActivity extends Activity {
         t.setGravity(Gravity.CENTER);
         t.setMinHeight(Ui.dp(44));
         t.setPadding(Ui.dp(14), Ui.dp(8), Ui.dp(14), Ui.dp(8));
-        Ui.pressable(t, 22, 0x1AFFFFFF, 0x33FFFFFF);
+        Ui.pressable(t, 22, Theme.CONTROL_BG, Theme.CARD_PRESS);
         Ui.clickable(t, r);
         return t;
     }
@@ -1501,7 +1502,7 @@ public class AlarmEditActivity extends Activity {
     private TextView stepButton(String text, final Runnable r) {
         TextView t = Ui.text(this, text, Theme.T_HEAD, Theme.TEXT, Theme.medium());
         t.setGravity(Gravity.CENTER);
-        Ui.pressable(t, 14, 0x1AFFFFFF, 0x33FFFFFF);
+        Ui.pressable(t, 14, Theme.CONTROL_BG, Theme.CARD_PRESS);
         Ui.clickable(t, r);
         return t;
     }
@@ -1525,11 +1526,11 @@ public class AlarmEditActivity extends Activity {
                     fill = Theme.alpha(Theme.PURPLE, 0.24f);
                     fg = Theme.PURPLE;
                 } else {
-                    fill = 0x1AFFFFFF;
-                    fg = Theme.TEXT_FAINT;
+                    fill = Theme.CONTROL_BG;
+                    fg = Theme.TEXT_DIM;
                 }
                 if (isPressed()) {
-                    fill = Theme.mix(fill, 0xFFFFFFFF, 0.12f);
+                    fill = Theme.mix(fill, Theme.TEXT, 0.12f);
                 }
                 p.setStyle(Paint.Style.FILL);
                 p.setColor(fill);
@@ -1636,7 +1637,7 @@ public class AlarmEditActivity extends Activity {
         et.setTextColor(Theme.TEXT);
         et.setHintTextColor(Theme.TEXT_FAINT);
         et.setBackground(null);
-        Ui.bg(et, Ui.round(0x14FFFFFF, 12));
+        Ui.bg(et, Ui.round(Theme.CONTROL_BG, 12));
         et.setPadding(Ui.dp(12), Ui.dp(10), Ui.dp(12), Ui.dp(10));
         et.setMinHeight(Ui.dp(44));
         return et;
@@ -1781,7 +1782,7 @@ public class AlarmEditActivity extends Activity {
         TextView cancel = Ui.text(this, "取消", Theme.T_BODY, Theme.TEXT_DIM, Theme.medium());
         cancel.setGravity(Gravity.CENTER);
         cancel.setMinHeight(Ui.dp(48));
-        Ui.pressable(cancel, 14, 0x00000000, 0x1AFFFFFF);
+        Ui.pressable(cancel, 14, 0x00000000, Theme.PRESS_OVERLAY);
         Ui.clickable(cancel, new Runnable() {
             @Override
             public void run() {
@@ -1807,7 +1808,7 @@ public class AlarmEditActivity extends Activity {
         line.setGravity(Gravity.CENTER_VERTICAL);
         line.setMinimumHeight(Ui.dp(56));
         line.setPadding(Ui.dp(12), Ui.dp(8), Ui.dp(12), Ui.dp(8));
-        Ui.pressable(line, 14, 0x00000000, 0x1AFFFFFF);
+        Ui.pressable(line, 14, 0x00000000, Theme.PRESS_OVERLAY);
 
         LinearLayout.LayoutParams ilp = Ui.llp(Ui.dp(24), Ui.dp(24));
         ilp.rightMargin = Ui.dp(14);
@@ -2263,9 +2264,9 @@ public class AlarmEditActivity extends Activity {
             float cx = getWidth() / 2f;
             float cy = getHeight() / 2f;
             p.setStyle(Paint.Style.FILL);
-            int base = on ? Theme.ACCENT : 0x1FFFFFFF;
+            int base = on ? Theme.ACCENT : Theme.CONTROL_BG;
             if (isPressed()) {
-                base = on ? Theme.mix(Theme.ACCENT, 0xFF000000, 0.22f) : 0x2EFFFFFF;
+                base = on ? Theme.mix(Theme.ACCENT, 0xFF000000, 0.22f) : Theme.CARD_PRESS;
             }
             p.setColor(base);
             canvas.drawCircle(cx, cy, Ui.dp(16), p);

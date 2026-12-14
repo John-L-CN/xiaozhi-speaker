@@ -99,18 +99,18 @@ public class IOSSwitch extends View {
         track.set(pad, pad, w - pad, h - pad);
         float rad = track.height() / 2f;
         p.setStyle(Paint.Style.FILL);
-        p.setColor(Theme.mix(0xFF39393D, Theme.GREEN, anim));
+        p.setColor(Theme.mix(Theme.SWITCH_OFF, Theme.GREEN, anim));
         canvas.drawRoundRect(track, rad, rad, p);
 
         float knobR = (track.height() - Ui.dp(2)) / 2f;
         float cx = track.left + knobR + Ui.dp(1) + anim * (track.width() - 2 * knobR - Ui.dp(2));
         float cy = track.centerY();
-        p.setColor(0x33000000);
+        p.setColor(0x24000000);
         canvas.drawCircle(cx, cy + Ui.dp(0.8f), knobR + Ui.dp(0.4f), p);
-        p.setColor(0xFFFFFFFF);
+        p.setColor(Theme.KNOB);
         canvas.drawCircle(cx, cy, knobR, p);
         if (!enabledView) {
-            p.setColor(0x66000000);
+            p.setColor(Theme.alpha(Theme.BG, 0.45f));
             canvas.drawRoundRect(track, rad, rad, p);
         }
     }

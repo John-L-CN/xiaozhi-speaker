@@ -108,7 +108,8 @@ public class AlarmListActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        Ui.immersive(this);
+        Theme.apply(this);
+        Theme.applySystemBars(this);
         setContentView(buildRoot());
     }
 
@@ -523,7 +524,7 @@ public class AlarmListActivity extends Activity {
         TextView cancel = Ui.text(this, "取消", Theme.T_BODY, Theme.TEXT_DIM, Theme.medium());
         cancel.setGravity(Gravity.CENTER);
         cancel.setMinHeight(Ui.dp(48));
-        Ui.pressable(cancel, 14, 0x00000000, 0x1AFFFFFF);
+        Ui.pressable(cancel, 14, 0x00000000, Theme.PRESS_OVERLAY);
         Ui.clickable(cancel, new Runnable() {
             @Override
             public void run() {
@@ -568,7 +569,7 @@ public class AlarmListActivity extends Activity {
         TextView cancel = Ui.text(this, "取消", Theme.T_BODY, Theme.TEXT_DIM, Theme.medium());
         cancel.setGravity(Gravity.CENTER);
         cancel.setMinHeight(Ui.dp(48));
-        Ui.pressable(cancel, 14, 0x00000000, 0x1AFFFFFF);
+        Ui.pressable(cancel, 14, 0x00000000, Theme.PRESS_OVERLAY);
         Ui.clickable(cancel, new Runnable() {
             @Override
             public void run() {
@@ -590,7 +591,7 @@ public class AlarmListActivity extends Activity {
         line.setGravity(Gravity.CENTER_VERTICAL);
         line.setMinimumHeight(Ui.dp(54));
         line.setPadding(Ui.dp(12), Ui.dp(8), Ui.dp(12), Ui.dp(8));
-        Ui.pressable(line, 14, 0x00000000, 0x1AFFFFFF);
+        Ui.pressable(line, 14, 0x00000000, Theme.PRESS_OVERLAY);
 
         View ic = new View(this) {
             @Override
@@ -671,7 +672,7 @@ public class AlarmListActivity extends Activity {
         updateBtn.setMinWidth(Ui.dp(64));
         updateBtn.setMinHeight(Ui.dp(44));
         updateBtn.setPadding(Ui.dp(14), 0, Ui.dp(14), 0);
-        Ui.pressable(updateBtn, 12, 0x00000000, 0x1AFFFFFF);
+        Ui.pressable(updateBtn, 12, 0x00000000, Theme.PRESS_OVERLAY);
         Ui.clickable(updateBtn, new Runnable() {
             @Override
             public void run() {

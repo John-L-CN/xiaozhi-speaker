@@ -161,7 +161,7 @@ public class WheelPicker extends View {
 
         hl.set(Ui.dp(4), cy - itemH / 2f + Ui.dp(2), getWidth() - Ui.dp(4), cy + itemH / 2f - Ui.dp(2));
         p.setStyle(Paint.Style.FILL);
-        p.setColor(0x14FFFFFF);
+        p.setColor(Theme.CONTROL_BG);
         canvas.drawRoundRect(hl, Ui.dp(12), Ui.dp(12), p);
 
         p.setTextAlign(Paint.Align.CENTER);

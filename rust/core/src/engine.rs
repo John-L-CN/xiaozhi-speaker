@@ -37,8 +37,9 @@ const HOP: usize = 160; // 10ms @16k
 const SR: u32 = 16000;
 const PRE_ROLL_FRAMES: usize = 15; // 300ms
 const MAX_UTTERANCE_MS: u32 = 12_000;
-const END_SILENCE_MS: u32 = 900;
-const LISTEN_TIMEOUT_MS: u64 = 6000;
+const END_SILENCE_MS: u32 = 1100;
+const LISTEN_TIMEOUT_MS: u64 = 8000;
+const THINKING_TIMEOUT_MS: u64 = 18_000;
 const ENROLL_TAKE_MAX_MS: u32 = 3000;
 const ENROLL_TAKE_END_SILENCE_MS: u32 = 600;
 const ENROLL_TAKES: usize = 3;
@@ -61,7 +62,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    fn new() -> Shared {
+    pub(crate) fn new() -> Shared {
         Shared {
             holidays: Mutex::new(Holidays::new(std::env::temp_dir().join("xz-holidays-tmp"))),
             events: Mutex::new(VecDeque::new()),
@@ -221,7 +222,8 @@ pub struct AudioPath {
     pub followup_deadline: u64,
     last_wake_ms: u64,
     gate: EchoGate,
-    state: State,
+    pub(crate) state: State,
+    thinking_since_ms: u64,
     level_db: f32,
     pub session: Session,
     /// 小智会话（云端 ASR 模式下由音频线程直接控制 uplink）
@@ -246,7 +248,7 @@ pub struct AudioPath {
 }
 
 impl AudioPath {
-    fn new(cfg: Config, wake_dir: PathBuf) -> AudioPath {
+    pub(crate) fn new(cfg: Config, wake_dir: PathBuf) -> AudioPath {
         let kcfg = KwsConfig { threshold: cfg.wake_threshold(), cooldown_ms: cfg.wake.cooldown_ms, ..KwsConfig::default() };
         let templates = load_templates(&wake_dir);
         let mut kws = Kws::new(kcfg);
@@ -265,6 +267,7 @@ impl AudioPath {
             last_wake_ms: 0,
             gate: EchoGate::new(1.45, 320, 260),
             state: State::Sleep,
+            thinking_since_ms: 0,
             level_db: -90.0,
             session: Session::default(),
             xz: None,
@@ -283,7 +286,15 @@ impl AudioPath {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(cfg: Config, wake_dir: PathBuf) -> AudioPath {
+        Self::new(cfg, wake_dir)
+    }
+
     pub fn set_state(&mut self, shared: &Shared, s: State) {
+        if s == State::Thinking {
+            self.thinking_since_ms = now_ms();
+        }
         if self.state != s {
             self.state = s;
             shared.push_event(Event::State { state: s.as_str().to_string(), since_ms: now_ms() });
@@ -355,11 +366,6 @@ impl AudioPath {
                         self.last_wake_ms = now;
                         shared.push_event(Event::Wake { word: hit.name, score: hit.score });
                         self.begin_listen(shared, now, true);
-                        if let Some(xz) = &self.xz {
-                            if self.use_cloud_asr() {
-                                xz.send(XzCmd::ListenStart);
-                            }
-                        }
                         return;
                     }
                 }
@@ -378,6 +384,11 @@ impl AudioPath {
                     self.finalize_utterance(shared, tx, now);
                 } else if !self.had_speech && now > self.listen_deadline {
                     // 唤醒后没人说话
+                    if self.use_cloud_asr() {
+                        if let Some(xz) = &self.xz {
+                            xz.send(XzCmd::ListenStop);
+                        }
+                    }
                     shared.push_event(Event::Log {
                         level: "info".into(),
                         msg: "唤醒后未检测到语音，回到待机".into(),
@@ -408,6 +419,14 @@ impl AudioPath {
                         shared.push_event(Event::error("asr", "端侧识别超时，请再说一次"));
                         self.set_state(shared, State::Sleep);
                     }
+                } else if self.thinking_since_ms > 0
+                    && now.saturating_sub(self.thinking_since_ms) > THINKING_TIMEOUT_MS
+                {
+                    // 云端或弱网长时间无响应：兜底恢复到待机，防止 UI/状态机卡死在思考中
+                    self.thinking_since_ms = 0;
+                    shared.push_event(Event::XiaozhiUplink { on: false });
+                    shared.push_event(Event::error("xiaozhi", "回复超时，请再说一次"));
+                    self.set_state(shared, State::Sleep);
                 }
             }
         }
@@ -467,6 +486,7 @@ impl AudioPath {
         }
         shared.interrupt.store(true, Ordering::SeqCst);
         shared.tts_clear();
+        shared.clear_tts_opus();
         shared.playing.store(false, Ordering::SeqCst);
         self.gate.end();
         shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
@@ -491,11 +511,6 @@ impl AudioPath {
                 self.last_wake_ms = now;
                 shared.push_event(Event::Wake { word: word.to_string(), score });
                 self.begin_listen(shared, now, true);
-                if let Some(xz) = &self.xz {
-                    if self.use_cloud_asr() {
-                        xz.send(XzCmd::ListenStart);
-                    }
-                }
             }
             State::Speaking | State::Thinking => {
                 if BargeMode::parse(&self.cfg.dialog.barge_in) == BargeMode::Off {
@@ -523,6 +538,11 @@ impl AudioPath {
             self.flush_preroll();
         }
         self.set_state(shared, State::Listening);
+        if self.use_cloud_asr() {
+            if let Some(xz) = &self.xz {
+                xz.send(XzCmd::ListenStart);
+            }
+        }
     }
 
     /// 只改内部状态（状态事件由调用方自行发送，避免重复）。
@@ -1109,6 +1129,25 @@ impl Brain {
                     }),
                 }
             }
+            "music_play_query" => {
+                let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let cfg = self.cfg();
+                match music::search_and_resolve(&cfg.music, &kw) {
+                    Ok((track, url, tracks)) => {
+                        self.shared.push_event(Event::MusicPlay { track, url, tracks });
+                    }
+                    Err(e) => {
+                        self.shared.push_event(Event::MusicUrl {
+                            ok: false,
+                            url: String::new(),
+                            name: kw,
+                            artist: String::new(),
+                            msg: e.clone(),
+                        });
+                        self.shared.push_event(Event::error("music", e));
+                    }
+                }
+            }
             "test_tts" => {
                 let cfg = self.cfg();
                 let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("你好，我是小智").to_string();
@@ -1425,6 +1464,10 @@ impl Engine {
                 self.xz.send(XzCmd::Connect);
                 json!({ "ok": true, "connected": self.xz.is_connected() }).to_string()
             }
+            "xz_connect_auto" => {
+                self.xz.send(XzCmd::ConnectAuto);
+                json!({ "ok": true, "connected": self.xz.is_connected() }).to_string()
+            }
             "xz_disconnect" => {
                 self.xz.send(XzCmd::Disconnect);
                 json!({ "ok": true }).to_string()
@@ -1544,8 +1587,12 @@ impl Engine {
                 json!({ "ok": true, "queued": true }).to_string()
             }
             "stop_speak" => {
+                if self.cfg.xiaozhi.enabled {
+                    self.xz.send(XzCmd::Abort);
+                }
                 self.shared.interrupt.store(true, Ordering::SeqCst);
                 self.shared.tts_clear();
+                self.shared.clear_tts_opus();
                 let shared = self.shared.clone();
                 let mut a = self.audio.lock().unwrap();
                 a.gate.end();
@@ -1614,7 +1661,7 @@ impl Engine {
                 }
                 json!({ "ok": true }).to_string()
             }
-            "weather_refresh" | "test_llm" | "test_tts" | "music_search" | "music_resolve" => {
+            "weather_refresh" | "test_llm" | "test_tts" | "music_search" | "music_resolve" | "music_play_query" => {
                 let _ = self.tx.send(Job::Cmd(cmd.clone(), v.clone()));
                 json!({ "ok": true, "queued": true }).to_string()
             }

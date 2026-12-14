@@ -57,7 +57,8 @@ public class LocalAsrSettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Ui.immersive(this);
+        Theme.apply(this);
+        Theme.applySystemBars(this);
         page = new SettingsPage(this, "端侧语音识别");
         setContentView(page);
 
@@ -225,7 +226,7 @@ public class LocalAsrSettingsActivity extends Activity {
         b.setGravity(Gravity.CENTER);
         b.setPadding(Ui.dp(8), Ui.dp(14), Ui.dp(8), Ui.dp(14));
         b.setMinHeight(Ui.dp(44));
-        Ui.pressable(b, 12, bg, Theme.mix(bg, 0xFFFFFFFF, 0.12f));
+        Ui.pressable(b, 12, bg, Theme.mix(bg, Theme.TEXT, 0.12f));
         return b;
     }
 
@@ -408,7 +409,7 @@ public class LocalAsrSettingsActivity extends Activity {
             float track = Math.max(Ui.dp(6), h);
             float top = (h - track) / 2f;
             float r = track / 2f;
-            Paint pt = Ui.paint(0x1FFFFFFF, 0f, false);
+            Paint pt = Ui.paint(Theme.CONTROL_BG, 0f, false);
             canvas.drawRoundRect(new RectF(0, top, w, top + track), r, r, pt);
             if (p > 0f) {
                 Paint pf = Ui.paint(Theme.ACCENT, 0f, false);

@@ -23,7 +23,16 @@ pub enum Event {
         #[serde(default)]
         rate: f32,
     },
+    /// 云端 TTS 音频流结束，等待播放器把剩余缓冲播完再发 SpeakEnd
+    SpeakStreamEnd,
     SpeakEnd { interrupted: bool },
+    /// 音乐搜索并取流成功，交给 Java 音乐播放器播放（可在播报完提示语后自动开播）
+    MusicPlay {
+        track: crate::music::Track,
+        url: String,
+        #[serde(default)]
+        tracks: Vec<crate::music::Track>,
+    },
     BargeIn { mode: String, score: f32 },
     Enroll { stage: String, ok: bool, msg: String },
     Weather {

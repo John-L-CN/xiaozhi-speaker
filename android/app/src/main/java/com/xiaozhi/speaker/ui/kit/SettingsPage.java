@@ -10,14 +10,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 /**
- * 设置页骨架：Toolbar + 可滚动内容区，负责分组标题、卡片、脚注的一致间距。
- * 用法：
- * <pre>
- *   SettingsPage page = new SettingsPage(this, "唤醒与语音");
- *   SettingsSection s = page.section("唤醒词");
- *   s.switchRow(IconDraw.MIC, "语音唤醒", null, true, cb);
- *   page.note("提示：……");
- * </pre>
+ * 设置页骨架：Toolbar + 居中限宽可滚动内容区，保证手机/平板/低分辨率横屏都不贴边或溢出。
  */
 public class SettingsPage extends LinearLayout {
 
@@ -34,15 +27,27 @@ public class SettingsPage extends LinearLayout {
 
         toolbar = new Toolbar(a, title);
         addView(toolbar, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(56)));
+                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(52)));
 
         scroll = new ScrollView(a);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setFillViewport(true);
-        content = Ui.column(a);
-        content.setPadding(Ui.dp(Theme.PAGE_PAD), Ui.dp(6), Ui.dp(Theme.PAGE_PAD), Ui.dp(48));
-        scroll.addView(content, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        content = new LinearLayout(a) {
+            @Override
+            protected void onMeasure(int w, int h) {
+                int max = Ui.dp(600);
+                if (MeasureSpec.getSize(w) > max) {
+                    w = MeasureSpec.makeMeasureSpec(max, MeasureSpec.getMode(w));
+                }
+                super.onMeasure(w, h);
+            }
+        };
+        content.setOrientation(VERTICAL);
+        content.setPadding(Ui.dp(Theme.PAGE_PAD), Ui.dp(6), Ui.dp(Theme.PAGE_PAD), Ui.dp(40));
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.TOP;
+        scroll.addView(content, clp);
         addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
     }
@@ -66,8 +71,8 @@ public class SettingsPage extends LinearLayout {
             LinearLayout.LayoutParams hp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
             hp.leftMargin = Ui.dp(6);
-            hp.topMargin = Ui.dp(18);
-            hp.bottomMargin = Ui.dp(8);
+            hp.topMargin = Ui.dp(16);
+            hp.bottomMargin = Ui.dp(6);
             content.addView(h, hp);
         }
         SettingsSection s = new SettingsSection(act);
@@ -101,26 +106,26 @@ public class SettingsPage extends LinearLayout {
         content.addView(v, lp);
     }
 
-    /** 大标题按钮（如“录制唤醒词”）。 */
+    /** 主操作按钮（蓝色胶囊）。 */
     public TextView primaryButton(String text, final Runnable onClick) {
         TextView b = Ui.text(act, text, Theme.T_BODY, 0xFFFFFFFF, Theme.medium());
         b.setGravity(Gravity.CENTER);
-        b.setPadding(0, Ui.dp(15), 0, Ui.dp(15));
+        b.setPadding(0, Ui.dp(14), 0, Ui.dp(14));
         Ui.pressable(b, 14, Theme.ACCENT, Theme.mix(Theme.ACCENT, 0xFF000000, 0.15f));
         Ui.clickable(b, onClick);
         LinearLayout.LayoutParams lp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = Ui.dp(16);
+        lp.topMargin = Ui.dp(14);
         content.addView(b, lp);
         return b;
     }
 
-    /** 次要按钮（描边）。 */
+    /** 次要按钮（浅色/深色主题自适应）。 */
     public TextView ghostButton(String text, final Runnable onClick) {
         TextView b = Ui.text(act, text, Theme.T_BODY, Theme.TEXT, Theme.medium());
         b.setGravity(Gravity.CENTER);
-        b.setPadding(0, Ui.dp(14), 0, Ui.dp(14));
-        Ui.pressable(b, 14, 0x1AFFFFFF, 0x33FFFFFF);
+        b.setPadding(0, Ui.dp(13), 0, Ui.dp(13));
+        Ui.pressable(b, 14, Theme.CONTROL_BG, Theme.CARD_PRESS);
         Ui.clickable(b, onClick);
         LinearLayout.LayoutParams lp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);

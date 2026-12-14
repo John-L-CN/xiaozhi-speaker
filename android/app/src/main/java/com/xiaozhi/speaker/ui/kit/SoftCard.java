@@ -7,14 +7,13 @@ import android.graphics.RectF;
 import android.util.AttributeSet;
 import android.widget.FrameLayout;
 
-/** 柔和阴影卡片：深色底上做多层低透明度外扩圆角，19 也能有“浮起”质感。 */
+/** 极简哑光卡片：纯色填充 + 1dp 细描边，无多层阴影过绘，老设备滚滑丝滑。 */
 public class SoftCard extends FrameLayout {
 
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF r = new RectF();
     private float radius = Theme.R_CARD;
     private int fill = Theme.CARD;
-    private boolean shadow = true;
     private boolean border = true;
 
     public SoftCard(Context c) {
@@ -40,9 +39,8 @@ public class SoftCard extends FrameLayout {
         return this;
     }
 
+    /** 保留签名以兼容现有调用方；哑光扁平设计默认不画多层外阴影。 */
     public SoftCard noShadow() {
-        this.shadow = false;
-        invalidate();
         return this;
     }
 
@@ -59,27 +57,22 @@ public class SoftCard extends FrameLayout {
     }
 
     private void drawBg(Canvas canvas) {
-        float rad = Theme.dp(radius);
-        if (shadow) {
-            int steps = 7;
-            for (int i = steps; i >= 1; i--) {
-                float grow = Theme.dp(i * 1.6f);
-                r.set(grow, grow + Theme.dp(1.2f), getWidth() - grow, getHeight() - grow + Theme.dp(2.4f));
-                p.setStyle(Paint.Style.FILL);
-                p.setColor(0x00000000 | ((int) (6 * (steps - i + 1)) << 24));
-                canvas.drawRoundRect(r, rad, rad, p);
-            }
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) {
+            return;
         }
-        r.set(0, 0, getWidth(), getHeight());
+        float rad = Theme.dp(radius);
+        r.set(0, 0, w, h);
         p.setStyle(Paint.Style.FILL);
         p.setColor(fill);
         canvas.drawRoundRect(r, rad, rad, p);
 
         if (border) {
             p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(1f, Theme.dp(0.7f)));
+            p.setStrokeWidth(Math.max(1f, Theme.dp(0.8f)));
             p.setColor(Theme.STROKE);
-            r.set(0.5f, 0.5f, getWidth() - 0.5f, getHeight() - 0.5f);
+            r.set(0.5f, 0.5f, w - 0.5f, h - 0.5f);
             canvas.drawRoundRect(r, rad, rad, p);
         }
     }

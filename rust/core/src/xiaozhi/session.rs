@@ -23,6 +23,8 @@ use crate::xiaozhi::ws::{WsConn, WsEvent};
 #[derive(Debug)]
 pub enum Cmd {
     Connect,
+    /// 启动/重连时的静默连接：需要激活码时展示一次即返回，不阻塞等 2 分钟
+    ConnectAuto,
     Disconnect,
     /// 端侧 ASR 的结果：直接 detect 给服务端
     SendText(String),
@@ -30,7 +32,29 @@ pub enum Cmd {
     ListenStop,
     /// 上行 Opus 包（60ms）
     SendAudio(Vec<u8>),
+    /// 异步 MCP 工具执行结果，回到会话线程发送
+    McpReply(String),
     Abort,
+}
+
+#[derive(Clone, Debug)]
+struct CachedEndpoint {
+    ota_url: String,
+    mac: String,
+    ws_url: String,
+    token: String,
+}
+
+enum ResolveOutcome {
+    Ready(String, String),
+    NeedActivation,
+    Failed(String),
+}
+
+enum ConnectOutcome {
+    Connected(WsConn),
+    NeedActivation,
+    Failed(String),
 }
 
 pub struct XzSession {
@@ -47,6 +71,8 @@ struct Ctx {
     connected: Arc<Mutex<bool>>,
     activation: Arc<Mutex<String>>,
     quit: Arc<Mutex<bool>>,
+    tx: Sender<Cmd>,
+    cache: Arc<Mutex<Option<CachedEndpoint>>>,
 }
 
 impl XzSession {
@@ -55,12 +81,15 @@ impl XzSession {
         let connected = Arc::new(Mutex::new(false));
         let activation = Arc::new(Mutex::new(String::new()));
         let quit = Arc::new(Mutex::new(false));
+        let cache = Arc::new(Mutex::new(None));
         let ctx = Ctx {
             shared,
             audio,
             connected: connected.clone(),
             activation: activation.clone(),
             quit: quit.clone(),
+            tx: tx.clone(),
+            cache,
         };
         let thread = thread::Builder::new()
             .name("xz-xiaozhi".into())
@@ -154,61 +183,85 @@ fn run(ctx: Ctx, rx: Receiver<Cmd>) {
         if *ctx.quit.lock().unwrap() {
             return;
         }
-        // 等一个 Connect（其余命令在没连接时直接丢弃）
         let cmd = match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(c) => c,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        match cmd {
-            Cmd::Disconnect => return,
-            Cmd::Connect => {}
+        let (auto_mode, initial) = match cmd {
+            // Disconnect 仅断开当前 WS，绝不退出会话线程，保证后续点击或唤醒可重新建连
+            Cmd::Disconnect => {
+                *ctx.connected.lock().unwrap() = false;
+                ctx.shared.push_event(Event::XiaozhiUplink { on: false });
+                continue;
+            }
+            Cmd::ListenStop | Cmd::Abort => {
+                ctx.shared.push_event(Event::XiaozhiUplink { on: false });
+                continue;
+            }
+            Cmd::Connect => (false, None),
+            Cmd::ConnectAuto => (true, None),
+            Cmd::ListenStart => (true, Some(Cmd::ListenStart)),
+            Cmd::SendText(t) => (true, Some(Cmd::SendText(t))),
             _ => continue,
+        };
+        if !cfg_of(&ctx.audio).xiaozhi.enabled {
+            if !auto_mode || initial.is_some() {
+                push_status(&ctx, "error", "小智未启用");
+                ctx.shared.push_event(Event::XiaozhiUplink { on: false });
+                reset_unfinished_state(&ctx);
+            }
+            continue;
         }
         push_status(&ctx, "connecting", "正在连接小智服务");
-        match connect(&ctx, &rx) {
-            Ok(conn) => {
+        match connect(&ctx, &rx, auto_mode) {
+            ConnectOutcome::Connected(conn) => {
                 *ctx.connected.lock().unwrap() = true;
                 push_status(&ctx, "connected", "已连接小智");
-                pump(&ctx, &rx, conn);
+                pump(&ctx, &rx, conn, initial);
                 *ctx.connected.lock().unwrap() = false;
+                ctx.shared.push_event(Event::XiaozhiUplink { on: false });
                 push_status(&ctx, "disconnected", "小智连接已断开");
             }
-            Err(e) => {
+            ConnectOutcome::NeedActivation => {
                 *ctx.connected.lock().unwrap() = false;
+                ctx.shared.push_event(Event::XiaozhiUplink { on: false });
+                if initial.is_some() {
+                    ctx.shared.push_event(Event::error("xiaozhi", "请先到设置-小智AI完成设备激活"));
+                    reset_unfinished_state(&ctx);
+                }
+            }
+            ConnectOutcome::Failed(e) => {
+                *ctx.connected.lock().unwrap() = false;
+                ctx.shared.push_event(Event::XiaozhiUplink { on: false });
                 push_status(&ctx, "error", &e);
-                ctx.shared.push_event(Event::error("xiaozhi", e));
+                if !auto_mode || initial.is_some() {
+                    ctx.shared.push_event(Event::error("xiaozhi", e));
+                }
+                if initial.is_some() {
+                    reset_unfinished_state(&ctx);
+                }
             }
         }
     }
 }
 
-fn connect(ctx: &Ctx, rx: &Receiver<Cmd>) -> Result<WsConn, String> {
-    let cfg = cfg_of(&ctx.audio);
-    let x = &cfg.xiaozhi;
-    if !x.enabled {
-        return Err("小智未启用".into());
+fn reset_unfinished_state(ctx: &Ctx) {
+    let mut a = ctx.audio.lock().unwrap();
+    if matches!(a.state, State::Listening | State::Thinking | State::Waked) {
+        a.rec.clear();
+        a.had_speech = false;
+        a.set_state(&ctx.shared, State::Sleep);
     }
-    let ota_url = if x.ota_url.trim().is_empty() {
-        "https://api.tenclass.net/xiaozhi/ota/".to_string()
-    } else {
-        x.ota_url.trim().to_string()
-    };
-    let info = device_info(&cfg);
-    let mut ws_url = if x.ws_url.trim().is_empty() {
-        String::new()
-    } else {
-        x.ws_url.trim().to_string()
-    };
-    let mut token = x.token.clone();
+}
 
-    if ws_url.is_empty() || token.is_empty() {
-        let (u, t) = resolve_endpoint(ctx, rx, &ota_url, &info)?;
-        ws_url = u;
-        token = t;
-    }
-
-    if ws_url.is_empty() {
+fn connect_ws_and_hello(
+    ctx: &Ctx,
+    ws_url: &str,
+    token: &str,
+    info: &DeviceInfo,
+) -> Result<WsConn, String> {
+    if ws_url.trim().is_empty() {
         return Err("服务端没有返回 WebSocket 地址".into());
     }
     let hdrs = vec![
@@ -219,7 +272,7 @@ fn connect(ctx: &Ctx, rx: &Receiver<Cmd>) -> Result<WsConn, String> {
         ("User-Agent", format!("generic/{}", info.version)),
     ];
     push_status(ctx, "handshake", "正在握手中");
-    let mut conn = WsConn::connect(&ws_url, &hdrs, 120)?;
+    let mut conn = WsConn::connect(ws_url.trim(), &hdrs, 120)?;
     conn.set_read_timeout(1500);
     conn.send_text(&proto::hello())?;
 
@@ -255,6 +308,57 @@ fn connect(ctx: &Ctx, rx: &Receiver<Cmd>) -> Result<WsConn, String> {
     Err("等待服务端 hello 超时".into())
 }
 
+fn connect(ctx: &Ctx, rx: &Receiver<Cmd>, auto_mode: bool) -> ConnectOutcome {
+    let cfg = cfg_of(&ctx.audio);
+    let x = &cfg.xiaozhi;
+    if !x.enabled {
+        return ConnectOutcome::Failed("小智未启用".into());
+    }
+    let ota_url = if x.ota_url.trim().is_empty() {
+        "https://api.tenclass.net/xiaozhi/ota/".to_string()
+    } else {
+        x.ota_url.trim().to_string()
+    };
+    let info = device_info(&cfg);
+    let manual_ws = x.ws_url.trim().to_string();
+    let manual_token = x.token.trim().to_string();
+
+    if !manual_ws.is_empty() && !manual_token.is_empty() {
+        return match connect_ws_and_hello(ctx, &manual_ws, &manual_token, &info) {
+            Ok(conn) => ConnectOutcome::Connected(conn),
+            Err(e) => ConnectOutcome::Failed(e),
+        };
+    }
+
+    // 优先复用当前会话缓存的 OTA 结果，省去每次唤醒重跑 OTA；失败则清缓存重新走 OTA
+    let cached = { ctx.cache.lock().unwrap().clone() };
+    if let Some(c) = cached {
+        if c.ota_url == ota_url && c.mac == info.mac {
+            if let Ok(conn) = connect_ws_and_hello(ctx, &c.ws_url, &c.token, &info) {
+                return ConnectOutcome::Connected(conn);
+            }
+            *ctx.cache.lock().unwrap() = None;
+        }
+    }
+
+    match resolve_endpoint(ctx, rx, &ota_url, &info, auto_mode) {
+        ResolveOutcome::Ready(ws_url, token) => {
+            *ctx.cache.lock().unwrap() = Some(CachedEndpoint {
+                ota_url,
+                mac: info.mac.clone(),
+                ws_url: ws_url.clone(),
+                token: token.clone(),
+            });
+            match connect_ws_and_hello(ctx, &ws_url, &token, &info) {
+                Ok(conn) => ConnectOutcome::Connected(conn),
+                Err(e) => ConnectOutcome::Failed(e),
+            }
+        }
+        ResolveOutcome::NeedActivation => ConnectOutcome::NeedActivation,
+        ResolveOutcome::Failed(e) => ConnectOutcome::Failed(e),
+    }
+}
+
 /// 等一小会儿，同时保持响应 Disconnect / 退出。
 fn idle_wait(ctx: &Ctx, rx: &Receiver<Cmd>, ms: u64) -> Result<(), String> {
     let deadline = now_ms() + ms;
@@ -273,29 +377,26 @@ fn idle_wait(ctx: &Ctx, rx: &Receiver<Cmd>, ms: u64) -> Result<(), String> {
 }
 
 /// OTA → 激活 → OTA … 直到拿到可用的 WebSocket 地址与 token。
-///
-/// 四种应答分别怎么走（对齐官方 `ota.cc`）：
-/// - `websocket{url,token}` → 直接连；
-/// - `activation{code}` → 显示激活码，3 秒后先问 OTA（绑定生效会给 token）再问 `/activate`；
-/// - `/activate` 回 `202 {"message":"Device activation timeout"}` → 用户还没输码，继续等；
-/// - `/activate` 回 `200 {"message":"Device activated","device_id":…}` → **用户已经绑定成功**，
-///   1.5 秒一轮问 OTA 直到服务端下发配置（旧实现把这段当「无法识别」直接失败）。
 fn resolve_endpoint(
     ctx: &Ctx,
     rx: &Receiver<Cmd>,
     ota_url: &str,
     info: &DeviceInfo,
-) -> Result<(String, String), String> {
+    auto_mode: bool,
+) -> ResolveOutcome {
     let mut outcome = ota::fetch(ota_url, info, 15_000);
     let mut activation_rounds = 0u32;
     let mut activated_rounds = 0u32;
     loop {
         if *ctx.quit.lock().unwrap() {
-            return Err("已取消".into());
+            return ResolveOutcome::Failed("已取消".into());
         }
         match outcome {
-            OtaOutcome::Ok { ws_url, token } => return Ok((ws_url, token)),
-            OtaOutcome::Failed(e) => return Err(e),
+            OtaOutcome::Ok { ws_url, token } => {
+                ctx.activation.lock().unwrap().clear();
+                return ResolveOutcome::Ready(ws_url, token);
+            }
+            OtaOutcome::Failed(e) => return ResolveOutcome::Failed(e),
             OtaOutcome::NeedActivation { code, message, challenge: _ } => {
                 if !code.is_empty() {
                     *ctx.activation.lock().unwrap() = code.clone();
@@ -309,16 +410,23 @@ fn resolve_endpoint(
                         &message
                     },
                 );
+                if auto_mode {
+                    // 静默建连模式下不阻塞线程 2 分钟，立刻让出响应能力
+                    return ResolveOutcome::NeedActivation;
+                }
                 activation_rounds += 1;
                 if activation_rounds > 40 {
-                    return Err("等待设备激活超时：请到 xiaozhi.me 输入激活码后再点「连接」".into());
+                    return ResolveOutcome::Failed(
+                        "等待设备激活超时：请到 xiaozhi.me 输入激活码后再点「连接」".into(),
+                    );
                 }
-                idle_wait(ctx, rx, 3000)?;
+                if let Err(e) = idle_wait(ctx, rx, 3000) {
+                    return ResolveOutcome::Failed(e);
+                }
                 let fetched = ota::fetch(ota_url, info, 15_000);
                 outcome = match fetched {
                     OtaOutcome::Ok { .. } | OtaOutcome::Activated { .. } => fetched,
                     other => {
-                        // 还没下发配置：问一次激活端点，200 = 用户刚输完码
                         let act = ota::activate(ota_url, info, 15_000);
                         match act {
                             OtaOutcome::Ok { .. } | OtaOutcome::Activated { .. } => act,
@@ -330,7 +438,7 @@ fn resolve_endpoint(
             OtaOutcome::Activated { device_id, message } => {
                 activated_rounds += 1;
                 if activated_rounds > 20 {
-                    return Err(
+                    return ResolveOutcome::Failed(
                         "设备已激活，但服务端还没下发连接配置：请稍后在设置页点「连接」重试".into(),
                     );
                 }
@@ -340,18 +448,23 @@ fn resolve_endpoint(
                 } else if !message.is_empty() {
                     hint = format!("{}，正在等待服务端下发配置", message);
                 }
-                // 已经绑定成功，激活码不再有用：清掉免得用户重复输入
                 ctx.activation.lock().unwrap().clear();
                 push_status(ctx, "activated", &hint);
-                idle_wait(ctx, rx, 1500)?;
+                if let Err(e) = idle_wait(ctx, rx, 1500) {
+                    return ResolveOutcome::Failed(e);
+                }
                 outcome = ota::fetch(ota_url, info, 15_000);
             }
         }
     }
 }
 
-fn pump(ctx: &Ctx, rx: &Receiver<Cmd>, mut conn: WsConn) {
+fn pump(ctx: &Ctx, rx: &Receiver<Cmd>, mut conn: WsConn, initial: Option<Cmd>) {
     let mut buffered: Vec<Cmd> = Vec::new();
+    if let Some(c) = initial {
+        buffered.push(c);
+    }
+    let mut last_ping_ms = now_ms();
     loop {
         if *ctx.quit.lock().unwrap() {
             conn.close();
@@ -377,12 +490,27 @@ fn pump(ctx: &Ctx, rx: &Receiver<Cmd>, mut conn: WsConn) {
                 return;
             }
         }
+        // 25s 保活心跳，避免 NAT/移动路由器静默切断空闲 WS 连接
+        let now = now_ms();
+        if now.saturating_sub(last_ping_ms) >= 25_000 {
+            last_ping_ms = now;
+            if let Err(e) = conn.send_ping() {
+                push_status(ctx, "error", &e);
+                conn.close();
+                return;
+            }
+        }
         // 2) 读一帧（最多 100ms）
         match conn.read() {
             Ok(Some(WsEvent::Binary(b))) => {
                 ctx.shared.push_tts_opus(b);
             }
-            Ok(Some(WsEvent::Text(t))) => handle_text(ctx, &t),
+            Ok(Some(WsEvent::Text(t))) => {
+                if !handle_text(ctx, &t) {
+                    conn.close();
+                    return;
+                }
+            }
             Ok(Some(WsEvent::Closed(why))) => {
                 push_status(ctx, "disconnected", &why);
                 return;
@@ -398,13 +526,14 @@ fn pump(ctx: &Ctx, rx: &Receiver<Cmd>, mut conn: WsConn) {
 
 fn handle_cmd(ctx: &Ctx, conn: &mut WsConn, c: Cmd) -> Result<(), String> {
     match c {
-        Cmd::Connect | Cmd::Disconnect => {}
+        Cmd::Connect | Cmd::ConnectAuto | Cmd::Disconnect => {}
         Cmd::SendText(text) => {
             conn.send_text(&proto::listen_detect(&text))?;
             ctx.shared.push_event(Event::XiaozhiUplink { on: false });
         }
         Cmd::ListenStart => {
-            conn.send_text(&proto::listen_start("auto"))?;
+            let mode = cfg_of(&ctx.audio).xiaozhi.mode;
+            conn.send_text(&proto::listen_start(&mode))?;
             ctx.shared.push_event(Event::XiaozhiUplink { on: true });
         }
         Cmd::ListenStop => {
@@ -413,6 +542,9 @@ fn handle_cmd(ctx: &Ctx, conn: &mut WsConn, c: Cmd) -> Result<(), String> {
         }
         Cmd::SendAudio(b) => {
             conn.send_binary(&b)?;
+        }
+        Cmd::McpReply(raw) => {
+            conn.send_text(&raw)?;
         }
         Cmd::Abort => {
             let _ = conn.send_text(&proto::abort(proto::ABORT_WAKE_WORD));
@@ -423,11 +555,18 @@ fn handle_cmd(ctx: &Ctx, conn: &mut WsConn, c: Cmd) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_text(ctx: &Ctx, raw: &str) {
+fn handle_text(ctx: &Ctx, raw: &str) -> bool {
     match proto::parse(raw) {
         ServerEvent::Stt(text) => {
             if !text.trim().is_empty() {
                 ctx.shared.push_event(Event::AsrFinal { text });
+            }
+            ctx.shared.push_event(Event::XiaozhiUplink { on: false });
+            let mut a = ctx.audio.lock().unwrap();
+            if a.state == State::Listening {
+                a.rec.clear();
+                a.had_speech = false;
+                a.set_state(&ctx.shared, State::Thinking);
             }
         }
         ServerEvent::TtsStart => {
@@ -440,10 +579,8 @@ fn handle_text(ctx: &Ctx, raw: &str) {
                 text: String::new(),
                 rate: 0.0,
             });
-            {
-                let mut a = ctx.audio.lock().unwrap();
-                a.set_state(&ctx.shared, State::Speaking);
-            }
+            let mut a = ctx.audio.lock().unwrap();
+            a.set_state(&ctx.shared, State::Speaking);
         }
         ServerEvent::TtsSentence(text) => {
             if !text.is_empty() {
@@ -458,18 +595,10 @@ fn handle_text(ctx: &Ctx, raw: &str) {
             });
         }
         ServerEvent::TtsStop => {
-            ctx.shared.playing.store(false, Ordering::SeqCst);
-            ctx.shared.push_event(Event::SpeakEnd { interrupted: false });
-            let cfg = cfg_of(&ctx.audio);
-            let mut a = ctx.audio.lock().unwrap();
-            a.rec.clear();
-            a.had_speech = false;
-            if cfg.dialog.continuous && a.session.turns < cfg.dialog.max_turns.max(1) {
-                a.followup_deadline = now_ms() + cfg.dialog.followup_ms as u64;
-                a.set_state(&ctx.shared, State::Followup);
-            } else {
-                a.set_state(&ctx.shared, State::Sleep);
-            }
+            // 只发流结束信号：Java 端 XiaozhiAudio 把已收到的 Opus 全部播完后再回调 notifyPlayback(false) → SpeakEnd，
+            // 避免服务端提前 TtsStop 把尾音 flush 截断。
+            ctx.shared.push_event(Event::XiaozhiUplink { on: false });
+            ctx.shared.push_event(Event::SpeakStreamEnd);
         }
         ServerEvent::Llm { text, emotion } => {
             if !text.is_empty() || !emotion.is_empty() {
@@ -481,17 +610,33 @@ fn handle_text(ctx: &Ctx, raw: &str) {
         }
         ServerEvent::Alert { status, message } => {
             if status == "error" || !message.is_empty() {
+                push_status(ctx, "error", &message);
                 ctx.shared.push_event(Event::error("xiaozhi", message));
             }
         }
+        ServerEvent::Mcp { session_id, payload } => {
+            let shared = ctx.shared.clone();
+            let audio = ctx.audio.clone();
+            let tx = ctx.tx.clone();
+            let _ = thread::Builder::new()
+                .name("xz-mcp".into())
+                .spawn(move || {
+                    if let Some(reply) = crate::xiaozhi::mcp::handle(&shared, &audio, &session_id, &payload) {
+                        let _ = tx.send(Cmd::McpReply(reply));
+                    }
+                });
+        }
         ServerEvent::Goodbye => {
+            ctx.shared.push_event(Event::XiaozhiUplink { on: false });
             ctx.shared.push_event(Event::Log {
                 level: "info".into(),
                 msg: "服务端结束会话".into(),
             });
+            return false;
         }
-        ServerEvent::Hello { .. } | ServerEvent::Mcp(_) | ServerEvent::Unknown(_) => {}
+        ServerEvent::Hello { .. } | ServerEvent::Unknown(_) => {}
     }
+    true
 }
 
 #[cfg(test)]
@@ -512,6 +657,23 @@ mod tests {
     fn uuid_from_empty_mac_still_valid() {
         let u = uuid_from_mac("");
         assert_eq!(u.len(), 36, "{}", u);
+    }
+
+    #[test]
+    fn disconnect_keeps_session_thread_alive() {
+        let shared = Arc::new(Shared::new());
+        let mut cfg = Config::default();
+        cfg.xiaozhi.enabled = false;
+        let audio = Arc::new(Mutex::new(AudioPath::new_for_test(
+            cfg,
+            std::env::temp_dir().join("xz-sess-test"),
+        )));
+        let sess = XzSession::spawn(shared.clone(), audio);
+        sess.send(Cmd::Disconnect);
+        std::thread::sleep(Duration::from_millis(80));
+        // 若 Disconnect 错误地退出了 run()，rx 被 drop，这里 sends 与后续 Connect 会失败
+        assert!(sess.tx.send(Cmd::Connect).is_ok());
+        std::thread::sleep(Duration::from_millis(80));
     }
 }
 

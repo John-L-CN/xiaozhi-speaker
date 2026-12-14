@@ -40,16 +40,40 @@ public class DisplaySettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Ui.immersive(this);
-        page = new SettingsPage(this, "显示与字幕");
+        Theme.apply(this);
+        Theme.applySystemBars(this);
+        page = new SettingsPage(this, "外观与显示");
         setContentView(page);
 
+        buildThemeSection();
         buildCaptionSection();
         buildScreenSection();
         buildClockSection();
 
-        page.note("字幕只在有对话时出现，行数越多越占地方；常驻客厅用 2~3 行最舒服。");
+        page.note("字幕只在有对话时出现，行数越多越占地方；极简白底与纯黑深色适配老旧屏幕高对比。");
         page.note("亮度是实时预览，松手就记住；息屏时间设成「常亮」时屏幕不会自己关。");
+    }
+
+    // ---------------------------------------------------------------- 外观主题
+
+    private void buildThemeSection() {
+        SettingsSection sec = page.section("外观主题");
+        String cur = Prefs.getString(this, "ui.theme", "dark");
+        int idx = "light".equals(cur) ? 1 : 0;
+        sec.segmentRow(IconDraw.SUN, "界面风格",
+                new String[]{"深色（护眼）", "浅色（高对比）"}, idx,
+                new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int index) {
+                        String next = index == 1 ? "light" : "dark";
+                        if (next.equals(Prefs.getString(DisplaySettingsActivity.this, "ui.theme", "dark"))) {
+                            return;
+                        }
+                        Prefs.setString(DisplaySettingsActivity.this, "ui.theme", next);
+                        Theme.apply(DisplaySettingsActivity.this);
+                        recreate();
+                    }
+                });
     }
 
     // ---------------------------------------------------------------- 字幕

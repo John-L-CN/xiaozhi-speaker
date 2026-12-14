@@ -27,10 +27,10 @@ public final class Toast2 {
         if (current != null) {
             root.removeView(current);
         }
-        final TextView t = Ui.text(act, msg, Theme.T_BODY, Theme.TEXT, Theme.regular());
+        final TextView t = Ui.text(act, msg, Theme.T_BODY, Theme.TEXT, Theme.medium());
         t.setGravity(Gravity.CENTER);
-        t.setPadding(Ui.dp(20), Ui.dp(11), Ui.dp(20), Ui.dp(11));
-        t.setBackground(Ui.round(0xE61C1C22, 18));
+        t.setPadding(Ui.dp(18), Ui.dp(10), Ui.dp(18), Ui.dp(10));
+        Ui.bg(t, Ui.roundStroke(Theme.CARD, 18, Theme.STROKE, 0.8f));
         t.setAlpha(0f);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);

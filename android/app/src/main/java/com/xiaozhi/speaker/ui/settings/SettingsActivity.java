@@ -19,6 +19,7 @@ import android.widget.TextView;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.service.LocalKws;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.ui.alarm.AlarmListActivity;
 import com.xiaozhi.speaker.ui.kit.IOSSwitch;
@@ -60,16 +61,19 @@ public class SettingsActivity extends Activity {
     private TextView errorValue;
 
     private BroadcastReceiver evReceiver;
+    private boolean appliedDark;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Ui.immersive(this);
+        Theme.apply(this);
+        appliedDark = Theme.isDark();
+        Theme.applySystemBars(this);
         page = new SettingsPage(this, "设置");
         setContentView(page);
         buildStatusCard();
         buildEntries();
-        page.note("所有改动即时生效，不用重启。主页长按中央圆钮也能回到这里。");
+        page.note("所有改动即时生效，不用重启。主页底栏或状态胶囊均可快捷控制。");
         adaptWidth();
         registerEvents();
     }
@@ -77,6 +81,11 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Theme.apply(this);
+        if (Theme.isDark() != appliedDark) {
+            recreate();
+            return;
+        }
         refreshStatus();
     }
 
@@ -95,13 +104,7 @@ public class SettingsActivity extends Activity {
 
     /** 宽屏（平板 / 横屏大窗口）时把内容收窄居中，避免一行拉得过长。 */
     private void adaptWidth() {
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        int wdp = Math.round(dm.widthPixels / dm.density);
-        int side = Theme.PAGE_PAD > 0 ? Math.round(Theme.PAGE_PAD) : 20;
-        if (wdp >= 680) {
-            side = Math.max(side, (wdp - 620) / 2);
-        }
-        page.content().setPadding(Ui.dp(side), Ui.dp(6), Ui.dp(side), Ui.dp(48));
+        page.content().setPadding(Ui.dp(Theme.PAGE_PAD), Ui.dp(6), Ui.dp(Theme.PAGE_PAD), Ui.dp(40));
     }
 
     // ---------------------------------------------------------------- 运行状态
@@ -171,7 +174,9 @@ public class SettingsActivity extends Activity {
 
     private TextView statusValue(String text, int color) {
         TextView t = Ui.text(this, text, Theme.T_SUB, color, Theme.regular());
-        t.setMaxLines(1);
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        t.setGravity(android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL);
         return t;
     }
 
@@ -181,11 +186,20 @@ public class SettingsActivity extends Activity {
         r.setMinimumHeight(Ui.dp(46));
         r.addView(cardIcon(icon), Ui.llp(Ui.dp(20), Ui.dp(20)));
         TextView t = Ui.text(this, title, Theme.T_BODY, Theme.TEXT, Theme.regular());
-        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         tp.leftMargin = Ui.dp(12);
         r.addView(t, tp);
-        r.addView(right);
+        LinearLayout.LayoutParams rp = right instanceof TextView
+                ? new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                : new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+        if (!(right instanceof TextView)) {
+            View sp = new View(this);
+            r.addView(sp, new LinearLayout.LayoutParams(0, 1, 1f));
+        }
+        rp.leftMargin = Ui.dp(12);
+        r.addView(right, rp);
         return r;
     }
 
@@ -272,6 +286,14 @@ public class SettingsActivity extends Activity {
 
     /** templates 走后台线程，回来再更新文案（request 是同步 JNI，不放在 UI 线程）。 */
     private void loadTemplates() {
+        if (LocalKws.get().isReady()) {
+            if (wordsValue != null) {
+                String active = LocalKws.get().activeWords();
+                wordsValue.setText(active.length() > 0 ? active : "小智小智 · 小智同学 · 你好小智");
+                wordsValue.setTextColor(Theme.GREEN);
+            }
+            return;
+        }
         bg.execute(new Runnable() {
             @Override
             public void run() {
@@ -293,12 +315,21 @@ public class SettingsActivity extends Activity {
                         if (wordsValue == null) {
                             return;
                         }
-                        if (n == 0) {
-                            wordsValue.setText("还没有录制");
-                            wordsValue.setTextColor(Theme.ORANGE);
-                        } else {
+                        if (LocalKws.get().isReady()) {
+                            wordsValue.setText(LocalKws.get().activeWords());
+                            wordsValue.setTextColor(Theme.GREEN);
+                            return;
+                        }
+                        String kwsWhy = LocalKws.get().reason();
+                        if (n > 0) {
                             wordsValue.setText(n + " 个 · " + (rd ? "就绪" : "未就绪"));
                             wordsValue.setTextColor(rd ? Theme.GREEN : Theme.ORANGE);
+                        } else if (kwsWhy != null && kwsWhy.length() > 0) {
+                            wordsValue.setText(kwsWhy);
+                            wordsValue.setTextColor(Theme.ORANGE);
+                        } else {
+                            wordsValue.setText("正在加载引擎…");
+                            wordsValue.setTextColor(Theme.TEXT_DIM);
                         }
                     }
                 });
@@ -310,16 +341,17 @@ public class SettingsActivity extends Activity {
 
     private void buildEntries() {
         SettingsSection voice = page.section("语音");
-        link(voice, IconDraw.MIC, "语音与唤醒", "唤醒开关、唤醒词录制、麦克风自检", VoiceSettingsActivity.class);
+        link(voice, IconDraw.MIC, "语音与唤醒", "三组固定唤醒词、灵敏度、麦克风电平", VoiceSettingsActivity.class);
         link(voice, IconDraw.INTERRUPT, "打断与对话", "连续对话、打断模式与灵敏度", InterruptSettingsActivity.class);
-        // 音乐与本地技能：音乐源、测试搜索、倒计时/音量/报时等开关都在这页
-        link(voice, IconDraw.VOLUME, "音乐与技能", "音乐源地址、测试搜索、播报歌名与本地技能开关",
+        link(voice, IconDraw.VOLUME, "音乐与技能", "洛雪音乐接口、平台/音质、关键词试播与本地技能",
                 MusicSettingsActivity.class);
-        link(voice, IconDraw.WAVE, "小智 AI", "云端对话与播报、激活码、识别方式",
+        link(voice, IconDraw.WAVE, "小智 AI", "云端对话与播报、激活码与设备标识",
                 XiaozhiSettingsActivity.class);
 
         SettingsSection look = page.section("画面");
-        link(look, IconDraw.TEXT, "显示与字幕", "字幕行数、亮度、息屏与时钟", DisplaySettingsActivity.class);
+        link(look, IconDraw.TEXT, "外观与显示",
+                (Theme.isDark() ? "深色主题" : "浅色主题") + " · 时钟、字幕、亮度与息屏",
+                DisplaySettingsActivity.class);
         link(look, IconDraw.PHOTO, "相册背景", "文件夹、切换间隔与动效", AlbumSettingsActivity.class);
         link(look, IconDraw.WEATHER_SUN, "天气", "城市、刷新间隔与最近结果", WeatherSettingsActivity.class);
 

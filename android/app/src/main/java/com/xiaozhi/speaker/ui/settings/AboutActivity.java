@@ -36,7 +36,8 @@ public class AboutActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Ui.immersive(this);
+        Theme.apply(this);
+        Theme.applySystemBars(this);
         page = new SettingsPage(this, "关于与自检");
         setContentView(page);
 
@@ -45,7 +46,7 @@ public class AboutActivity extends Activity {
         buildPrivacy();
         buildLicense();
 
-        page.note("所有语音判断（唤醒、打断、静音检测）都在本机的 Rust 核心里完成，不依赖网络。");
+        page.note("本地仅跑轻量 3 组唤醒词检测与 VAD，日常唤醒不上传音频；对话识别与回复由小智 AI 云端负责。");
 
         loadCore();
     }
@@ -201,8 +202,8 @@ public class AboutActivity extends Activity {
                 + "（倒计时/音乐/音量/天气），没命中的会当成一句话交给云端对话。");
 
         SettingsSection sec = page.section("开源许可");
-        sec.row(IconDraw.BOLT, "Rust 核心", "ureq（HTTP，rustls 提供 TLS）、serde / serde_json、jni", false);
-        sec.row(IconDraw.GEAR, "自研算法", "FFT、MFCC、DTW 与 VAD 全部手写，未引入重型依赖", false);
+        sec.row(IconDraw.BOLT, "Rust 核心", "ureq（HTTP，rustls）、tungstenite（WebSocket + MCP）、serde / jni", false);
+        sec.row(IconDraw.GEAR, "全平台兼容", "同时提供 32 位（armeabi-v7a / x86）与 64 位原生库，兼容老旧安卓设备", false);
         sec.row(IconDraw.LIST, "Java 层", "仅 Android framework 与 org.json，没有 AndroidX / Kotlin", false);
     }
 

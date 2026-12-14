@@ -38,9 +38,8 @@ public class CaptionStrip extends LinearLayout {
         setGravity(Gravity.BOTTOM);
         setClipChildren(false);
         setClipToPadding(false);
-        setPadding(Ui.dp(16f), Ui.dp(12f), Ui.dp(16f), Ui.dp(12f));
-        Ui.bg(this, Ui.roundStroke(Theme.alpha(Theme.BG, 0.34f), Theme.R_CARD,
-                Theme.alpha(Theme.TEXT, 0.06f), 0.8f));
+        setPadding(Ui.dp(16f), Ui.dp(10f), Ui.dp(16f), Ui.dp(10f));
+        Ui.bg(this, Ui.roundStroke(Theme.CARD, Theme.R_CARD, Theme.STROKE, 0.8f));
 
         lines = Ui.column(c);
         lines.setGravity(Gravity.BOTTOM);
@@ -166,12 +165,11 @@ public class CaptionStrip extends LinearLayout {
     // ---- 内部 ----
 
     private void addLine(String text, boolean user) {
-        TextView v = Ui.text(getContext(), text, user ? Theme.T_SUB : Theme.T_HEAD,
+        TextView v = Ui.text(getContext(), text, user ? Theme.T_SUB : Theme.T_BODY,
                 user ? Theme.TEXT_DIM : Theme.TEXT, user ? Theme.regular() : Theme.regular());
         v.setTypeface(user ? Theme.regular() : Theme.medium(), Typeface.NORMAL);
-        v.setShadowLayer(Theme.dp(6f), 0f, Theme.dp(1.5f), Theme.alpha(Theme.BG, 0.85f));
         v.setLineSpacing(Theme.dp(2f), 1f);
-        v.setMaxLines(3);
+        v.setMaxLines(2);
         v.setGravity(Gravity.LEFT);
         LinearLayout.LayoutParams lp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);

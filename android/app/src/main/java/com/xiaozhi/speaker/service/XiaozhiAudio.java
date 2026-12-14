@@ -34,6 +34,11 @@ public final class XiaozhiAudio {
     private final Context app;
     private final OpusCodec codec = new OpusCodec();
 
+    /** 下行音频排空回调（收到流结束且 AudioTrack 播完所有缓冲包后触发一次）。 */
+    public interface OnDrained {
+        void onDrained();
+    }
+
     // ---- 下行 ----
     private final Object lock = new Object();
     private final byte[] pkt = new byte[PKT_MAX];
@@ -41,6 +46,9 @@ public final class XiaozhiAudio {
     private AudioTrack track;
     private int trackRate;
     private volatile boolean playing;
+    private volatile boolean streamEnded;
+    private volatile boolean wroteAny;
+    private volatile OnDrained onDrained;
     private Thread thread;
     private volatile boolean run;
     /** 播放线程的唤醒监视器：没在播时报 0 唤醒，开播/退出时 notify 叫醒它。 */
@@ -94,6 +102,37 @@ public final class XiaozhiAudio {
         }
     }
 
+    /** 设置下行 Opus 全部排空并播放完毕的回调。 */
+    public void setOnDrained(OnDrained cb) {
+        this.onDrained = cb;
+    }
+
+    /** 通知下行流已结束：不立刻截断 AudioTrack，等队列和硬件缓冲播完再回调 {@link OnDrained}。 */
+    public void markStreamEnd() {
+        boolean drainNow = false;
+        synchronized (lock) {
+            if (!playing) {
+                streamEnded = false;
+                drainNow = true;
+            } else {
+                streamEnded = true;
+            }
+        }
+        synchronized (wake) {
+            wake.notifyAll();
+        }
+        if (drainNow) {
+            notifyDrained();
+        }
+    }
+
+    private void notifyDrained() {
+        OnDrained cb = onDrained;
+        if (cb != null) {
+            cb.onDrained();
+        }
+    }
+
     /** 下行采样率变化（{@code xiaozhi_hello.sample_rate}），下次开播生效。 */
     public void setDownRate(int sampleRate) {
         if (sampleRate >= 8000 && sampleRate <= 48000) {
@@ -114,6 +153,8 @@ public final class XiaozhiAudio {
                 return false;
             }
             codec.setDownRate(trackRate);
+            streamEnded = false;
+            wroteAny = false;
             playing = true;
             try {
                 track.play();
@@ -135,6 +176,8 @@ public final class XiaozhiAudio {
     public void stopPlayback() {
         synchronized (lock) {
             playing = false;
+            streamEnded = false;
+            wroteAny = false;
             AudioTrack t = track;
             if (t == null) {
                 return;
@@ -266,6 +309,27 @@ public final class XiaozhiAudio {
                 n = 0;
             }
             if (n <= 0) {
+                if (streamEnded) {
+                    if (wroteAny) {
+                        // 给 AudioTrack 硬件缓冲约 220 ms 收尾时间，避免最后一两个字被吞掉
+                        for (int ms = 0; ms < 220 && playing && run; ms += 25) {
+                            sleepQuiet(25);
+                        }
+                    }
+                    boolean fire = false;
+                    synchronized (lock) {
+                        if (playing && streamEnded) {
+                            playing = false;
+                            streamEnded = false;
+                            wroteAny = false;
+                            fire = true;
+                        }
+                    }
+                    if (fire) {
+                        notifyDrained();
+                    }
+                    continue;
+                }
                 sleepQuiet(15);
                 continue;
             }
@@ -283,6 +347,7 @@ public final class XiaozhiAudio {
                 try {
                     // write 是阻塞的，天然按 60 ms 一包节流；stopPlayback 的 pause/flush 会让它立刻返回
                     t.write(pcmOut, 0, samples);
+                    wroteAny = true;
                 } catch (Throwable e) {
                     Log.w(TAG, "track.write failed", e);
                     playing = false;

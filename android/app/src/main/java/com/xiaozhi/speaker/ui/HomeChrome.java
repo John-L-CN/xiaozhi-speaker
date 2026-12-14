@@ -2,126 +2,131 @@ package com.xiaozhi.speaker.ui;
 
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.LinearGradient;
 import android.graphics.Paint;
-import android.graphics.RadialGradient;
-import android.graphics.Shader;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.animation.AccelerateDecelerateInterpolator;
-import android.view.animation.DecelerateInterpolator;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.TextView;
 
 import com.xiaozhi.speaker.ui.kit.IconDraw;
 import com.xiaozhi.speaker.ui.kit.Theme;
 import com.xiaozhi.speaker.ui.kit.Ui;
 
 /**
- * 主页常驻交互层：右下角竖排圆形毛玻璃按扭 + 左下角服务状态胶囊。
- *
- * <p>按扭直径 48dp：半透明圆底 + 1px 描边 + 左上高光模拟玻璃质感，图标用 {@link IconDraw}。
- * 整体可用 {@link #setChromeVisible(boolean, boolean)} 淡出，进入「全屏时钟」模式。
+ * 底部居中极简控制坞：哑光胶囊容器，集成 监听开关 / 对话 / 音乐 / 闹钟 / 浅深主题 / 设置。
  */
-public class HomeChrome extends FrameLayout {
+public class HomeChrome extends LinearLayout {
 
-    private final RoundButton settings;
-    private final RoundButton alarm;
-    private final RoundButton album;
-    private final RoundButton mic;
-
-    private final LinearLayout pill;
-    private final Dot dot;
-    private final TextView pillText;
-
-    private final LinearLayout buttons;
-    private final int btnDp;
-    private final int gapDp;
+    private final DockButton micBtn;
+    private final DockButton talkBtn;
+    private final DockButton musicBtn;
+    private final DockButton alarmBtn;
+    private final DockButton themeBtn;
+    private final DockButton settingsBtn;
 
     private Runnable onSettings;
     private Runnable onAlarm;
     private Runnable onAlbum;
-    private Runnable onMic;
-    private boolean chromeVisible = true;
+    private Runnable onMicToggle;
+    private Runnable onTalk;
+    private Runnable onMusic;
+    private Runnable onThemeToggle;
+
     private boolean micOn = true;
+    private boolean serviceRunning;
+    private boolean visible = true;
 
     public HomeChrome(Context c) {
         super(c);
-        setClipChildren(false);
+        setOrientation(HORIZONTAL);
+        setGravity(Gravity.CENTER);
+        setPadding(Ui.dp(10f), Ui.dp(5f), Ui.dp(10f), Ui.dp(5f));
+        Ui.bg(this, Ui.roundStroke(Theme.CARD, 28f, Theme.STROKE, 0.8f));
 
-        android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
-        int hDp = Math.round(dm.heightPixels / Math.max(1f, dm.density));
-        boolean compact = hDp < 400;   // 矮屏（手机横屏）收紧一档，避免压到右上天气
-        btnDp = compact ? 44 : 48;
-        gapDp = compact ? 8 : 12;
+        micBtn = new DockButton(c, IconDraw.MIC);
+        talkBtn = new DockButton(c, IconDraw.WAVE);
+        musicBtn = new DockButton(c, IconDraw.SPEAKER);
+        alarmBtn = new DockButton(c, IconDraw.ALARM);
+        themeBtn = new DockButton(c, Theme.isDark() ? IconDraw.SUN : IconDraw.MOON);
+        settingsBtn = new DockButton(c, IconDraw.GEAR);
 
-        // 右下：竖排圆钮（自上而下 设置 → 闹钟 → 相册 → 麦克风）
-        buttons = Ui.column(c);
-        buttons.setGravity(Gravity.CENTER_HORIZONTAL);
-        settings = new RoundButton(c, IconDraw.GEAR);
-        alarm = new RoundButton(c, IconDraw.ALARM);
-        album = new RoundButton(c, IconDraw.PHOTO);
-        mic = new RoundButton(c, IconDraw.MIC);
-        addButton(settings);
-        addButton(alarm);
-        addButton(album);
-        addButton(mic);
+        talkBtn.setAccented(true);
 
-        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-        blp.gravity = Gravity.RIGHT | Gravity.BOTTOM;
-        blp.rightMargin = Ui.dp(btnDp > 44 ? 22f : 18f);
-        blp.bottomMargin = Ui.dp(btnDp > 44 ? 20f : 16f);
-        addView(buttons, blp);
+        addBtn(micBtn, 0);
+        addBtn(talkBtn, 4);
+        addBtn(musicBtn, 4);
+        addBtn(alarmBtn, 4);
+        addBtn(themeBtn, 4);
+        addBtn(settingsBtn, 4);
 
-        // 左下：服务状态胶囊
-        pill = Ui.row(c);
-        pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setPadding(Ui.dp(12f), Ui.dp(7f), Ui.dp(14f), Ui.dp(7f));
-        Ui.bg(pill, Ui.roundStroke(Theme.alpha(Theme.CARD, 0.42f), Theme.R_PILL,
-                Theme.alpha(Theme.TEXT, 0.10f), 0.8f));
-        dot = new Dot(c);
-        pill.addView(dot, Ui.llp(Ui.dp(8f), Ui.dp(8f)));
-        pillText = Ui.text(c, "已暂停", Theme.T_SUB, Theme.TEXT_DIM, Theme.medium());
-        LinearLayout.LayoutParams tlp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        tlp.leftMargin = Ui.dp(8f);
-        pill.addView(pillText, tlp);
-        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-        plp.gravity = Gravity.LEFT | Gravity.BOTTOM;
-        plp.leftMargin = Ui.dp(btnDp > 44 ? 22f : 18f);
-        plp.bottomMargin = Ui.dp(btnDp > 44 ? 20f : 16f);
-        addView(pill, plp);
-
-        bind(settings, 0);
-        bind(alarm, 1);
-        bind(album, 2);
-        bind(mic, 3);
-
-        mic.setColor(Theme.TEXT);
-        setServiceRunning(false);
-    }
-
-    private void addButton(View v) {
-        LinearLayout.LayoutParams lp = Ui.llp(Ui.dp(btnDp), Ui.dp(btnDp));
-        lp.topMargin = buttons.getChildCount() == 0 ? 0 : Ui.dp(gapDp);
-        buttons.addView(v, lp);
-    }
-
-    private void bind(final RoundButton b, final int which) {
-        Ui.clickable(b, new Runnable() {
+        micBtn.setOnTap(new Runnable() {
             @Override
             public void run() {
-                Runnable r = which == 0 ? onSettings : which == 1 ? onAlarm
-                        : which == 2 ? onAlbum : onMic;
-                if (r != null) {
-                    r.run();
+                if (onMicToggle != null) {
+                    onMicToggle.run();
                 }
             }
         });
+        talkBtn.setOnTap(new Runnable() {
+            @Override
+            public void run() {
+                if (onTalk != null) {
+                    onTalk.run();
+                }
+            }
+        });
+        musicBtn.setOnTap(new Runnable() {
+            @Override
+            public void run() {
+                if (onMusic != null) {
+                    onMusic.run();
+                } else if (onAlbum != null) {
+                    onAlbum.run();
+                }
+            }
+        });
+        alarmBtn.setOnTap(new Runnable() {
+            @Override
+            public void run() {
+                if (onAlarm != null) {
+                    onAlarm.run();
+                }
+            }
+        });
+        themeBtn.setOnTap(new Runnable() {
+            @Override
+            public void run() {
+                if (onThemeToggle != null) {
+                    onThemeToggle.run();
+                }
+            }
+        });
+        settingsBtn.setOnTap(new Runnable() {
+            @Override
+            public void run() {
+                if (onSettings != null) {
+                    onSettings.run();
+                }
+            }
+        });
+    }
+
+    private void addBtn(DockButton b, float leftGapDp) {
+        int size = Ui.dp(42f);
+        LinearLayout.LayoutParams lp = Ui.llp(size, size);
+        lp.leftMargin = Ui.dp(leftGapDp);
+        addView(b, lp);
+    }
+
+    public void refreshTheme() {
+        Ui.bg(this, Ui.roundStroke(Theme.CARD, 28f, Theme.STROKE, 0.8f));
+        themeBtn.setIcon(Theme.isDark() ? IconDraw.SUN : IconDraw.MOON);
+        micBtn.invalidate();
+        talkBtn.invalidate();
+        musicBtn.invalidate();
+        alarmBtn.invalidate();
+        themeBtn.invalidate();
+        settingsBtn.invalidate();
     }
 
     public void setOnSettings(Runnable r) {
@@ -137,97 +142,91 @@ public class HomeChrome extends FrameLayout {
     }
 
     public void setOnMicToggle(Runnable r) {
-        onMic = r;
+        onMicToggle = r;
     }
 
-    /** 麦克风开关同步：关闭时图标变为 MIC_OFF 且转橙色。 */
+    public void setOnTalk(Runnable r) {
+        onTalk = r;
+    }
+
+    public void setOnMusic(Runnable r) {
+        onMusic = r;
+    }
+
+    public void setOnThemeToggle(Runnable r) {
+        onThemeToggle = r;
+    }
+
     public void setMicOn(boolean on) {
         micOn = on;
-        mic.setIcon(on ? IconDraw.MIC : IconDraw.MIC_OFF);
-        mic.setColor(on ? Theme.TEXT : Theme.ORANGE);
+        micBtn.setIcon(on ? IconDraw.MIC : IconDraw.MIC_OFF);
+        micBtn.setDot(on ? Theme.GREEN : Theme.RED);
     }
 
     public boolean micOn() {
         return micOn;
     }
 
-    /** 左下胶囊：服务是否在聆听（绿点/灰点）。 */
     public void setServiceRunning(boolean running) {
-        dot.setColor(running ? Theme.GREEN : Theme.TEXT_FAINT);
-        pillText.setText(running ? "聆听中" : "已暂停");
-        pillText.setTextColor(running ? Theme.TEXT_DIM : Theme.TEXT_FAINT);
-        pill.animate().alpha(1f).setDuration(Theme.DUR_FAST).start();
+        serviceRunning = running;
+        micBtn.setDot(running ? Theme.GREEN : Theme.TEXT_FAINT);
     }
 
     public boolean chromeVisible() {
-        return chromeVisible;
+        return visible;
     }
 
-    /** 双击背景切换：整层 chrome 淡出/淡入（同时下移/上移一点点，避免生硬）。 */
-    public void setChromeVisible(boolean visible, boolean animate) {
-        chromeVisible = visible;
-        float target = visible ? 1f : 0f;
-        float ty = visible ? 0f : Ui.dp(10f);
-        if (!animate) {
-            setAlpha(target);
-            buttons.setTranslationY(ty);
-            pill.setTranslationY(ty);
-            setVisibility(visible ? VISIBLE : GONE);
-            return;
-        }
-        if (visible) {
-            setVisibility(VISIBLE);
-        }
-        animate().alpha(target).setDuration(Theme.DUR_SLOW)
-                .setInterpolator(new AccelerateDecelerateInterpolator())
-                .withEndAction(new Runnable() {
+    public void setChromeVisible(boolean v, boolean animate) {
+        visible = v;
+        if (v) {
+            setVisibility(View.VISIBLE);
+            if (animate) {
+                animate().alpha(1f).setDuration(Theme.DUR).start();
+            } else {
+                setAlpha(1f);
+            }
+        } else {
+            if (animate) {
+                animate().alpha(0f).setDuration(Theme.DUR).withEndAction(new Runnable() {
                     @Override
                     public void run() {
-                        if (!chromeVisible) {
-                            setVisibility(GONE);
+                        if (!visible) {
+                            setVisibility(View.INVISIBLE);
                         }
                     }
                 }).start();
-        buttons.animate().translationY(ty).setDuration(Theme.DUR_SLOW)
-                .setInterpolator(new AccelerateDecelerateInterpolator()).start();
-        pill.animate().translationY(ty).setDuration(Theme.DUR_SLOW)
-                .setInterpolator(new AccelerateDecelerateInterpolator()).start();
+            } else {
+                setAlpha(0f);
+                setVisibility(View.INVISIBLE);
+            }
+        }
     }
 
-    /** 48dp 圆形按钮：圆底 + 描边 + 玻璃高光 + 图标，自带按压缩放反馈。 */
-    private static final class RoundButton extends View {
-
-        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint glass = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final class DockButton extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private int icon;
-        private int iconColor = Theme.TEXT;
-        private Shader gloss;
+        private boolean accented;
+        private int dotColor;
+        private boolean pressed;
+        private Runnable onTap;
 
-        RoundButton(Context c, int icon) {
+        DockButton(Context c, int icon) {
             super(c);
             this.icon = icon;
-            fill.setStyle(Paint.Style.FILL);
-            stroke.setStyle(Paint.Style.STROKE);
-            stroke.setStrokeWidth(Math.max(1f, Theme.dp(0.8f)));
-            stroke.setColor(Theme.alpha(Theme.TEXT, 0.16f));
-            glass.setStyle(Paint.Style.FILL);
+            setWillNotDraw(false);
             setClickable(true);
-            setFocusable(true);
-            setOnTouchListener(new OnTouchListener() {
+            setOnTouchListener(new View.OnTouchListener() {
                 @Override
                 public boolean onTouch(View v, MotionEvent e) {
                     switch (e.getActionMasked()) {
                         case MotionEvent.ACTION_DOWN:
-                            animate().scaleX(0.9f).scaleY(0.9f).alpha(0.75f)
-                                    .setDuration(Theme.DUR_FAST)
-                                    .setInterpolator(new DecelerateInterpolator()).start();
+                            pressed = true;
+                            invalidate();
                             break;
-                        case MotionEvent.ACTION_CANCEL:
                         case MotionEvent.ACTION_UP:
-                            animate().scaleX(1f).scaleY(1f).alpha(1f)
-                                    .setDuration(Theme.DUR)
-                                    .setInterpolator(new AccelerateDecelerateInterpolator()).start();
+                        case MotionEvent.ACTION_CANCEL:
+                            pressed = false;
+                            invalidate();
                             break;
                         default:
                             break;
@@ -235,83 +234,52 @@ public class HomeChrome extends FrameLayout {
                     return false;
                 }
             });
+            setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (onTap != null) {
+                        onTap.run();
+                    }
+                }
+            });
         }
 
-        void setIcon(int icon) {
-            this.icon = icon;
+        void setIcon(int i) {
+            icon = i;
             invalidate();
         }
 
-        void setColor(int color) {
-            this.iconColor = color;
+        void setAccented(boolean a) {
+            accented = a;
             invalidate();
         }
 
-        @Override
-        protected void onSizeChanged(int w, int h, int ow, int oh) {
-            super.onSizeChanged(w, h, ow, oh);
-            if (w > 0 && h > 0) {
-                gloss = new RadialGradient(w * 0.32f, h * 0.22f, w * 0.78f,
-                        Theme.alpha(Theme.TEXT, 0.16f), Theme.alpha(Theme.TEXT, 0f),
-                        Shader.TileMode.CLAMP);
-            }
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            int w = getWidth();
-            int h = getHeight();
-            if (w <= 0 || h <= 0) {
-                return;
-            }
-            float cx = w / 2f;
-            float cy = h / 2f;
-            float r = Math.min(w, h) / 2f - Theme.dp(0.5f);
-
-            fill.setColor(Theme.alpha(Theme.CARD_HI, 0.62f));
-            canvas.drawCircle(cx, cy, r, fill);
-
-            if (gloss == null) {
-                gloss = new LinearGradient(0, 0, 0, h,
-                        Theme.alpha(Theme.TEXT, 0.14f), Theme.alpha(Theme.TEXT, 0f),
-                        Shader.TileMode.CLAMP);
-            }
-            glass.setShader(gloss);
-            canvas.drawCircle(cx, cy, r, glass);
-            glass.setShader(null);
-
-            canvas.drawCircle(cx, cy, r, stroke);
-            IconDraw.draw(canvas, icon, cx, cy, Math.min(w, h) * 0.44f, iconColor, 1.6f);
-        }
-    }
-
-    /** 8dp 状态点。 */
-    private static final class Dot extends View {
-
-        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private int color = Theme.TEXT_FAINT;
-
-        Dot(Context c) {
-            super(c);
-        }
-
-        void setColor(int color) {
-            this.color = color;
+        void setDot(int c) {
+            dotColor = c;
             invalidate();
+        }
+
+        void setOnTap(Runnable r) {
+            onTap = r;
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
-            int w = getWidth();
-            int h = getHeight();
-            if (w <= 0 || h <= 0) {
-                return;
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            float r = Math.min(cx, cy) - Ui.dp(2f);
+            if (accented || pressed) {
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(pressed ? Theme.CARD_PRESS : Theme.ACCENT_DIM);
+                canvas.drawCircle(cx, cy, r, p);
             }
-            float r = Math.min(w, h) / 2f;
-            p.setColor(Theme.alpha(color, 0.28f));
-            canvas.drawCircle(w / 2f, h / 2f, r, p);
-            p.setColor(color);
-            canvas.drawCircle(w / 2f, h / 2f, r * 0.62f, p);
+            int iconColor = accented ? Theme.ACCENT : Theme.TEXT;
+            IconDraw.draw(canvas, icon, cx, cy, Ui.dp(19f), iconColor, 1.8f);
+            if (dotColor != 0) {
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(dotColor);
+                canvas.drawCircle(cx + Ui.dp(9f), cy - Ui.dp(9f), Ui.dp(2.6f), p);
+            }
         }
     }
 }

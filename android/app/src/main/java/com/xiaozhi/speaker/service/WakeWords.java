@@ -22,7 +22,8 @@ import java.util.Set;
  */
 public final class WakeWords {
 
-    public static final String DEFAULT_WAKE_WORDS = "你好小智,小智小智";
+    public static final String DEFAULT_WAKE_WORDS = "小智小智,小智同学,你好小智";
+    public static final String[] BUILTIN_WORDS = {"小智小智", "小智同学", "你好小智"};
     public static final int DEFAULT_THRESHOLD_PERCENT = 25;
     public static final int MIN_THRESHOLD_PERCENT = 10;
     public static final int MAX_THRESHOLD_PERCENT = 50;
@@ -43,12 +44,8 @@ public final class WakeWords {
         }
     }
 
-    /** 内置唤醒词的音素表（含常见吞音/浊化变体，命中率更高）。 */
+    /** 内置三组唤醒词的音素表（含常见吞音/平翘舌变体，命中率更高）。 */
     private static final String[][] PRESETS = {
-            {"你好小智", "n ǐ h ǎo x iǎo zh ì @你好小智\n"
-                    + "n ǐ h ǎo x iǎo zh @你好小智\n"
-                    + "n ǐ h ǎo x iǎo z ì @你好小智\n"
-                    + "n ǐ h ǎo x iǎo z @你好小智"},
             {"小智小智", "x iǎo zh ì x iǎo zh ì @小智小智\n"
                     + "x iǎo zh x iǎo zh @小智小智\n"
                     + "x iǎo z ì x iǎo z ì @小智小智\n"
@@ -56,8 +53,10 @@ public final class WakeWords {
             {"小智同学", "x iǎo zh ì t óng x ué @小智同学\n"
                     + "x iǎo zh t óng x ué @小智同学\n"
                     + "x iǎo z ì t óng x ué @小智同学"},
-            {"你好小咩", "n ǐ h ǎo x iǎo m iē @你好小咩"},
-            {"嗨小智", "h āi x iǎo zh ì @嗨小智\nh āi x iǎo z @嗨小智"},
+            {"你好小智", "n ǐ h ǎo x iǎo zh ì @你好小智\n"
+                    + "n ǐ h ǎo x iǎo zh @你好小智\n"
+                    + "n ǐ h ǎo x iǎo z ì @你好小智\n"
+                    + "n ǐ h ǎo x iǎo z @你好小智"},
     };
 
     public static int clampThreshold(int percent) {
@@ -158,9 +157,6 @@ public final class WakeWords {
 
         if (lines.isEmpty()) {
             for (String[] p : PRESETS) {
-                if (!"你好小智".equals(p[0]) && !"小智小智".equals(p[0])) {
-                    continue;
-                }
                 for (String line : p[1].split("\n")) {
                     if (validateLine(line, validTokens) == null) {
                         lines.add(normalizeLine(line));
@@ -169,7 +165,7 @@ public final class WakeWords {
                 labels.add(p[0]);
             }
             if (input.trim().length() > 0) {
-                warnings.add("没有可用的唤醒词，已回退到默认：你好小智,小智小智");
+                warnings.add("没有可用的唤醒词，已回退到默认：小智小智,小智同学,你好小智");
             }
         }
 

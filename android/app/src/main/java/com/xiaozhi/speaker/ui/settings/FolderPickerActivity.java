@@ -51,7 +51,8 @@ public class FolderPickerActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Ui.immersive(this);
+        Theme.apply(this);
+        Theme.applySystemBars(this);
         page = new SettingsPage(this, "选择文件夹");
         setContentView(page);
 
@@ -229,7 +230,7 @@ public class FolderPickerActivity extends Activity {
             TextView grant = Ui.text(this, "授予读取权限", Theme.T_BODY, Theme.TEXT, Theme.medium());
             grant.setGravity(Gravity.CENTER);
             grant.setPadding(0, Ui.dp(14), 0, Ui.dp(14));
-            Ui.pressable(grant, 14, 0x1AFFFFFF, 0x33FFFFFF);
+            Ui.pressable(grant, 14, Theme.CONTROL_BG, Theme.CARD_PRESS);
             Ui.clickable(grant, new Runnable() {
                 @Override
                 public void run() {

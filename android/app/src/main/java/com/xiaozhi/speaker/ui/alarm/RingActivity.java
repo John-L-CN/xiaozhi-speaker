@@ -48,6 +48,8 @@ public class RingActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        Theme.apply(this);
+        Theme.applySystemBars(this);
         Ui.fullscreen(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
                 | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
@@ -333,7 +335,7 @@ public class RingActivity extends Activity {
 
             // 轻阴影（21+ 由 elevation 负责，这里补一层内圈高光）
             p.setStyle(Paint.Style.FILL);
-            p.setColor(Theme.alpha(0xFFFFFFFF, 0.04f));
+            p.setColor(Theme.HAIRLINE);
             canvas.drawCircle(cx, cy, r, p);
 
             p.setColor(isPressed() ? Theme.mix(fill, 0xFF000000, 0.22f) : fill);
