@@ -441,6 +441,8 @@ public class AlbumView extends FrameLayout {
         }
         ui.removeCallbacks(advance);
         if (playlist.isEmpty()) {
+            Logs.w(TAG, "background media list is empty: enabled=" + albumOn + " mode=" + rawMode
+                    + " folder=" + folder + " html=" + htmlSource + " video=" + videoSource);
             stopAllLayers();
             backdrop.invalidate();
             return;
@@ -573,6 +575,7 @@ public class AlbumView extends FrameLayout {
         if (webView == null) {
             return;
         }
+        webView.setVisibility(View.GONE);
         try {
             webView.onPause();
             webView.stopLoading();
@@ -580,8 +583,41 @@ public class AlbumView extends FrameLayout {
         } catch (Throwable ignored) {
         }
         loadedHtmlKey = "";
-        webView.setVisibility(View.GONE);
     }
+
+    /**
+     * HTML 壁纸加载失败时的兜底页：纯 CSS 星空渐变，零外部资源、零 JS。
+     * 目的是让「页面挂了」时屏幕仍是夜空而不是黑屏。
+     */
+    private void showFallbackPage(WebView view) {
+        if (view == null) {
+            return;
+        }
+        try {
+            view.setVisibility(View.VISIBLE);
+            view.loadDataWithBaseURL("file:///android_asset/", FALLBACK_BG_HTML, "text/html", "UTF-8", null);
+        } catch (Throwable t) {
+            Logs.w(TAG, "load fallback wallpaper page failed", t);
+        }
+    }
+
+    private static final String FALLBACK_BG_HTML =
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+            + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            + "<style>"
+            + "html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0a1226;"
+            + "background-image:"
+            + "radial-gradient(38% 46% at 86% 20%,rgba(255,224,110,.42),rgba(255,224,110,0) 70%),"
+            + "radial-gradient(2px 2px at 12% 16%,rgba(255,246,200,.95),rgba(255,246,200,0) 100%),"
+            + "radial-gradient(1.8px 1.8px at 27% 10%,rgba(255,238,160,.85),rgba(255,238,160,0) 100%),"
+            + "radial-gradient(1.6px 1.6px at 41% 7%,rgba(255,246,200,.80),rgba(255,246,200,0) 100%),"
+            + "radial-gradient(2px 2px at 56% 14%,rgba(255,238,160,.90),rgba(255,238,160,0) 100%),"
+            + "radial-gradient(1.6px 1.6px at 68% 8%,rgba(255,246,200,.75),rgba(255,246,200,0) 100%),"
+            + "radial-gradient(1.8px 1.8px at 34% 28%,rgba(255,238,160,.70),rgba(255,238,160,0) 100%),"
+            + "radial-gradient(1.6px 1.6px at 17% 34%,rgba(255,246,200,.65),rgba(255,246,200,0) 100%),"
+            + "linear-gradient(180deg,#091634 0%,#12305f 38%,#1f5090 62%,#16304f 78%,#0b1626 100%);"
+            + "}"
+            + "</style></head><body></body></html>";
 
     @SuppressLint("SetJavaScriptEnabled")
     private void ensureWebView() {
@@ -614,6 +650,19 @@ public class AlbumView extends FrameLayout {
                         return;
                     }
                     injectAutoFitJs(view, scaleMode);
+                }
+
+                @Override
+                public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                    super.onReceivedError(view, errorCode, description, failingUrl);
+                    if (released || view == null) {
+                        return;
+                    }
+                    Logs.w(TAG, "wallpaper html error " + errorCode + " " + description + " url=" + failingUrl);
+                    // 只有主文档失败才兜底（子资源失败不能把正常页面换掉）
+                    if (failingUrl != null && failingUrl.equals(loadedHtmlKey)) {
+                        showFallbackPage(view);
+                    }
                 }
             });
             int idx = Math.max(0, indexOfChild(backdrop));
@@ -938,6 +987,7 @@ public class AlbumView extends FrameLayout {
             public void run() {
                 final Bitmap bmp = PhotoStore.loadBitmap(getContext(), item.uri, maxW, maxH);
                 if (bmp == null) {
+                    Logs.w(TAG, "background image decode failed: " + item.uri);
                     ui.post(new Runnable() {
                         @Override
                         public void run() {

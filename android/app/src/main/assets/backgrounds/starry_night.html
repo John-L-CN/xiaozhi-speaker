@@ -1,1028 +1,660 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>The Starry Night (1889) — 16:9 Living Wallpaper</title>
-    <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>星月夜 · 由粗到细的动态壁纸</title>
+<style>
+    html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background-color: #0a1226;
+        user-select: none;
+        -webkit-user-select: none;
+        -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
+    }
 
-        html, body {
-            width: 100vw;
-            height: 100vh;
-            overflow: hidden;
-            background-color: #0a1226;
-            user-select: none;
-            -webkit-user-select: none;
-        }
-
-        #wallpaper-canvas {
-            position: fixed;
-            inset: 0;
-            width: 100vw;
-            height: 100vh;
-            display: block;
-        }
-
-        /* Discreet offline fallback hint: suppressed on smart speaker display */
-        #offline-hint {
-            display: none !important;
-        }
-            gap: 8px;
-            padding: 8px 12px;
-            border-radius: 10px;
-            background: rgba(10, 18, 38, 0.72);
-            backdrop-filter: blur(8px);
-            -webkit-backdrop-filter: blur(8px);
-            border: 1px solid rgba(255, 224, 130, 0.25);
-            color: rgba(240, 244, 255, 0.88);
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-            font-size: 12px;
-            cursor: pointer;
-            transition: opacity 0.4s ease, background 0.2s ease;
-        }
-
-        #offline-hint:hover {
-            background: rgba(16, 28, 56, 0.88);
-        }
-
-        #offline-hint-close {
-            margin-left: 4px;
-            padding: 0 4px;
-            opacity: 0.65;
-            font-size: 14px;
-            line-height: 1;
-        }
-
-        #offline-hint-close:hover {
-            opacity: 1;
-        }
-
-        #local-file-input {
-            display: none;
-        }
-    </style>
+    #wallpaper-canvas {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100vw;
+        height: 100vh;
+        display: block;
+    }
+</style>
 </head>
 <body>
-    <canvas id="wallpaper-canvas"></canvas>
+<canvas id="wallpaper-canvas"></canvas>
+<script>
+/*
+ * 《星月夜》两段式动态壁纸
+ *
+ *   第 0 秒      → 屏幕上是**故意做得很粗糙**的星月夜：160x90 的低分辨率像素画，
+ *                  最近邻放大到全屏，色块、锯齿、断续光圈肉眼可见。
+ *   约 2.2 秒后  → 换成**细腻版**：1600x900 的油画笔触（数千条沿漩涡流场的宽笔触，
+ *                  分层叠色 + 月亮/星光径向光晕 + 山脊/村庄/柏树层次），1.8 秒交叉淡入。
+ *   之后         → 极轻的活体动效：月光呼吸、星光闪烁、村庄烛火、整幅画缓慢漂移。
+ *
+ * 全部画面本地 Canvas 2D 即时生成：不联网、不加载远程图片、不使用 WebGL。
+ * 首帧同步绘制，任何机型（含老 WebView）都不会黑屏。
+ */
+(function () {
+    'use strict';
 
-    <!-- Hidden file input & discreet fallback hint (only shown if all remote mirrors fail) -->
-    <input type="file" id="local-file-input" accept="image/*">
-    <div id="offline-hint" title="点击选择本地图片或直接拖拽图片到窗口">
-        <span id="offline-hint-text">无法联网加载原图，点击或拖入本地《星空》原图</span>
-        <span id="offline-hint-close" title="关闭提示">×</span>
-    </div>
+    var W = 1600;                 // 细版底图宽（世界坐标）
+    var H = 900;                  // 细版底图高
+    var COARSE_W = 160;           // 粗版底图宽（10 倍像素块）
+    var COARSE_H = 90;
+    var COARSE_HOLD_MS = 2200;    // 粗版至少停留多久
+    var FADE_MS = 1800;           // 交叉淡入时长
 
-    <!-- WebGL 1 Vertex Shader (GLSL ES 1.00) -->
-    <script id="vs" type="x-shader/x-vertex">
-        attribute vec2 aPos;
-        varying vec2 vScreenUv;
-        void main() {
-            // Top-left (0,0) to bottom-right (1,1) screen UV
-            vScreenUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
-            gl_Position = vec4(aPos, 0.0, 1.0);
-        }
-    </script>
+    var canvas = document.getElementById('wallpaper-canvas');
+    var ctx = canvas.getContext('2d');
 
-    <!-- WebGL 1 Fragment Shader (GLSL ES 1.00): 5-Layer 3D POM + Swirling Sky + Glowing Sun/Moon + Cypress Sway + DoF -->
-    <script id="fs" type="x-shader/x-fragment">
-        precision highp float;
+    // ---------------------------------------------------------------- 工具
 
-        uniform sampler2D uFallbackTex;
-        uniform sampler2D uOriginalTex;
-        uniform float uOriginalMix;      // 0.0 -> 1.0 smooth cross-fade into authentic 1889 painting
-        uniform vec2 uResolution;
-        uniform vec2 uImageSize;
-        uniform vec2 uTexelSize;
-        uniform float uTime;             // Strictly wrapped [0.0, 20.0)
-        uniform vec2 uMouse;             // Smoothed normalized mouse [-1.0, 1.0]
+    function rand(a, b) {
+        return a + Math.random() * (b - a);
+    }
 
-        varying vec2 vScreenUv;
+    function clamp(v, lo, hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
 
-        const float PI = 3.14159265359;
-        const float TWO_PI = 6.28318530718;
-        const float LOOP_PERIOD = 20.0;
+    function pick(arr) {
+        return arr[Math.floor(Math.random() * arr.length) % arr.length];
+    }
 
-        float getLuma(vec3 c) {
-            return dot(c, vec3(0.2126, 0.7152, 0.0722));
-        }
+    // 圆头短笔触（油画笔触）
+    function brush(c, x, y, ang, len, wid, color, alpha) {
+        var r = Math.max(0.35, wid * 0.5);
+        var half = Math.max(r, len * 0.5);
+        c.save();
+        c.translate(x, y);
+        c.rotate(ang);
+        c.globalAlpha = alpha;
+        c.fillStyle = color;
+        c.beginPath();
+        c.moveTo(-half + r, -r);
+        c.lineTo(half - r, -r);
+        c.arc(half - r, 0, r, -Math.PI * 0.5, Math.PI * 0.5, false);
+        c.lineTo(-half + r, r);
+        c.arc(-half + r, 0, r, Math.PI * 0.5, Math.PI * 1.5, false);
+        c.closePath();
+        c.fill();
+        c.restore();
+    }
 
-        // Sample blended painting texture (instant fallback -> seamless fade to authentic 1889 original)
-        vec3 samplePaint(vec2 uv) {
-            vec2 cuv = clamp(uv, vec2(0.001), vec2(0.999));
-            vec3 c0 = texture2D(uFallbackTex, cuv).rgb;
-            if (uOriginalMix <= 0.001) return c0;
-            vec3 c1 = texture2D(uOriginalTex, cuv).rgb;
-            return mix(c0, c1, uOriginalMix);
-        }
+    function mountainY(u) {
+        return 0.635
+            - 0.034 * Math.sin(u * 7.6 - 1.05)
+            - 0.020 * Math.cos(u * 14.2 + 0.45)
+            - 0.044 * Math.exp(-Math.pow((u - 0.78) / 0.16, 2));
+    }
 
-        // ---------------------------------------------------------------------
-        // 1. 16:9 Full-Bleed Aspect-Preserving Cover Framing (offsetY ~ -0.035)
-        // ---------------------------------------------------------------------
-        vec2 getFramedUv(vec2 screenUv) {
-            float viewAspect = uResolution.x / max(uResolution.y, 1.0);
-            float imgAspect  = uImageSize.x / max(uImageSize.y, 1.0);
+    function sCurveY(u) {
+        return 0.395 - 0.050 * Math.sin((u - 0.15) * 8.2);
+    }
 
-            vec2 scale = vec2(1.0);
-            if (viewAspect > imgAspect) {
-                scale.y = imgAspect / viewAspect;
-            } else {
-                scale.x = viewAspect / imgAspect;
-            }
+    var STARS = [
+        [0.08, 0.14, 1.00], [0.21, 0.11, 0.92], [0.36, 0.08, 0.96],
+        [0.48, 0.16, 1.00], [0.62, 0.08, 0.88], [0.74, 0.14, 0.95],
+        [0.58, 0.28, 0.90], [0.28, 0.30, 0.86], [0.41, 0.43, 0.82],
+        [0.15, 0.35, 0.84]
+    ];
 
-            // Slight overscan (1.055) so strong 3D parallax never reveals edges
-            scale /= 1.055;
+    var MOON_X = 0.86;
+    var MOON_Y = 0.17;
 
-            // Shift slightly upward (-0.035) to keep moon, swirls, village & cypress balanced
-            vec2 center = vec2(0.5, 0.465);
-            return center + (screenUv - 0.5) * scale;
-        }
+    // ---------------------------------------------------------------- 场景绘制（同一构图，两档精度）
 
-        // ---------------------------------------------------------------------
-        // 2. Semantic + Color-Refined Compositional Masks & 5-Layer Depth Map
-        // ---------------------------------------------------------------------
-        float getMountainHorizonY(float x) {
-            // Rolling Alpilles mountain ridge contour across y ~ 0.56..0.68
-            return 0.635
-                 - 0.034 * sin(x * 7.6 - 1.05)
-                 - 0.020 * cos(x * 14.2 + 0.45)
-                 - 0.044 * exp(-pow((x - 0.78) / 0.16, 2.0));
-        }
+    // fine=true：1600x900 细腻油画；fine=false：160x90 粗像素画（最近邻放大 10 倍）
 
-        float getCypressMask(vec2 uv, vec3 col) {
-            float x = uv.x;
-            float y = uv.y;
+    function drawScene(c, w, h, fine) {
+        var k = fine ? 1 : 0.26;                  // 笔触尺寸系数
+        var S = function (v) { return v * k; };
 
-            // Broad left-foreground flame silhouette (x ~ 0.03..0.28, y = 1.0 up to 0.05..0.20)
-            float mainSpineX = 0.148 + sin(y * 5.4) * 0.015 + (1.0 - y) * 0.018;
-            float mainHalfW  = mix(0.016, 0.118, pow(clamp(y, 0.0, 1.0), 0.76));
-            float mainFlame  = (1.0 - smoothstep(mainHalfW * 0.55, mainHalfW * 1.15, abs(x - mainSpineX)))
-                             * smoothstep(0.035, 0.095, y);
+        var DARK = ['#16305f', '#1d4285', '#23518d'];
+        var MID = ['#2a5f9e', '#3572b3', '#427fbd'];
+        var LIGHT = ['#5f9acb', '#7fb5d8', '#9cc7e0'];
+        var PALE = ['#c6dcd8', '#d9e2c6', '#e8dc9e'];
+        var GLOW = ['#f0df9d', '#fff0b8'];
 
-            // Secondary right flame tongue peaking around (0.215, 0.18)
-            float secSpineX = 0.215 - (y - 0.18) * 0.045;
-            float secHalfW  = mix(0.012, 0.052, clamp((y - 0.16) * 1.6, 0.0, 1.0));
-            float secFlame  = (1.0 - smoothstep(secHalfW * 0.50, secHalfW * 1.15, abs(x - secSpineX)))
-                            * smoothstep(0.15, 0.23, y);
-
-            // Lower-left cypress bush base
-            float baseMass = (1.0 - smoothstep(0.19, 0.295, x - (y - 0.72) * 0.16))
-                           * smoothstep(0.55, 0.78, y);
-
-            float geo = clamp(max(max(mainFlame, secFlame), baseMass), 0.0, 1.0);
-            geo *= (1.0 - smoothstep(0.26, 0.32, x));
-
-            // Refine tightly against real painting darkness / low-luminance brushwork
-            float luma = getLuma(col);
-            float darkTone = 1.0 - smoothstep(0.16, 0.42, luma);
-            float lowBlue  = 1.0 - smoothstep(0.07, 0.25, col.b - max(col.r, col.g));
-            float paintSeg = clamp(darkTone * 0.78 + lowBlue * 0.42, 0.0, 1.0);
-
-            return clamp(geo * mix(0.12, 1.0, paintSeg), 0.0, 1.0);
+        function skyAngleAt(u, v) {
+            var a1 = Math.atan2(v - 0.36, u - 0.49) + Math.PI * 0.5;
+            var a2 = Math.atan2(v - 0.43, u - 0.66) - Math.PI * 0.5;
+            var d1 = (u - 0.49) * (u - 0.49) + (v - 0.36) * (v - 0.36);
+            var d2 = (u - 0.66) * (u - 0.66) + (v - 0.43) * (v - 0.43);
+            var w1 = Math.exp(-d1 / 0.044) * 1.75;
+            var w2 = Math.exp(-d2 / 0.020) * 1.15;
+            var slope = -0.050 * 8.2 * Math.cos((u - 0.15) * 8.2);
+            var aS = Math.atan2(slope, 1);
+            var band = Math.exp(-Math.pow((v - sCurveY(u)) / 0.11, 2)) * (u < 0.95 ? 1 : 0.4);
+            var wS = band * 1.35;
+            var vx = Math.cos(a1) * w1 + Math.cos(a2) * w2 + Math.cos(aS) * wS + 0.85;
+            var vy = Math.sin(a1) * w1 + Math.sin(a2) * w2 + Math.sin(aS) * wS + 0.10;
+            return Math.atan2(vy, vx);
         }
 
-        float getSteepleMask(vec2 uv, vec3 col) {
-            // Church spire at x ~ 0.565..0.592, y ~ 0.50..0.76
-            float y = uv.y;
-            float t = clamp((y - 0.50) / 0.26, 0.0, 1.0);
-            float halfW = mix(0.003, 0.018, t);
-            float spire = (1.0 - smoothstep(halfW * 0.5, halfW * 1.35, abs(uv.x - 0.578)))
-                        * smoothstep(0.495, 0.520, y)
-                        * (1.0 - smoothstep(0.74, 0.78, y));
-
-            float luma = getLuma(col);
-            float darkRefine = 1.0 - smoothstep(0.28, 0.58, luma);
-            return spire * mix(0.35, 1.0, darkRefine);
+        function brightnessAt(u, v) {
+            var d1 = Math.sqrt((u - 0.49) * (u - 0.49) + (v - 0.36) * (v - 0.36));
+            var d2 = Math.sqrt((u - 0.66) * (u - 0.66) + (v - 0.43) * (v - 0.43));
+            var band = Math.exp(-Math.pow((v - sCurveY(u)) / 0.10, 2));
+            var core = Math.max(Math.exp(-Math.pow(d1 / 0.085, 2)),
+                Math.exp(-Math.pow(d2 / 0.060, 2)) * 0.9);
+            return clamp(core * 0.85 + band * 0.55 + 0.10, 0, 1);
         }
 
-        // 5-Layer Depth Map:
-        // Layer 1 (0.00-0.08): Deepest night sky, distant stars & sun/moon
-        // Layer 2 (0.14-0.26): Mid-sky swirling cloud bands
-        // Layer 3 (0.36-0.48): Rolling Alpilles mountain ridge
-        // Layer 4 (0.58-0.74): Saint-Remy village, foreground hills & church spire
-        // Layer 5 (0.90-1.00): Foreground cypress tree
-        float getDepth(vec2 uv, vec3 col) {
-            float luma = getLuma(col);
+        // ---- 1. 天空底色
+        var sky = c.createLinearGradient(0, 0, 0, h * 0.74);
+        sky.addColorStop(0.00, '#0a1836');
+        sky.addColorStop(0.32, '#12305f');
+        sky.addColorStop(0.66, '#1f5090');
+        sky.addColorStop(1.00, '#4e83ab');
+        c.fillStyle = sky;
+        c.fillRect(0, 0, w, h);
 
-            // Layer 1: Deepest cosmos
-            float depth = 0.04;
-
-            // Layer 2: Mid-sky swirling cloud bands (mid-bright cyan/blue swirls across y ~ 0.20..0.54)
-            float swirlBand = exp(-pow((uv.y - (0.39 - 0.04 * sin((uv.x - 0.16) * 8.0))) / 0.14, 2.0));
-            float cloudLift = swirlBand * smoothstep(0.22, 0.62, luma) * (1.0 - smoothstep(0.54, 0.64, uv.y));
-            depth = mix(depth, 0.22, clamp(cloudLift, 0.0, 1.0));
-
-            // Layer 3: Rolling Alpilles mountains (0.36 - 0.48)
-            float horizonY = getMountainHorizonY(uv.x);
-            float mtnMask = smoothstep(horizonY - 0.018, horizonY + 0.022, uv.y);
-            float mtnDepth = mix(0.36, 0.48, clamp((uv.y - horizonY) * 6.5, 0.0, 1.0));
-            depth = mix(depth, mtnDepth, mtnMask);
-
-            // Layer 4: Saint-Remy village & foreground hills (0.58 - 0.74)
-            float villageY = 0.715 + 0.014 * sin(uv.x * 8.5);
-            float villageMask = smoothstep(villageY - 0.022, villageY + 0.026, uv.y);
-            float villageDepth = mix(0.58, 0.74, clamp((uv.y - villageY) * 3.8, 0.0, 1.0));
-            depth = mix(depth, villageDepth, villageMask);
-
-            // Church spire sits in Layer 4 (~0.66)
-            float steepleMask = getSteepleMask(uv, col);
-            depth = max(depth, steepleMask * 0.66);
-
-            // Layer 5: Foreground cypress tree (0.90 - 1.00)
-            float cypressMask = getCypressMask(uv, col);
-            float cypressDepth = mix(0.90, 1.00, clamp(uv.y * 0.55 + 0.45, 0.0, 1.0));
-            depth = mix(depth, cypressDepth, cypressMask);
-
-            return depth;
+        // ---- 2. 底层宽笔触铺色
+        var baseCount = fine ? 1000 : 220;
+        for (var i = 0; i < baseCount; i++) {
+            var u = Math.random();
+            var v = Math.pow(Math.random(), 1.05) * 0.66;
+            var ang = skyAngleAt(u, v);
+            var br = brightnessAt(u, v);
+            var col = br > 0.62 ? pick(PALE) : (br > 0.36 ? pick(LIGHT) : (br > 0.18 ? pick(MID) : pick(DARK)));
+            brush(c, u * w, v * h, ang + rand(-0.18, 0.18),
+                S(rand(38, 92)), S(rand(9, 20)), col, rand(0.16, 0.34) * (fine ? 1 : 1.3));
         }
 
-        // ---------------------------------------------------------------------
-        // 3. Analytical 2D Sky Vortex Velocity Field (Strictly Sky Only)
-        // ---------------------------------------------------------------------
-        vec2 addVortex(vec2 uv, vec2 center, float radius, float strength, float dir) {
-            vec2 d = uv - center;
-            float dist2 = dot(d, d);
-            float dist = sqrt(dist2) + 0.0001;
-            float w = exp(-dist2 / (radius * radius));
-            vec2 tang = vec2(-d.y, d.x) / dist * dir;
-            return tang * w * strength;
-        }
-
-        vec2 getSkyVelocity(vec2 uv) {
-            vec2 vel = vec2(0.0);
-
-            // Primary iconic central vortex at (0.49, 0.36)
-            vel += addVortex(uv, vec2(0.49, 0.36), 0.145, 1.25, -1.0);
-            // Counter-swirling hook vortex at (0.66, 0.43)
-            vel += addVortex(uv, vec2(0.66, 0.43), 0.095, 1.05,  1.0);
-
-            // Sweeping S-curve central cloud river
-            float sCurveY = 0.39 - 0.048 * sin((uv.x - 0.15) * 8.2);
-            float sBand = exp(-pow((uv.y - sCurveY) / 0.115, 2.0))
-                        * smoothstep(0.08, 0.22, uv.x)
-                        * (1.0 - smoothstep(0.76, 0.92, uv.x));
-            vel += vec2(0.85, -0.26 * cos((uv.x - 0.15) * 8.2)) * sBand;
-
-            // Upper atmospheric current drifting from left toward the moon
-            float upperBand = exp(-pow((uv.y - 0.21) / 0.085, 2.0));
-            vel += vec2(0.55, 0.09 * sin(uv.x * 11.0)) * upperBand;
-
-            // Concentric eddies around the Moon/Sun, Venus, and major stars
-            vel += addVortex(uv, vec2(0.86, 0.17), 0.095, 0.65,  1.0); // Sun/Moon
-            vel += addVortex(uv, vec2(0.34, 0.62), 0.060, 0.55, -1.0); // Venus
-            vel += addVortex(uv, vec2(0.08, 0.14), 0.045, 0.42,  1.0);
-            vel += addVortex(uv, vec2(0.21, 0.11), 0.045, 0.42, -1.0);
-            vel += addVortex(uv, vec2(0.36, 0.08), 0.045, 0.42,  1.0);
-            vel += addVortex(uv, vec2(0.48, 0.16), 0.045, 0.42, -1.0);
-            vel += addVortex(uv, vec2(0.62, 0.08), 0.045, 0.42,  1.0);
-            vel += addVortex(uv, vec2(0.74, 0.14), 0.045, 0.42, -1.0);
-
-            return vel;
-        }
-
-        // ---------------------------------------------------------------------
-        // 4. Sobel Impasto Normal Extraction for Relief Moonlight
-        // ---------------------------------------------------------------------
-        vec3 computeImpastoNormal(vec2 uv) {
-            vec2 t = uTexelSize * 1.2;
-            float tl = getLuma(samplePaint(uv + vec2(-t.x, -t.y)));
-            float tc = getLuma(samplePaint(uv + vec2( 0.0, -t.y)));
-            float tr = getLuma(samplePaint(uv + vec2( t.x, -t.y)));
-            float ml = getLuma(samplePaint(uv + vec2(-t.x,  0.0)));
-            float mr = getLuma(samplePaint(uv + vec2( t.x,  0.0)));
-            float bl = getLuma(samplePaint(uv + vec2(-t.x,  t.y)));
-            float bc = getLuma(samplePaint(uv + vec2( 0.0,  t.y)));
-            float br = getLuma(samplePaint(uv + vec2( t.x,  t.y)));
-
-            float gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
-            float gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
-            return normalize(vec3(-gx * 2.4, -gy * 2.4, 1.0));
-        }
-
-        // Helper for star breathing glow at a specific anchor
-        float starGlow(vec2 uv, vec2 pos, float radius, float loopPhase, float phaseOffset) {
-            float d = length((uv - pos) * vec2(1.26, 1.0));
-            float core = exp(-(d * d) / (radius * radius));
-            float pulse = 0.65 + 0.35 * sin(loopPhase * 3.0 + phaseOffset);
-            return core * pulse;
-        }
-
-        void main() {
-            // Master seamless loop phase [0, 2*PI) strictly locked to 20.0s
-            float loopPhase = (uTime / LOOP_PERIOD) * TWO_PI;
-
-            // 1) 16:9 Cover Framed UV
-            vec2 baseUv = getFramedUv(vScreenUv);
-
-            // 2) Obvious 3D Perspective Camera Orbit (Lissajous figure-8) + Responsive Mouse Parallax
-            vec2 camOrbit = vec2(
-                sin(loopPhase * 1.0) * 0.85 + sin(loopPhase * 2.0) * 0.15,
-                cos(loopPhase * 1.0) * 0.50
-            );
-            // Pronounced parallax strength (0.024) for unmistakable near-to-far 3D separation
-            vec2 viewOffset = (camOrbit + uMouse * 0.95) * 0.024;
-
-            // 3) 16-Step Parallax Occlusion Mapping (POM) — constant integer loop for WebGL 1
-            const int STEPS = 16;
-            float layerStep = 1.0 / 16.0;
-            float currentLayer = 1.0;
-            vec2 deltaUv = viewOffset / 16.0;
-
-            vec2 currentUv = baseUv + viewOffset * 0.5;
-            float sampledDepth = getDepth(currentUv, samplePaint(currentUv));
-
-            for (int i = 0; i < 16; i++) {
-                if (currentLayer <= sampledDepth) {
-                    break;
-                }
-                currentUv -= deltaUv;
-                currentLayer -= layerStep;
-                sampledDepth = getDepth(currentUv, samplePaint(currentUv));
-            }
-
-            // Linear interpolation between final two steps for crisp foreground-over-sky edges
-            vec2 prevUv = currentUv + deltaUv;
-            float afterDepth  = sampledDepth - currentLayer;
-            float beforeDepth = getDepth(prevUv, samplePaint(prevUv)) - (currentLayer + layerStep);
-            float interpW = clamp(afterDepth / (afterDepth - beforeDepth + 0.0001), 0.0, 1.0);
-            vec2 pomUv = clamp(mix(currentUv, prevUv, interpW), vec2(0.001), vec2(0.999));
-
-            vec3 pomColor = samplePaint(pomUv);
-            float depth = getDepth(pomUv, pomColor);
-
-            // 4) Foreground Cypress Tree Gentle Wind Sway + Branch-Tip Rustle
-            float cypressMask = getCypressMask(pomUv, pomColor);
-            float heightWeight = pow(clamp(1.0 - pomUv.y, 0.0, 1.0), 1.55);
-            // Multi-harmonic periodic sway + delicate high-frequency tip shiver (all integer harmonics of 20s)
-            float mainSway = sin(loopPhase * 2.0 + pomUv.y * 5.2) * 0.0042
-                           + sin(loopPhase * 3.0 - pomUv.y * 8.5) * 0.0018;
-            float tipRustle = sin(loopPhase * 7.0 + pomUv.y * 24.0 + pomUv.x * 32.0) * 0.00085
-                            * smoothstep(0.35, 0.85, 1.0 - pomUv.y);
-            vec2 workUv = clamp(pomUv + vec2((mainSway + tipRustle) * heightWeight * cypressMask, 0.0),
-                                vec2(0.001), vec2(0.999));
-
-            vec3 color = samplePaint(workUv);
-
-            // 5) Swirling Clouds & Flowing Night Sky (Dual-Phase UV Advection, SKY ONLY)
-            float horizonY = getMountainHorizonY(workUv.x);
-            float aboveHorizon = 1.0 - smoothstep(horizonY - 0.025, horizonY + 0.015, workUv.y);
-            float steepleMask = getSteepleMask(workUv, color);
-            float skyMask = clamp(aboveHorizon * (1.0 - cypressMask) * (1.0 - steepleMask), 0.0, 1.0);
-
-            if (skyMask > 0.001) {
-                vec2 flow = getSkyVelocity(workUv) * skyMask;
-
-                // Strictly 3 full flow cycles per 20.0s master loop -> 100% seamless infinite loop
-                float flowTime = (uTime / LOOP_PERIOD) * 3.0;
-                float phase0 = fract(flowTime);
-                float phase1 = fract(flowTime + 0.5);
-                float blend  = abs(2.0 * phase0 - 1.0);
-
-                // Clearly visible yet tasteful brushstroke swirl amplitude (~0.028 UV)
-                float flowAmp = 0.028;
-                vec2 uv0 = clamp(workUv - flow * (phase0 - 0.5) * flowAmp, vec2(0.001), vec2(0.999));
-                vec2 uv1 = clamp(workUv - flow * (phase1 - 0.5) * flowAmp, vec2(0.001), vec2(0.999));
-
-                vec3 advected = mix(samplePaint(uv0), samplePaint(uv1), blend);
-                color = mix(color, advected, skyMask);
-            }
-
-            // 6) Subtle Optical Depth-of-Field (DoF) Bokeh on Extreme Depth Planes
-            // Midground focal plane breathes gently around depth ~0.46
-            float focalDepth = 0.46 + 0.06 * sin(loopPhase * 1.0);
-            float coc = abs(depth - focalDepth);
-            float blurAmt = smoothstep(0.24, 0.56, coc) * 0.42;
-            if (blurAmt > 0.01) {
-                vec2 bOff = uTexelSize * (2.2 + 2.5 * blurAmt);
-                vec3 bokeh = (
-                    samplePaint(workUv + vec2( bOff.x,  bOff.y)) +
-                    samplePaint(workUv + vec2(-bOff.x,  bOff.y)) +
-                    samplePaint(workUv + vec2( bOff.x, -bOff.y)) +
-                    samplePaint(workUv + vec2(-bOff.x, -bOff.y))
-                ) * 0.25;
-                color = mix(color, bokeh, blurAmt * 0.55);
-            }
-
-            // 7) Subtle Atmospheric Aerial Perspective (cool indigo mist on distant mountains)
-            float mtnMist = smoothstep(0.28, 0.42, depth) * (1.0 - smoothstep(0.46, 0.62, depth));
-            color = mix(color, vec3(0.11, 0.19, 0.36), mtnMist * 0.11);
-
-            // 8) Sobel Impasto Normal Relief Lighting from Pulsing Moonlight
-            float moonPulse = 0.5 + 0.5 * sin(loopPhase * 2.0);
-            vec3 normal = computeImpastoNormal(workUv);
-            vec3 lightDir = normalize(vec3(
-                0.55 + sin(loopPhase * 1.0) * 0.18 + uMouse.x * 0.14,
-                -0.42 + cos(loopPhase * 1.0) * 0.12 + uMouse.y * 0.10,
-                0.78
-            ));
-            vec3 viewDir = normalize(vec3(uMouse.x * 0.15, uMouse.y * 0.15, 1.0));
-            vec3 halfVec = normalize(lightDir + viewDir);
-
-            float diff = dot(normal, lightDir);
-            float relief = 1.0 + (diff - 0.78) * (0.24 + 0.06 * moonPulse);
-            float spec = pow(max(dot(normal, halfVec), 0.0), 26.0) * (0.075 + 0.03 * moonPulse);
-            color = color * relief + vec3(1.0, 0.94, 0.76) * spec;
-
-            // 9) Glowing Sun/Moon Corona, Rotating Soft Rays & Breathing Stars
-            if (skyMask > 0.02) {
-                // Sun/Moon at (0.86, 0.17)
-                vec2 moonPos = vec2(0.86, 0.17);
-                vec2 dm = (workUv - moonPos) * vec2(1.26, 1.0);
-                float distM = length(dm);
-                float angleM = atan(dm.y, dm.x);
-
-                // Warm pulsing golden corona
-                float coronaInner = exp(-(distM * distM) / (0.055 * 0.055));
-                float coronaOuter = exp(-(distM * distM) / (0.145 * 0.145));
-
-                // Subtle rotating soft radial light rays (integer harmonic rotation over 20s)
-                float rays = 0.5 + 0.5 * sin(angleM * 10.0 - loopPhase * 1.0)
-                                 * cos(angleM * 6.0 + loopPhase * 2.0);
-                float rayMask = exp(-distM * 7.5) * smoothstep(0.015, 0.055, distM) * rays;
-
-                float moonGlow = (coronaInner * 0.34 + coronaOuter * 0.16 + rayMask * 0.14)
-                               * (0.78 + 0.34 * moonPulse) * skyMask;
-                color += vec3(1.0, 0.84, 0.38) * moonGlow;
-
-                // Bright Venus at (0.34, 0.62) + 10 major stars with harmonic phase offsets
-                float stars = 0.0;
-                stars += starGlow(workUv, vec2(0.34, 0.62), 0.042, loopPhase, 0.4) * 0.36; // Venus
-                stars += starGlow(workUv, vec2(0.08, 0.14), 0.028, loopPhase, 1.1) * 0.24;
-                stars += starGlow(workUv, vec2(0.21, 0.11), 0.028, loopPhase, 2.3) * 0.24;
-                stars += starGlow(workUv, vec2(0.36, 0.08), 0.026, loopPhase, 3.5) * 0.22;
-                stars += starGlow(workUv, vec2(0.48, 0.16), 0.030, loopPhase, 4.2) * 0.26;
-                stars += starGlow(workUv, vec2(0.62, 0.08), 0.026, loopPhase, 5.1) * 0.22;
-                stars += starGlow(workUv, vec2(0.74, 0.14), 0.028, loopPhase, 0.9) * 0.24;
-                stars += starGlow(workUv, vec2(0.58, 0.28), 0.028, loopPhase, 2.8) * 0.24;
-                stars += starGlow(workUv, vec2(0.28, 0.30), 0.028, loopPhase, 4.7) * 0.22;
-                stars += starGlow(workUv, vec2(0.41, 0.43), 0.026, loopPhase, 1.8) * 0.20;
-                stars += starGlow(workUv, vec2(0.15, 0.35), 0.026, loopPhase, 3.1) * 0.20;
-
-                // Real-time luminance & warm-yellow pixel chroma boost for authentic brushstroke sparkle
-                float luma = getLuma(color);
-                float warmYellow = smoothstep(0.56, 0.85, luma)
-                                 * smoothstep(-0.04, 0.24, color.r + color.g * 0.5 - color.b);
-                float paintShimmer = warmYellow * (0.06 + 0.09 * (0.5 + 0.5 * sin(loopPhase * 4.0 + workUv.x * 18.0 + workUv.y * 12.0)));
-
-                color += vec3(1.0, 0.92, 0.64) * (stars + paintShimmer) * skyMask;
-            }
-
-            // 10) Warm Flickering Candlelight on Village Cottage Windows (y > 0.72)
-            float villageZone = smoothstep(0.71, 0.76, workUv.y) * (1.0 - cypressMask);
-            if (villageZone > 0.01) {
-                float candleMask = smoothstep(0.42, 0.70, color.r)
-                                 * smoothstep(0.30, 0.60, color.g)
-                                 * (1.0 - smoothstep(0.28, 0.52, color.b));
-                float flicker = 0.5 + 0.5 * sin(loopPhase * 5.0 + workUv.x * 90.0)
-                                    * cos(loopPhase * 3.0 + workUv.y * 50.0);
-                color += vec3(1.0, 0.78, 0.32) * candleMask * villageZone * (0.08 + 0.16 * flicker);
-            }
-
-            gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
-        }
-    </script>
-
-    <script>
-        (function () {
-            'use strict';
-
-            // 兼容 Android 7~10 等旧版 System WebView（Chrome < 99 缺少 ctx.roundRect）
-            if (typeof CanvasRenderingContext2D !== 'undefined'
-                    && typeof CanvasRenderingContext2D.prototype.roundRect !== 'function') {
-                CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, r) {
-                    var rad = (typeof r === 'number') ? r : 0;
-                    if (w < 2 * rad) rad = w * 0.5;
-                    if (h < 2 * rad) rad = h * 0.5;
-                    this.moveTo(x + rad, y);
-                    this.arcTo(x + w, y, x + w, y + h, rad);
-                    this.arcTo(x + w, y + h, x, y + h, rad);
-                    this.arcTo(x, y + h, x, y, rad);
-                    this.arcTo(x, y, x + w, y, rad);
-                    this.closePath();
-                    return this;
-                };
-            }
-
-            const LOOP_PERIOD = 20.0;
-            const canvas = document.getElementById('wallpaper-canvas');
-            const offlineHint = document.getElementById('offline-hint');
-            const offlineHintClose = document.getElementById('offline-hint-close');
-            const localFileInput = document.getElementById('local-file-input');
-
-            // -----------------------------------------------------------------
-            // 1. Immediate Painterly Fallback Canvas (1600x1266)
-            //    Guarantees Frame 0 is rich, recognizable Starry Night — NEVER black
-            // -----------------------------------------------------------------
-            function createPainterlyFallbackCanvas() {
-                const W = 1600;
-                const H = 1266;
-                const c = document.createElement('canvas');
-                c.width = W;
-                c.height = H;
-                const ctx = c.getContext('2d');
-
-                // Deep cobalt-to-cerulean night sky base
-                const skyGrad = ctx.createLinearGradient(0, 0, 0, H * 0.72);
-                skyGrad.addColorStop(0.0, '#132757');
-                skyGrad.addColorStop(0.45, '#1d4282');
-                skyGrad.addColorStop(0.78, '#2d619e');
-                skyGrad.addColorStop(1.0, '#6a9ab8');
-                ctx.fillStyle = skyGrad;
-                ctx.fillRect(0, 0, W, H);
-
-                // Helper: short impasto dashed brushstroke
-                function strokeDash(x, y, angle, len, width, color) {
-                    ctx.save();
-                    ctx.translate(x, y);
-                    ctx.rotate(angle);
-                    ctx.fillStyle = color;
-                    ctx.beginPath();
-                    ctx.roundRect(-len * 0.5, -width * 0.5, len, width, width * 0.45);
-                    ctx.fill();
-                    ctx.restore();
-                }
-
-                // Sky swirling brushstroke field
-                const skyPalette = ['#183770', '#245294', '#3872b0', '#5b95c4', '#9bc2d6', '#10244d', '#d9c579'];
-                for (let i = 0; i < 3600; i++) {
-                    const u = Math.random();
-                    const v = Math.random() * 0.68;
-                    const x = u * W;
-                    const y = v * H;
-
-                    // Compute tangent angle matching iconic double vortex + S-wave
-                    let vx = 0.6;
-                    let vy = -0.18 * Math.cos((u - 0.15) * 8.2);
-
-                    const d1x = u - 0.49, d1y = v - 0.36;
-                    const r1 = Math.hypot(d1x, d1y) + 0.001;
-                    const w1 = Math.exp(-(r1 * r1) / 0.022);
-                    vx += (d1y / r1) * w1 * 2.2;
-                    vy += (-d1x / r1) * w1 * 2.2;
-
-                    const d2x = u - 0.66, d2y = v - 0.43;
-                    const r2 = Math.hypot(d2x, d2y) + 0.001;
-                    const w2 = Math.exp(-(r2 * r2) / 0.011);
-                    vx += (-d2y / r2) * w2 * 1.8;
-                    vy += (d2x / r2) * w2 * 1.8;
-
-                    const angle = Math.atan2(vy, vx);
-                    const isSwirl = (w1 + w2) > 0.25 || Math.abs(v - (0.39 - 0.048 * Math.sin((u - 0.15) * 8.2))) < 0.08;
-                    const col = isSwirl
-                        ? skyPalette[Math.floor(Math.random() * 5) + 1]
-                        : skyPalette[Math.floor(Math.random() * 4)];
-                    strokeDash(x, y, angle, 22 + Math.random() * 26, 5 + Math.random() * 6, col);
-                }
-
-                // Golden Crescent Moon/Sun at (0.86, 0.17) + Concentric Halo
-                function drawStarHalo(u, v, radius, isMoon) {
-                    const cx = u * W;
-                    const cy = v * H;
-                    const rings = isMoon ? 7 : 4;
-                    for (let r = rings; r >= 1; r--) {
-                        const rad = radius * (r / rings);
-                        const count = Math.max(10, Math.floor(rad * 0.45));
-                        const col = r === 1 ? '#fff4b8' : (r <= 2 ? '#f5cf58' : (r <= 4 ? '#d9b54a' : '#8cb3c9'));
-                        for (let k = 0; k < count; k++) {
-                            const a = (k / count) * Math.PI * 2 + r * 0.3;
-                            strokeDash(cx + Math.cos(a) * rad, cy + Math.sin(a) * rad, a + Math.PI * 0.5, 18, 7, col);
-                        }
-                    }
-                    ctx.fillStyle = '#ffdf5e';
-                    ctx.beginPath();
-                    ctx.arc(cx, cy, isMoon ? 42 : 16, 0, Math.PI * 2);
-                    ctx.fill();
-                    if (isMoon) {
-                        ctx.fillStyle = '#e89b2c';
-                        ctx.beginPath();
-                        ctx.arc(cx - 10, cy - 4, 28, 0, Math.PI * 2);
-                        ctx.fill();
-                    }
-                }
-
-                drawStarHalo(0.86, 0.17, 135, true);  // Moon/Sun
-                drawStarHalo(0.34, 0.62, 62, false);  // Venus
-                const starCoords = [
-                    [0.08, 0.14], [0.21, 0.11], [0.36, 0.08], [0.48, 0.16],
-                    [0.62, 0.08], [0.74, 0.14], [0.58, 0.28], [0.28, 0.30],
-                    [0.41, 0.43], [0.15, 0.35]
-                ];
-                starCoords.forEach(([su, sv]) => drawStarHalo(su, sv, 44, false));
-
-                // Alpilles Mountain Ridge
-                ctx.beginPath();
-                ctx.moveTo(0, H);
-                for (let x = 0; x <= W; x += 12) {
-                    const u = x / W;
-                    const hy = 0.635 - 0.034 * Math.sin(u * 7.6 - 1.05) - 0.020 * Math.cos(u * 14.2 + 0.45) - 0.044 * Math.exp(-Math.pow((u - 0.78) / 0.16, 2));
-                    ctx.lineTo(x, hy * H);
-                }
-                ctx.lineTo(W, H);
-                ctx.closePath();
-                ctx.fillStyle = '#1b2e52';
-                ctx.fill();
-
-                // Village & Foreground Hills
-                ctx.fillStyle = '#132038';
-                ctx.fillRect(0, H * 0.72, W, H * 0.28);
-
-                // Saint-Remy Cottages + Warm Candlelight Windows
-                for (let i = 0; i < 18; i++) {
-                    const bx = W * (0.28 + i * 0.038 + (Math.random() - 0.5) * 0.015);
-                    const by = H * (0.74 + Math.random() * 0.14);
-                    const bw = 38 + Math.random() * 34;
-                    const bh = 30 + Math.random() * 28;
-                    ctx.fillStyle = '#1d3254';
-                    ctx.fillRect(bx, by, bw, bh);
-                    ctx.fillStyle = '#0e1a30';
-                    ctx.beginPath();
-                    ctx.moveTo(bx - 4, by);
-                    ctx.lineTo(bx + bw * 0.5, by - 18);
-                    ctx.lineTo(bx + bw + 4, by);
-                    ctx.closePath();
-                    ctx.fill();
-                    if (Math.random() > 0.35) {
-                        ctx.fillStyle = '#f5c64c';
-                        ctx.fillRect(bx + bw * 0.35, by + bh * 0.35, 9, 11);
-                    }
-                }
-
-                // Church Steeple (x ~ 0.578, y ~ 0.50..0.78)
-                ctx.fillStyle = '#172847';
-                ctx.beginPath();
-                ctx.moveTo(W * 0.578, H * 0.50);
-                ctx.lineTo(W * 0.594, H * 0.76);
-                ctx.lineTo(W * 0.562, H * 0.76);
-                ctx.closePath();
-                ctx.fill();
-
-                // Foreground Flame-like Cypress Tree on Left
-                ctx.fillStyle = '#141e18';
-                ctx.beginPath();
-                ctx.moveTo(W * 0.02, H);
-                ctx.quadraticCurveTo(W * 0.08, H * 0.48, W * 0.155, H * 0.05);
-                ctx.quadraticCurveTo(W * 0.19, H * 0.22, W * 0.218, H * 0.17);
-                ctx.quadraticCurveTo(W * 0.23, H * 0.48, W * 0.285, H);
-                ctx.closePath();
-                ctx.fill();
-
-                // Olive-umber highlights inside cypress
-                for (let i = 0; i < 420; i++) {
-                    const y = H * (0.08 + Math.random() * 0.90);
-                    const t = y / H;
-                    const cx = W * (0.148 + Math.sin(t * 5.4) * 0.015 + (1 - t) * 0.018);
-                    const spread = W * (0.015 + 0.095 * Math.pow(t, 0.8));
-                    const x = cx + (Math.random() - 0.5) * spread * 1.4;
-                    strokeDash(x, y, -Math.PI * 0.45 + (Math.random() - 0.5) * 0.35, 28, 7,
-                        Math.random() > 0.5 ? '#1f2e1e' : '#2e2618');
-                }
-
-                return c;
-            }
-
-            // -----------------------------------------------------------------
-            // 2. Shared State (Mouse, Original Painting Loading, Fallback Mode)
-            // -----------------------------------------------------------------
-            const fallbackCanvas = createPainterlyFallbackCanvas();
-            let activeOriginalCanvas = null;
-            let originalLoaded = false;
-            let originalLoadStart = 0;
-            let originalMix = 0.0;
-            let imageW = fallbackCanvas.width;
-            let imageH = fallbackCanvas.height;
-
-            const targetMouse = { x: 0, y: 0 };
-            const smoothMouse = { x: 0, y: 0 };
-
-            window.addEventListener('pointermove', (e) => {
-                targetMouse.x = (e.clientX / Math.max(window.innerWidth, 1)) * 2.0 - 1.0;
-                targetMouse.y = (e.clientY / Math.max(window.innerHeight, 1)) * 2.0 - 1.0;
-            });
-
-            // -----------------------------------------------------------------
-            // 3. WebGL 1 Setup (Strict ES 1.00, NPOT-safe, Automatic 2D Fallback)
-            // -----------------------------------------------------------------
-            let gl = null;
-            let glProgram = null;
-            let glFallbackTex = null;
-            let glOriginalTex = null;
-            let uniforms = {};
-            let useCanvas2DFallback = false;
-            let ctx2d = null;
-
-            function createSafeGLTexture(glCtx, source) {
-                const tex = glCtx.createTexture();
-                glCtx.bindTexture(glCtx.TEXTURE_2D, tex);
-                // Strictly NPOT-safe in WebGL 1: CLAMP_TO_EDGE + LINEAR, NEVER generateMipmap
-                glCtx.texParameteri(glCtx.TEXTURE_2D, glCtx.TEXTURE_WRAP_S, glCtx.CLAMP_TO_EDGE);
-                glCtx.texParameteri(glCtx.TEXTURE_2D, glCtx.TEXTURE_WRAP_T, glCtx.CLAMP_TO_EDGE);
-                glCtx.texParameteri(glCtx.TEXTURE_2D, glCtx.TEXTURE_MIN_FILTER, glCtx.LINEAR);
-                glCtx.texParameteri(glCtx.TEXTURE_2D, glCtx.TEXTURE_MAG_FILTER, glCtx.LINEAR);
-                glCtx.pixelStorei(glCtx.UNPACK_FLIP_Y_WEBGL, false);
-                glCtx.texImage2D(glCtx.TEXTURE_2D, 0, glCtx.RGBA, glCtx.RGBA, glCtx.UNSIGNED_BYTE, source);
-                return tex;
-            }
-
-            function initWebGL() {
-                try {
-                    gl = canvas.getContext('webgl', { antialias: true, alpha: false, powerPreference: 'high-performance' })
-                      || canvas.getContext('experimental-webgl', { antialias: true, alpha: false });
-                    if (!gl) return false;
-
-                    function compile(type, src) {
-                        const sh = gl.createShader(type);
-                        gl.shaderSource(sh, src);
-                        gl.compileShader(sh);
-                        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-                            console.warn('WebGL shader compile failed:', gl.getShaderInfoLog(sh));
-                            gl.deleteShader(sh);
-                            return null;
-                        }
-                        return sh;
-                    }
-
-                    const vs = compile(gl.VERTEX_SHADER, document.getElementById('vs').textContent);
-                    const fs = compile(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent);
-                    if (!vs || !fs) return false;
-
-                    glProgram = gl.createProgram();
-                    gl.attachShader(glProgram, vs);
-                    gl.attachShader(glProgram, fs);
-                    gl.linkProgram(glProgram);
-                    if (!gl.getProgramParameter(glProgram, gl.LINK_STATUS)) {
-                        console.warn('WebGL program link failed:', gl.getProgramInfoLog(glProgram));
-                        return false;
-                    }
-                    gl.useProgram(glProgram);
-
-                    const buf = gl.createBuffer();
-                    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-                    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-                        -1, -1,  1, -1, -1,  1,
-                        -1,  1,  1, -1,  1,  1
-                    ]), gl.STATIC_DRAW);
-
-                    const aPos = gl.getAttribLocation(glProgram, 'aPos');
-                    gl.enableVertexAttribArray(aPos);
-                    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
-
-                    uniforms = {
-                        uFallbackTex: gl.getUniformLocation(glProgram, 'uFallbackTex'),
-                        uOriginalTex: gl.getUniformLocation(glProgram, 'uOriginalTex'),
-                        uOriginalMix: gl.getUniformLocation(glProgram, 'uOriginalMix'),
-                        uResolution:  gl.getUniformLocation(glProgram, 'uResolution'),
-                        uImageSize:   gl.getUniformLocation(glProgram, 'uImageSize'),
-                        uTexelSize:   gl.getUniformLocation(glProgram, 'uTexelSize'),
-                        uTime:        gl.getUniformLocation(glProgram, 'uTime'),
-                        uMouse:       gl.getUniformLocation(glProgram, 'uMouse')
-                    };
-
-                    // Upload immediate fallback texture on both units so frame 0 is 100% valid
-                    glFallbackTex = createSafeGLTexture(gl, fallbackCanvas);
-                    glOriginalTex = createSafeGLTexture(gl, fallbackCanvas);
-
-                    gl.uniform2f(uniforms.uImageSize, imageW, imageH);
-                    gl.uniform2f(uniforms.uTexelSize, 1.0 / imageW, 1.0 / imageH);
-                    return true;
-                } catch (err) {
-                    console.warn('WebGL init error, activating Canvas 2D fallback:', err);
-                    return false;
-                }
-            }
-
-            if (!initWebGL()) {
-                useCanvas2DFallback = true;
-                ctx2d = canvas.getContext('2d');
-            }
-
-            // -----------------------------------------------------------------
-            // 4. Bulletproof Multi-Source Authentic 1889 Original Painting Loader
-            //    Safe <= 2048px offscreen canvas + CORS pixel check + smooth fade
-            // -----------------------------------------------------------------
-            function acceptOriginalImage(img) {
-                try {
-                    const natW = img.naturalWidth || img.width;
-                    const natH = img.naturalHeight || img.height;
-                    if (!natW || natW <= 400 || !natH) return false;
-
-                    // Cap longest side at <= 2048px for guaranteed GPU compatibility
-                    const MAX_DIM = 2048;
-                    let drawW = natW;
-                    let drawH = natH;
-                    if (Math.max(drawW, drawH) > MAX_DIM) {
-                        const s = MAX_DIM / Math.max(drawW, drawH);
-                        drawW = Math.round(drawW * s);
-                        drawH = Math.round(drawH * s);
-                    }
-
-                    const off = document.createElement('canvas');
-                    off.width = drawW;
-                    off.height = drawH;
-                    const octx = off.getContext('2d');
-                    octx.drawImage(img, 0, 0, drawW, drawH);
-
-                    // Verify non-tainted CORS readability before uploading to WebGL
-                    octx.getImageData(0, 0, 1, 1);
-
-                    activeOriginalCanvas = off;
-                    imageW = drawW;
-                    imageH = drawH;
-
-                    if (gl && glOriginalTex) {
-                        gl.bindTexture(gl.TEXTURE_2D, glOriginalTex);
-                        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-                        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, off);
-                        gl.uniform2f(uniforms.uImageSize, imageW, imageH);
-                        gl.uniform2f(uniforms.uTexelSize, 1.0 / imageW, 1.0 / imageH);
-                    }
-
-                    originalLoaded = true;
-                    originalLoadStart = performance.now();
-                    offlineHint.style.display = 'none';
-                    return true;
-                } catch (e) {
-                    return false;
-                }
-            }
-
-            const PAINTING_MIRRORS = [
-                'https://upload.wikimedia.org/wikipedia/commons/thumb/e/ea/Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg/1280px-Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg',
-                'https://wsrv.nl/?url=upload.wikimedia.org/wikipedia/commons/thumb/e/ea/Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg/1280px-Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg&w=1920&output=jpg&q=92',
-                'https://wsrv.nl/?url=www.moma.org/media/W1siZiIsIjQ2NzUxNyJdLFsicCIsImNvbnZlcnQiLCItcXVhbGl0eSA5MCAtcmVzaXplIDIwMDB4MjAwMFx1MDAzZSJdXQ.jpg&w=1920&output=jpg&q=92',
-                'https://upload.wikimedia.org/wikipedia/commons/thumb/e/ea/Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg/960px-Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg'
-            ];
-
-            let hintDismissed = true;
-
-            function loadAuthenticPaintingMirrors() {
-                let resolved = false;
-                let failedCount = 0;
-
-                // Race all mirrors in parallel; first valid non-tainted original wins
-                PAINTING_MIRRORS.forEach((url) => {
-                    const img = new Image();
-                    img.crossOrigin = 'anonymous';
-                    img.onload = () => {
-                        if (resolved) return;
-                        if (acceptOriginalImage(img)) {
-                            resolved = true;
-                        } else {
-                            failedCount++;
-                        }
-                    };
-                    img.onerror = () => {
-                        failedCount++;
-                    };
-                    img.src = url;
-                });
-
-                // Only if ALL remote mirrors fail after 6 seconds, show discreet corner hint
-                setTimeout(() => {
-                    if (!originalLoaded && !hintDismissed) {
-                        offlineHint.style.display = 'flex';
-                    }
-                }, 6000);
-            }
-
-            // Local file drag-and-drop & click-to-open support (zero CORS issues offline)
-            function handleLocalFile(file) {
-                if (!file || !file.type.startsWith('image/')) return;
-                const reader = new FileReader();
-                reader.onload = (ev) => {
-                    const img = new Image();
-                    img.onload = () => acceptOriginalImage(img);
-                    img.src = ev.target.result;
-                };
-                reader.readAsDataURL(file);
-            }
-
-            window.addEventListener('dragover', (e) => e.preventDefault());
-            window.addEventListener('drop', (e) => {
-                e.preventDefault();
-                const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-                handleLocalFile(file);
-            });
-
-            offlineHint.addEventListener('click', (e) => {
-                if (e.target === offlineHintClose) return;
-                localFileInput.click();
-            });
-
-            offlineHintClose.addEventListener('click', (e) => {
-                e.stopPropagation();
-                hintDismissed = true;
-                offlineHint.style.display = 'none';
-            });
-
-            localFileInput.addEventListener('change', (e) => {
-                if (e.target.files && e.target.files[0]) {
-                    handleLocalFile(e.target.files[0]);
-                }
-            });
-
-            // -----------------------------------------------------------------
-            // 5. Resize Handling (DPR capped at 2.0 for silky 60fps)
-            // -----------------------------------------------------------------
-            function resize() {
-                const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
-                const w = Math.max(1, Math.floor(window.innerWidth * dpr));
-                const h = Math.max(1, Math.floor(window.innerHeight * dpr));
-                if (canvas.width !== w || canvas.height !== h) {
-                    canvas.width = w;
-                    canvas.height = h;
-                    if (gl) {
-                        gl.viewport(0, 0, w, h);
-                        gl.uniform2f(uniforms.uResolution, w, h);
-                    }
-                }
-            }
-            window.addEventListener('resize', resize);
-
-            // -----------------------------------------------------------------
-            // 6. Canvas 2D Fallback Renderer (in case WebGL is unavailable)
-            // -----------------------------------------------------------------
-            function renderCanvas2DFallback(elapsed) {
-                if (!ctx2d) return;
-                const W = canvas.width;
-                const H = canvas.height;
-                const src = activeOriginalCanvas || fallbackCanvas;
-                const loopPhase = (elapsed / LOOP_PERIOD) * Math.PI * 2;
-
-                const viewAspect = W / H;
-                const imgAspect = src.width / src.height;
-                let drawW, drawH;
-                if (viewAspect > imgAspect) {
-                    drawW = W * 1.06;
-                    drawH = drawW / imgAspect;
+        // ---- 3. 两团漩涡
+        function swirlBrush(cx, cy, rIn, rOut, dir, count, spread) {
+            for (var q = 0; q < count; q++) {
+                var t = Math.pow(Math.random(), 0.70);
+                var rad = rIn + (rOut - rIn) * t;
+                var a = Math.random() * Math.PI * 2;
+                var x = (cx + Math.cos(a) * rad) * w;
+                var y = (cy + Math.sin(a) * rad * 0.90) * h;
+                var tangent = a + dir * Math.PI * 0.5 + rand(-spread, spread);
+                var len = S(rand(14, 44)) * (1.18 - t * 0.42);
+                var wid = Math.max(fine ? 1.2 : 1.4, S(rand(5, 11)) * (1.10 - t * 0.25));
+                var br2 = 1 - t * 0.7;
+                var col2;
+                if (t < 0.24) {
+                    col2 = pick(DARK);
+                } else if (br2 > 0.62) {
+                    col2 = pick(GLOW);
+                } else if (br2 > 0.42) {
+                    col2 = pick(PALE);
+                } else if (br2 > 0.24) {
+                    col2 = pick(LIGHT);
                 } else {
-                    drawH = H * 1.06;
-                    drawW = drawH * imgAspect;
+                    col2 = pick(MID);
                 }
+                brush(c, x, y, tangent, len, wid, col2, rand(0.32, 0.72));
+            }
+        }
+        swirlBrush(0.49, 0.36, 0.004, 0.175, -1, fine ? 1700 : 330, 0.20);
+        swirlBrush(0.66, 0.43, 0.004, 0.115, 1, fine ? 950 : 190, 0.24);
 
-                const ox = (W - drawW) * 0.5 + (Math.sin(loopPhase) * 14 + smoothMouse.x * 18);
-                const oy = (H - drawH) * 0.465 + (Math.cos(loopPhase) * 8 + smoothMouse.y * 12);
+        // ---- 4. S 形云河
+        var sCount = fine ? 900 : 200;
+        for (var s1 = 0; s1 < sCount; s1++) {
+            var u1 = Math.pow(Math.random(), 0.92);
+            if (u1 < 0.05) u1 += 0.03;
+            var v1 = sCurveY(u1) + rand(-0.085, 0.075);
+            if (v1 < 0.02 || v1 > 0.63) continue;
+            var slope2 = -0.050 * 8.2 * Math.cos((u1 - 0.15) * 8.2);
+            var ang3 = Math.atan2(slope2, 1) * 1.05;
+            var bright = Math.random();
+            var col3 = bright > 0.66 ? pick(PALE) : (bright > 0.30 ? pick(LIGHT) : pick(MID));
+            brush(c, u1 * w, v1 * h, ang3, S(rand(20, 62)),
+                Math.max(fine ? 1.2 : 1.4, S(rand(5, 12))), col3, rand(0.22, 0.55));
+        }
 
-                ctx2d.clearRect(0, 0, W, H);
-                ctx2d.drawImage(src, ox, oy, drawW, drawH);
+        // ---- 5. 上层大气
+        var upCount = fine ? 520 : 130;
+        for (var s2 = 0; s2 < upCount; s2++) {
+            var u2 = Math.random(), v2 = rand(0.02, 0.30);
+            brush(c, u2 * w, v2 * h, skyAngleAt(u2, v2) + rand(-0.14, 0.14),
+                S(rand(16, 46)), Math.max(fine ? 1.2 : 1.4, S(rand(4, 9))),
+                Math.random() > 0.62 ? pick(PALE) : pick(MID), rand(0.14, 0.34));
+        }
 
-                // Subtle pulsing sun/moon golden glow in 2D fallback
-                const moonX = ox + drawW * 0.86;
-                const moonY = oy + drawH * 0.17;
-                const pulse = 0.75 + 0.25 * Math.sin(loopPhase * 2.0);
-                const grad = ctx2d.createRadialGradient(moonX, moonY, 8, moonX, moonY, drawW * 0.13);
-                grad.addColorStop(0, `rgba(255, 224, 110, ${0.32 * pulse})`);
-                grad.addColorStop(1, 'rgba(255, 200, 80, 0)');
-                ctx2d.fillStyle = grad;
-                ctx2d.fillRect(0, 0, W, H);
+        // ---- 6. 月亮
+        var moonX = MOON_X * w, moonY = MOON_Y * h, moonR = 78 * (w / 1600);
+        var halo = c.createRadialGradient(moonX, moonY, moonR * 0.30, moonX, moonY, moonR * 5.6);
+        halo.addColorStop(0.00, 'rgba(255,244,186,0.62)');
+        halo.addColorStop(0.14, 'rgba(255,228,120,0.34)');
+        halo.addColorStop(0.34, 'rgba(246,206,86,0.16)');
+        halo.addColorStop(0.62, 'rgba(240,196,74,0.06)');
+        halo.addColorStop(1.00, 'rgba(240,196,74,0)');
+        c.fillStyle = halo;
+        c.beginPath();
+        c.arc(moonX, moonY, moonR * 5.6, 0, Math.PI * 2);
+        c.fill();
+
+        var ringCount = fine ? 3 : 2;
+        for (var ring = 0; ring < ringCount; ring++) {
+            var rad = moonR * (1.10 + ring * 0.34);
+            var cnt = fine ? (30 + ring * 12) : (16 + ring * 6);
+            for (var a1 = 0; a1 < cnt; a1++) {
+                if (Math.random() < 0.35) continue;
+                var angle = (a1 / cnt) * Math.PI * 2 + ring * 0.4 + rand(-0.05, 0.05);
+                brush(c,
+                    moonX + Math.cos(angle) * rad,
+                    moonY + Math.sin(angle) * rad * 0.94,
+                    angle + Math.PI * 0.5,
+                    S(rand(9, 22)), Math.max(fine ? 2.0 : 1.6, S(rand(2.4, 5.0))),
+                    ring === 0 ? 'rgba(255,248,200,1)' : 'rgba(246,212,110,1)',
+                    rand(0.10, 0.28) * (1 - ring * 0.25));
+            }
+        }
+
+        var disc = c.createRadialGradient(moonX - moonR * 0.2, moonY - moonR * 0.2, 2,
+            moonX, moonY, moonR);
+        disc.addColorStop(0.00, '#fffbe0');
+        disc.addColorStop(0.45, '#ffe98c');
+        disc.addColorStop(0.82, '#f6c552');
+        disc.addColorStop(1.00, '#e09a2a');
+        c.fillStyle = disc;
+        c.beginPath();
+        c.arc(moonX, moonY, moonR * 0.86, 0, Math.PI * 2);
+        c.fill();
+
+        if (fine) {
+            for (var md = 0; md < 46; md++) {
+                var ma = Math.random() * Math.PI * 2;
+                var mr = Math.random() * moonR * 0.80;
+                brush(c, moonX + Math.cos(ma) * mr, moonY + Math.sin(ma) * mr,
+                    ma + Math.PI * 0.5, rand(10, 26), rand(3, 7),
+                    Math.random() > 0.5 ? '#ffe27a' : '#f3b53f', rand(0.18, 0.40));
+            }
+        }
+
+        // ---- 7. 星星
+        for (var si = 0; si < STARS.length; si++) {
+            var sx = STARS[si][0] * w, sy = STARS[si][1] * h;
+            var sr = (fine ? 13 : 5) * STARS[si][2] * (w / 1600) * (fine ? 1 : 8);
+            var sg = c.createRadialGradient(sx, sy, 0, sx, sy, sr * 5.0);
+            sg.addColorStop(0.00, 'rgba(255,253,226,0.95)');
+            sg.addColorStop(0.16, 'rgba(255,240,158,0.52)');
+            sg.addColorStop(0.46, 'rgba(240,214,120,0.16)');
+            sg.addColorStop(1.00, 'rgba(240,214,120,0)');
+            c.fillStyle = sg;
+            c.beginPath();
+            c.arc(sx, sy, sr * 5.0, 0, Math.PI * 2);
+            c.fill();
+
+            if (fine) {
+                brush(c, sx, sy, Math.PI * 0.5, sr * 1.5, sr * 0.30, '#fffbe4', 0.62);
+                brush(c, sx, sy, 0, sr * 1.2, sr * 0.30, '#fffbe4', 0.48);
+                brush(c, sx, sy, Math.PI * 0.25, sr * 0.7, sr * 0.22, '#ffeaa6', 0.30);
+                brush(c, sx, sy, -Math.PI * 0.25, sr * 0.7, sr * 0.22, '#ffeaa6', 0.30);
+            } else {
+                c.fillStyle = '#fff3b0';
+                c.fillRect(Math.round(sx - 0.6), Math.round(sy - 1.2), 1.6, 2.6);
+                c.globalAlpha = 0.55;
+                c.fillRect(Math.round(sx - 2), Math.round(sy - 0.4), 4.4, 1.1);
+                c.globalAlpha = 1;
+            }
+        }
+
+        // ---- 8. 山
+        c.beginPath();
+        c.moveTo(0, h);
+        for (var mx = 0; mx <= w; mx += Math.max(1, w / 534)) {
+            c.lineTo(mx, mountainY(mx / w) * h);
+        }
+        c.lineTo(w, h);
+        c.closePath();
+        var mtnGrad = c.createLinearGradient(0, h * 0.52, 0, h * 0.80);
+        mtnGrad.addColorStop(0, '#2b4f7a');
+        mtnGrad.addColorStop(0.55, '#1c3559');
+        mtnGrad.addColorStop(1, '#122240');
+        c.fillStyle = mtnGrad;
+        c.fill();
+
+        var mbCount = fine ? 1100 : 240;
+        for (var mb = 0; mb < mbCount; mb++) {
+            var mu = Math.random();
+            var edge = mountainY(mu);
+            var mv = edge + Math.pow(Math.random(), 1.6) * 0.135;
+            var tone = Math.random();
+            brush(c, mu * w, mv * h, rand(-0.55, 0.55), S(rand(14, 40)),
+                Math.max(fine ? 1.4 : 1.5, S(rand(4, 9))),
+                tone > 0.72 ? '#3d6493' : (tone > 0.42 ? '#27486e' : '#183050'),
+                rand(0.20, 0.52));
+        }
+        if (fine) {
+            for (var mh = 0; mh < 340; mh++) {
+                var hu = Math.random();
+                brush(c, hu * w, mountainY(hu) * h + rand(-3, 5),
+                    rand(-0.35, 0.35), rand(10, 26), rand(2.2, 4.6),
+                    Math.random() > 0.5 ? '#6e96bd' : '#4b7398', rand(0.16, 0.42));
+            }
+        }
+
+        // ---- 9. 村庄
+        c.fillStyle = '#101d33';
+        c.beginPath();
+        c.moveTo(0, h);
+        for (var vx = 0; vx <= w; vx += Math.max(1, w / 266)) {
+            c.lineTo(vx, h * (0.738 + 0.012 * Math.sin(vx / w * 8.5)));
+        }
+        c.lineTo(w, h);
+        c.closePath();
+        c.fill();
+
+        var pbCount = fine ? 500 : 120;
+        for (var pb = 0; pb < pbCount; pb++) {
+            var pu = Math.random();
+            brush(c, pu * w, h * (0.745 + Math.random() * 0.25),
+                rand(-0.4, 0.4), S(rand(18, 46)),
+                Math.max(fine ? 1.4 : 1.6, S(rand(5, 11))),
+                Math.random() > 0.6 ? '#182b46' : '#0d182b', rand(0.22, 0.5));
+        }
+
+        var houseCount = fine ? 26 : 13;
+        for (var hb = 0; hb < houseCount; hb++) {
+            var bx = (0.265 + hb * (fine ? 0.027 : 0.048) + rand(-0.005, 0.005)) * w;
+            var by = (0.752 + rand(0, 0.072)) * h;
+            var bw = S(rand(34, 62)) * (fine ? 1 : 0.62);
+            var bh = S(rand(26, 46)) * (fine ? 1 : 0.62);
+
+            c.fillStyle = '#172a4a';
+            c.fillRect(bx, by, bw, bh);
+            c.fillStyle = '#12213c';
+            c.fillRect(bx, by + bh - Math.max(1, bh * 0.14), bw, Math.max(1, bh * 0.14));
+            c.fillStyle = '#0f1c33';
+            c.beginPath();
+            c.moveTo(bx - bw * 0.09, by);
+            c.lineTo(bx + bw * 0.5, by - bh * rand(0.32, 0.46));
+            c.lineTo(bx + bw + bw * 0.09, by);
+            c.closePath();
+            c.fill();
+
+            var winCount = fine ? (1 + (Math.random() > 0.5 ? 1 : 0)) : 1;
+            for (var wi = 0; wi < winCount; wi++) {
+                var wx = bx + bw * (0.20 + wi * 0.44);
+                var wy = by + bh * (0.30 + rand(-0.05, 0.08));
+                var ww = Math.max(fine ? 3 : 1.2, bw * rand(0.08, 0.16));
+                var wh = Math.max(fine ? 4 : 1.4, bh * rand(0.14, 0.24));
+                c.fillStyle = Math.random() > 0.18 ? '#ffd35e' : '#f0a032';
+                c.fillRect(wx, wy, ww, wh);
+                if (fine) {
+                    var wg = c.createRadialGradient(wx + 3, wy + 4, 0, wx + 3, wy + 4, 16);
+                    wg.addColorStop(0, 'rgba(255,208,96,0.22)');
+                    wg.addColorStop(1, 'rgba(255,190,70,0)');
+                    c.fillStyle = wg;
+                    c.beginPath();
+                    c.arc(wx + 3, wy + 4, 16, 0, Math.PI * 2);
+                    c.fill();
+                }
             }
 
-            // -----------------------------------------------------------------
-            // 7. Main 60fps Seamless 20s Loop
-            // -----------------------------------------------------------------
-            const startTime = performance.now();
-
-            function animate(now) {
-                requestAnimationFrame(animate);
-
-                const elapsed = ((now - startTime) * 0.001) % LOOP_PERIOD;
-
-                smoothMouse.x += (targetMouse.x - smoothMouse.x) * 0.045;
-                smoothMouse.y += (targetMouse.y - smoothMouse.y) * 0.045;
-
-                if (originalLoaded && originalMix < 1.0) {
-                    originalMix = Math.min(1.0, (now - originalLoadStart) / 900.0);
-                }
-
-                if (useCanvas2DFallback) {
-                    renderCanvas2DFallback(elapsed);
-                    return;
-                }
-
-                gl.activeTexture(gl.TEXTURE0);
-                gl.bindTexture(gl.TEXTURE_2D, glFallbackTex);
-                gl.uniform1i(uniforms.uFallbackTex, 0);
-
-                gl.activeTexture(gl.TEXTURE1);
-                gl.bindTexture(gl.TEXTURE_2D, glOriginalTex);
-                gl.uniform1i(uniforms.uOriginalTex, 1);
-
-                gl.uniform1f(uniforms.uOriginalMix, originalMix);
-                gl.uniform1f(uniforms.uTime, elapsed);
-                gl.uniform2f(uniforms.uMouse, smoothMouse.x, smoothMouse.y);
-
-                gl.drawArrays(gl.TRIANGLES, 0, 6);
+            var rbCount = fine ? 10 : 3;
+            for (var rb = 0; rb < rbCount; rb++) {
+                brush(c, bx + rand(-2, bw + 2) * (fine ? 1 : 1.4), by + rand(-4, bh) * (fine ? 1 : 1.2),
+                    rand(-0.45, 0.45), S(rand(12, 30)),
+                    Math.max(fine ? 2 : 1.4, S(rand(3, 7))),
+                    Math.random() > 0.5 ? '#264063' : '#152741', rand(0.18, 0.44));
             }
+        }
 
-            window.onload = function () {
-                resize();
-                loadAuthenticPaintingMirrors();
-                requestAnimationFrame(animate);
-            };
-        })();
-    </script>
+        // 教堂尖塔
+        c.fillStyle = '#182a49';
+        c.beginPath();
+        c.moveTo(0.578 * w, 0.496 * h);
+        c.lineTo(0.596 * w, 0.762 * h);
+        c.lineTo(0.560 * w, 0.762 * h);
+        c.closePath();
+        c.fill();
+        var spCount = fine ? 70 : 10;
+        for (var sb = 0; sb < spCount; sb++) {
+            brush(c, rand(0.562, 0.594) * w, rand(0.51, 0.75) * h,
+                rand(-0.25, 0.25), S(rand(10, 26)),
+                Math.max(fine ? 2 : 1.2, S(rand(2.4, 5))),
+                Math.random() > 0.5 ? '#26406a' : '#14233d', rand(0.18, 0.46));
+        }
+
+        // ---- 10. 柏树
+        c.beginPath();
+        c.moveTo(0.020 * w, h);
+        c.quadraticCurveTo(0.080 * w, 0.48 * h, 0.155 * w, 0.045 * h);
+        c.quadraticCurveTo(0.190 * w, 0.22 * h, 0.218 * w, 0.165 * h);
+        c.quadraticCurveTo(0.232 * w, 0.48 * h, 0.288 * w, h);
+        c.closePath();
+        var cypGrad = c.createLinearGradient(0.05 * w, 0, 0.27 * w, h);
+        cypGrad.addColorStop(0, '#1b2a1a');
+        cypGrad.addColorStop(0.50, '#152314');
+        cypGrad.addColorStop(1, '#0c150b');
+        c.fillStyle = cypGrad;
+        c.fill();
+
+        var cbCount = fine ? 1500 : 320;
+        for (var cb = 0; cb < cbCount; cb++) {
+            var t2 = Math.pow(Math.random(), 0.85);
+            var cy2 = (0.05 + t2 * 0.95) * h;
+            var spine = (0.150 + Math.sin(t2 * 5.4) * 0.014 + (1 - t2) * 0.020) * w;
+            var spread = (0.018 + 0.104 * Math.pow(t2, 0.76)) * w;
+            var cxp = spine + rand(-spread, spread);
+            var pal = Math.random();
+            var ccol = pal > 0.74 ? '#4a5c33'
+                : (pal > 0.48 ? '#38492a' : (pal > 0.24 ? '#27361f' : '#1a2416'));
+            brush(c, cxp, cy2, -Math.PI * 0.44 + rand(-0.30, 0.30),
+                S(rand(16, 42)), Math.max(fine ? 1.6 : 1.4, S(rand(4, 9))),
+                ccol, rand(0.28, 0.66));
+        }
+        if (fine) {
+            for (var ce = 0; ce < 260; ce++) {
+                var e2 = Math.pow(Math.random(), 0.8);
+                var ey = (0.06 + e2 * 0.94) * h;
+                var ex = (0.150 + Math.sin(e2 * 5.4) * 0.014 + (1 - e2) * 0.020) * w
+                    + (0.018 + 0.100 * Math.pow(e2, 0.76)) * w * rand(0.45, 1.05);
+                brush(c, ex, ey, -Math.PI * 0.42 + rand(-0.25, 0.25), rand(12, 30), rand(3, 6),
+                    Math.random() > 0.45 ? '#46602f' : '#2f4526', rand(0.10, 0.28));
+            }
+            // ---- 11. 画布纹理与颗粒
+            for (var tx = 0; tx < 2600; tx++) {
+                c.globalAlpha = rand(0.015, 0.065);
+                c.fillStyle = Math.random() > 0.5 ? '#ffffff' : '#000000';
+                c.fillRect(rand(0, w), rand(0, h), rand(1, 2), rand(1, 2));
+            }
+            c.globalAlpha = 1;
+        }
+    }
+
+    function buildCoarse() {
+        var cv = document.createElement('canvas');
+        cv.width = COARSE_W;
+        cv.height = COARSE_H;
+        var c = cv.getContext('2d');
+        c.imageSmoothingEnabled = false;
+        drawScene(c, COARSE_W, COARSE_H, false);
+        return cv;
+    }
+
+    function buildFine() {
+        var cv = document.createElement('canvas');
+        cv.width = W;
+        cv.height = H;
+        var c = cv.getContext('2d');
+        drawScene(c, W, H, true);
+        return cv;
+    }
+
+    // ---------------------------------------------------------------- 状态与尺寸
+
+    var coarse = buildCoarse();     // 同步生成：首帧立即可见
+    var fine = null;                // 细腻版：稍后异步生成
+    var fading = false;
+    var fadeStart = 0;
+    var bootAt = 0;
+    var cover = { x: 0, y: 0, w: 1, h: 1 };
+
+    window.__xzBgAlive = true;      // 壳层心跳探针
+
+    function resize() {
+        var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+        var w = Math.max(1, Math.floor((window.innerWidth || 1) * dpr));
+        var h = Math.max(1, Math.floor((window.innerHeight || 1) * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w;
+            canvas.height = h;
+        }
+        var scale = Math.max(w / W, h / H);
+        cover.w = W * scale;
+        cover.h = H * scale;
+        cover.x = (w - cover.w) * 0.5;
+        cover.y = (h - cover.h) * 0.5;
+    }
+
+    function drawCover(source, smoothing, alpha) {
+        ctx.save();
+        ctx.globalAlpha = alpha == null ? 1 : alpha;
+        ctx.imageSmoothingEnabled = !!smoothing;
+        ctx.drawImage(source, cover.x, cover.y, cover.w, cover.h);
+        ctx.restore();
+    }
+
+    // ---------------------------------------------------------------- 活体动效（预渲染 sprite，零每帧渐变分配）
+
+    function makeGlowSprite(size, stops) {
+        var cv = document.createElement('canvas');
+        cv.width = size;
+        cv.height = size;
+        var c = cv.getContext('2d');
+        var g = c.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+        for (var i = 0; i < stops.length; i++) {
+            g.addColorStop(stops[i][0], stops[i][1]);
+        }
+        c.fillStyle = g;
+        c.fillRect(0, 0, size, size);
+        return cv;
+    }
+
+    var sprites = {
+        star: makeGlowSprite(64, [
+            [0.00, 'rgba(255,250,214,0.95)'],
+            [0.22, 'rgba(255,240,158,0.40)'],
+            [0.55, 'rgba(240,214,120,0.12)'],
+            [1.00, 'rgba(240,214,120,0)']
+        ]),
+        candle: makeGlowSprite(48, [
+            [0.00, 'rgba(255,208,96,0.85)'],
+            [0.35, 'rgba(255,196,80,0.28)'],
+            [1.00, 'rgba(255,190,70,0)']
+        ]),
+        moon: makeGlowSprite(256, [
+            [0.00, 'rgba(255,238,150,0.55)'],
+            [0.28, 'rgba(250,220,120,0.22)'],
+            [0.62, 'rgba(250,214,110,0.07)'],
+            [1.00, 'rgba(250,214,110,0)']
+        ])
+    };
+
+    function drawDynamics(seconds) {
+        var phase = (seconds / 20) * Math.PI * 2;   // 20 秒循环
+
+        var driftX = Math.sin(phase) * cover.w * 0.004;
+        var driftY = Math.cos(phase) * cover.h * 0.003;
+        ctx.save();
+        ctx.translate(driftX, driftY);
+
+        var pulse = 0.62 + 0.38 * Math.sin(phase * 2);
+
+        // 月光呼吸
+        var moonX = cover.x + cover.w * MOON_X;
+        var moonY = cover.y + cover.h * MOON_Y;
+        var glowR = cover.w * (0.085 + 0.016 * Math.sin(phase * 2));
+        ctx.globalAlpha = 0.85 * pulse;
+        ctx.drawImage(sprites.moon, moonX - glowR, moonY - glowR, glowR * 2, glowR * 2);
+
+        // 星光闪烁
+        for (var i = 0; i < STARS.length; i++) {
+            var tw = 0.5 + 0.5 * Math.sin(phase * 3 + i * 1.7);
+            var sx = cover.x + cover.w * STARS[i][0];
+            var sy = cover.y + cover.h * STARS[i][1];
+            var sr = cover.w * 0.014 * (0.55 + tw * 0.55) * STARS[i][2];
+            ctx.globalAlpha = 0.30 + 0.40 * tw;
+            ctx.drawImage(sprites.star, sx - sr, sy - sr, sr * 2, sr * 2);
+        }
+
+        // 村庄烛火
+        for (var c2 = 0; c2 < 9; c2++) {
+            var fx = cover.x + cover.w * (0.30 + c2 * 0.062);
+            var fy = cover.y + cover.h * (0.790 + 0.018 * Math.sin(c2 * 2.1));
+            var flick = 0.35 + 0.65 * Math.abs(Math.sin(phase * 5 + c2 * 2.7));
+            var fr = cover.w * 0.010 * (0.75 + flick * 0.6);
+            ctx.globalAlpha = 0.20 + 0.45 * flick;
+            ctx.drawImage(sprites.candle, fx - fr, fy - fr, fr * 2, fr * 2);
+        }
+
+        ctx.globalAlpha = 1;
+        ctx.restore();
+    }
+
+    // ---------------------------------------------------------------- 主循环
+
+    function frame(now) {
+        var seconds = (now - bootAt) / 1000;
+
+        if (fine && !fading && seconds * 1000 >= COARSE_HOLD_MS) {
+            fading = true;
+            fadeStart = now;
+        }
+        var mix = 0;
+        if (fading) {
+            mix = clamp((now - fadeStart) / FADE_MS, 0, 1);
+            mix = mix * mix * (3 - 2 * mix);
+        }
+
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        drawCover(coarse, false, 1);                 // 粗版：最近邻放大
+        if (fine && mix > 0) {
+            drawCover(fine, true, mix);              // 细版：平滑放大，交叉淡入
+        }
+        drawDynamics(seconds);
+
+        requestAnimationFrame(frame);
+    }
+
+    function firstPaint() {
+        resize();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        drawCover(coarse, false, 1);
+        drawDynamics(0);
+    }
+
+    bootAt = (window.performance && performance.now) ? performance.now() : Date.now();
+
+    firstPaint();
+
+    setTimeout(function () {
+        try {
+            fine = buildFine();
+        } catch (e) {
+            fine = null;      // 极端情况下保持粗版，仍有画面
+        }
+    }, 90);
+
+    window.addEventListener('resize', function () {
+        resize();
+    });
+
+    window.addEventListener('orientationchange', function () {
+        setTimeout(resize, 260);
+    });
+
+    requestAnimationFrame(frame);
+})();
+</script>
 </body>
 </html>
