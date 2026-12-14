@@ -1,5 +1,6 @@
 //! JNI 出口。函数名必须与 Java `com.xiaozhi.speaker.core.CoreBridge` 严格对应。
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -14,6 +15,40 @@ static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
 static JVM: OnceLock<JavaVM> = OnceLock::new();
 /// CoreBridge 单例的全局引用：取流时用它调实例方法（见 resolveLxScriptFromCore 注释）
 static BRIDGE_OBJ: OnceLock<GlobalRef> = OnceLock::new();
+static PANIC_HOOK: OnceLock<()> = OnceLock::new();
+
+/// 装一个 panic 钩子：panic 信息打到 stderr（logcat 会收下），
+/// 之后再靠各 JNI 入口的 catch_unwind 把崩溃降级成错误返回。
+fn install_panic_hook() {
+    let _ = PANIC_HOOK.set(());
+    if PANIC_HOOK.get().is_some() {
+        std::panic::set_hook(Box::new(|info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_else(|| "?".into());
+            let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            eprintln!("XZPANIC at {}: {}", loc, msg);
+        }));
+    }
+}
+
+/// 在 JNI 边界兜住 panic：返回 fallback，绝不让进程 abort。
+fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("XZPANIC caught at JNI boundary, returning fallback");
+            fallback
+        }
+    }
+}
 
 
 fn jni_resolve_lx_script(
@@ -116,6 +151,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeInit(
     files_dir: JString,
     config_json: JString,
 ) -> jboolean {
+    install_panic_hook();
     if let Ok(vm) = env.get_java_vm() {
         let _ = JVM.set(vm);
     }
@@ -183,7 +219,8 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativePushPcm(
     if env.get_short_array_region(&buf, 0, &mut tmp).is_err() {
         return;
     }
-    let _ = with_engine(|e| e.push_pcm_pregained(&tmp));
+    // 采集线程每 20ms 调一次，这里 panic 会直接打死进程 → 同样兜住
+    let _ = guard(None, || with_engine(|e| e.push_pcm_pregained(&tmp)));
 }
 
 #[no_mangle]
@@ -207,8 +244,15 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeRequest(
     cmd: JString,
 ) -> jstring {
     let c: String = env.get_string(&cmd).map(|v| v.into()).unwrap_or_default();
-    let out = with_engine(|e| e.request(&c))
-        .unwrap_or_else(|| "{\"ok\":false,\"msg\":\"core not ready\"}".to_string());
+    // 命令处理是 panic 最可能出现的地方（音源/播放/网络全在这条线上），
+    // 在 JNI 边界兜住：panic 只变成一条错误返回，不再打死进程。
+    let out = guard(
+        "{\"ok\":false,\"msg\":\"core panic（详见 logcat 的 XZPANIC）\"}".to_string(),
+        || {
+            with_engine(|e| e.request(&c))
+                .unwrap_or_else(|| "{\"ok\":false,\"msg\":\"core not ready\"}".to_string())
+        },
+    );
     jstr(&mut env, out)
 }
 
@@ -217,7 +261,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativePollEvent(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let ev = with_engine(|e| e.poll_event());
+    let ev = guard(None, || with_engine(|e| e.poll_event()));
     match ev {
         Some(Some(e)) => jstr(&mut env, e.to_json()),
         _ => std::ptr::null_mut(),
@@ -235,7 +279,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTtsPcmRead
         return 0;
     }
     let mut tmp = vec![0u8; cap];
-    let n = with_engine(|e| e.tts_pcm_read(&mut tmp)).unwrap_or(0);
+    let n = guard(0, || with_engine(|e| e.tts_pcm_read(&mut tmp)).unwrap_or(0));
     if n == 0 {
         return 0;
     }

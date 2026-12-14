@@ -7,6 +7,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
 import android.webkit.ConsoleMessage;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -316,6 +317,38 @@ public final class LxScriptEngine {
                 }
             });
             wv.setWebViewClient(new WebViewClient() {
+                /**
+                 * 渲染进程被系统回收（OOM 等）时会回调这里。
+                 *
+                 * <p><b>不覆写这个方法 = 应用被直接杀死</b>：Chromium 渲染进程死掉后，
+                 * 若 onRenderProcessGone 返回 false（默认会走 super 抛异常），Android
+                 * 会终止整个 App——表现就是「点歌瞬间闪退，日志里一条异常都没有」。
+                 * 这里返回 true 表示已自行处理：销毁旧 WebView，下一次取流时重建。
+                 */
+                @Override
+                public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                    Logs.w(TAG, "WebView 渲染进程被回收（crash="
+                            + (detail != null && detail.didCrash()) + "），重建引擎");
+                    hostReady = false;
+                    synchronized (initLock) {
+                        if (webView == view) {
+                            webView = null;
+                            readyLatch = new CountDownLatch(1);
+                        }
+                    }
+                    try {
+                        view.destroy();
+                    } catch (Throwable ignored) {
+                    }
+                    return true; // 已处理，别把进程带走
+                }
+
+                @Override
+                public void onReceivedError(WebView view, int errorCode,
+                                            String description, String failingUrl) {
+                    Logs.w(TAG, "WebView 加载出错 " + errorCode + " " + description);
+                }
+
                 @Override
                 public void onPageFinished(WebView view, String url) {
                     if (!hostReady && view != null) {

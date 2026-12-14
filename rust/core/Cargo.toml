@@ -20,5 +20,8 @@ tungstenite = { version = "0.24", features = ["handshake", "rustls-tls-webpki-ro
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# panic 必须是 unwind：abort 会把「任何一处 panic」变成进程级 SIGABRT，
+# 用户看到的就是莫名闪退且一行日志都没有。unwind + JNI 边界 catch_unwind
+# 可以把它降级成一条可读的错误。
+panic = "unwind"
 strip = true
