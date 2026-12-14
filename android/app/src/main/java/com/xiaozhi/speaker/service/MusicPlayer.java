@@ -191,10 +191,14 @@ public final class MusicPlayer {
      * <p>若「直链」已配置且关键词为空，直接播直链（单曲循环/调试模式）。
      */
     public void playByQuery(String query) {
-        playByQueryInternal(query, false);
+        playByQueryInternal(query, "", false);
     }
 
-    private void playByQueryInternal(String query, boolean isFallback) {
+    public void playByQuery(String query, String source) {
+        playByQueryInternal(query, source, false);
+    }
+
+    private void playByQueryInternal(String query, String source, boolean isFallback) {
         String q = query == null ? "" : query.trim();
         singleFallbackTried = isFallback;
         String direct = Prefs.getString(app, "music.directUrl", "");
@@ -231,6 +235,9 @@ public final class MusicPlayer {
             JSONObject req = new JSONObject();
             req.put("cmd", "music_play_query");
             req.put("keyword", q);
+            if (source != null && !source.trim().isEmpty()) {
+                req.put("source", source.trim());
+            }
             SpeakerService.command(app, req.toString());
         } catch (Throwable t) {
             // JSON 组装失败/服务调度失败
@@ -652,11 +659,16 @@ public final class MusicPlayer {
             return;
         }
         if (queue.size() == 1 && !singleFallbackTried && trackName != null && trackName.trim().length() > 0) {
+            if (msg != null && (msg.contains("授权") || msg.contains("需更新")
+                    || msg.contains("APP_UPGRADE_REQUIRED") || msg.contains("HTTP 401"))) {
+                fail(msg);
+                return;
+            }
             String q = (trackName.trim()
                     + (trackArtist != null && trackArtist.trim().length() > 0 ? (" " + trackArtist.trim()) : ""))
                     .trim();
             Logs.i(TAG, "single track failed (" + msg + "), fallback search-and-play: " + q);
-            playByQueryInternal(q, true);
+            playByQueryInternal(q, "", true);
             return;
         }
         fail(msg);

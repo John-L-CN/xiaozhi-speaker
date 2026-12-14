@@ -1351,8 +1351,13 @@ impl Brain {
                     });
                     return;
                 }
-                let cfg = self.cfg();
-                match music::search_with_failover(&cfg.music, &kw) {
+                let mut mcfg = self.cfg().music;
+                if let Some(req_src) = args.get("source").and_then(|v| v.as_str()) {
+                    if let Some(norm) = music::normalize_source_code(req_src) {
+                        mcfg.source = norm.to_string();
+                    }
+                }
+                match music::search_with_failover(&mcfg, &kw) {
                     Ok((tracks, used_id, used_name, switched)) => {
                         self.apply_failover_switch(switched, &used_id, &used_name);
                         self.shared.push_event(Event::MusicResult {
@@ -1397,8 +1402,13 @@ impl Brain {
             }
             "music_play_query" => {
                 let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let cfg = self.cfg();
-                match music::search_and_resolve_with_failover(&cfg.music, &kw) {
+                let mut mcfg = self.cfg().music;
+                if let Some(req_src) = args.get("source").and_then(|v| v.as_str()) {
+                    if let Some(norm) = music::normalize_source_code(req_src) {
+                        mcfg.source = norm.to_string();
+                    }
+                }
+                match music::search_and_resolve_with_failover(&mcfg, &kw) {
                     Ok(res) => {
                         self.apply_failover_switch(res.switched, &res.used_source_id, &res.used_source_name);
                         let switched_source_id = if res.switched { res.used_source_id } else { String::new() };

@@ -47,7 +47,7 @@ public final class Prefs {
             + "\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\",\"videoSource\":\"\",\"folder\":\"\","
             + "\"scaleMode\":\"cover\",\"transition\":\"fade\",\"motion\":\"ken_burns\",\"intervalSec\":20,\"shuffle\":true,"
             + "\"kenBurns\":true,\"dim\":0.22},"
-            + "\"music\":{\"mode\":\"lx_api\",\"source\":\"kw\",\"quality\":\"320k\",\"sourceName\":\"\",\"apiKey\":\"\","
+            + "\"music\":{\"mode\":\"lx_api\",\"source\":\"all\",\"quality\":\"320k\",\"sourceName\":\"\",\"apiKey\":\"\","
             + "\"base\":\"\",\"searchPath\":\"/search?keyword={keyword}&source={source}&page=1&limit={limit}\","
             + "\"urlPath\":\"/url?id={id}&source={source}&quality={quality}\",\"directUrl\":\"\",\"timeoutMs\":15000,\"limit\":8,"
             + "\"sources\":[],\"activeSourceId\":\"\"},"
@@ -69,8 +69,9 @@ public final class Prefs {
      * 4 = 升级打断回声门默认值、清洗异常洛雪音源地址并迁移多音源/绘本默认结构
      * 5 = 提升默认麦克风增益至 ×2.2 与更容易打断、开启 Siri 动效/增大字幕、默认开启星月夜 HTML 背景
      * 6 = 开启远场自适应 AGC、默认屏幕常亮、壁纸缩放/切换/画面特效字段、提高默认唤醒灵敏度至 0.62
+     * 9 = 默认开启洛雪风格全平台聚合搜索（music.source: kw -> all）
      */
-    private static final int MIG_VERSION = 8;
+    private static final int MIG_VERSION = 9;
 
     private Prefs() {
     }
@@ -357,6 +358,16 @@ public final class Prefs {
                     }
                     if (!ui8.has("autoHideMs")) {
                         ui8.put("autoHideMs", 5000);
+                    }
+                }
+            }
+            if (mig < 9) {
+                // 1.9.5：默认开启洛雪风格全平台聚合搜歌
+                JSONObject mus9 = cfg.optJSONObject("music");
+                if (mus9 != null) {
+                    String s9 = mus9.optString("source", "").trim();
+                    if (s9.isEmpty() || "kw".equals(s9)) {
+                        mus9.put("source", "all");
                     }
                 }
             }

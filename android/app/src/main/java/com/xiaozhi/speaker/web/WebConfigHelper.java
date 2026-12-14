@@ -244,6 +244,9 @@ public final class WebConfigHelper {
             if (music.has("mode")) {
                 music.put("mode", normMusicMode(music.optString("mode", "lx_api")));
             }
+            if (music.has("source")) {
+                music.put("source", normMusicSource(music.optString("source", "all")));
+            }
             if (music.has("timeoutMs")) {
                 music.put("timeoutMs", clampInt(music.optInt("timeoutMs", 15000), 1000, 120000));
             }
@@ -479,6 +482,15 @@ public final class WebConfigHelper {
             return m;
         }
         return "lx_api";
+    }
+
+    private static String normMusicSource(String s) {
+        String v = s == null ? "" : s.trim().toLowerCase(Locale.US);
+        if ("kw".equals(v) || "wy".equals(v) || "tx".equals(v)
+                || "kg".equals(v) || "mg".equals(v)) {
+            return v;
+        }
+        return "all";
     }
 
     private static int clampInt(int v, int lo, int hi) {

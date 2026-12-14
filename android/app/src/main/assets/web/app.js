@@ -216,6 +216,12 @@
       $$("button", seg).forEach((b) => b.classList.toggle("active", b.dataset.val === val));
     });
 
+    $$("[data-manual-seg]").forEach((seg) => {
+      const raw = String(getPath(cfg, seg.dataset.manualSeg, "lx_api"));
+      const val = (raw === "lx_script" || !raw) ? "lx_api" : raw;
+      $$("button", seg).forEach((b) => b.classList.toggle("active", b.dataset.val === val));
+    });
+
     const words = getPath(cfg, "wake.words", []) || [];
     if (document.activeElement !== $("#wake-words-text")) {
       $("#wake-words-text").value = words.join(",");
@@ -359,7 +365,7 @@
       : (coff < 0 ? ("向上 " + Math.abs(coff) + " dp") : "居中 0 dp");
     const hideMs = parseInt($('[data-cfg="ui.autoHideMs"]').value || "5000", 10);
     $("#ui-autohide-label").textContent = hideMs <= 0 ? "不自动隐藏"
-      : ("无操作 " + Math.round(hideMs / 1000) + " 秒后隐藏（点屏幕唤回）");
+      : ("无操作 " + Math.round(hideMs / 1000) + " 秒后隐藏底部控制栏（保留状态与天气，点屏幕唤回）");
     $("#album-interval-label").textContent = $('[data-cfg="album.intervalSec"]').value + " 秒";
     $("#album-dim-label").textContent = Math.round(parseFloat($('[data-cfg="album.dim"]').value || "0.22") * 100) + "%";
   }
@@ -389,6 +395,14 @@
       $$("button", seg).forEach((b) => {
         b.addEventListener("click", () => {
           patchConfig(buildPatch(path, b.dataset.val)).catch((e) => toast(e.message));
+        });
+      });
+    });
+
+    $$("[data-manual-seg]").forEach((seg) => {
+      $$("button", seg).forEach((b) => {
+        b.addEventListener("click", () => {
+          $$("button", seg).forEach((btn) => btn.classList.toggle("active", btn === b));
         });
       });
     });
@@ -774,16 +788,24 @@
     });
     async function saveManualMusicSource(asNew) {
       const mp = (collectPrefixPatch("music").music) || {};
-      const activeId = asNew ? "" : ((state.cfg && state.cfg.music && state.cfg.music.activeSourceId) || "");
+      const curMusic = (state.cfg && state.cfg.music) || {};
+      const activeIdRaw = curMusic.activeSourceId || "";
+      const activeEntry = Array.isArray(curMusic.sources)
+        ? curMusic.sources.find((x) => x.id === activeIdRaw)
+        : null;
+      const activeIsScript = curMusic.mode === "lx_script" || (activeEntry && activeEntry.mode === "lx_script");
+      const activeId = (asNew || activeIsScript) ? "" : activeIdRaw;
+      const segBtn = $('[data-manual-seg="music.mode"] button.active');
+      const manualMode = (segBtn && segBtn.dataset.val) || (activeIsScript ? "lx_api" : getPath(state.cfg, "music.mode", "lx_api"));
       await patchConfig({ music: { timeoutMs: mp.timeoutMs || 15000, limit: mp.limit || 8 } });
       const res = await api("/api/music/sources", {
         method: "POST",
         json: {
           source: {
             id: activeId,
-            name: mp.sourceName || "",
-            mode: getPath(state.cfg, "music.mode", "lx_source"),
-            source: getPath(state.cfg, "music.source", "kw"),
+            name: (activeIsScript && mp.sourceName === curMusic.sourceName) ? "" : (mp.sourceName || ""),
+            mode: manualMode,
+            source: getPath(state.cfg, "music.source", "all"),
             quality: getPath(state.cfg, "music.quality", "320k"),
             base: mp.base || "",
             apiKey: mp.apiKey || "",
@@ -796,27 +818,33 @@
       });
       state.cfg = res.config;
       syncConfigToDom();
-      toast(asNew ? "已添加到音源列表并设为首选" : "已保存当前音源");
+      toast(activeIsScript ? "当前为 JS 脚本源，已保留原脚本并新增一条手动源" : (asNew ? "已添加到音源列表并设为首选" : "已保存当前音源"));
     }
+    const PLAT_LABELS = { tx: "QQ", wy: "网易云", kw: "酷我", kg: "酷狗", mg: "咪咕" };
     $("#btn-save-music").addEventListener("click", () => saveManualMusicSource(false).catch((e) => toast(e.message)));
     $("#btn-add-music-source").addEventListener("click", () => saveManualMusicSource(true).catch((e) => toast(e.message)));
     $("#btn-music-search").addEventListener("click", async () => {
       const keyword = $("#music-search-kw").value.trim();
+      const source = ($("#music-search-source") && $("#music-search-source").value) || "";
       if (!keyword) return toast("请输入搜索关键词");
       toast("正在搜歌…");
       try {
-        const res = await api("/api/music/search", { method: "POST", json: { keyword } });
+        const res = await api("/api/music/search", { method: "POST", json: { keyword, source } });
         const tracks = res.tracks || [];
         const box = $("#music-results");
         if (!tracks.length) {
           box.innerHTML = '<div class="stat-sub">没有搜到匹配歌曲</div>';
           return;
         }
-        box.innerHTML = tracks.map((t, idx) => `
+        box.innerHTML = tracks.map((t, idx) => {
+          const pl = PLAT_LABELS[(t.source || "").toLowerCase()] || (t.source || "");
+          const dur = t.interval ? ` · ${esc(t.interval)}` : "";
+          return `
           <div class="sub-card">
-            <div><div class="row-title">${esc(t.name)}</div><div class="row-sub">${esc(t.artist || "未知歌手")} · ${esc(t.source || "")}</div></div>
+            <div><div class="row-title">${esc(t.name)}</div><div class="row-sub">[${esc(pl)}] ${esc(t.artist || "未知歌手")}${dur}</div></div>
             <button class="btn btn-sm btn-primary play-track-btn" data-idx="${idx}">播放</button>
-          </div>`).join("");
+          </div>`;
+        }).join("");
         $$(".play-track-btn", box).forEach((btn) => btn.addEventListener("click", () => {
           api("/api/music/play", { method: "POST", json: { track: tracks[parseInt(btn.dataset.idx, 10)] } })
             .then(() => toast("已开始播放"))
@@ -828,7 +856,8 @@
     });
     $("#btn-music-play-kw").addEventListener("click", () => {
       const query = $("#music-search-kw").value.trim();
-      api("/api/music/play", { method: "POST", json: { query } })
+      const source = ($("#music-search-source") && $("#music-search-source").value) || "";
+      api("/api/music/play", { method: "POST", json: { query, source } })
         .then(() => toast("已开始播放")).catch((e) => toast(e.message));
     });
 

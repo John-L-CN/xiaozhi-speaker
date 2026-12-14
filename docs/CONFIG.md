@@ -149,7 +149,7 @@
 - `ui.clockScale`：时钟大小 0.6~1.8（1.0 = 自适应基准字号），主屏与 Web 后台共用。
 - `ui.clockAlign`：时钟水平位置 `left` / `center` / `right`。
 - `ui.clockOffsetY`：时钟上下偏移 -60~60（dp，正数向下）。
-- `ui.autoHideMs`：主屏控件（坞栏/天气/状态球/Web 提示）无操作后自动隐藏的毫秒数，
+- `ui.autoHideMs`：底部控制栏与 Web 提示无操作后自动隐藏的毫秒数（左上角状态与右上角天气常驻），
   默认 5000；`0` = 不自动隐藏；点屏幕或双击可唤回。范围 0~60000。
 - `wake.sensitivity` 0..1：UI 滑块，映射为 DTW 兜底用的 `threshold = 0.74 - 0.22 * sensitivity`
   （同时把 `wake.kwsThreshold` 置 0，让端侧 KWS 重新按灵敏度自动换算）。

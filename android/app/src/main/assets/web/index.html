@@ -469,8 +469,9 @@
             <div class="field-label" style="margin-top:4px;"><span>已导入音源列表（失效自动切换下一个）</span></div>
             <div id="music-source-list" class="item-list" style="margin:8px 0 14px;"></div>
             <div class="row">
-              <div class="row-info"><div class="row-title">默认平台</div></div>
+              <div class="row-info"><div class="row-title">搜索 / 默认平台</div></div>
               <div class="seg" data-seg="music.source">
+                <button data-val="all">聚合</button>
                 <button data-val="kw">酷我</button>
                 <button data-val="wy">网易云</button>
                 <button data-val="tx">QQ</button>
@@ -487,8 +488,8 @@
               </div>
             </div>
             <div class="row">
-              <div class="row-info"><div class="row-title">接口模式</div></div>
-              <div class="seg" data-seg="music.mode">
+              <div class="row-info"><div class="row-title">手动源接口模式（不影响 JS 脚本源）</div></div>
+              <div class="seg" data-manual-seg="music.mode">
                 <button data-val="lx_api">聚合 API</button>
                 <button data-val="lx_source">自定义源</button>
                 <button data-val="direct">音频直链</button>
@@ -513,6 +514,15 @@
           <div class="card">
             <div class="card-title">搜歌与播控</div>
             <div class="btn-row">
+              <select id="music-search-source" style="width:auto; min-width:108px;">
+                <option value="">跟随默认（聚合）</option>
+                <option value="all">全平台聚合</option>
+                <option value="kw">酷我</option>
+                <option value="wy">网易云</option>
+                <option value="tx">QQ 音乐</option>
+                <option value="kg">酷狗</option>
+                <option value="mg">咪咕</option>
+              </select>
               <input type="text" id="music-search-kw" placeholder="输入歌名或歌手，如：晴天 周杰伦" style="flex:1;">
               <button class="btn btn-primary" id="btn-music-search">搜索歌曲</button>
               <button class="btn" id="btn-music-play-kw">直接搜播</button>
@@ -647,8 +657,8 @@
             </div>
             <div class="row">
               <div class="row-info">
-                <div class="row-title">主屏控件自动隐藏</div>
-                <div class="row-sub" id="ui-autohide-label">无操作 5 秒后隐藏（点屏幕唤回）</div>
+                <div class="row-title">底部控制栏自动隐藏</div>
+                <div class="row-sub" id="ui-autohide-label">无操作 5 秒后隐藏底部控制栏（保留状态与天气，点屏幕唤回）</div>
               </div>
               <input type="range" min="0" max="30000" step="1000" data-cfg="ui.autoHideMs">
             </div>

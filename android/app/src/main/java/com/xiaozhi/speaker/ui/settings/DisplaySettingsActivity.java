@@ -291,16 +291,16 @@ public class DisplaySettingsActivity extends Activity {
         clockOffsetRow.subtitle((off > 0 ? "向下 " : (off < 0 ? "向上 " : "居中 "))
                 + Math.abs(off) + " dp");
 
-        // 主屏控件自动隐藏
+        // 底部控制栏自动隐藏（保留顶部状态与天气）
         int hideMs = Prefs.getInt(this, "ui.autoHideMs", 5000);
-        hideRow = sec.sliderRow(IconDraw.INFO, "主屏控件自动隐藏",
+        hideRow = sec.sliderRow(IconDraw.INFO, "底部控制栏自动隐藏",
                 hideMs <= 0 ? 0f : Math.max(0f, Math.min(1f, (hideMs - 2000f) / 28000f)),
                 new IOSSlider.OnValueChange() {
                     @Override
                     public void onChanged(float value, boolean fromUser) {
                         final int ms = value <= 0.01f ? 0 : (2000 + Math.round(value * 28000f));
                         hideRow.subtitle(ms <= 0 ? "不自动隐藏"
-                                : ("无操作 " + (ms / 1000) + " 秒后隐藏（点屏幕唤回）"));
+                                : ("无操作 " + (ms / 1000) + " 秒后隐藏底部控制栏（保留状态与天气，点屏幕唤回）"));
                         clockThrottle.submit(new Runnable() {
                             @Override
                             public void run() {
@@ -310,7 +310,7 @@ public class DisplaySettingsActivity extends Activity {
                     }
                 });
         hideRow.subtitle(hideMs <= 0 ? "不自动隐藏"
-                : ("无操作 " + (hideMs / 1000) + " 秒后隐藏（点屏幕唤回）"));
+                : ("无操作 " + (hideMs / 1000) + " 秒后隐藏底部控制栏（保留状态与天气，点屏幕唤回）"));
     }
 
     // ---------------------------------------------------------------- 系统桌面

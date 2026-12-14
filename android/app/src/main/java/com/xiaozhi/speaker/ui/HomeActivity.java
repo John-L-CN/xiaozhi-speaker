@@ -277,6 +277,7 @@ public class HomeActivity extends Activity {
 
         // 1) 顶栏：左侧语音状态胶囊 + 右侧天气胶囊
         LinearLayout topBar = Ui.row(this);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
         orb = new StatusOrb(this);
         topBar.addView(orb, Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -920,17 +921,11 @@ public class HomeActivity extends Activity {
         setChromeVisible(!chromeShown);
     }
 
-    /** 统一收口主屏控件的显隐（双击切换 / 闲置自动隐藏 / 触摸唤回都走这里）。 */
+    /** 统一收口底部控制栏与 Web 提示的显隐（左上角语音状态与右上角天气始终保持可见）。 */
     private void setChromeVisible(boolean visible) {
         chromeShown = visible;
         if (chrome != null) {
             chrome.setChromeVisible(visible, true);
-        }
-        if (weather != null) {
-            weather.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
-        }
-        if (orb != null) {
-            orb.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
         }
         syncWebHint();
         if (visible) {

@@ -5,7 +5,6 @@ import android.content.Context;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Base64;
 import android.webkit.ConsoleMessage;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.JavascriptInterface;
@@ -29,18 +28,35 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.SecureRandom;
+import java.security.interfaces.RSAPublicKey;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
+import java.util.zip.Inflater;
+
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * 洛雪（LX Music）自定义源 `.js` 脚本的内置执行引擎。
@@ -56,12 +72,27 @@ public final class LxScriptEngine {
     private static final String TAG = "XZSxScript";
     private static final int MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
     /**
-     * 单次响应体上限。JSON 接口几百 KB 就顶天了，给到 2MB 只会让并发时堆内存翻几倍
-     * （24 路并发 × 2MB 字节数组 + 同尺寸 String ≈ 上百 MB，低内存机直接被 LMK 杀掉，
-     * 表现就是「点歌闪退」）。
+     * 单次 HTTP 响应体上限（256KB）：聚合 JSON 与文本接口绰绰有余，
+     * 即使 20 路并发峰值也仅约 5MB，避免低内存机被 LMK 杀掉。
      */
-    private static final int MAX_HTTP_BODY_BYTES = 512 * 1024;
+    private static final int MAX_HTTP_BODY_BYTES = 256 * 1024;
+    /** 音频探活（Range: bytes=0-x 或 audio/* 流）只读取最多 4KB，防止 CDN 忽略 Range 时倒灌整首音乐。 */
+    private static final int MAX_PROBE_BODY_BYTES = 4096;
+    private static final int MAX_ZLIB_BYTES = 2 * 1024 * 1024;
     private static final int MAX_REDIRECTS = 6;
+    private static final String DEFAULT_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    private static final SecureRandom RNG = new SecureRandom();
+    private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
+    private static final char[] B64_ALPHA =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
+    private static final int[] B64_REV = new int[256];
+    static {
+        Arrays.fill(B64_REV, -1);
+        for (int i = 0; i < B64_ALPHA.length; i++) {
+            B64_REV[B64_ALPHA[i]] = i;
+        }
+    }
 
     private static volatile LxScriptEngine instance;
 
@@ -81,12 +112,41 @@ public final class LxScriptEngine {
     private final Context appCtx;
     private final Handler main = new Handler(Looper.getMainLooper());
     /**
-     * 子源请求线程池。洛雪脚本一次取链会并发打十几个子源，24 路全放开在手机上
-     * 既容易触发上游限流，也会把内存顶到 LMK 阈值；5 路足够（单次取链最慢 2~3 秒）。
+     * 子源并发请求线程池（最多 20 并发、闲置 30s 自动回收）。
+     * 现代聚合 JS 音源会一次并发探测 10~25 个子源，过小的线程池会导致慢子源把快速子源饿死在队列里。
      */
-    private final ExecutorService netPool = Executors.newFixedThreadPool(5);
+    private final ExecutorService netPool = createNetPool();
     private final AtomicInteger resolveSeq = new AtomicInteger(0);
     private final ConcurrentHashMap<String, PendingResolve> pendingResolves = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, HttpControl> activeHttp = new ConcurrentHashMap<>();
+
+    private static ExecutorService createNetPool() {
+        ThreadPoolExecutor ex = new ThreadPoolExecutor(
+                20, 20, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>());
+        ex.allowCoreThreadTimeOut(true);
+        return ex;
+    }
+
+    private static final class HttpControl {
+        final String resolveKey;
+        volatile boolean cancelled;
+        volatile HttpURLConnection conn;
+
+        HttpControl(String resolveKey) {
+            this.resolveKey = resolveKey == null ? "" : resolveKey;
+        }
+
+        void cancel() {
+            cancelled = true;
+            HttpURLConnection c = conn;
+            if (c != null) {
+                try {
+                    c.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
 
     private final Object initLock = new Object();
     private volatile WebView webView;
@@ -142,14 +202,17 @@ public final class LxScriptEngine {
         pendingResolves.put(reqKey, pending);
 
         try {
-            String codeB64 = Base64.encodeToString(codeBytes, Base64.NO_WRAP);
+            String codeB64 = b64Encode(codeBytes);
             String version = script.length() + ":" + script.lastModified();
+            String codeStr = new String(codeBytes, StandardCharsets.UTF_8);
+            Map<String, String> meta = parseScriptMeta(codeStr);
 
             JSONObject payload = new JSONObject();
             payload.put("reqKey", reqKey);
             payload.put("scriptKey", scriptFile.trim());
             payload.put("version", version);
             payload.put("codeB64", codeB64);
+            payload.put("meta", new JSONObject(meta));
             payload.put("source", source == null ? "" : source.trim().toLowerCase(Locale.ROOT));
             payload.put("trackJson", (trackJson == null || trackJson.isEmpty()) ? "{}" : trackJson);
             payload.put("quality", (quality == null || quality.isEmpty()) ? "320k" : quality);
@@ -187,6 +250,18 @@ public final class LxScriptEngine {
             return errorJson("调用 JS 音源异常：" + t.getMessage());
         } finally {
             pendingResolves.remove(reqKey);
+            cancelHttpForResolve(reqKey);
+        }
+    }
+
+    private void cancelHttpForResolve(String reqKey) {
+        if (reqKey == null || reqKey.isEmpty()) {
+            return;
+        }
+        for (HttpControl ctrl : activeHttp.values()) {
+            if (reqKey.equals(ctrl.resolveKey)) {
+                ctrl.cancel();
+            }
         }
     }
 
@@ -236,6 +311,7 @@ public final class LxScriptEngine {
 
     private void finishResolve(String reqKey, String json) {
         PendingResolve p = pendingResolves.remove(reqKey);
+        cancelHttpForResolve(reqKey);
         if (p != null) {
             p.result.compareAndSet(null, json);
             p.latch.countDown();
@@ -405,9 +481,90 @@ public final class LxScriptEngine {
         }
 
         @JavascriptInterface
+        public void cancelHttp(final String reqId) {
+            if (reqId == null || reqId.isEmpty()) {
+                return;
+            }
+            HttpControl ctrl = activeHttp.get(reqId);
+            if (ctrl != null) {
+                ctrl.cancel();
+            }
+        }
+
+        @JavascriptInterface
+        public String cryptoMd5B64(String dataB64) {
+            try {
+                byte[] bytes = b64Decode(dataB64 == null ? "" : dataB64);
+                return bytesToHex(MessageDigest.getInstance("MD5").digest(bytes));
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        }
+
+        @JavascriptInterface
+        public String cryptoRandomBytesB64(int size) {
+            try {
+                return LxScriptEngine.cryptoRandomBytesB64(size);
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        }
+
+        @JavascriptInterface
+        public String cryptoAesEncryptB64(String dataB64, String mode, String keyB64, String ivB64) {
+            try {
+                return LxScriptEngine.cryptoAesEncryptB64(dataB64, mode, keyB64, ivB64);
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        }
+
+        @JavascriptInterface
+        public String cryptoRsaEncryptB64(String dataB64, String pemKey) {
+            try {
+                return LxScriptEngine.cryptoRsaEncryptB64(dataB64, pemKey);
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        }
+
+        @JavascriptInterface
+        public String zlibInflateB64(String dataB64) {
+            try {
+                return LxScriptEngine.zlibInflateB64(dataB64);
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        }
+
+        @JavascriptInterface
+        public String zlibDeflateB64(String dataB64) {
+            try {
+                return LxScriptEngine.zlibDeflateB64(dataB64);
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        }
+
+        @JavascriptInterface
         public void httpRequest(final String reqId, final String reqJson) {
+            String resolveKey = "";
+            try {
+                resolveKey = new JSONObject(reqJson).optString("resolveKey", "");
+            } catch (Throwable ignored) {
+            }
+            final HttpControl ctrl = new HttpControl(resolveKey);
+            activeHttp.put(reqId, ctrl);
             netPool.execute(() -> {
-                String resp = executeHttp(reqId, reqJson);
+                String resp;
+                try {
+                    resp = executeHttp(reqId, reqJson, ctrl);
+                } finally {
+                    activeHttp.remove(reqId);
+                }
+                if (ctrl.cancelled) {
+                    return;
+                }
                 final String call = "window.__xzHttpDone&&window.__xzHttpDone(JSON.parse("
                         + JSONObject.quote(resp) + "));";
                 main.post(() -> {
@@ -429,8 +586,11 @@ public final class LxScriptEngine {
         }
     }
 
-    private String executeHttp(String reqId, String reqJson) {
+    private String executeHttp(String reqId, String reqJson, HttpControl ctrl) {
         try {
+            if (ctrl != null && ctrl.cancelled) {
+                return httpErrorJson(reqId, "请求已取消");
+            }
             JSONObject req = new JSONObject(reqJson);
             String curUrl = req.optString("url", "").trim();
             if (!curUrl.startsWith("http://") && !curUrl.startsWith("https://")) {
@@ -438,14 +598,27 @@ public final class LxScriptEngine {
             }
             String method = req.optString("method", "GET").toUpperCase(Locale.ROOT);
             int timeoutMs = Math.max(1500, Math.min(req.optInt("timeout", 12000), 30000));
+            boolean wantBinary = req.optBoolean("binary", false);
             JSONObject reqHeaders = req.optJSONObject("headers");
+
+            boolean smallRangeReq = false;
+            if (reqHeaders != null) {
+                Iterator<String> rk = reqHeaders.keys();
+                while (rk.hasNext()) {
+                    String k = rk.next();
+                    if ("range".equalsIgnoreCase(k)) {
+                        smallRangeReq = isSmallProbeRange(reqHeaders.optString(k, ""));
+                        break;
+                    }
+                }
+            }
 
             byte[] bodyBytes = null;
             String defaultContentType = null;
             if (req.optBoolean("bodyIsBase64", false)) {
                 String b64 = req.optString("body", "");
                 if (!b64.isEmpty()) {
-                    bodyBytes = Base64.decode(b64, Base64.DEFAULT);
+                    bodyBytes = b64Decode(b64);
                 }
             } else if (!req.isNull("form")) {
                 Object formObj = req.opt("form");
@@ -465,18 +638,29 @@ public final class LxScriptEngine {
                 }
             }
 
+            Map<String, String> sessionCookies = new LinkedHashMap<>();
             for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                if (ctrl != null && ctrl.cancelled) {
+                    return httpErrorJson(reqId, "请求已取消");
+                }
                 HttpURLConnection conn = null;
                 try {
                     conn = (HttpURLConnection) new URL(curUrl).openConnection();
+                    if (ctrl != null) {
+                        ctrl.conn = conn;
+                        if (ctrl.cancelled) {
+                            return httpErrorJson(reqId, "请求已取消");
+                        }
+                    }
                     conn.setInstanceFollowRedirects(false);
-                    conn.setConnectTimeout(timeoutMs);
+                    conn.setConnectTimeout(Math.min(timeoutMs, 6000));
                     conn.setReadTimeout(timeoutMs);
                     conn.setRequestMethod(method);
                     conn.setUseCaches(false);
 
                     boolean hasUa = false;
                     boolean hasCt = false;
+                    String callerCookie = "";
                     if (reqHeaders != null) {
                         Iterator<String> keys = reqHeaders.keys();
                         while (keys.hasNext()) {
@@ -490,20 +674,28 @@ public final class LxScriptEngine {
                                 conn.setRequestProperty(k, "gzip, identity");
                                 continue;
                             }
+                            String val = reqHeaders.optString(k, "");
+                            if ("cookie".equals(low)) {
+                                callerCookie = val;
+                                continue;
+                            }
                             if ("user-agent".equals(low)) {
                                 hasUa = true;
                             }
                             if ("content-type".equals(low)) {
                                 hasCt = true;
                             }
-                            String val = reqHeaders.optString(k, "");
                             if (!val.isEmpty()) {
                                 conn.setRequestProperty(k, val);
                             }
                         }
                     }
+                    String mergedCookie = mergeCookieHeader(callerCookie, sessionCookies);
+                    if (!mergedCookie.isEmpty()) {
+                        conn.setRequestProperty("Cookie", mergedCookie);
+                    }
                     if (!hasUa) {
-                        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 11) LXMusic/2.0");
+                        conn.setRequestProperty("User-Agent", DEFAULT_UA);
                     }
                     if (!hasCt && defaultContentType != null && bodyBytes != null) {
                         conn.setRequestProperty("Content-Type", defaultContentType);
@@ -525,6 +717,9 @@ public final class LxScriptEngine {
 
                     int status = conn.getResponseCode();
                     String statusMsg = conn.getResponseMessage();
+                    Map<String, List<String>> hdrMap = conn.getHeaderFields();
+                    collectSetCookies(hdrMap, sessionCookies);
+
                     String location = conn.getHeaderField("Location");
                     if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
                             && location != null && !location.trim().isEmpty()) {
@@ -539,7 +734,6 @@ public final class LxScriptEngine {
                     }
 
                     JSONObject respHeaders = new JSONObject();
-                    Map<String, List<String>> hdrMap = conn.getHeaderFields();
                     if (hdrMap != null) {
                         for (Map.Entry<String, List<String>> entry : hdrMap.entrySet()) {
                             if (entry.getKey() == null) {
@@ -551,18 +745,21 @@ public final class LxScriptEngine {
                         }
                     }
 
+                    String ctype = respHeaders.optString("content-type", "").toLowerCase(Locale.ROOT);
+                    int bodyCap = (smallRangeReq || ctype.startsWith("audio/") || ctype.startsWith("video/"))
+                            ? MAX_PROBE_BODY_BYTES : MAX_HTTP_BODY_BYTES;
+
                     InputStream rawStream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                    String rawBody = "";
+                    byte[] rawBytes = new byte[0];
                     if (rawStream != null) {
-                        byte[] rawBytes = readLimited(rawStream, MAX_HTTP_BODY_BYTES);
+                        rawBytes = readLimited(rawStream, bodyCap);
                         if (rawBytes.length >= 2 && rawBytes[0] == 0x1f && rawBytes[1] == (byte) 0x8b) {
                             try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(rawBytes))) {
-                                rawBytes = readLimited(gz, MAX_HTTP_BODY_BYTES);
+                                rawBytes = readLimited(gz, bodyCap);
                             } catch (Throwable gzErr) {
                                 Logs.w(TAG, "gzip decode fallback: " + gzErr.getMessage());
                             }
                         }
-                        rawBody = new String(rawBytes, StandardCharsets.UTF_8);
                     }
 
                     JSONObject out = new JSONObject();
@@ -572,9 +769,18 @@ public final class LxScriptEngine {
                     out.put("statusMessage", statusMsg == null ? "" : statusMsg);
                     out.put("url", curUrl);
                     out.put("headers", respHeaders);
-                    out.put("rawBody", rawBody);
+                    if (wantBinary) {
+                        out.put("binary", true);
+                        out.put("rawBodyBase64", b64Encode(rawBytes));
+                        out.put("rawBody", "");
+                    } else {
+                        out.put("rawBody", new String(rawBytes, StandardCharsets.UTF_8));
+                    }
                     return out.toString();
                 } finally {
+                    if (ctrl != null) {
+                        ctrl.conn = null;
+                    }
                     if (conn != null) {
                         conn.disconnect();
                     }
@@ -584,6 +790,265 @@ public final class LxScriptEngine {
         } catch (Throwable t) {
             return httpErrorJson(reqId, t.getClass().getSimpleName() + ": " + t.getMessage());
         }
+    }
+
+    private static boolean isSmallProbeRange(String rangeHeader) {
+        if (rangeHeader == null) {
+            return false;
+        }
+        String r = rangeHeader.trim().toLowerCase(Locale.ROOT);
+        if (!r.startsWith("bytes=0-")) {
+            return false;
+        }
+        String end = r.substring(8).trim();
+        int comma = end.indexOf(',');
+        if (comma >= 0) {
+            end = end.substring(0, comma).trim();
+        }
+        if (end.isEmpty()) {
+            return false;
+        }
+        try {
+            return Long.parseLong(end) <= 1024L;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
+    }
+
+    private static void collectSetCookies(Map<String, List<String>> hdrMap, Map<String, String> jar) {
+        if (hdrMap == null || jar == null) {
+            return;
+        }
+        for (Map.Entry<String, List<String>> entry : hdrMap.entrySet()) {
+            if (entry.getKey() == null || !"set-cookie".equalsIgnoreCase(entry.getKey())) {
+                continue;
+            }
+            List<String> vals = entry.getValue();
+            if (vals == null) {
+                continue;
+            }
+            for (String raw : vals) {
+                if (raw == null) {
+                    continue;
+                }
+                int semi = raw.indexOf(';');
+                String nv = (semi >= 0 ? raw.substring(0, semi) : raw).trim();
+                int eq = nv.indexOf('=');
+                if (eq > 0) {
+                    jar.put(nv.substring(0, eq).trim(), nv.substring(eq + 1).trim());
+                }
+            }
+        }
+    }
+
+    private static String mergeCookieHeader(String callerCookie, Map<String, String> jar) {
+        boolean hasCaller = callerCookie != null && !callerCookie.trim().isEmpty();
+        if (jar == null || jar.isEmpty()) {
+            return hasCaller ? callerCookie.trim() : "";
+        }
+        StringBuilder sb = new StringBuilder();
+        if (hasCaller) {
+            sb.append(callerCookie.trim());
+        }
+        for (Map.Entry<String, String> e : jar.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append("; ");
+            }
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    static Map<String, String> parseScriptMeta(String code) {
+        Map<String, String> meta = new LinkedHashMap<>();
+        meta.put("name", "");
+        meta.put("description", "");
+        meta.put("version", "");
+        meta.put("author", "");
+        meta.put("homepage", "");
+        if (code == null || code.isEmpty()) {
+            return meta;
+        }
+        String head = code.length() > 4096 ? code.substring(0, 4096) : code;
+        Matcher m = Pattern.compile("(?m)^[\\s/*]*@(name|description|version|author|homepage)\\b[\\s:：]*(.*)$").matcher(head);
+        while (m.find()) {
+            String tag = m.group(1);
+            String val = m.group(2) == null ? "" : m.group(2).replace("*/", "").trim();
+            if (!val.isEmpty() && meta.get(tag).isEmpty()) {
+                meta.put(tag, val);
+            }
+        }
+        return meta;
+    }
+
+    static String cryptoMd5Hex(String input) throws Exception {
+        byte[] bytes = (input == null ? "" : input).getBytes(StandardCharsets.UTF_8);
+        return bytesToHex(MessageDigest.getInstance("MD5").digest(bytes));
+    }
+
+    static String cryptoRandomBytesB64(int size) {
+        int n = Math.max(0, Math.min(size, 4096));
+        byte[] out = new byte[n];
+        if (n > 0) {
+            RNG.nextBytes(out);
+        }
+        return b64Encode(out);
+    }
+
+    static String cryptoAesEncryptB64(String dataB64, String mode, String keyB64, String ivB64) throws Exception {
+        byte[] data = b64Decode(dataB64 == null ? "" : dataB64);
+        byte[] key = b64Decode(keyB64 == null ? "" : keyB64);
+        byte[] iv = b64Decode(ivB64 == null ? "" : ivB64);
+        String m = mode == null ? "" : mode.trim().toLowerCase(Locale.ROOT);
+        SecretKeySpec keySpec = new SecretKeySpec(key, "AES");
+        if (m.contains("ecb")) {
+            String padding = m.contains("nopadding") ? "AES/ECB/NoPadding" : "AES/ECB/PKCS5Padding";
+            Cipher cipher = Cipher.getInstance(padding);
+            cipher.init(Cipher.ENCRYPT_MODE, keySpec);
+            return b64Encode(cipher.doFinal(data));
+        }
+        String padding = m.contains("nopadding") ? "AES/CBC/NoPadding" : "AES/CBC/PKCS5Padding";
+        byte[] finalIv = new byte[16];
+        System.arraycopy(iv, 0, finalIv, 0, Math.min(iv.length, 16));
+        Cipher cipher = Cipher.getInstance(padding);
+        cipher.init(Cipher.ENCRYPT_MODE, keySpec, new IvParameterSpec(finalIv));
+        return b64Encode(cipher.doFinal(data));
+    }
+
+    static String cryptoRsaEncryptB64(String dataB64, String pemKey) throws Exception {
+        if (pemKey == null) {
+            throw new IllegalArgumentException("Invalid RSA public key");
+        }
+        String cleaned = pemKey
+                .replace("-----BEGIN PUBLIC KEY-----", "")
+                .replace("-----END PUBLIC KEY-----", "")
+                .replaceAll("\\s+", "");
+        byte[] keyBytes = b64Decode(cleaned);
+        PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(keyBytes));
+        int modBytes = 128;
+        if (pub instanceof RSAPublicKey) {
+            int computed = (((RSAPublicKey) pub).getModulus().bitLength() + 7) / 8;
+            if (computed > 0) {
+                modBytes = computed;
+            }
+        }
+        byte[] data = b64Decode(dataB64 == null ? "" : dataB64);
+        byte[] block;
+        if (data.length < modBytes) {
+            block = new byte[modBytes];
+            System.arraycopy(data, 0, block, modBytes - data.length, data.length);
+        } else {
+            block = data;
+        }
+        Cipher cipher = Cipher.getInstance("RSA/ECB/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, pub);
+        return b64Encode(cipher.doFinal(block));
+    }
+
+    static String zlibInflateB64(String dataB64) throws Exception {
+        byte[] in = b64Decode(dataB64 == null ? "" : dataB64);
+        Inflater inflater = new Inflater();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try {
+            inflater.setInput(in);
+            byte[] buf = new byte[4096];
+            while (!inflater.finished()) {
+                int count = inflater.inflate(buf);
+                if (count == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) {
+                        break;
+                    }
+                } else {
+                    if (out.size() + count > MAX_ZLIB_BYTES) {
+                        throw new IllegalStateException("zlib inflate exceeds limit");
+                    }
+                    out.write(buf, 0, count);
+                }
+            }
+        } finally {
+            inflater.end();
+        }
+        return b64Encode(out.toByteArray());
+    }
+
+    static String zlibDeflateB64(String dataB64) throws Exception {
+        byte[] in = b64Decode(dataB64 == null ? "" : dataB64);
+        Deflater deflater = new Deflater();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try {
+            deflater.setInput(in);
+            deflater.finish();
+            byte[] buf = new byte[4096];
+            while (!deflater.finished()) {
+                int count = deflater.deflate(buf);
+                if (count <= 0) {
+                    break;
+                }
+                if (out.size() + count > MAX_ZLIB_BYTES) {
+                    throw new IllegalStateException("zlib deflate exceeds limit");
+                }
+                out.write(buf, 0, count);
+            }
+        } finally {
+            deflater.end();
+        }
+        return b64Encode(out.toByteArray());
+    }
+
+    static String bytesToHex(byte[] bytes) {
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = HEX_CHARS[v >>> 4];
+            out[i * 2 + 1] = HEX_CHARS[v & 0x0F];
+        }
+        return new String(out);
+    }
+
+    static String b64Encode(byte[] data) {
+        if (data == null || data.length == 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(((data.length + 2) / 3) * 4);
+        for (int i = 0; i < data.length; i += 3) {
+            int b0 = data[i] & 0xFF;
+            int b1 = (i + 1 < data.length) ? (data[i + 1] & 0xFF) : 0;
+            int b2 = (i + 2 < data.length) ? (data[i + 2] & 0xFF) : 0;
+            sb.append(B64_ALPHA[b0 >>> 2]);
+            sb.append(B64_ALPHA[((b0 & 0x03) << 4) | (b1 >>> 4)]);
+            sb.append(i + 1 < data.length ? B64_ALPHA[((b1 & 0x0F) << 2) | (b2 >>> 6)] : '=');
+            sb.append(i + 2 < data.length ? B64_ALPHA[b2 & 0x3F] : '=');
+        }
+        return sb.toString();
+    }
+
+    static byte[] b64Decode(String s) {
+        if (s == null || s.isEmpty()) {
+            return new byte[0];
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream((s.length() * 3) / 4);
+        int buf = 0;
+        int bits = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '=') {
+                break;
+            }
+            if (c > 255) {
+                continue;
+            }
+            int v = B64_REV[c];
+            if (v < 0) {
+                continue;
+            }
+            buf = (buf << 6) | v;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out.write((buf >>> bits) & 0xFF);
+            }
+        }
+        return out.toByteArray();
     }
 
     private static byte[] readLimited(InputStream in, int maxBytes) throws Exception {
@@ -697,13 +1162,48 @@ public final class LxScriptEngine {
             + "    }\n"
             + "    return out;\n"
             + "  }\n"
+            + "  function latin1ToBytes(s) {\n"
+            + "    var u = new Uint8Array(s.length);\n"
+            + "    for (var i = 0; i < s.length; i++) u[i] = s.charCodeAt(i) & 0xff;\n"
+            + "    return u;\n"
+            + "  }\n"
+            + "  function bytesToLatin1(u) {\n"
+            + "    var s = '';\n"
+            + "    for (var i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);\n"
+            + "    return s;\n"
+            + "  }\n"
             + "  function toU8(v) {\n"
             + "    if (v instanceof Uint8Array) return v;\n"
             + "    if (Array.isArray(v)) return new Uint8Array(v);\n"
             + "    if (v && v.buffer instanceof ArrayBuffer) return new Uint8Array(v.buffer, v.byteOffset || 0, v.byteLength || v.length || 0);\n"
             + "    return utf8ToBytes(String(v || ''));\n"
             + "  }\n"
+            + "  function unwrapNativeRes(res) {\n"
+            + "    var s = String(res || '');\n"
+            + "    if (s.charAt(0) === '!') throw new Error(s.slice(1) || 'native utils error');\n"
+            + "    return s;\n"
+            + "  }\n"
             + "  var lxUtils = {\n"
+            + "    crypto: {\n"
+            + "      md5: function(str) {\n"
+            + "        var u = (str instanceof Uint8Array || Array.isArray(str)) ? toU8(str) : utf8ToBytes(String(str == null ? '' : str));\n"
+            + "        return unwrapNativeRes(_xzNative.cryptoMd5B64(bytesToB64(u)));\n"
+            + "      },\n"
+            + "      randomBytes: function(size) {\n"
+            + "        return b64ToBytes(unwrapNativeRes(_xzNative.cryptoRandomBytesB64(size | 0)));\n"
+            + "      },\n"
+            + "      aesEncrypt: function(buffer, mode, key, iv) {\n"
+            + "        var outB64 = unwrapNativeRes(_xzNative.cryptoAesEncryptB64(\n"
+            + "          bytesToB64(toU8(buffer)),\n"
+            + "          String(mode || 'aes-128-cbc'),\n"
+            + "          bytesToB64(toU8(key)),\n"
+            + "          iv == null ? '' : bytesToB64(toU8(iv))));\n"
+            + "        return b64ToBytes(outB64);\n"
+            + "      },\n"
+            + "      rsaEncrypt: function(buffer, key) {\n"
+            + "        return b64ToBytes(unwrapNativeRes(_xzNative.cryptoRsaEncryptB64(bytesToB64(toU8(buffer)), String(key || ''))));\n"
+            + "      }\n"
+            + "    },\n"
             + "    buffer: {\n"
             + "      from: function(input, enc) {\n"
             + "        if (input instanceof Uint8Array) return input;\n"
@@ -712,6 +1212,7 @@ public final class LxScriptEngine {
             + "        var s = String(input || '');\n"
             + "        if (e === 'base64') return b64ToBytes(s);\n"
             + "        if (e === 'hex') return hexToBytes(s);\n"
+            + "        if (e === 'binary' || e === 'latin1') return latin1ToBytes(s);\n"
             + "        return utf8ToBytes(s);\n"
             + "      },\n"
             + "      bufToString: function(buf, enc) {\n"
@@ -719,13 +1220,29 @@ public final class LxScriptEngine {
             + "        var e = String(enc || 'utf8').toLowerCase();\n"
             + "        if (e === 'base64') return bytesToB64(u);\n"
             + "        if (e === 'hex') return bytesToHex(u);\n"
+            + "        if (e === 'binary' || e === 'latin1') return bytesToLatin1(u);\n"
             + "        return bytesToUtf8(u);\n"
+            + "      }\n"
+            + "    },\n"
+            + "    zlib: {\n"
+            + "      inflate: function(buf) {\n"
+            + "        return new Promise(function(resolve, reject) {\n"
+            + "          try { resolve(b64ToBytes(unwrapNativeRes(_xzNative.zlibInflateB64(bytesToB64(toU8(buf)))))); }\n"
+            + "          catch (e) { reject(e); }\n"
+            + "        });\n"
+            + "      },\n"
+            + "      deflate: function(data) {\n"
+            + "        return new Promise(function(resolve, reject) {\n"
+            + "          try { resolve(b64ToBytes(unwrapNativeRes(_xzNative.zlibDeflateB64(bytesToB64(toU8(data)))))); }\n"
+            + "          catch (e) { reject(e); }\n"
+            + "        });\n"
             + "      }\n"
             + "    }\n"
             + "  };\n"
             + "  var EVENT_NAMES = { inited: 'inited', request: 'request', updateAlert: 'updateAlert' };\n"
             + "  var reqSeq = 0;\n"
             + "  var pendingHttp = Object.create(null);\n"
+            + "  var activeResolveKey = '';\n"
             + "  function lxRequest(url, opts, cb) {\n"
             + "    if (typeof opts === 'function') { cb = opts; opts = {}; }\n"
             + "    opts = opts || {};\n"
@@ -733,9 +1250,11 @@ public final class LxScriptEngine {
             + "    var cancelled = false;\n"
             + "    pendingHttp[id] = { cb: cb, origUrl: String(url || ''), cancelled: function(){ return cancelled; } };\n"
             + "    var payload = {\n"
+            + "      resolveKey: activeResolveKey || '',\n"
             + "      url: String(url || ''),\n"
             + "      method: String(opts.method || 'GET').toUpperCase(),\n"
             + "      headers: opts.headers || {},\n"
+            + "      binary: opts.binary === true,\n"
             + "      timeout: typeof opts.timeout === 'number' ? opts.timeout : 12000\n"
             + "    };\n"
             + "    if (opts.form !== undefined) payload.form = opts.form;\n"
@@ -752,7 +1271,11 @@ public final class LxScriptEngine {
             + "      delete pendingHttp[id];\n"
             + "      if (cb) setTimeout(function(){ cb(e, null, null); }, 0);\n"
             + "    }\n"
-            + "    return function cancel() { cancelled = true; delete pendingHttp[id]; };\n"
+            + "    return function cancel() {\n"
+            + "      cancelled = true;\n"
+            + "      delete pendingHttp[id];\n"
+            + "      try { if (_xzNative.cancelHttp) _xzNative.cancelHttp(id); } catch (_) {}\n"
+            + "    };\n"
             + "  }\n"
             + "  window.__xzHttpDone = function(msg) {\n"
             + "    var entry = pendingHttp[msg.reqId];\n"
@@ -761,9 +1284,13 @@ public final class LxScriptEngine {
             + "    if (msg.err) { entry.cb(new Error(msg.err), null, null); return; }\n"
             + "    var raw = typeof msg.rawBody === 'string' ? msg.rawBody : '';\n"
             + "    var parsed = raw;\n"
-            + "    var tr = raw.trim();\n"
-            + "    if (tr.charAt(0) === '{' || tr.charAt(0) === '[') {\n"
-            + "      try { parsed = JSON.parse(tr); } catch (_) {}\n"
+            + "    if (msg.binary) {\n"
+            + "      raw = parsed = b64ToBytes(msg.rawBodyBase64 || '');\n"
+            + "    } else {\n"
+            + "      var tr = raw.trim();\n"
+            + "      if (tr.charAt(0) === '{' || tr.charAt(0) === '[') {\n"
+            + "        try { parsed = JSON.parse(tr); } catch (_) {}\n"
+            + "      }\n"
             + "    }\n"
             + "    var resp = {\n"
             + "      statusCode: msg.statusCode,\n"
@@ -777,34 +1304,62 @@ public final class LxScriptEngine {
             + "  };\n"
             + "  var scriptCache = Object.create(null);\n"
             + "  var activeState = null;\n"
+            + "  function notifyWaiters(st) {\n"
+            + "    if (!st || !st.waiters || !st.waiters.length) return;\n"
+            + "    var ws = st.waiters;\n"
+            + "    st.waiters = [];\n"
+            + "    for (var i = 0; i < ws.length; i++) { try { ws[i](); } catch (_) {} }\n"
+            + "  }\n"
+            + "  function handleSendEvent(st, ev, data) {\n"
+            + "    if (!st) return Promise.resolve();\n"
+            + "    if (ev === 'inited') {\n"
+            + "      st.inited = true;\n"
+            + "      st.initedData = data || null;\n"
+            + "      notifyWaiters(st);\n"
+            + "    } else if (ev === 'updateAlert') {\n"
+            + "      if (data && typeof data === 'object') {\n"
+            + "        st.updateAlert = { log: String(data.log || ''), updateUrl: String(data.updateUrl || '') };\n"
+            + "      }\n"
+            + "      notifyWaiters(st);\n"
+            + "    }\n"
+            + "    return Promise.resolve();\n"
+            + "  }\n"
             + "  function makeSharedLx() {\n"
             + "    return {\n"
             + "      EVENT_NAMES: EVENT_NAMES,\n"
             + "      version: '2.0.0',\n"
-            + "      env: 'mobile',\n"
-            + "      currentScriptInfo: { name: 'zhiaudio', description: '', version: '1.0.0', rawScript: '' },\n"
+            + "      env: 'desktop',\n"
+            + "      currentScriptInfo: { name: 'zhiaudio', description: '', version: '1.0.0', author: '', homepage: '', rawScript: '' },\n"
             + "      utils: lxUtils,\n"
             + "      request: lxRequest,\n"
-            + "      on: function(ev, fn) { if (activeState && ev === 'request' && typeof fn === 'function') activeState.handler = fn; },\n"
-            + "      send: function(ev, data) { if (activeState && ev === 'inited') { activeState.inited = true; activeState.initedData = data; } return Promise.resolve(); }\n"
+            + "      on: function(ev, fn) { if (activeState && ev === 'request' && typeof fn === 'function') { activeState.handler = fn; notifyWaiters(activeState); } return Promise.resolve(); },\n"
+            + "      send: function(ev, data) { return handleSendEvent(activeState, ev, data); }\n"
             + "    };\n"
             + "  }\n"
             + "  var sharedLx = makeSharedLx();\n"
             + "  g.lx = window.lx = sharedLx;\n"
-            + "  function getOrLoadScript(key, ver, codeB64) {\n"
+            + "  function getOrLoadScript(key, ver, codeB64, meta) {\n"
             + "    var cur = scriptCache[key];\n"
             + "    if (cur && cur.version === ver && cur.state.handler) return cur.state;\n"
             + "    var code = bytesToUtf8(b64ToBytes(codeB64));\n"
-            + "    var state = { handler: null, inited: false, initedData: null };\n"
+            + "    meta = meta || {};\n"
+            + "    var state = { handler: null, inited: false, initedData: null, updateAlert: null, waiters: [] };\n"
             + "    var localLx = {\n"
             + "      EVENT_NAMES: EVENT_NAMES,\n"
             + "      version: '2.0.0',\n"
-            + "      env: 'mobile',\n"
-            + "      currentScriptInfo: { name: key, description: '', version: ver, rawScript: '' },\n"
+            + "      env: 'desktop',\n"
+            + "      currentScriptInfo: {\n"
+            + "        name: meta.name || key,\n"
+            + "        description: meta.description || '',\n"
+            + "        version: meta.version || ver,\n"
+            + "        author: meta.author || '',\n"
+            + "        homepage: meta.homepage || '',\n"
+            + "        rawScript: code\n"
+            + "      },\n"
             + "      utils: lxUtils,\n"
             + "      request: lxRequest,\n"
-            + "      on: function(ev, fn) { if (ev === 'request' && typeof fn === 'function') state.handler = fn; },\n"
-            + "      send: function(ev, data) { if (ev === 'inited') { state.inited = true; state.initedData = data; } return Promise.resolve(); }\n"
+            + "      on: function(ev, fn) { if (ev === 'request' && typeof fn === 'function') { state.handler = fn; notifyWaiters(state); } return Promise.resolve(); },\n"
+            + "      send: function(ev, data) { return handleSendEvent(state, ev, data); }\n"
             + "    };\n"
             + "    activeState = state;\n"
             + "    g.lx = window.lx = localLx;\n"
@@ -816,6 +1371,81 @@ public final class LxScriptEngine {
             + "    }\n"
             + "    scriptCache[key] = { version: ver, state: state };\n"
             + "    return state;\n"
+            + "  }\n"
+            + "  function waitHandlerReady(st, maxWaitMs) {\n"
+            + "    if (typeof st.handler === 'function' || st.updateAlert) return Promise.resolve();\n"
+            + "    return new Promise(function(resolve) {\n"
+            + "      var done = false;\n"
+            + "      function finish() { if (done) return; done = true; clearTimeout(wt); resolve(); }\n"
+            + "      var wt = setTimeout(finish, maxWaitMs);\n"
+            + "      st.waiters.push(finish);\n"
+            + "    });\n"
+            + "  }\n"
+            + "  function buildMusicInfo(src, tr, quality) {\n"
+            + "    var qList = ['128k', '320k', 'flac', 'flac24bit'];\n"
+            + "    var qHashes = (tr.qualityHashes && typeof tr.qualityHashes === 'object') ? tr.qualityHashes : {};\n"
+            + "    var types = [], _types = {};\n"
+            + "    for (var qi = 0; qi < qList.length; qi++) {\n"
+            + "      var qt = qList[qi];\n"
+            + "      var qObj = { size: '' };\n"
+            + "      if (qHashes[qt]) qObj.hash = String(qHashes[qt]);\n"
+            + "      types.push({ type: qt, size: '' });\n"
+            + "      _types[qt] = qObj;\n"
+            + "    }\n"
+            + "    var songmid = String(tr.songmid || tr.songId || tr.id || '');\n"
+            + "    var songId = String(tr.songId || tr.songmid || tr.id || '');\n"
+            + "    var hash = String(tr.hash || tr.id || '');\n"
+            + "    var copyrightId = String(tr.copyrightId || tr.id || '');\n"
+            + "    var strMediaMid = String(tr.strMediaMid || songmid || '');\n"
+            + "    var miId = (src === 'mg' && songId) ? songId : String(tr.id || songmid || hash || '');\n"
+            + "    var albumName = String(tr.album || '');\n"
+            + "    var albumId = String(tr.albumId || '');\n"
+            + "    var albumMid = String(tr.albumMid || '');\n"
+            + "    var name = String(tr.name || '');\n"
+            + "    var singer = String(tr.artist || tr.singer || '');\n"
+            + "    return {\n"
+            + "      id: miId,\n"
+            + "      songmid: songmid,\n"
+            + "      songId: songId,\n"
+            + "      hash: hash,\n"
+            + "      copyrightId: copyrightId,\n"
+            + "      strMediaMid: strMediaMid,\n"
+            + "      mid: songmid,\n"
+            + "      name: name,\n"
+            + "      title: name,\n"
+            + "      singer: singer,\n"
+            + "      artist: singer,\n"
+            + "      source: src,\n"
+            + "      albumName: albumName,\n"
+            + "      albumId: albumId,\n"
+            + "      albumMid: albumMid,\n"
+            + "      interval: tr.interval || null,\n"
+            + "      types: types,\n"
+            + "      _types: _types,\n"
+            + "      meta: {\n"
+            + "        songId: songmid,\n"
+            + "        id: songId,\n"
+            + "        hash: hash,\n"
+            + "        copyrightId: copyrightId,\n"
+            + "        strMediaMid: strMediaMid,\n"
+            + "        albumName: albumName,\n"
+            + "        albumId: albumId,\n"
+            + "        albumMid: albumMid,\n"
+            + "        picUrl: '',\n"
+            + "        qualitys: types,\n"
+            + "        _qualitys: _types\n"
+            + "      }\n"
+            + "    };\n"
+            + "  }\n"
+            + "  function formatScriptErr(st, rawMsg) {\n"
+            + "    var msg = String(rawMsg || 'JS 脚本执行失败');\n"
+            + "    if (st && st.updateAlert && st.updateAlert.log) {\n"
+            + "      var notice = st.updateAlert.log.replace(/\\s+/g, ' ').slice(0, 120);\n"
+            + "      if (notice && msg.indexOf(notice) < 0) {\n"
+            + "        msg += '（脚本提示需更新：' + notice + '）';\n"
+            + "      }\n"
+            + "    }\n"
+            + "    return msg;\n"
             + "  }\n"
             + "  window.__xzHost = {\n"
             + "    resolve: function(p) {\n"
@@ -830,40 +1460,39 @@ public final class LxScriptEngine {
             + "        reply({ ok: false, msg: 'JS 脚本请求超时' });\n"
             + "      }, Math.max(1500, (p.timeoutMs || 15000) - 300));\n"
             + "      try {\n"
-            + "        var st = getOrLoadScript(p.scriptKey, p.version, p.codeB64);\n"
-            + "        if (!st || typeof st.handler !== 'function') {\n"
-            + "          reply({ ok: false, msg: '该 JS 脚本未通过 lx.on(request) 注册请求处理函数' });\n"
-            + "          return;\n"
-            + "        }\n"
-            + "        var tr = JSON.parse(p.trackJson || '{}');\n"
-            + "        var id = String(tr.id || tr.songmid || '');\n"
-            + "        var mi = {\n"
-            + "          id: id,\n"
-            + "          songmid: id,\n"
-            + "          hash: id,\n"
-            + "          copyrightId: id,\n"
-            + "          name: String(tr.name || ''),\n"
-            + "          singer: String(tr.artist || tr.singer || ''),\n"
-            + "          albumName: String(tr.album || ''),\n"
-            + "          interval: tr.interval || null,\n"
-            + "          meta: {\n"
-            + "            songId: id,\n"
-            + "            albumName: String(tr.album || ''),\n"
-            + "            picUrl: '',\n"
-            + "            qualitys: [{ type: p.quality || '320k' }]\n"
+            + "        var st = getOrLoadScript(p.scriptKey, p.version, p.codeB64, p.meta);\n"
+            + "        waitHandlerReady(st, 3000).then(function() {\n"
+            + "          if (!st || typeof st.handler !== 'function') {\n"
+            + "            reply({ ok: false, msg: formatScriptErr(st, '该 JS 脚本未通过 lx.on(request) 注册请求处理函数') });\n"
+            + "            return;\n"
             + "          }\n"
-            + "        };\n"
-            + "        var ret = st.handler({ action: 'musicUrl', source: p.source || 'tx', info: { type: p.quality || '320k', musicInfo: mi } });\n"
-            + "        Promise.resolve(ret).then(function(res) {\n"
-            + "          var u = (typeof res === 'string') ? res : (res && typeof res.url === 'string' ? res.url : '');\n"
-            + "          u = String(u || '').trim();\n"
-            + "          if (u.indexOf('http://') === 0 || u.indexOf('https://') === 0) {\n"
-            + "            reply({ ok: true, url: u });\n"
-            + "          } else {\n"
-            + "            reply({ ok: false, msg: 'JS 音源脚本未返回有效音频直链' });\n"
+            + "          var tr = JSON.parse(p.trackJson || '{}');\n"
+            + "          var src = String(p.source || tr.source || 'tx');\n"
+            + "          var q = p.quality || '320k';\n"
+            + "          var mi = buildMusicInfo(src, tr, q);\n"
+            + "          activeResolveKey = String(p.reqKey || '');\n"
+            + "          var ret;\n"
+            + "          try {\n"
+            + "            ret = st.handler({ action: 'musicUrl', source: src, info: { type: q, musicInfo: mi } });\n"
+            + "          } finally {\n"
+            + "            activeResolveKey = '';\n"
             + "          }\n"
-            + "        }, function(err) {\n"
-            + "          reply({ ok: false, msg: (err && err.message) ? err.message : String(err || 'JS 脚本执行失败') });\n"
+            + "          Promise.resolve(ret).then(function(res) {\n"
+            + "            var u = (typeof res === 'string') ? res : (res && typeof res.url === 'string' ? res.url : '');\n"
+            + "            u = String(u || '').trim();\n"
+            + "            if (u.indexOf('http://') === 0 || u.indexOf('https://') === 0) {\n"
+            + "              reply({ ok: true, url: u });\n"
+            + "            } else {\n"
+            + "              reply({ ok: false, msg: formatScriptErr(st, 'JS 音源脚本未返回有效音频直链') });\n"
+            + "            }\n"
+            + "          }, function(err) {\n"
+            + "            var m = (err && err.message) ? err.message : String(err || 'JS 脚本执行失败');\n"
+            + "            if (!st.inited && !st.updateAlert) {\n"
+            + "              setTimeout(function() { reply({ ok: false, msg: formatScriptErr(st, m) }); }, 250);\n"
+            + "            } else {\n"
+            + "              reply({ ok: false, msg: formatScriptErr(st, m) });\n"
+            + "            }\n"
+            + "          });\n"
             + "        });\n"
             + "      } catch (e) {\n"
             + "        reply({ ok: false, msg: (e && e.message) ? e.message : String(e || 'JS 脚本异常') });\n"
