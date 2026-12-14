@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1381,16 +1381,94 @@ fn builtin_platform_order(cfg: &MusicConfig) -> Vec<&'static str> {
     order
 }
 
-fn search_builtin(cfg: &MusicConfig, keyword: &str) -> Result<Vec<Track>, String> {
-    let order = builtin_platform_order(cfg);
-    let mut last_err = "内置搜索无结果".to_string();
-    for src in order {
-        match search_builtin_for_platform(src, keyword, cfg.limit, cfg.timeout_ms) {
-            Ok(tracks) => return Ok(tracks),
-            Err(e) => last_err = e,
+/// 把各平台的搜索结果按「平台优先级 + 去重」合并成一条列表。
+///
+/// 去重键 = 歌名 + 歌手（不区分大小写、忽略首尾空格）：同名同歌手只留**排前面那个平台**
+/// 的那一版，避免聚合后整屏都是《晴天》。顺序按平台序号，保证每次搜索结果稳定。
+fn aggregate_merge(mut batches: Vec<(usize, Vec<Track>)>, cap: usize) -> Vec<Track> {
+    batches.sort_by_key(|(idx, _)| *idx);
+    let cap = cap.max(1);
+    let mut out: Vec<Track> = Vec::with_capacity(cap);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, tracks) in batches {
+        for t in tracks {
+            let key = format!(
+                "{}|{}",
+                t.name.trim().to_lowercase(),
+                t.artist.trim().to_lowercase()
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(t);
+            if out.len() >= cap {
+                return out;
+            }
         }
     }
-    Err(last_err)
+    out
+}
+
+/// 内置**聚合搜索**：把各平台并发搜一遍，谁先回谁先算，全部结束后按平台优先级合并。
+///
+/// 旧实现是「按平台顺序试，第一个成功就返回」，于是只要酷我能搜到，就永远看不到 QQ/网易
+/// 的结果，而且某个平台慢/挂会把整次搜索拖死。现在改成：
+/// - 每个平台一个线程，**受单平台超时（2~8s）与总超时（单平台超时 + 1.2s）约束**；
+/// - 单平台失败只进错误汇总，不影响其它平台；
+/// - 全部失败才报错，错误里带每个平台的具体原因。
+fn search_builtin(cfg: &MusicConfig, keyword: &str) -> Result<Vec<Track>, String> {
+    let order = builtin_platform_order(cfg);
+    if order.is_empty() {
+        return Err("没有可用的内置搜索平台".into());
+    }
+    let limit = cfg.limit.max(1);
+    let per_timeout = cfg.timeout_ms.clamp(2_000, 8_000);
+    let total_timeout = per_timeout.saturating_add(1_200);
+
+    let (tx, rx) = mpsc::channel();
+    for (idx, plat) in order.iter().enumerate() {
+        let tx = tx.clone();
+        let kw = keyword.to_string();
+        let plat = plat.to_string();
+        std::thread::spawn(move || {
+            let r = search_builtin_for_platform(&plat, &kw, limit, per_timeout);
+            let _ = tx.send((idx, plat, r));
+        });
+    }
+    drop(tx);
+
+    let deadline = Instant::now() + Duration::from_millis(total_timeout as u64);
+    let mut batches: Vec<(usize, Vec<Track>)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for _ in 0..order.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok((idx, _plat, Ok(tracks))) => {
+                if !tracks.is_empty() {
+                    // 单平台也按 limit 截断：咪咕这类接口一次会吐十几条，别把聚合结果冲掉
+                    let mut tracks = tracks;
+                    tracks.truncate(limit as usize);
+                    batches.push((idx, tracks));
+                }
+            }
+            Ok((_, plat, Err(e))) => errors.push(format!("{}：{}", plat, e)),
+            Err(_) => break,
+        }
+    }
+
+    // 首选平台的结果排前面，最多给「每平台 limit 条」但总量封顶 30
+    let cap = (limit as usize).saturating_mul(order.len()).clamp(8, 30);
+    let merged = aggregate_merge(batches, cap);
+    if merged.is_empty() {
+        if errors.is_empty() {
+            return Err("聚合搜索超时：没有平台在限时内返回结果".into());
+        }
+        return Err(format!("全部平台搜索失败（{}）", errors.join("；")));
+    }
+    Ok(merged)
 }
 
 fn search_single(cfg: &MusicConfig, kw: &str) -> Result<Vec<Track>, String> {
@@ -1449,7 +1527,11 @@ fn is_mock_example_host(url: &str) -> bool {
     host == "example.com" || host.ends_with(".example.com")
 }
 
-/// 校验并跟踪跳转，确认链接返回真实音频而非失效链接/HTML/501/超时。
+/// 校验并跟踪跳转，确认链接返回真实音频而非失效链接/HTML/501。
+///
+/// 只用来挡「假直链」（HTML/JSON 页面、明确的 4xx/5xx），**不能**因为探测慢就把
+/// 能播的链接判死：手机网络 + 跨省 CDN 常见 3~6s，旧实现 2.8s 超时会把可播链接
+/// 误判成「无法播放」。探测超时/连不上 → 视为未验证，交给播放器判定。
 fn verify_audio_url_if_needed(url: &str) -> Result<String, String> {
     let u = url.trim();
     if !is_valid_http_url(u) {
@@ -1458,8 +1540,11 @@ fn verify_audio_url_if_needed(url: &str) -> Result<String, String> {
     if cfg!(test) && is_mock_example_host(u) {
         return Ok(u.to_string());
     }
-    let (status, ctype, final_url) = http::probe_audio_url(u, 2800)?;
-    if !(200..400).contains(&status) {
+    let (status, ctype, final_url) = match http::probe_audio_url(u, 6000) {
+        Ok(v) => v,
+        Err(_) => return Ok(u.to_string()),
+    };
+    if status == 404 || status == 410 || status == 403 || status >= 500 {
         return Err(format!("音频直链返回 HTTP {}", status));
     }
     if ctype.starts_with("text/html")
@@ -2790,6 +2875,38 @@ mod tests {
     use std::thread;
 
     #[test]
+    #[test]
+    fn aggregate_merge_dedupes_across_platforms_keeps_order() {
+        fn tk(id: &str, name: &str, artist: &str, src: &str) -> Track {
+            Track {
+                id: id.into(),
+                name: name.into(),
+                artist: artist.into(),
+                source: src.into(),
+                ..Track::default()
+            }
+        }
+        // 故意乱序给批次：合并时必须按平台序号（0 先）稳定输出
+        let batches = vec![
+            (1usize, vec![tk("tx1", "晴天", "周杰伦", "tx")]),
+            (
+                0usize,
+                vec![tk("kw1", "晴天", "周杰伦", "kw"), tk("kw2", "稻香", "周杰伦", "kw")],
+            ),
+        ];
+        let out = aggregate_merge(batches, 10);
+        assert_eq!(out.len(), 2, "同名同歌手应去重，只留高优先级平台那一版");
+        assert_eq!(out[0].id, "kw1");
+        assert_eq!(out[1].id, "kw2");
+
+        let more = vec![(
+            0usize,
+            vec![tk("a", "A", "x", "kw"), tk("b", "B", "x", "kw"), tk("c", "C", "x", "kw")],
+        )];
+        let capped = aggregate_merge(more, 2);
+        assert_eq!(capped.len(), 2);
+    }
+
     fn encodes_chinese() {
         assert_eq!(url_encode("周杰伦"), "%E5%91%A8%E6%9D%B0%E4%BC%A6");
         assert_eq!(url_encode("a b"), "a%20b");
