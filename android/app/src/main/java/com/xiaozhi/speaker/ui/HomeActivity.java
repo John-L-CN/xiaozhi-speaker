@@ -203,8 +203,8 @@ public class HomeActivity extends Activity {
         Theme.apply(this);
         appliedDark = Theme.isDark();
         getWindow().setBackgroundDrawable(new ColorDrawable(Theme.BG));
-        Ui.fullscreen(this);
         buildUi();
+        Ui.fullscreen(this);
         bindListeners();
 
         registerRx();
