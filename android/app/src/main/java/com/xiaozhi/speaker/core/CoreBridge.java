@@ -82,7 +82,9 @@ public final class CoreBridge {
             // 核心读节假日缓存前，先把 APK 内置的近三年数据播种到 files/holidays，
             // 这样「法定工作日」闹钟断网也能跳过春节/国庆。
             com.xiaozhi.speaker.data.HolidaySeed.ensure(ctx);
+            com.xiaozhi.speaker.util.BootTrace.mark(ctx, "core:nativeInit.before");
             ok = nativeInit(ctx.getFilesDir().getAbsolutePath(), configJson);
+            com.xiaozhi.speaker.util.BootTrace.mark(ctx, "core:nativeInit.after");
         } catch (Throwable t) {
             Logs.e(TAG, "nativeInit failed", t);
         }
