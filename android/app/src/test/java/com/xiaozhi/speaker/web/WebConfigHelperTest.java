@@ -130,6 +130,15 @@ public class WebConfigHelperTest {
         assertEquals(10, clean.getJSONObject("ui").getInt("captionLines"));
         assertEquals("html", clean.getJSONObject("album").getString("mode"));
 
+        JSONObject musicSrcPatch = new JSONObject()
+                .put("music", new JSONObject().put("source", "ALL"));
+        assertEquals("all", WebConfigHelper.sanitizePatch(musicSrcPatch, new JSONObject())
+                .getJSONObject("music").getString("source"));
+        JSONObject badMusicSrcPatch = new JSONObject()
+                .put("music", new JSONObject().put("source", "invalid_plat"));
+        assertEquals("all", WebConfigHelper.sanitizePatch(badMusicSrcPatch, new JSONObject())
+                .getJSONObject("music").getString("source"));
+
         assertEquals("scene.html", WebConfigHelper.safeBackgroundFileName("../../dir/scene", "html"));
         assertEquals("clip.mp4", WebConfigHelper.safeBackgroundFileName("../clip", "video"));
         assertEquals("loop.webm", WebConfigHelper.safeBackgroundFileName("loop.webm", "video"));

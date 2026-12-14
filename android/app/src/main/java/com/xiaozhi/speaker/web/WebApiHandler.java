@@ -1262,9 +1262,14 @@ public final class WebApiHandler implements HttpServer.Handler {
         if (kw.length() == 0) {
             return error(400, "请输入搜歌关键词");
         }
+        String src = body.optString("source", "").trim();
         ensureCoreNonMic();
         long after = hub.currentMusicSearchSeq();
-        CoreBridge.request(new JSONObject().put("cmd", "music_search").put("keyword", kw).toString());
+        JSONObject cmd = new JSONObject().put("cmd", "music_search").put("keyword", kw);
+        if (src.length() > 0) {
+            cmd.put("source", src);
+        }
+        CoreBridge.request(cmd.toString());
         JSONObject res = hub.awaitMusicSearch(after, 18_000L);
         if (res == null) {
             return error(504, "搜歌超时，请检查音源配置或网络连接");
@@ -1276,6 +1281,7 @@ public final class WebApiHandler implements HttpServer.Handler {
         final JSONObject body = bodyJson(req);
         final JSONObject track = body.optJSONObject("track");
         final String query = body.optString("query", "").trim();
+        final String source = body.optString("source", "").trim();
         if (track == null && query.length() == 0
                 && Prefs.getString(app, "music.directUrl", "").length() == 0) {
             return error(400, "请提供歌曲或关键词");
@@ -1287,7 +1293,7 @@ public final class WebApiHandler implements HttpServer.Handler {
                 if (track != null) {
                     mp.playTrack(track);
                 } else {
-                    mp.playByQuery(query);
+                    mp.playByQuery(query, source);
                 }
             }
         });

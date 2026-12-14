@@ -53,7 +53,7 @@ public class MusicSettingsActivity extends Activity {
     private static final int REQ_IMPORT_JSON = 1501;
     private static final int MAX_IMPORT_BYTES = 2 * 1024 * 1024;
     private static final String[] MODES = {"lx_api", "lx_source", "direct"};
-    private static final String[] SOURCES = {"kw", "wy", "tx", "kg", "mg"};
+    private static final String[] SOURCES = {"all", "kw", "wy", "tx", "kg", "mg"};
     private static final String[] QUALITIES = {"128k", "320k", "flac"};
 
     private static final String SAMPLE_JSON = "{\n"
@@ -69,7 +69,8 @@ public class MusicSettingsActivity extends Activity {
     private final ExecutorService bg = Executors.newSingleThreadExecutor();
 
     private String curMode = "lx_source";
-    private String curSource = "kw";
+    private String manualMode = "lx_api";
+    private String curSource = "all";
     private String curQuality = "320k";
 
     private SettingsRow sourceStatusRow;
@@ -522,7 +523,7 @@ public class MusicSettingsActivity extends Activity {
                 }
             }
             String modeTag = isJsScript ? "洛雪 JS 脚本"
-                    : ("direct".equals(mode) ? "直链" : ("lx_api".equals(mode) ? "聚合 API" : "自定义源"));
+                    : ("direct".equals(mode) ? "直链" : ("lx_api".equals(mode) ? "聚合 API" : "自定义源 (HTTP)"));
             final String displayName = name.length() > 0 ? name : urlShow;
 
             LinearLayout card = Ui.column(this);
@@ -767,7 +768,7 @@ public class MusicSettingsActivity extends Activity {
 
     private void refreshSummary() {
         curMode = Prefs.getString(this, "music.mode", "lx_api");
-        curSource = Prefs.getString(this, "music.source", "kw");
+        curSource = Prefs.getString(this, "music.source", "all");
         curQuality = Prefs.getString(this, "music.quality", "320k");
         String base = Prefs.getString(this, "music.base", "");
         String direct = Prefs.getString(this, "music.directUrl", "");
@@ -809,11 +810,11 @@ public class MusicSettingsActivity extends Activity {
     private void buildPreferenceSection() {
         SettingsSection sec = page.section("播放偏好");
 
-        curSource = Prefs.getString(this, "music.source", "kw");
+        curSource = Prefs.getString(this, "music.source", "all");
         curQuality = Prefs.getString(this, "music.quality", "320k");
 
-        SettingsRow sRow = sec.segmentRow(IconDraw.LIST, "默认平台",
-                new String[]{"酷我", "网易云", "QQ", "酷狗", "咪咕"},
+        SettingsRow sRow = sec.segmentRow(IconDraw.LIST, "搜索 / 默认平台",
+                new String[]{"聚合", "酷我", "网易云", "QQ", "酷狗", "咪咕"},
                 indexOf(SOURCES, curSource), new SegmentedControl.OnSelect() {
                     @Override
                     public void onSelect(int idx) {
@@ -914,7 +915,7 @@ public class MusicSettingsActivity extends Activity {
                     Toast2.show(MusicSettingsActivity.this, "先输入歌名");
                     return;
                 }
-                MusicPlayer.get(MusicSettingsActivity.this).playByQuery(kw);
+                MusicPlayer.get(MusicSettingsActivity.this).playByQuery(kw, curSource);
                 statusText.setTextColor(Theme.TEXT_DIM);
                 statusText.setText("正在搜索并解析「" + kw + "」…");
             }
@@ -937,7 +938,7 @@ public class MusicSettingsActivity extends Activity {
         box.addView(row, rp);
         sec.addFull(box);
 
-        sec.valueRow(IconDraw.LIST, "列出前 5 首搜索结果", "手工点选其中一首播放", new Runnable() {
+        sec.valueRow(IconDraw.LIST, "聚合搜歌 / 列出结果", "按当前所选平台搜歌并选曲播放（最多 20 首）", new Runnable() {
             @Override
             public void run() {
                 doSearch();
@@ -1003,12 +1004,13 @@ public class MusicSettingsActivity extends Activity {
 
         SettingsSection sec = new SettingsSection(this);
         curMode = Prefs.getString(this, "music.mode", "lx_api");
+        manualMode = "lx_script".equals(curMode) ? "lx_api" : curMode;
         SettingsRow mRow = sec.segmentRow(IconDraw.WAVE, "接口模式",
                 new String[]{"聚合 API", "自定义源", "音频直链"},
-                indexOf(MODES, curMode), new SegmentedControl.OnSelect() {
+                indexOf(MODES, manualMode), new SegmentedControl.OnSelect() {
                     @Override
                     public void onSelect(int idx) {
-                        curMode = MODES[idx];
+                        manualMode = MODES[idx];
                     }
                 });
         modeSeg = findSeg(mRow);
@@ -1043,10 +1045,11 @@ public class MusicSettingsActivity extends Activity {
 
     private void syncInputsFromPrefs() {
         curMode = Prefs.getString(this, "music.mode", "lx_api");
-        curSource = Prefs.getString(this, "music.source", "kw");
+        manualMode = "lx_script".equals(curMode) ? "lx_api" : curMode;
+        curSource = Prefs.getString(this, "music.source", "all");
         curQuality = Prefs.getString(this, "music.quality", "320k");
         if (modeSeg != null) {
-            modeSeg.setSelected(indexOf(MODES, curMode), false);
+            modeSeg.setSelected(indexOf(MODES, manualMode), false);
         }
         if (sourceSeg != null) {
             sourceSeg.setSelected(indexOf(SOURCES, curSource), false);
@@ -1086,7 +1089,8 @@ public class MusicSettingsActivity extends Activity {
         }
         final String base = text(baseInput).replaceAll("/+$", "");
         final String direct = text(directInput);
-        if ("direct".equals(curMode)) {
+        final String saveMode = MODES[indexOf(MODES, manualMode)];
+        if ("direct".equals(saveMode)) {
             if (!Prefs.isValidHttpUrl(direct)) {
                 Toast2.show(this, "直链模式下请填写完整的 http:// 或 https:// 地址");
                 return;
@@ -1100,12 +1104,30 @@ public class MusicSettingsActivity extends Activity {
             @Override
             public void run() {
                 try {
-                    String activeId = Prefs.getString(MusicSettingsActivity.this, "music.activeSourceId", "");
-                    String curName = Prefs.getString(MusicSettingsActivity.this, "music.sourceName", "");
+                    JSONObject curMusic = Prefs.config(MusicSettingsActivity.this).optJSONObject("music");
+                    String activeId = curMusic == null ? "" : curMusic.optString("activeSourceId", "");
+                    String activeMode = curMusic == null ? "" : curMusic.optString("mode", "");
+                    boolean activeIsScript = "lx_script".equals(activeMode);
+                    if (!activeIsScript && curMusic != null && activeId.length() > 0) {
+                        JSONArray list = curMusic.optJSONArray("sources");
+                        if (list != null) {
+                            for (int i = 0; i < list.length(); i++) {
+                                JSONObject item = list.optJSONObject(i);
+                                if (item != null && activeId.equals(item.optString("id", ""))
+                                        && "lx_script".equals(item.optString("mode", ""))) {
+                                    activeIsScript = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    String targetId = activeIsScript ? "" : activeId;
+                    String curName = activeIsScript ? ""
+                            : Prefs.getString(MusicSettingsActivity.this, "music.sourceName", "");
                     JSONObject src = new JSONObject()
-                            .put("id", activeId)
-                            .put("name", curName.length() > 0 ? curName : ("direct".equals(curMode) ? "手动直链" : base))
-                            .put("mode", curMode)
+                            .put("id", targetId)
+                            .put("name", curName.length() > 0 ? curName : ("direct".equals(saveMode) ? "手动直链" : base))
+                            .put("mode", saveMode)
                             .put("source", curSource)
                             .put("quality", curQuality)
                             .put("base", base)
@@ -1174,6 +1196,7 @@ public class MusicSettingsActivity extends Activity {
             JSONObject req = new JSONObject();
             req.put("cmd", "music_search");
             req.put("keyword", kw);
+            req.put("source", curSource);
             SpeakerService.command(this, req.toString());
         } catch (Throwable t) {
             statusText.setTextColor(Theme.RED);
@@ -1212,7 +1235,7 @@ public class MusicSettingsActivity extends Activity {
             return;
         }
         resultsCard.setVisibility(View.VISIBLE);
-        int n = Math.min(5, tracks.length());
+        int n = Math.min(20, tracks.length());
         for (int i = 0; i < n; i++) {
             final JSONObject t = tracks.optJSONObject(i);
             if (t == null) {
@@ -1220,6 +1243,16 @@ public class MusicSettingsActivity extends Activity {
             }
             final String name = t.optString("name", "未知曲目");
             final String artist = t.optString("artist", "");
+            final String plat = platLabel(t.optString("source", ""));
+            final String interval = t.optString("interval", "");
+            StringBuilder subSb = new StringBuilder();
+            if (plat.length() > 0) {
+                subSb.append('[').append(plat).append("] ");
+            }
+            subSb.append(artist.length() > 0 ? artist : "未知歌手");
+            if (interval.length() > 0) {
+                subSb.append(" · ").append(interval);
+            }
             LinearLayout row = Ui.row(this);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setMinimumHeight(Ui.dp(48));
@@ -1228,7 +1261,7 @@ public class MusicSettingsActivity extends Activity {
             LinearLayout texts = Ui.column(this);
             TextView title = Ui.text(this, name, Theme.T_BODY, Theme.TEXT, Theme.regular());
             title.setSingleLine(true);
-            TextView sub = Ui.text(this, artist.length() > 0 ? artist : "未知歌手",
+            TextView sub = Ui.text(this, subSb.toString(),
                     Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
             sub.setSingleLine(true);
             texts.addView(title);
@@ -1439,6 +1472,26 @@ public class MusicSettingsActivity extends Activity {
             }
         }
         return 0;
+    }
+
+    private static String platLabel(String code) {
+        if (code == null) {
+            return "";
+        }
+        switch (code.trim().toLowerCase()) {
+            case "tx":
+                return "QQ";
+            case "wy":
+                return "网易云";
+            case "kw":
+                return "酷我";
+            case "kg":
+                return "酷狗";
+            case "mg":
+                return "咪咕";
+            default:
+                return code.trim();
+        }
     }
 
     private static String text(EditText e) {

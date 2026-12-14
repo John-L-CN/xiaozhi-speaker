@@ -33,29 +33,34 @@ public class WeatherView extends LinearLayout {
 
     public WeatherView(Context c) {
         super(c);
+        boolean compact = c.getResources().getDisplayMetrics().widthPixels < Ui.dp(500);
         setOrientation(HORIZONTAL);
         setGravity(Gravity.CENTER_VERTICAL);
-        setPadding(Ui.dp(12f), Ui.dp(7f), Ui.dp(12f), Ui.dp(7f));
-        Ui.bg(this, Ui.roundStroke(Theme.CARD, 999f, Theme.STROKE, 0.8f));
+        setPadding(
+                Ui.dp(compact ? 14f : 18f),
+                Ui.dp(compact ? 9f : 11f),
+                Ui.dp(compact ? 14f : 18f),
+                Ui.dp(compact ? 9f : 11f));
+        Ui.bg(this, Ui.roundStroke(Theme.CARD, 999f, Theme.STROKE, 1.0f));
 
         icon = new IconBox(c);
-        int iconSize = Ui.dp(18f);
+        int iconSize = Ui.dp(compact ? 24f : 28f);
         addView(icon, Ui.llp(iconSize, iconSize));
 
-        temp = Ui.text(c, "--°", Theme.T_BODY, Theme.TEXT, Theme.medium());
+        temp = Ui.text(c, "--°", compact ? 20f : 24f, Theme.TEXT, Theme.medium());
         temp.setSingleLine(true);
         LinearLayout.LayoutParams tlp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        tlp.leftMargin = Ui.dp(6f);
+        tlp.leftMargin = Ui.dp(8f);
         addView(temp, tlp);
 
-        summary = Ui.text(c, "刷新天气", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
+        summary = Ui.text(c, "刷新天气", compact ? 15f : 17f, Theme.TEXT_DIM, Theme.regular());
         summary.setSingleLine(true);
         summary.setEllipsize(TextUtils.TruncateAt.END);
-        summary.setMaxWidth(Ui.dp(140f));
+        summary.setMaxWidth(Ui.dp(compact ? 160f : 220f));
         LinearLayout.LayoutParams slp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        slp.leftMargin = Ui.dp(6f);
+        slp.leftMargin = Ui.dp(8f);
         addView(summary, slp);
 
         setClickable(true);
@@ -90,7 +95,7 @@ public class WeatherView extends LinearLayout {
     }
 
     public void refreshTheme() {
-        Ui.bg(this, Ui.roundStroke(Theme.CARD, 999f, Theme.STROKE, 0.8f));
+        Ui.bg(this, Ui.roundStroke(Theme.CARD, 999f, Theme.STROKE, 1.0f));
         temp.setTextColor(Theme.TEXT);
         summary.setTextColor(Theme.TEXT_DIM);
         icon.invalidate();
@@ -200,7 +205,7 @@ public class WeatherView extends LinearLayout {
             int ic = WeatherView.iconFor(wmo);
             int color = wmo < 0 ? Theme.TEXT_DIM : ((WeatherView) getParent()).colorFor(wmo);
             float sz = Math.min(getWidth(), getHeight());
-            IconDraw.draw(canvas, ic, getWidth() / 2f, getHeight() / 2f, sz, color, 1.5f);
+            IconDraw.draw(canvas, ic, getWidth() / 2f, getHeight() / 2f, sz, color, 1.9f);
         }
     }
 }
