@@ -257,6 +257,7 @@ impl AudioPath {
         let templates = load_templates(&wake_dir);
         let mut kws = Kws::new(kcfg);
         kws.set_templates(templates.clone());
+        let gate = EchoGate::new(cfg.dialog.barge_ratio, cfg.dialog.barge_min_ms, cfg.dialog.barge_grace_ms);
         AudioPath {
             stream: Stream::new(cfg.audio.sample_rate),
             vad: Vad::new(VadConfig::default()),
@@ -270,7 +271,7 @@ impl AudioPath {
             followup_deadline: 0,
             followup_guard_until_ms: 0,
             last_wake_ms: 0,
-            gate: EchoGate::new(1.85, 320, 500),
+            gate,
             state: State::Sleep,
             thinking_since_ms: 0,
             server_ended_turn: false,
@@ -321,6 +322,10 @@ impl AudioPath {
 
     fn pcm_in(&mut self, pcm: &[i16], shared: &Shared, tx: &Sender<Job>) {
         let gain = self.cfg.audio.input_gain;
+        self.pcm_in_with_gain(pcm, gain, shared, tx);
+    }
+
+    fn pcm_in_with_gain(&mut self, pcm: &[i16], gain: f32, shared: &Shared, tx: &Sender<Job>) {
         let samples = self.stream.push(pcm, gain);
         self.pending.extend_from_slice(&samples);
         let now = now_ms();
@@ -1608,6 +1613,15 @@ impl Engine {
         a.pcm_in(pcm, &self.shared, &self.tx);
     }
 
+    /// 供已由 Java `AudioInput` 施加过前端增益的 PCM 路径调用，避免 Java + Rust 双重乘法削波。
+    pub fn push_pcm_pregained(&mut self, pcm: &[i16]) {
+        if !self.running {
+            return;
+        }
+        let mut a = self.audio.lock().unwrap();
+        a.pcm_in_with_gain(pcm, 1.0, &self.shared, &self.tx);
+    }
+
     pub fn poll_event(&self) -> Option<Event> {
         self.shared.poll_event()
     }
@@ -1964,7 +1978,13 @@ impl Engine {
             "music_import" => {
                 let raw = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
                 let mut cfg = self.audio.lock().unwrap().cfg.clone();
-                match music::parse_import_sources(raw, &cfg.music) {
+                let res = if music::is_lx_js_script(raw) {
+                    music::import_lx_script(raw, &self.files_dir.join("music_scripts"), &cfg.music)
+                        .map(|s| vec![s])
+                } else {
+                    music::parse_import_sources(raw, &cfg.music)
+                };
+                match res {
                     Ok(sources) => {
                         let count = cfg.music.upsert_sources(sources);
                         let m = cfg.music.clone();
@@ -1994,8 +2014,20 @@ impl Engine {
             "music_source_delete" => {
                 let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
                 let mut cfg = self.audio.lock().unwrap().cfg.clone();
+                let removed_file = cfg
+                    .music
+                    .sources
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.script_file.clone())
+                    .unwrap_or_default();
                 match cfg.music.delete_source(id) {
                     Ok(()) => {
+                        music::remove_script_if_unused(
+                            &self.files_dir.join("music_scripts"),
+                            &removed_file,
+                            &cfg.music.sources,
+                        );
                         let m = cfg.music.clone();
                         self.set_config(cfg);
                         json!({ "ok": true, "music": m }).to_string()

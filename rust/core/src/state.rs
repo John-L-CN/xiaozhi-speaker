@@ -85,7 +85,7 @@ pub struct EchoGate {
     started_ms: u64,
 }
 
-const ABS_FLOOR_DB: f32 = -38.0;
+const ABS_FLOOR_DB: f32 = -44.0;
 
 impl EchoGate {
     pub fn new(ratio: f32, min_ms: u32, grace_ms: u32) -> Self {
@@ -152,7 +152,7 @@ impl EchoGate {
             }
             return false;
         }
-        // 基线慢降快升：TTS 词间停顿 200-400ms 时基线几乎不掉，防止停顿后下一句 TTS 自激打断
+        // 基线慢降快升：TTS 词间停顿 200-400ms 时基线缓慢回落，恢复播报时能快速跟回，防止停顿后自激打断
         if rms_db < self.baseline_db {
             self.baseline_db += 0.015 * (rms_db - self.baseline_db);
         } else {
@@ -269,6 +269,23 @@ mod tests {
             hit |= g.feed(-24.0, i * 20);
         }
         assert!(hit, "开启 AEC 后真人说话应正常触发打断");
+    }
+
+    #[test]
+    fn echo_gate_triggers_on_normal_speech_with_aec() {
+        let mut g = EchoGate::new(1.55, 200, 350);
+        g.begin(0);
+        // 实机开 HAL AEC 时回声残留在 -57 dB 左右，偶发抖动到 -47 dB 不该误触发
+        for i in 0..40 {
+            let db = if i % 6 == 0 { -47.0 } else { -57.0 };
+            assert!(!g.feed(db, i * 20));
+        }
+        // 正常音量的说话声（-35 dB，约 +22 dB 高于基线且高于 -44 dB 门限）持续 240 ms 必须触发
+        let mut hit = false;
+        for i in 40..52 {
+            hit |= g.feed(-35.0, i * 20);
+        }
+        assert!(hit, "AEC 下正常语音 -35 dB 应轻松触发打断，当前 thr={}", g.threshold_db());
     }
 
     #[test]

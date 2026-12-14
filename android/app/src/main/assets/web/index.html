@@ -94,8 +94,18 @@
                 <span class="stat-sub" id="ov-music-state">未播放</span>
               </div>
               <div class="stat-value" style="font-size:17px;" id="ov-music-title">暂无播放曲目</div>
-              <div class="btn-row" style="margin-top:12px;">
-                <button class="btn btn-sm" id="ov-m-pause">暂停/继续</button>
+              <div id="ov-music-progress-wrap" style="margin-top:10px;">
+                <input type="range" id="ov-m-seek" min="0" max="1000" value="0" style="width:100%;">
+                <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-dim);margin-top:2px;">
+                  <span id="ov-m-pos">00:00</span>
+                  <span id="ov-m-dur">--:--</span>
+                </div>
+              </div>
+              <div class="btn-row" style="margin-top:10px;flex-wrap:wrap;">
+                <button class="btn btn-sm" id="ov-m-prev">上一首</button>
+                <button class="btn btn-sm" id="ov-m-back15">-15s</button>
+                <button class="btn btn-sm btn-primary" id="ov-m-pause">暂停/继续</button>
+                <button class="btn btn-sm" id="ov-m-fwd15">+15s</button>
                 <button class="btn btn-sm" id="ov-m-next">下一首</button>
                 <button class="btn btn-sm btn-danger" id="ov-m-stop">停止</button>
               </div>
@@ -301,9 +311,9 @@
             <div class="row">
               <div class="row-info">
                 <div class="row-title">输入增益</div>
-                <div class="row-sub" id="audio-gain-label">×1.00</div>
+                <div class="row-sub" id="audio-gain-label">×2.20</div>
               </div>
-              <input type="range" min="0.5" max="2" step="0.05" data-cfg="audio.inputGain">
+              <input type="range" min="0.5" max="4" step="0.05" data-cfg="audio.inputGain">
             </div>
             <div class="row">
               <div class="row-info">
@@ -388,9 +398,9 @@
             <div class="row">
               <div class="row-info">
                 <div class="row-title">打断确认时长（ms）</div>
-                <div class="row-sub" id="dlg-min-label">320 ms</div>
+                <div class="row-sub" id="dlg-min-label">200 ms</div>
               </div>
-              <input type="range" min="160" max="800" step="20" data-cfg="dialog.bargeMinMs">
+              <input type="range" min="100" max="800" step="20" data-cfg="dialog.bargeMinMs">
             </div>
             <div class="row">
               <div class="row-info">
@@ -600,15 +610,22 @@
               <label class="switch"><input type="checkbox" data-cfg="ui.clock24h"><span class="slider"></span></label>
             </div>
             <div class="row">
+              <div class="row-info">
+                <div class="row-title">Siri 语音动效</div>
+                <div class="row-sub">聆听时展示变幻彩色声纹球，说话时全屏流光呼吸边框</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="ui.siriEffects"><span class="slider"></span></label>
+            </div>
+            <div class="row">
               <div class="row-info"><div class="row-title">显示对话字幕</div></div>
               <label class="switch"><input type="checkbox" data-cfg="ui.subtitles"><span class="slider"></span></label>
             </div>
             <div class="row">
               <div class="row-info">
-                <div class="row-title">字幕最大行数</div>
-                <div class="row-sub" id="ui-lines-label">3 行</div>
+                <div class="row-title">字幕最大条数</div>
+                <div class="row-sub" id="ui-lines-label">6 行</div>
               </div>
-              <input type="range" min="1" max="5" step="1" data-cfg="ui.captionLines">
+              <input type="range" min="2" max="10" step="1" data-cfg="ui.captionLines">
             </div>
             <div class="row">
               <div class="row-info">
@@ -634,15 +651,41 @@
           </div>
 
           <div class="card">
-            <div class="card-title">电子相册背景</div>
+            <div class="card-title">背景壁纸（HTML 动态网页 / 视频 / 相册）</div>
             <div class="row">
-              <div class="row-info"><div class="row-title">开启相册背景</div></div>
+              <div class="row-info"><div class="row-title">开启背景壁纸</div></div>
               <label class="switch"><input type="checkbox" data-cfg="album.enabled"><span class="slider"></span></label>
             </div>
             <div class="row">
+              <div class="row-info"><div class="row-title">壁纸类型</div></div>
+              <div class="seg" data-seg="album.mode">
+                <button data-val="html">HTML 网页</button>
+                <button data-val="video">视频</button>
+                <button data-val="photos">相册</button>
+                <button data-val="none">纯色</button>
+              </div>
+            </div>
+            <div class="field" style="margin-top:8px;">
+              <div class="field-label"><span>HTML 网页背景地址（默认：builtin://starry_night）</span></div>
+              <div class="btn-row">
+                <input type="text" id="bg-html-input" placeholder="builtin://starry_night 或 https://... / local://..." style="flex:1;">
+                <button class="btn btn-sm btn-primary" id="btn-bg-html-apply">应用网页</button>
+                <button class="btn btn-sm" id="btn-bg-starry">默认星月夜</button>
+                <label class="btn btn-sm">上传 .html<input type="file" id="bg-html-upload" accept=".html,.htm,text/html" class="hidden"></label>
+              </div>
+            </div>
+            <div class="field" style="margin-top:10px;">
+              <div class="field-label"><span>视频背景地址（自动静音循环、等比裁剪铺满）</span></div>
+              <div class="btn-row">
+                <input type="text" id="bg-video-input" placeholder="https://.../*.mp4 或 local://..." style="flex:1;">
+                <button class="btn btn-sm btn-primary" id="btn-bg-video-apply">应用视频</button>
+                <label class="btn btn-sm">上传视频<input type="file" id="bg-video-upload" accept="video/*" class="hidden"></label>
+              </div>
+            </div>
+            <div class="row" style="margin-top:10px;">
               <div class="row-info">
-                <div class="row-title">当前照片文件夹</div>
-                <div class="row-sub" id="album-folder-sub">未选择（使用渐变背景）</div>
+                <div class="row-title">相册照片文件夹</div>
+                <div class="row-sub" id="album-folder-sub">未选择（仅相册模式需要）</div>
               </div>
               <div class="btn-row">
                 <button class="btn btn-sm" id="btn-album-browse">浏览设备目录</button>
@@ -659,7 +702,7 @@
             <div class="row">
               <div class="row-info">
                 <div class="row-title">背景暗化遮罩</div>
-                <div class="row-sub" id="album-dim-label">35%</div>
+                <div class="row-sub" id="album-dim-label">22%</div>
               </div>
               <input type="range" min="0" max="0.8" step="0.05" data-cfg="album.dim">
             </div>

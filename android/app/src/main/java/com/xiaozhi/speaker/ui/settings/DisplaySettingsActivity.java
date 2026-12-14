@@ -79,9 +79,17 @@ public class DisplaySettingsActivity extends Activity {
     // ---------------------------------------------------------------- 字幕
 
     private void buildCaptionSection() {
-        SettingsSection sec = page.section("字幕");
+        SettingsSection sec = page.section("字幕与动效");
 
-        sec.switchRow(IconDraw.TEXT, "显示字幕", "把对话内容以文字显示在底部",
+        sec.switchRow(IconDraw.WAVE, "Siri 语音动效", "聆听时展示声纹变形光球，说话时屏幕边缘彩色流光呼吸",
+                Prefs.getBool(this, "ui.siriEffects", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(DisplaySettingsActivity.this, "ui.siriEffects", checked);
+                    }
+                });
+
+        sec.switchRow(IconDraw.TEXT, "显示字幕", "把对话内容以文字显示在底部或分栏侧窗",
                 Prefs.getBool(this, "ui.subtitles", true), new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {
@@ -89,13 +97,13 @@ public class DisplaySettingsActivity extends Activity {
                     }
                 });
 
-        int lines = Prefs.getInt(this, "ui.captionLines", 3);
-        lines = Math.max(1, Math.min(5, lines));
-        lineRow = sec.sliderRow(IconDraw.LIST, "字幕行数", (lines - 1) / 4f,
+        int lines = Prefs.getInt(this, "ui.captionLines", 6);
+        lines = Math.max(2, Math.min(10, lines));
+        lineRow = sec.sliderRow(IconDraw.LIST, "字幕行数", (lines - 2) / 8f,
                 new IOSSlider.OnValueChange() {
                     @Override
                     public void onChanged(float value, boolean fromUser) {
-                        final int n = 1 + Math.round(value * 4f);
+                        final int n = 2 + Math.round(value * 8f);
                         lineRow.subtitle(n + " 行");
                         lineThrottle.submit(new Runnable() {
                             @Override

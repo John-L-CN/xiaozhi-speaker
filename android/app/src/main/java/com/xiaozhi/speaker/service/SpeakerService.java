@@ -97,7 +97,7 @@ public class SpeakerService extends Service {
             CoreBridge.get().setConfig(cfg.toString());
             AudioInput a = audio;
             if (a != null) {
-                a.setGain(Prefs.getFloat(SpeakerService.this, "audio.inputGain", 1f));
+                a.setGain(Prefs.getFloat(SpeakerService.this, "audio.inputGain", 2.2f));
                 a.setAec(Prefs.getBool(SpeakerService.this, "audio.aec", true));
                 boolean wakeOn = Prefs.getBool(SpeakerService.this, "wake.enabled", true);
                 a.setKws(wakeOn);
@@ -202,6 +202,72 @@ public class SpeakerService extends Service {
         SpeakerService s = INSTANCE;
         AudioInput a = s == null ? null : s.audio;
         return a == null ? -120f : a.levelDb();
+    }
+
+    /** 查询当前音频/绘本播放进度（毫秒）。 */
+    public static int musicPositionMs() {
+        SpeakerService s = INSTANCE;
+        return s == null ? 0 : MusicPlayer.get(s).currentPositionMs();
+    }
+
+    /** 查询当前音频/绘本总时长（毫秒，未知时为 0）。 */
+    public static int musicDurationMs() {
+        SpeakerService s = INSTANCE;
+        return s == null ? 0 : MusicPlayer.get(s).durationMs();
+    }
+
+    /** 查询当前缓冲百分比（0-100）。 */
+    public static int musicBufferedPercent() {
+        SpeakerService s = INSTANCE;
+        return s == null ? 0 : MusicPlayer.get(s).bufferedPercent();
+    }
+
+    /** 切换上一首 / 上一章。 */
+    public static void musicPrev(Context c) {
+        if (c != null) {
+            MusicPlayer.get(c).previous();
+        }
+    }
+
+    /** 切换下一首 / 下一章。 */
+    public static void musicNext(Context c) {
+        if (c != null) {
+            MusicPlayer.get(c).next();
+        }
+    }
+
+    /** 暂停或继续当前播放。 */
+    public static void musicTogglePause(Context c) {
+        if (c == null) {
+            return;
+        }
+        MusicPlayer mp = MusicPlayer.get(c);
+        if (mp.isPaused()) {
+            mp.resume();
+        } else {
+            mp.pause();
+        }
+    }
+
+    /** 停止播放。 */
+    public static void musicStop(Context c) {
+        if (c != null) {
+            MusicPlayer.get(c).stop();
+        }
+    }
+
+    /** 跳转到指定毫秒。 */
+    public static void musicSeekTo(Context c, int positionMs) {
+        if (c != null) {
+            MusicPlayer.get(c).seekTo(positionMs);
+        }
+    }
+
+    /** 相对当前位置快进/快退指定毫秒（如 -15000 / +15000）。 */
+    public static void musicSeekBy(Context c, int deltaMs) {
+        if (c != null) {
+            MusicPlayer.get(c).seekBy(deltaMs);
+        }
     }
 
     /**
@@ -604,7 +670,7 @@ public class SpeakerService extends Service {
             return;
         }
         try {
-            a.setGain(Prefs.getFloat(this, "audio.inputGain", 1f));
+            a.setGain(Prefs.getFloat(this, "audio.inputGain", 2.2f));
             a.setAec(Prefs.getBool(this, "audio.aec", true));
             a.setKws(Prefs.getBool(this, "wake.enabled", true));
             a.start();

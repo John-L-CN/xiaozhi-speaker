@@ -136,13 +136,13 @@ fn tool_specs(audio: &Arc<Mutex<AudioPath>>) -> Value {
         }),
         json!({
             "name": "self.music.control",
-            "description": "控制音箱当前音乐/绘本播放：暂停、继续、下一首/下一集或停止",
+            "description": "控制音箱当前音乐/绘本播放：暂停、继续、上一首/上一集、下一首/下一集或停止",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["pause", "resume", "next", "stop"],
+                        "enum": ["pause", "resume", "prev", "next", "stop"],
                         "description": "控制动作"
                     }
                 },
@@ -375,6 +375,7 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
                 album: album.clone(),
                 source: "direct_url".into(),
                 url: url.clone(),
+                ..Track::default()
             };
             let display = track.display();
             audio.lock().unwrap().end_after_playback = true;
@@ -475,6 +476,7 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
             let intent_name = match action.as_str() {
                 "pause" => "musicPause",
                 "resume" | "play" => "musicResume",
+                "prev" | "previous" => "musicPrev",
                 "next" | "skip" => "musicNext",
                 "stop" => "musicStop",
                 _ => {
@@ -702,7 +704,7 @@ mod tests {
         let v2: Value = serde_json::from_str(&r2).unwrap();
         assert_eq!(v2["payload"]["result"]["isError"], false);
 
-        // music control
+        // music control (pause + prev)
         let r3 = handle(
             &s,
             &a,
@@ -718,9 +720,25 @@ mod tests {
         let v3: Value = serde_json::from_str(&r3).unwrap();
         assert_eq!(v3["payload"]["result"]["isError"], false);
 
+        let r4 = handle(
+            &s,
+            &a,
+            "s",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "self.music.control", "arguments": { "action": "prev" } }
+            }),
+        )
+        .unwrap();
+        let v4: Value = serde_json::from_str(&r4).unwrap();
+        assert_eq!(v4["payload"]["result"]["isError"], false);
+
         // Events queued
         assert!(matches!(s.poll_event(), Some(Event::Skill { .. })));
         assert!(matches!(s.poll_event(), Some(Event::MusicPlay { .. })));
+        assert!(matches!(s.poll_event(), Some(Event::Skill { .. })));
         assert!(matches!(s.poll_event(), Some(Event::Skill { .. })));
     }
 

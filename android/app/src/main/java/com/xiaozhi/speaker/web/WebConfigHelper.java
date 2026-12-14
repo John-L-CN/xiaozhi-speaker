@@ -65,19 +65,19 @@ public final class WebConfigHelper {
                 dialog.put("bargeIn", b);
             }
             if (dialog.has("bargeRatio")) {
-                dialog.put("bargeRatio", round(clamp(dialog.optDouble("bargeRatio", 1.85), 1.15, 2.60), 3));
+                dialog.put("bargeRatio", round(clamp(dialog.optDouble("bargeRatio", 1.55), 1.15, 2.60), 3));
             }
             if (dialog.has("bargeMinMs")) {
-                dialog.put("bargeMinMs", clampInt(dialog.optInt("bargeMinMs", 320), 160, 800));
+                dialog.put("bargeMinMs", clampInt(dialog.optInt("bargeMinMs", 200), 100, 800));
             }
             if (dialog.has("bargeGraceMs")) {
-                dialog.put("bargeGraceMs", clampInt(dialog.optInt("bargeGraceMs", 500), 0, 2000));
+                dialog.put("bargeGraceMs", clampInt(dialog.optInt("bargeGraceMs", 350), 0, 2000));
             }
         }
 
         JSONObject audio = p.optJSONObject("audio");
         if (audio != null && audio.has("inputGain")) {
-            audio.put("inputGain", round(clamp(audio.optDouble("inputGain", 1.0), 0.5, 2.0), 2));
+            audio.put("inputGain", round(clamp(audio.optDouble("inputGain", 2.2), 0.5, 4.0), 2));
         }
 
         JSONObject llm = p.optJSONObject("llm");
@@ -130,7 +130,10 @@ public final class WebConfigHelper {
         JSONObject ui = p.optJSONObject("ui");
         if (ui != null) {
             if (ui.has("captionLines")) {
-                ui.put("captionLines", clampInt(ui.optInt("captionLines", 3), 1, 5));
+                ui.put("captionLines", clampInt(ui.optInt("captionLines", 6), 1, 10));
+            }
+            if (ui.has("siriEffects")) {
+                ui.put("siriEffects", ui.optBoolean("siriEffects", true));
             }
             if (ui.has("brightness")) {
                 ui.put("brightness", round(clamp(ui.optDouble("brightness", 0.85), 0.3, 1.0), 3));
@@ -156,11 +159,25 @@ public final class WebConfigHelper {
 
         JSONObject album = p.optJSONObject("album");
         if (album != null) {
+            if (album.has("mode")) {
+                String am = album.optString("mode", "html").trim().toLowerCase(Locale.US);
+                if (!"html".equals(am) && !"video".equals(am)
+                        && !"photos".equals(am) && !"none".equals(am)) {
+                    am = "html";
+                }
+                album.put("mode", am);
+            }
+            if (album.has("htmlSource")) {
+                album.put("htmlSource", album.optString("htmlSource", "builtin://starry_night").trim());
+            }
+            if (album.has("videoSource")) {
+                album.put("videoSource", album.optString("videoSource", "").trim());
+            }
             if (album.has("intervalSec")) {
                 album.put("intervalSec", clampInt(album.optInt("intervalSec", 20), 5, 120));
             }
             if (album.has("dim")) {
-                album.put("dim", round(clamp(album.optDouble("dim", 0.35), 0.0, 0.8), 3));
+                album.put("dim", round(clamp(album.optDouble("dim", 0.22), 0.0, 0.8), 3));
             }
         }
 
@@ -177,6 +194,9 @@ public final class WebConfigHelper {
             }
             if (music.has("activeSourceId")) {
                 music.put("activeSourceId", music.optString("activeSourceId", "").trim());
+            }
+            if (music.has("scriptFile")) {
+                music.put("scriptFile", music.optString("scriptFile", "").trim());
             }
             if (music.has("sources")) {
                 JSONArray rawList = music.optJSONArray("sources");
@@ -200,6 +220,24 @@ public final class WebConfigHelper {
                         cItem.put("source", item.optString("source", "").trim());
                         cItem.put("quality", item.optString("quality", "").trim());
                         cItem.put("enabled", item.optBoolean("enabled", true));
+                        String sf = item.optString("scriptFile", "").trim();
+                        if (sf.length() > 0) {
+                            cItem.put("scriptFile", sf);
+                        }
+                        JSONArray rawPlats = item.optJSONArray("platforms");
+                        if (rawPlats != null && rawPlats.length() > 0) {
+                            JSONArray cleanPlats = new JSONArray();
+                            int pCap = Math.min(rawPlats.length(), 10);
+                            for (int pi = 0; pi < pCap; pi++) {
+                                String pt = rawPlats.optString(pi, "").trim().toLowerCase(Locale.US);
+                                if (pt.length() > 0) {
+                                    cleanPlats.put(pt);
+                                }
+                            }
+                            if (cleanPlats.length() > 0) {
+                                cItem.put("platforms", cleanPlats);
+                            }
+                        }
                         String note = item.optString("note", "").trim();
                         if (note.length() > 0) {
                             cItem.put("note", note);
@@ -341,6 +379,36 @@ public final class WebConfigHelper {
         return name;
     }
 
+    /** 清洗上传背景壁纸文件名（HTML 或视频），防止路径穿越并确保后缀匹配类型。 */
+    public static String safeBackgroundFileName(String raw, String type) {
+        boolean isVideo = "video".equalsIgnoreCase(type);
+        String name = raw == null ? "" : raw.trim();
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (slash >= 0) {
+            name = name.substring(slash + 1);
+        }
+        name = name.replace("..", "").replaceAll("[^a-zA-Z0-9._\\-\u4e00-\u9fa5]", "_");
+        while (name.startsWith(".")) {
+            name = name.substring(1);
+        }
+        if (name.length() == 0) {
+            name = (isVideo ? "bg_video_" : "bg_html_") + System.currentTimeMillis()
+                    + (isVideo ? ".mp4" : ".html");
+        }
+        String low = name.toLowerCase(Locale.US);
+        if (isVideo) {
+            if (!low.endsWith(".mp4") && !low.endsWith(".webm") && !low.endsWith(".mkv")
+                    && !low.endsWith(".mov") && !low.endsWith(".m4v")) {
+                name = name + ".mp4";
+            }
+        } else {
+            if (!low.endsWith(".html") && !low.endsWith(".htm")) {
+                name = name + ".html";
+            }
+        }
+        return name;
+    }
+
     public static int clampPort(int port) {
         if (port < 1024 || port > 65535) {
             return 8080;
@@ -349,7 +417,7 @@ public final class WebConfigHelper {
     }
 
     private static String normMusicMode(String m) {
-        if ("lx_source".equals(m) || "direct".equals(m)) {
+        if ("lx_source".equals(m) || "lx_script".equals(m) || "direct".equals(m)) {
             return m;
         }
         return "lx_api";

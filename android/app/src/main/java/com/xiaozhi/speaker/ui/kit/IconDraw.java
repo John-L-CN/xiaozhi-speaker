@@ -17,7 +17,8 @@ public final class IconDraw {
             VOLUME = 21, WAVE = 22, INTERRUPT = 23, TEXT = 24, FOLDER = 25, BOLT = 26,
             WEATHER_SUN = 27, WEATHER_CLOUD = 28, WEATHER_RAIN = 29, WEATHER_SNOW = 30,
             WEATHER_THUNDER = 31, WEATHER_FOG = 32, THERMOMETER = 33, HUMIDITY = 34, BACK = 35,
-            DOTS = 36, HEART = 37, TRASH = 38, BELL = 39, MUSIC = 40;
+            DOTS = 36, HEART = 37, TRASH = 38, BELL = 39, MUSIC = 40,
+            PLAY = 41, PAUSE = 42, PREV_TRACK = 43, NEXT_TRACK = 44, SEEK_BACK = 45, SEEK_FWD = 46;
 
     private IconDraw() {
     }
@@ -391,6 +392,76 @@ public final class IconDraw {
                 path.lineTo(19.3f, 15.6f);
                 c.drawPath(path, p);
                 break;
+            case PLAY: {
+                Paint.Style old = p.getStyle();
+                p.setStyle(Paint.Style.FILL_AND_STROKE);
+                path.reset();
+                path.moveTo(7.5f, 5.4f);
+                path.lineTo(18.6f, 12f);
+                path.lineTo(7.5f, 18.6f);
+                path.close();
+                c.drawPath(path, p);
+                p.setStyle(old);
+                break;
+            }
+            case PAUSE: {
+                Paint.Style old = p.getStyle();
+                p.setStyle(Paint.Style.FILL);
+                c.drawRoundRect(new RectF(6.8f, 5.2f, 10.2f, 18.8f), 1.3f, 1.3f, p);
+                c.drawRoundRect(new RectF(13.8f, 5.2f, 17.2f, 18.8f), 1.3f, 1.3f, p);
+                p.setStyle(old);
+                break;
+            }
+            case PREV_TRACK: {
+                line(c, p, 5.8f, 5.8f, 5.8f, 18.2f);
+                Paint.Style old = p.getStyle();
+                p.setStyle(Paint.Style.FILL_AND_STROKE);
+                path.reset();
+                path.moveTo(18.2f, 6.0f);
+                path.lineTo(8.8f, 12f);
+                path.lineTo(18.2f, 18.0f);
+                path.close();
+                c.drawPath(path, p);
+                p.setStyle(old);
+                break;
+            }
+            case NEXT_TRACK: {
+                Paint.Style old = p.getStyle();
+                p.setStyle(Paint.Style.FILL_AND_STROKE);
+                path.reset();
+                path.moveTo(5.8f, 6.0f);
+                path.lineTo(15.2f, 12f);
+                path.lineTo(5.8f, 18.0f);
+                path.close();
+                c.drawPath(path, p);
+                p.setStyle(old);
+                line(c, p, 18.2f, 5.8f, 18.2f, 18.2f);
+                break;
+            }
+            case SEEK_BACK: {
+                // 逆时针圆形箭头（gobackward.15 苹果风格）
+                RectF arc = new RectF(4.4f, 4.8f, 19.6f, 20.0f);
+                c.drawArc(arc, -110f, -295f, false, p);
+                path.reset();
+                path.moveTo(9.4f, 2.9f);
+                path.lineTo(6.4f, 5.6f);
+                path.lineTo(10.0f, 7.6f);
+                c.drawPath(path, p);
+                drawCenterNum(c, p, "15");
+                break;
+            }
+            case SEEK_FWD: {
+                // 顺时针圆形箭头（goforward.15 苹果风格）
+                RectF arc = new RectF(4.4f, 4.8f, 19.6f, 20.0f);
+                c.drawArc(arc, -70f, 295f, false, p);
+                path.reset();
+                path.moveTo(14.6f, 2.9f);
+                path.lineTo(17.6f, 5.6f);
+                path.lineTo(14.0f, 7.6f);
+                c.drawPath(path, p);
+                drawCenterNum(c, p, "15");
+                break;
+            }
             default:
                 circle(c, p, 12, 12, 8.6f);
                 break;
@@ -416,5 +487,15 @@ public final class IconDraw {
     private static void roundRect(Canvas c, Paint p, float l, float t, float r, float b, float rad) {
         p.setStyle(Paint.Style.STROKE);
         c.drawRoundRect(new RectF(l, t, r, b), rad, rad, p);
+    }
+
+    private static void drawCenterNum(Canvas c, Paint srcPaint, String num) {
+        Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        tp.setColor(srcPaint.getColor());
+        tp.setStyle(Paint.Style.FILL);
+        tp.setTextAlign(Paint.Align.CENTER);
+        tp.setTextSize(7.2f);
+        tp.setFakeBoldText(true);
+        c.drawText(num, 12.0f, 15.1f, tp);
     }
 }

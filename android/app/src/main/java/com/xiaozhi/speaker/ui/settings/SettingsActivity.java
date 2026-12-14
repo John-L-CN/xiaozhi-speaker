@@ -366,7 +366,7 @@ public class SettingsActivity extends Activity {
         link(look, IconDraw.TEXT, "外观与显示",
                 (Theme.isDark() ? "深色主题" : "浅色主题") + " · 时钟、字幕、亮度与息屏",
                 DisplaySettingsActivity.class);
-        link(look, IconDraw.PHOTO, "相册背景", "文件夹、切换间隔与动效", AlbumSettingsActivity.class);
+        link(look, IconDraw.PHOTO, "背景壁纸", "HTML 动态网页、视频或相册", AlbumSettingsActivity.class);
         link(look, IconDraw.WEATHER_SUN, "天气", "城市、刷新间隔与最近结果", WeatherSettingsActivity.class);
 
         SettingsSection sys = page.section("系统");

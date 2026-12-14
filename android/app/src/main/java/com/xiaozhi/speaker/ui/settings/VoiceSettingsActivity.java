@@ -273,13 +273,13 @@ public class VoiceSettingsActivity extends Activity {
     private void buildMicSection() {
         SettingsSection mic = page.section("麦克风");
 
-        float gain = Prefs.getFloat(this, "audio.inputGain", 1f);
-        gain = Math.max(0.5f, Math.min(2f, gain));
-        gainRow = mic.sliderRow(IconDraw.VOLUME, "输入增益", (gain - 0.5f) / 1.5f,
+        float gain = Prefs.getFloat(this, "audio.inputGain", 2.2f);
+        gain = Math.max(0.5f, Math.min(4.0f, gain));
+        gainRow = mic.sliderRow(IconDraw.VOLUME, "输入增益", (gain - 0.5f) / 3.5f,
                 new IOSSlider.OnValueChange() {
                     @Override
                     public void onChanged(float value, boolean fromUser) {
-                        final float g = Math.round((0.5f + 1.5f * value) * 100f) / 100f;
+                        final float g = Math.round((0.5f + 3.5f * value) * 100f) / 100f;
                         gainRow.subtitle("×" + String.format(Locale.US, "%.2f", g));
                         gainThrottle.submit(new Runnable() {
                             @Override

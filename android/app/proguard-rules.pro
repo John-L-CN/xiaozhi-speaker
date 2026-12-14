@@ -1,4 +1,9 @@
 -keep class com.xiaozhi.speaker.core.CoreBridge { *; }
+-keep class com.xiaozhi.speaker.service.LxScriptEngine { *; }
+-keep class com.xiaozhi.speaker.service.LxScriptEngine$JsBridge { *; }
+-keepclasseswithmembernames class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
 -keepclasseswithmembernames class * { native <methods>; }
 
 # sherpa-onnx 的 Java 绑定是 JNI 硬契约：类名/包名/字段名/方法签名都由 .so 里

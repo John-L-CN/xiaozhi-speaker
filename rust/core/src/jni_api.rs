@@ -3,14 +3,91 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use jni::objects::{JByteArray, JClass, JString, JShortArray};
+use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JShortArray, JString, JValue};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
-use jni::JNIEnv;
+use jni::{JNIEnv, JavaVM};
 
 use crate::config::Config;
 use crate::engine::Engine;
 
 static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
+static JVM: OnceLock<JavaVM> = OnceLock::new();
+static BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+
+fn jni_resolve_lx_script(
+    script_file: &str,
+    source: &str,
+    track: &crate::music::Track,
+    quality: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let vm = JVM
+        .get()
+        .ok_or_else(|| "JVM 未初始化，无法执行 JS 音源".to_string())?;
+    let cls_ref = BRIDGE_CLASS
+        .get()
+        .ok_or_else(|| "CoreBridge 类引用未就绪".to_string())?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("附加 JVM 线程失败：{}", e))?;
+    let j_file = env
+        .new_string(script_file)
+        .map_err(|e| format!("构造脚本文件名失败：{}", e))?;
+    let j_src = env
+        .new_string(source)
+        .map_err(|e| format!("构造平台名失败：{}", e))?;
+    let track_json = serde_json::to_string(track).unwrap_or_else(|_| "{}".to_string());
+    let j_track = env
+        .new_string(&track_json)
+        .map_err(|e| format!("构造曲目信息失败：{}", e))?;
+    let j_qual = env
+        .new_string(quality)
+        .map_err(|e| format!("构造音质参数失败：{}", e))?;
+    let t_ms = timeout_ms.clamp(1_000, 60_000) as jint;
+
+    let cls_obj: &JObject = cls_ref.as_obj();
+    let cls = unsafe { JClass::from_raw(cls_obj.as_raw()) };
+    let call_res = env.call_static_method(
+        &cls,
+        "resolveLxScript",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+        &[
+            JValue::Object(&j_file),
+            JValue::Object(&j_src),
+            JValue::Object(&j_track),
+            JValue::Object(&j_qual),
+            JValue::Int(t_ms),
+        ],
+    );
+    std::mem::forget(cls);
+    let ret = call_res.map_err(|e| {
+        let _ = env.exception_clear();
+        format!("调用 JS 音源引擎失败：{}", e)
+    })?;
+    let obj = ret.l().map_err(|e| format!("JS 引擎返回类型异常：{}", e))?;
+    if obj.is_null() {
+        return Err("JS 音源引擎返回空结果".into());
+    }
+    let jstr = JString::from(obj);
+    let raw: String = env
+        .get_string(&jstr)
+        .map(|s| s.into())
+        .map_err(|e| format!("读取 JS 引擎返回失败：{}", e))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("JS 引擎返回格式异常：{}", e))?;
+    if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+        let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if crate::music::is_valid_http_url(url) {
+            return Ok(url.to_string());
+        }
+        return Err("JS 音源脚本未返回有效的音频直链".into());
+    }
+    let msg = v
+        .get("msg")
+        .and_then(|x| x.as_str())
+        .unwrap_or("JS 音源脚本取流失败");
+    Err(msg.to_string())
+}
 
 fn slot() -> &'static Mutex<Option<Engine>> {
     ENGINE.get_or_init(|| Mutex::new(None))
@@ -28,10 +105,17 @@ fn jstr(env: &mut JNIEnv, s: String) -> jstring {
 #[no_mangle]
 pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeInit(
     mut env: JNIEnv,
-    _class: JClass,
+    class: JClass,
     files_dir: JString,
     config_json: JString,
 ) -> jboolean {
+    if let Ok(vm) = env.get_java_vm() {
+        let _ = JVM.set(vm);
+    }
+    if let Ok(gref) = env.new_global_ref(&class) {
+        let _ = BRIDGE_CLASS.set(gref);
+    }
+    crate::music::set_script_resolver(jni_resolve_lx_script);
     let dir: String = env.get_string(&files_dir).map(|s| s.into()).unwrap_or_default();
     let json: String = env.get_string(&config_json).map(|s| s.into()).unwrap_or_default();
     let cfg = Config::from_json(&json);
@@ -83,7 +167,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativePushPcm(
     if env.get_short_array_region(&buf, 0, &mut tmp).is_err() {
         return;
     }
-    let _ = with_engine(|e| e.push_pcm(&tmp));
+    let _ = with_engine(|e| e.push_pcm_pregained(&tmp));
 }
 
 #[no_mangle]

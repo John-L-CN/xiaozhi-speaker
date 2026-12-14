@@ -145,12 +145,16 @@ pub struct UiCfg {
     pub screen_off_min: u32,
     pub clock_style: String,
     pub theme: String,
+    pub siri_effects: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AlbumCfg {
     pub enabled: bool,
+    pub mode: String,
+    pub html_source: String,
+    pub video_source: String,
     pub folder: String,
     pub interval_sec: u32,
     pub shuffle: bool,
@@ -235,16 +239,16 @@ impl Default for DialogCfg {
             followup_ms: 6000,
             max_turns: 12,
             barge_in: "keyword".to_string(),
-            barge_ratio: 1.85,
-            barge_min_ms: 320,
-            barge_grace_ms: 500,
+            barge_ratio: 1.55,
+            barge_min_ms: 200,
+            barge_grace_ms: 350,
         }
     }
 }
 
 impl Default for AudioCfg {
     fn default() -> Self {
-        AudioCfg { input_gain: 1.0, aec: true, sample_rate: 16000 }
+        AudioCfg { input_gain: 2.2, aec: true, sample_rate: 16000 }
     }
 }
 
@@ -303,13 +307,14 @@ impl Default for UiCfg {
     fn default() -> Self {
         UiCfg {
             subtitles: true,
-            caption_lines: 3,
+            caption_lines: 6,
             clock24h: true,
             brightness: 0.85,
             night_dim: true,
             screen_off_min: 0,
             clock_style: "hero".to_string(),
             theme: "dark".to_string(),
+            siri_effects: true,
         }
     }
 }
@@ -317,12 +322,15 @@ impl Default for UiCfg {
 impl Default for AlbumCfg {
     fn default() -> Self {
         AlbumCfg {
-            enabled: false,
+            enabled: true,
+            mode: "html".to_string(),
+            html_source: "builtin://starry_night".to_string(),
+            video_source: String::new(),
             folder: String::new(),
             interval_sec: 20,
             shuffle: true,
             ken_burns: true,
-            dim: 0.35,
+            dim: 0.22,
         }
     }
 }
@@ -380,6 +388,15 @@ mod tests {
         let j = c.to_json();
         let c2 = Config::from_json(&j);
         assert_eq!(c2.dialog.barge_in, "keyword");
+        assert!((c2.dialog.barge_ratio - 1.55).abs() < 1e-4);
+        assert_eq!(c2.dialog.barge_min_ms, 200);
+        assert_eq!(c2.dialog.barge_grace_ms, 350);
+        assert!((c2.audio.input_gain - 2.2).abs() < 1e-4);
+        assert_eq!(c2.ui.caption_lines, 6);
+        assert!(c2.ui.siri_effects);
+        assert!(c2.album.enabled);
+        assert_eq!(c2.album.mode, "html");
+        assert_eq!(c2.album.html_source, "builtin://starry_night");
         assert_eq!(c2.wake.words.len(), 3);
         assert!(c2.web.enabled);
         assert_eq!(c2.web.port, 8080);
