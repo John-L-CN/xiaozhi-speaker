@@ -32,6 +32,7 @@ pub enum Intent {
     AskTime,
     AskWeather,
     AskDate,
+    AskWebUrl,
     /// 停止当前播报/对话
     Stop,
     /// 交给小智（云端）
@@ -366,9 +367,26 @@ pub fn parse(text: &str) -> Intent {
     if t.contains("天气") {
         return Intent::AskWeather;
     }
+    if is_web_url_query(&low) {
+        return Intent::AskWebUrl;
+    }
 
-    let _ = low;
     Intent::Chat { text: raw.to_string() }
+}
+
+fn is_web_url_query(low: &str) -> bool {
+    if low.chars().count() > 28
+        || low.contains("百度")
+        || low.contains("搜索")
+        || low.contains("查一下")
+    {
+        return false;
+    }
+    const PATTERNS: [&str; 8] = [
+        "后台地址", "管理地址", "网页后台", "管理后台",
+        "网页地址", "管理页面", "ip地址", "ip 地址",
+    ];
+    PATTERNS.iter().any(|p| low.contains(p))
 }
 
 /// "10分钟后提醒我关火" → "关火"
@@ -503,6 +521,11 @@ mod tests {
         assert_eq!(parse("现在几点"), Intent::AskTime);
         assert_eq!(parse("今天星期几"), Intent::AskDate);
         assert_eq!(parse("今天天气怎么样"), Intent::AskWeather);
+        assert_eq!(parse("后台地址是什么"), Intent::AskWebUrl);
+        assert_eq!(parse("管理地址"), Intent::AskWebUrl);
+        assert_eq!(parse("查看IP地址"), Intent::AskWebUrl);
+        assert!(matches!(parse("你好小智"), Intent::Chat { .. }));
+        assert!(matches!(parse("帮我在百度搜索后台地址怎么写"), Intent::Chat { .. }));
     }
 
     #[test]

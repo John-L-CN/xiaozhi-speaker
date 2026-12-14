@@ -1,0 +1,1047 @@
+(function () {
+  "use strict";
+
+  const $ = (s, root = document) => root.querySelector(s);
+  const $$ = (s, root = document) => Array.from(root.querySelectorAll(s));
+
+  const state = {
+    tab: "overview",
+    cfg: null,
+    status: null,
+    seq: 0,
+    events: [],
+    alarms: [],
+    editingAlarm: null,
+    folderCur: "",
+    folderParent: "",
+    folderBuiltin: "",
+    meterTimer: null,
+    pollTimer: null,
+    toastTimer: null,
+    patchTimers: {}
+  };
+
+  const TAB_TITLES = {
+    overview: "总览与遥控",
+    xiaozhi: "小智 AI & 服务端",
+    wake: "唤醒与音频",
+    dialog: "打断与对话",
+    music: "音乐与技能",
+    alarms: "闹钟与倒计时",
+    weather: "天气设置",
+    display: "外观与相册",
+    system: "后台安全与备份"
+  };
+
+  function toast(msg) {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  async function api(url, opts = {}) {
+    const o = Object.assign({ credentials: "same-origin" }, opts);
+    if (o.json !== undefined) {
+      o.body = JSON.stringify(o.json);
+      o.headers = Object.assign({ "Content-Type": "application/json" }, o.headers || {});
+      delete o.json;
+    }
+    const resp = await fetch(url, o);
+    if (resp.status === 401) {
+      showLogin(true);
+      throw new Error("请先输入访问密码");
+    }
+    const text = await resp.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { ok: false, msg: text }; }
+    if (!resp.ok || data.ok === false) {
+      throw new Error(data.msg || ("请求失败 (" + resp.status + ")"));
+    }
+    return data;
+  }
+
+  function setPath(obj, path, val) {
+    const parts = path.split(".");
+    let cur = obj;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (!cur[parts[i]] || typeof cur[parts[i]] !== "object") cur[parts[i]] = {};
+      cur = cur[parts[i]];
+    }
+    cur[parts[parts.length - 1]] = val;
+  }
+
+  function getPath(obj, path, def) {
+    if (!obj) return def;
+    const parts = path.split(".");
+    let cur = obj;
+    for (const p of parts) {
+      if (cur == null || typeof cur !== "object" || !(p in cur)) return def;
+      cur = cur[p];
+    }
+    return cur === undefined ? def : cur;
+  }
+
+  function buildPatch(path, val) {
+    const p = {};
+    setPath(p, path, val);
+    return p;
+  }
+
+  async function patchConfig(patchObj, quiet = false) {
+    const res = await api("/api/config", { method: "PATCH", json: patchObj });
+    state.cfg = res.config;
+    syncConfigToDom();
+    if (!quiet) toast("设置已保存");
+  }
+
+  function debouncePatch(path, val, ms = 180) {
+    clearTimeout(state.patchTimers[path]);
+    state.patchTimers[path] = setTimeout(() => {
+      patchConfig(buildPatch(path, val), true).catch((e) => toast(e.message));
+    }, ms);
+  }
+
+  // ─── 主题 & 导航 ───
+  function initWebTheme() {
+    const saved = localStorage.getItem("xz_web_theme") || "dark";
+    document.documentElement.setAttribute("data-theme", saved);
+    $("#btn-theme-web").addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", next);
+      localStorage.setItem("xz_web_theme", next);
+    });
+  }
+
+  function switchTab(tab) {
+    state.tab = tab;
+    $$("#nav .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    $$(".tab-pane").forEach((p) => p.classList.toggle("hidden", p.dataset.pane !== tab));
+    $("#page-title").textContent = TAB_TITLES[tab] || "Web 后台";
+    if (tab === "alarms") {
+      loadAlarms().catch(() => {});
+      loadHolidays().catch(() => {});
+    } else if (tab === "display") {
+      loadAlbumPhotos().catch(() => {});
+    } else if (tab === "wake") {
+      loadTemplates().catch(() => {});
+    }
+  }
+
+  // ─── 鉴权 ───
+  function showLogin(show) {
+    $("#login-modal").classList.toggle("hidden", !show);
+    if (show) {
+      $("#login-err").textContent = "";
+      setTimeout(() => $("#login-pin").focus(), 50);
+    }
+  }
+
+  async function checkAuthAndBoot() {
+    const auth = await api("/api/auth/status");
+    $("#btn-logout").classList.toggle("hidden", !auth.authRequired);
+    if (auth.authRequired && !auth.authenticated) {
+      showLogin(true);
+      return;
+    }
+    showLogin(false);
+    await loadInitial();
+    startPolling();
+  }
+
+  async function loadInitial() {
+    const [cfgRes, stRes] = await Promise.all([
+      api("/api/config"),
+      api("/api/status?since=0")
+    ]);
+    state.cfg = cfgRes.config;
+    syncConfigToDom();
+    applyStatus(stRes);
+    loadAlarms().catch(() => {});
+    loadHolidays().catch(() => {});
+    loadAlbumPhotos().catch(() => {});
+  }
+
+  function startPolling() {
+    clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const st = await api("/api/status?since=" + state.seq);
+        $("#conn-banner").classList.add("hidden");
+        applyStatus(st);
+      } catch (e) {
+        if (!String(e.message).includes("访问密码")) {
+          $("#conn-banner").classList.remove("hidden");
+        }
+      }
+    }, 2000);
+  }
+
+  // ─── 配置与 DOM 同步 ───
+  function syncConfigToDom() {
+    const cfg = state.cfg;
+    if (!cfg) return;
+
+    $$("[data-cfg]").forEach((el) => {
+      const path = el.dataset.cfg;
+      const val = getPath(cfg, path, "");
+      if (el.type === "checkbox") {
+        el.checked = !!val;
+      } else if (document.activeElement !== el) {
+        el.value = val == null ? "" : String(val);
+      }
+    });
+
+    $$("[data-seg]").forEach((seg) => {
+      const val = String(getPath(cfg, seg.dataset.seg, ""));
+      $$("button", seg).forEach((b) => b.classList.toggle("active", b.dataset.val === val));
+    });
+
+    const words = getPath(cfg, "wake.words", []) || [];
+    if (document.activeElement !== $("#wake-words-text")) {
+      $("#wake-words-text").value = words.join(",");
+    }
+    $$(".wake-preset").forEach((cb) => {
+      cb.checked = words.includes(cb.value);
+    });
+
+    updateSliderLabels();
+
+    const web = cfg.web || {};
+    $("#web-show-hint").checked = web.showHint !== false;
+    if (document.activeElement !== $("#web-port-input")) {
+      $("#web-port-input").value = web.port || 8080;
+    }
+    $("#btn-logout").classList.toggle("hidden", !web.hasPin);
+    const albFolder = getPath(cfg, "album.folder", "");
+    $("#album-folder-sub").textContent = albFolder || "未选择（使用渐变背景 / 可上传照片到内置目录）";
+  }
+
+  function updateSliderLabels() {
+    const sens = parseFloat($('[data-cfg="wake.sensitivity"]').value || "0.5");
+    $("#wake-sens-label").textContent = "灵敏度 " + sens.toFixed(2) + " · 阈值 " + (0.74 - 0.22 * sens).toFixed(3);
+    const gain = parseFloat($('[data-cfg="audio.inputGain"]').value || "1");
+    $("#audio-gain-label").textContent = "×" + gain.toFixed(2);
+    const follow = parseInt($('[data-cfg="dialog.followupMs"]').value || "6000", 10);
+    $("#dlg-follow-label").textContent = (follow / 1000).toFixed(1) + " 秒";
+    const ratio = parseFloat($('[data-cfg="dialog.bargeRatio"]').value || "1.45");
+    $("#dlg-ratio-label").textContent = "×" + ratio.toFixed(2) + (ratio <= 1.55 ? "（较灵敏）" : ratio <= 2.05 ? "（平衡）" : "（较保守）");
+    const minMs = parseInt($('[data-cfg="dialog.bargeMinMs"]').value || "320", 10);
+    $("#dlg-min-label").textContent = minMs + " ms";
+    $("#ui-lines-label").textContent = $('[data-cfg="ui.captionLines"]').value + " 行";
+    $("#ui-bright-label").textContent = Math.round(parseFloat($('[data-cfg="ui.brightness"]').value || "0.85") * 100) + "%";
+    $("#album-interval-label").textContent = $('[data-cfg="album.intervalSec"]').value + " 秒";
+    $("#album-dim-label").textContent = Math.round(parseFloat($('[data-cfg="album.dim"]').value || "0.35") * 100) + "%";
+  }
+
+  function bindConfigControls() {
+    $$("[data-cfg]").forEach((el) => {
+      const path = el.dataset.cfg;
+      if (el.type === "checkbox") {
+        el.addEventListener("change", () => {
+          patchConfig(buildPatch(path, el.checked)).catch((e) => toast(e.message));
+        });
+      } else if (el.type === "range") {
+        el.addEventListener("input", () => {
+          updateSliderLabels();
+          debouncePatch(path, parseFloat(el.value));
+        });
+      } else if (el.tagName === "SELECT") {
+        el.addEventListener("change", () => {
+          const v = path === "ui.screenOffMin" ? parseInt(el.value, 10) : el.value;
+          patchConfig(buildPatch(path, v)).catch((e) => toast(e.message));
+        });
+      }
+    });
+
+    $$("[data-seg]").forEach((seg) => {
+      const path = seg.dataset.seg;
+      $$("button", seg).forEach((b) => {
+        b.addEventListener("click", () => {
+          patchConfig(buildPatch(path, b.dataset.val)).catch((e) => toast(e.message));
+        });
+      });
+    });
+  }
+
+  // ─── 实时状态渲染 ───
+  const VOICE_LABELS = {
+    sleep: "待机中", waked: "已唤醒", listening: "聆听中",
+    thinking: "思考中", speaking: "播报中", followup: "等待追问"
+  };
+
+  function applyStatus(st) {
+    state.status = st;
+    if (st.seq) state.seq = Math.max(state.seq, st.seq);
+    if (Array.isArray(st.events) && st.events.length) {
+      state.events = state.events.concat(st.events).slice(-60);
+    }
+
+    const svc = st.service || {};
+    const xz = st.xiaozhi || {};
+    const eng = st.engines || {};
+    const mus = st.music || {};
+    const vol = st.volume || {};
+    const web = st.web || {};
+    const dev = st.device || {};
+
+    $("#side-model").textContent = dev.model || "Web 后台管理";
+    $("#side-url").textContent = web.primaryUrl || "";
+
+    // 顶栏状态胶囊
+    const vs = svc.voiceState || "sleep";
+    $("#pill-voice-text").textContent = VOICE_LABELS[vs] || vs;
+    $("#pill-voice-dot").className = "dot " + (vs === "sleep" ? "ok" : "live");
+    $("#pill-xz-text").textContent = xz.connected ? "小智已连接" : (xz.activation ? "待激活 " + xz.activation : "小智未连接");
+    $("#pill-xz-dot").className = "dot " + (xz.connected ? "ok" : xz.activation ? "warn" : "err");
+
+    // 总览页
+    $("#ov-svc-switch").checked = !!(svc.enabled || svc.running);
+    $("#ov-svc-state").textContent = svc.running ? "运行中" : (svc.enabled ? "已启用（启动中）" : "未开启");
+    $("#ov-svc-sub").textContent = "录音权限：" + (svc.micPermission ? "已授予" : "未授予") + " · 相册权限：" + (svc.imagesPermission ? "已授予" : "未授予");
+
+    $("#ov-xz-state").textContent = xz.connected ? "已连接" : (xz.activation ? "等待激活" : "未连接");
+    $("#ov-xz-sub").textContent = xz.msg || (xz.enabled ? "云端对话通道" : "小智已停用");
+    $("#xz-conn-detail").textContent = (xz.connected ? "已连接" : (xz.state || "未连接")) + (xz.msg ? " · " + xz.msg : "");
+
+    $("#ov-vol-val").textContent = (vol.percent || 0) + "%" + (vol.muted ? "（静音）" : "");
+    if (document.activeElement !== $("#ov-vol-slider")) {
+      $("#ov-vol-slider").value = vol.percent || 0;
+    }
+    $("#ov-mute-btn").textContent = vol.muted ? "取消静音" : "静音";
+
+    if (st.weather) {
+      const w = st.weather;
+      const summary = `${w.city || ""} ${Math.round(w.temp || 0)}° ${w.desc || ""}（${Math.round(w.low || 0)}° ~ ${Math.round(w.high || 0)}°）`;
+      $("#ov-weather-sub").textContent = summary;
+      $("#weather-card-main").textContent = `${w.city || ""} ${Math.round(w.temp || 0)}° ${w.desc || ""}`;
+      $("#weather-card-sub").textContent = `最高 ${Math.round(w.high || 0)}° · 最低 ${Math.round(w.low || 0)}°`;
+    }
+
+    $("#ov-music-state").textContent = mus.text || "未播放";
+    $("#ov-music-title").textContent = mus.name ? (mus.name + (mus.artist ? " - " + mus.artist : "")) : "暂无播放曲目";
+    $("#ov-m-pause").textContent = mus.paused ? "继续" : "暂停";
+
+    // 激活码
+    const act = xz.activation || "";
+    $("#xz-act-code").textContent = act || "— — —";
+    $("#xz-act-hint").textContent = act ? "请登录 xiaozhi.me 输入此 6 位激活码绑定设备" : "设备已绑定或尚未申请激活码时此处为空";
+    $("#xz-pkt-stats").textContent = `音频包统计：上行 ${xz.upPackets || 0} · 下行 ${xz.downPackets || 0} · 异常 ${xz.codecFailures || 0}`;
+
+    // 引擎状态
+    $("#wake-engine-sub").textContent = eng.kwsReady
+      ? `本地 KWS 就绪：${eng.kwsWords || ""}（门限 ${Math.round((eng.kwsThreshold || 0.25) * 100)}%）`
+      : `本地 KWS：${eng.kwsReason || "待常驻服务启动后加载"}`;
+    $("#audio-aec-sub").textContent = svc.aecAvailable ? "本机支持硬件 AcousticEchoCanceler" : "本机无硬件 AEC，自动启用软件回声门";
+    $("#asr-model-sub").textContent = eng.asrReady
+      ? "端侧识别引擎已就绪"
+      : `${eng.asrInstalled ? "模型已安装" : "模型未安装"}（${Math.round((eng.asrBytes || 0) / 1048576)} MB）${eng.asrReason ? " · " + eng.asrReason : ""}`;
+
+    // 字幕与错误
+    const capBox = $("#ov-captions");
+    const lines = [];
+    (st.captions || []).forEach((c) => {
+      lines.push(`<div class="cap-item"><span class="cap-role ${esc(c.role)}">${c.role === "user" ? "我" : "小智"}</span><span>${esc(c.text)}</span></div>`);
+    });
+    if (st.partialUser) lines.push(`<div class="cap-item"><span class="cap-role user">我…</span><span>${esc(st.partialUser)}</span></div>`);
+    if (st.partialReply) lines.push(`<div class="cap-item"><span class="cap-role assistant">小智…</span><span>${esc(st.partialReply)}</span></div>`);
+    capBox.innerHTML = lines.length ? lines.join("") : '<div class="stat-sub">暂无对话记录</div>';
+    capBox.scrollTop = capBox.scrollHeight;
+
+    const err = st.lastError || "";
+    $("#ov-last-error").textContent = "最近错误：" + (err || "无");
+    $("#ov-err-badge").textContent = err ? "有异常" : "";
+
+    // 事件日志
+    const evEl = $("#ov-events");
+    if (state.events.length) {
+      evEl.innerHTML = state.events.slice(-40).map((ev) => {
+        const t = new Date(ev.ts || Date.now()).toLocaleTimeString();
+        return `<div>[${esc(t)}] <b>${esc(ev.type)}</b> ${esc(JSON.stringify(ev.data || {}))}</div>`;
+      }).join("");
+      evEl.scrollTop = evEl.scrollHeight;
+    }
+
+    // 倒计时与设备信息
+    renderTimers(st.timers || []);
+    $("#web-urls-list").innerHTML = "当前可访问地址：<br>" + (web.urls || []).map(esc).join("<br>")
+      + `<br>mDNS：${esc(web.mdns || "")}`;
+    $("#sys-device-info").innerHTML = `应用版本：${esc(dev.appVersion || "")}<br>型号：${esc(dev.model || "")}（${esc(dev.device || "")}）<br>系统：${esc(dev.android || "")} · ABI：${esc(dev.abi || "")}`;
+  }
+
+  // ─── 各页动作绑定 ───
+  function bindActions() {
+    $("#btn-login-submit").addEventListener("click", async () => {
+      try {
+        await api("/api/auth/login", { method: "POST", json: { pin: $("#login-pin").value } });
+        $("#login-pin").value = "";
+        showLogin(false);
+        await loadInitial();
+        startPolling();
+      } catch (e) {
+        $("#login-err").textContent = e.message;
+      }
+    });
+    $("#login-pin").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") $("#btn-login-submit").click();
+    });
+    $("#btn-logout").addEventListener("click", async () => {
+      await api("/api/auth/logout", { method: "POST" });
+      showLogin(true);
+    });
+
+    $("#btn-top-listen").addEventListener("click", () =>
+      api("/api/voice/action", { method: "POST", json: { action: "start_listen" } })
+        .then(() => toast("已进入聆听状态")).catch((e) => toast(e.message)));
+    $("#btn-top-stop").addEventListener("click", () =>
+      api("/api/voice/action", { method: "POST", json: { action: "stop_speak" } })
+        .then(() => toast("已停止播报")).catch((e) => toast(e.message)));
+
+    $("#ov-svc-switch").addEventListener("change", (e) => {
+      api("/api/service", { method: "POST", json: { on: e.target.checked } })
+        .then(() => toast(e.target.checked ? "常驻聆听已开启" : "常驻聆听已停止"))
+        .catch((err) => { e.target.checked = !e.target.checked; toast(err.message); });
+    });
+
+    $("#ov-vol-slider").addEventListener("input", (e) => {
+      $("#ov-vol-val").textContent = e.target.value + "%";
+    });
+    $("#ov-vol-slider").addEventListener("change", (e) => {
+      api("/api/volume", { method: "POST", json: { percent: parseInt(e.target.value, 10) } })
+        .catch((err) => toast(err.message));
+    });
+    $("#ov-mute-btn").addEventListener("click", () => {
+      const muted = !!(state.status && state.status.volume && state.status.volume.muted);
+      api("/api/volume", { method: "POST", json: { mute: !muted } })
+        .then(() => toast(!muted ? "已静音" : "已取消静音"))
+        .catch((e) => toast(e.message));
+    });
+
+    const sendCmd = () => {
+      const text = $("#ov-cmd-input").value.trim();
+      if (!text) return toast("先输入指令文本");
+      api("/api/voice/simulate", { method: "POST", json: { text } })
+        .then((r) => toast(r.local ? "已执行本地技能" : "已转交对话处理"))
+        .catch((e) => toast(e.message));
+    };
+    $("#ov-cmd-send").addEventListener("click", sendCmd);
+    $("#ov-cmd-input").addEventListener("keydown", (e) => { if (e.key === "Enter") sendCmd(); });
+    $$(".quick-cmd").forEach((b) => b.addEventListener("click", () => {
+      $("#ov-cmd-input").value = b.dataset.text;
+      sendCmd();
+    }));
+
+    $("#ov-clear-err").addEventListener("click", () =>
+      api("/api/error/clear", { method: "POST" }).then(() => toast("已清除错误记录")));
+
+    $("#ov-m-pause").addEventListener("click", () => {
+      const paused = !!(state.status && state.status.music && state.status.music.paused);
+      api("/api/music/control", { method: "POST", json: { action: paused ? "resume" : "pause" } });
+    });
+    $("#ov-m-next").addEventListener("click", () =>
+      api("/api/music/control", { method: "POST", json: { action: "next" } }));
+    $("#ov-m-stop").addEventListener("click", () =>
+      api("/api/music/control", { method: "POST", json: { action: "stop" } }));
+
+    // 小智 AI
+    const xzConn = () => api("/api/xiaozhi/connect", { method: "POST" }).then(() => toast("正在连接小智 AI")).catch((e) => toast(e.message));
+    const xzDisc = () => api("/api/xiaozhi/disconnect", { method: "POST" }).then(() => toast("已断开小智")).catch((e) => toast(e.message));
+    $("#ov-xz-conn").addEventListener("click", xzConn);
+    $("#xz-btn-conn").addEventListener("click", xzConn);
+    $("#ov-xz-disc").addEventListener("click", xzDisc);
+    $("#xz-btn-disc").addEventListener("click", xzDisc);
+    $("#xz-copy-act").addEventListener("click", () => {
+      const code = $("#xz-act-code").textContent.trim();
+      if (!code || code.includes("—")) return toast("当前没有激活码");
+      navigator.clipboard && navigator.clipboard.writeText(code).then(() => toast("已复制 " + code));
+    });
+    $("#xz-regen-id").addEventListener("click", () => {
+      if (!confirm("重新生成 MAC 与 UUID 会清除旧绑定令牌并需要重新激活，确定继续？")) return;
+      api("/api/xiaozhi/regenerate-id", { method: "POST" }).then((r) => {
+        toast("已生成新设备标识 " + r.deviceMac);
+        return loadInitial();
+      }).catch((e) => toast(e.message));
+    });
+    $("#xz-send-test").addEventListener("click", () => {
+      const text = $("#xz-test-text").value.trim();
+      if (!text) return toast("请输入测试内容");
+      api("/api/xiaozhi/send", { method: "POST", json: { text } })
+        .then(() => toast("已发送，请查看设备回复与字幕"))
+        .catch((e) => toast(e.message));
+    });
+    $("#btn-save-xiaozhi").addEventListener("click", () => saveSectionFields("xiaozhi"));
+    $("#btn-test-llm").addEventListener("click", async () => {
+      await saveSectionFields("xiaozhi");
+      toast("正在测试 LLM…");
+      api("/api/voice/test-llm", { method: "POST" })
+        .then((r) => toast("LLM 回复：" + (r.reply || "ok")))
+        .catch((e) => toast(e.message));
+    });
+    $("#btn-test-tts").addEventListener("click", async () => {
+      await saveSectionFields("xiaozhi");
+      api("/api/voice/test-tts", { method: "POST", json: { text: "你好，我是小智，语音合成正常。" } })
+        .then(() => toast("已发起测试播报"))
+        .catch((e) => toast(e.message));
+    });
+
+    // 唤醒词与音频
+    $$(".wake-preset").forEach((cb) => cb.addEventListener("change", () => {
+      const cur = $("#wake-words-text").value.split(/[,，\n;；]/).map((s) => s.trim()).filter(Boolean);
+      const custom = cur.filter((w) => !["小智小智", "小智同学", "你好小智"].includes(w));
+      const presets = $$(".wake-preset").filter((x) => x.checked).map((x) => x.value);
+      $("#wake-words-text").value = presets.concat(custom).join(",");
+    }));
+    $("#btn-wake-validate").addEventListener("click", () => {
+      api("/api/wake/validate", { method: "POST", json: { words: $("#wake-words-text").value } })
+        .then((r) => {
+          const w = (r.warnings || []).join("；");
+          $("#wake-validate-msg").textContent = "生效唤醒词：" + (r.labels || []).join("、") + (w ? " · 提示：" + w : "");
+        }).catch((e) => toast(e.message));
+    });
+    $("#btn-wake-save").addEventListener("click", () => {
+      const arr = $("#wake-words-text").value.split(/[,，\n;；]/).map((s) => s.trim()).filter(Boolean);
+      if (!arr.length) return toast("至少保留一个唤醒词");
+      const cooldown = parseInt($('[data-cfg="wake.cooldownMs"]').value || "1200", 10);
+      patchConfig({ wake: { words: arr, cooldownMs: cooldown } })
+        .then(() => toast("唤醒词已热重载"))
+        .catch((e) => toast(e.message));
+    });
+    $('[data-cfg="wake.cooldownMs"]').addEventListener("change", (e) => {
+      patchConfig({ wake: { cooldownMs: parseInt(e.target.value || "1200", 10) } }).catch((err) => toast(err.message));
+    });
+    $('[data-cfg="dialog.maxTurns"]').addEventListener("change", (e) => {
+      patchConfig({ dialog: { maxTurns: parseInt(e.target.value || "12", 10) } }).catch((err) => toast(err.message));
+    });
+    $('[data-cfg="dialog.bargeGraceMs"]').addEventListener("change", (e) => {
+      patchConfig({ dialog: { bargeGraceMs: parseInt(e.target.value || "260", 10) } }).catch((err) => toast(err.message));
+    });
+
+    $("#btn-meter-toggle").addEventListener("click", () => {
+      if (state.meterTimer) {
+        clearInterval(state.meterTimer);
+        state.meterTimer = null;
+        $("#btn-meter-toggle").textContent = "开启电平监测";
+        return;
+      }
+      $("#btn-meter-toggle").textContent = "停止电平监测";
+      state.meterTimer = setInterval(async () => {
+        try {
+          const d = await api("/api/diag");
+          const db = Math.max(-60, Math.min(0, d.vad_db != null ? d.vad_db : (d.micDb || -60)));
+          $("#mic-db-label").textContent = db.toFixed(1) + " dBFS";
+          $("#mic-meter-fill").style.width = (((db + 60) / 60) * 100).toFixed(1) + "%";
+        } catch (_) {}
+      }, 500);
+    });
+
+    $("#btn-asr-install").addEventListener("click", () =>
+      api("/api/asr-model/install", { method: "POST" }).then((r) => toast(r.msg || "已触发")).catch((e) => toast(e.message)));
+    $("#btn-asr-delete").addEventListener("click", () => {
+      if (!confirm("确定删除本地 43MB 离线识别模型？")) return;
+      api("/api/asr-model/delete", { method: "POST" }).then((r) => toast(r.msg)).catch((e) => toast(e.message));
+    });
+
+    // 音乐
+    $("#btn-music-import").addEventListener("click", () => {
+      const content = $("#music-import-json").value.trim();
+      if (!content) return toast("先粘贴洛雪音源 JSON");
+      api("/api/music/import", { method: "POST", json: { content } })
+        .then((r) => {
+          state.cfg = r.config;
+          syncConfigToDom();
+          toast("音源导入成功");
+        }).catch((e) => toast(e.message));
+    });
+    $("#music-import-file").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      $("#music-import-json").value = await f.text();
+      $("#btn-music-import").click();
+      e.target.value = "";
+    });
+    $("#btn-save-music").addEventListener("click", () => saveSectionFields("music"));
+    $("#btn-music-search").addEventListener("click", async () => {
+      const keyword = $("#music-search-kw").value.trim();
+      if (!keyword) return toast("请输入搜索关键词");
+      toast("正在搜歌…");
+      try {
+        const res = await api("/api/music/search", { method: "POST", json: { keyword } });
+        const tracks = res.tracks || [];
+        const box = $("#music-results");
+        if (!tracks.length) {
+          box.innerHTML = '<div class="stat-sub">没有搜到匹配歌曲</div>';
+          return;
+        }
+        box.innerHTML = tracks.map((t, idx) => `
+          <div class="sub-card">
+            <div><div class="row-title">${esc(t.name)}</div><div class="row-sub">${esc(t.artist || "未知歌手")} · ${esc(t.source || "")}</div></div>
+            <button class="btn btn-sm btn-primary play-track-btn" data-idx="${idx}">播放</button>
+          </div>`).join("");
+        $$(".play-track-btn", box).forEach((btn) => btn.addEventListener("click", () => {
+          api("/api/music/play", { method: "POST", json: { track: tracks[parseInt(btn.dataset.idx, 10)] } })
+            .then(() => toast("已开始播放"))
+            .catch((e) => toast(e.message));
+        }));
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+    $("#btn-music-play-kw").addEventListener("click", () => {
+      const query = $("#music-search-kw").value.trim();
+      api("/api/music/play", { method: "POST", json: { query } })
+        .then(() => toast("已开始播放")).catch((e) => toast(e.message));
+    });
+
+    // 天气
+    $("#btn-weather-save").addEventListener("click", async () => {
+      await saveSectionFields("weather");
+      toast("正在获取天气…");
+      api("/api/weather/refresh", { method: "POST" })
+        .then(() => toast("天气已刷新")).catch((e) => toast(e.message));
+    });
+    $("#btn-weather-locate").addEventListener("click", () => {
+      toast("正在按网络 IP 自动定位…");
+      api("/api/weather/locate", { method: "POST", json: {} })
+        .then((r) => {
+          state.cfg = r.config;
+          syncConfigToDom();
+          toast("已定位到 " + (r.locate && r.locate.city ? r.locate.city : "当前城市"));
+        }).catch((e) => toast(e.message));
+    });
+
+    // 闹钟 & 倒计时
+    $("#btn-alarm-add").addEventListener("click", () => openAlarmModal(null));
+    $("#btn-alarm-close").addEventListener("click", () => $("#alarm-modal").classList.add("hidden"));
+    $("#btn-holiday-refresh").addEventListener("click", () => {
+      toast("正在更新节假日日历…");
+      api("/api/holidays/refresh", { method: "POST" }).then((st) => {
+        renderHolidayStatus(st);
+        toast("节假日数据已更新");
+      }).catch((e) => toast(e.message));
+    });
+    $("#btn-timer-create").addEventListener("click", () => {
+      const mins = parseInt($("#timer-mins").value || "10", 10);
+      const label = $("#timer-label").value.trim();
+      api("/api/timers", { method: "POST", json: { minutes: mins, label } })
+        .then((r) => { renderTimers(r.timers || []); toast("已设置倒计时"); })
+        .catch((e) => toast(e.message));
+    });
+    $("#btn-timers-clear").addEventListener("click", () =>
+      api("/api/timers", { method: "DELETE" }).then(() => { renderTimers([]); toast("已取消全部倒计时"); }));
+
+    // 相册目录与上传
+    $("#btn-album-browse").addEventListener("click", () => {
+      $("#folder-modal").classList.remove("hidden");
+      loadFolder(getPath(state.cfg, "album.folder", ""));
+    });
+    $("#btn-folder-close").addEventListener("click", () => $("#folder-modal").classList.add("hidden"));
+    $("#btn-folder-up").addEventListener("click", () => {
+      if (state.folderParent) loadFolder(state.folderParent);
+    });
+    $("#btn-folder-use").addEventListener("click", async () => {
+      await patchConfig({ album: { folder: state.folderCur, enabled: true } });
+      $("#folder-modal").classList.add("hidden");
+      loadAlbumPhotos();
+    });
+    $("#btn-folder-builtin").addEventListener("click", async () => {
+      if (!state.folderBuiltin) return;
+      await patchConfig({ album: { folder: state.folderBuiltin, enabled: true } });
+      $("#folder-modal").classList.add("hidden");
+      loadAlbumPhotos();
+    });
+    $("#album-upload-input").addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (!files.length) return;
+      for (const f of files) {
+        const buf = await f.arrayBuffer();
+        await api("/api/album/upload?autoUse=1&name=" + encodeURIComponent(f.name), {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: buf
+        });
+      }
+      e.target.value = "";
+      toast("已上传 " + files.length + " 张照片");
+      const cfg = await api("/api/config");
+      state.cfg = cfg.config;
+      syncConfigToDom();
+      loadAlbumPhotos();
+    });
+
+    // Web 后台自身配置 & 备份
+    $("#web-show-hint").addEventListener("change", async (e) => {
+      try {
+        await api("/api/web/config", { method: "POST", json: { showHint: e.target.checked } });
+        toast(e.target.checked ? "已在主屏显示访问地址" : "已隐藏主屏地址提示");
+      } catch (err) {
+        e.target.checked = !e.target.checked;
+        toast(err.message);
+      }
+    });
+    $("#btn-web-save").addEventListener("click", async () => {
+      const port = parseInt($("#web-port-input").value || "8080", 10);
+      const showHint = $("#web-show-hint").checked;
+      const pin = $("#web-pin-input").value.trim();
+      const body = { enabled: true, port, showHint };
+      if (pin.length > 0) body.pin = pin;
+      const res = await api("/api/web/config", { method: "POST", json: body });
+      $("#web-pin-input").value = "";
+      toast(res.restarting ? `端口已改为 ${res.port}，正在切换…` : "Web 后台设置已保存");
+      if (res.restarting && String(location.port) !== String(res.port)) {
+        setTimeout(() => {
+          location.href = `${location.protocol}//${location.hostname}:${res.port}/`;
+        }, 900);
+      }
+    });
+    $("#btn-web-clear-pin").addEventListener("click", async () => {
+      await api("/api/web/config", { method: "POST", json: { clearPin: true } });
+      toast("已清除访问密码（局域网免密直连）");
+      loadInitial();
+    });
+    $("#btn-backup-export").addEventListener("click", () => {
+      window.open("/api/backup", "_blank");
+    });
+    $("#backup-import-file").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      try {
+        const doc = JSON.parse(await f.text());
+        await api("/api/backup/restore", { method: "POST", json: doc });
+        toast("备份已恢复");
+        await loadInitial();
+      } catch (err) {
+        toast("恢复失败：" + err.message);
+      }
+      e.target.value = "";
+    });
+    $("#btn-config-reset").addEventListener("click", async () => {
+      if (!confirm("确定恢复默认配置？（保留设备绑定与 Web 后台配置）")) return;
+      const res = await api("/api/config/reset", { method: "POST" });
+      state.cfg = res.config;
+      syncConfigToDom();
+      toast("已恢复默认设置");
+    });
+  }
+
+  async function saveSectionFields(tabPaneName) {
+    const pane = $(`.tab-pane[data-pane="${tabPaneName}"]`);
+    const patch = {};
+    $$("[data-cfg]", pane).forEach((el) => {
+      if (el.type === "checkbox" || el.type === "range") return;
+      const p = el.dataset.cfg;
+      let v = el.value;
+      if (el.type === "number") {
+        v = el.step && el.step.includes(".") ? parseFloat(v || "0") : parseInt(v || "0", 10);
+        if (Number.isNaN(v)) v = 0;
+      }
+      setPath(patch, p, v);
+    });
+    await patchConfig(patch);
+  }
+
+  async function loadTemplates() {
+    const res = await api("/api/wake/templates");
+    const words = res.words || [];
+    $("#wake-tpl-list").textContent = words.length
+      ? ("旧版录制模板：" + words.join("、"))
+      : "当前使用端侧免录制 KWS 词表";
+  }
+
+  // ─── 闹钟编辑器 ───
+  async function loadAlarms() {
+    const res = await api("/api/alarms");
+    state.alarms = res.alarms || [];
+    const box = $("#alarm-list");
+    if (!state.alarms.length) {
+      box.innerHTML = '<div class="stat-sub">还没有闹钟，点右上角「+ 新建闹钟」添加</div>';
+      return;
+    }
+    box.innerHTML = state.alarms.map((a) => {
+      const hh = String(a.hour).padStart(2, "0");
+      const mm = String(a.minute).padStart(2, "0");
+      const next = a.nextInfo && a.nextInfo.nextAtMs > 0
+        ? `下次 ${a.nextInfo.date} ${a.nextInfo.time} (${a.nextInfo.weekday})`
+        : "当前规则不会触发";
+      return `
+        <div class="sub-card">
+          <div style="flex:1; min-width:0;">
+            <div class="row-title" style="font-size:20px;">${hh}:${mm} <span style="font-size:14px; color:var(--text-dim);">${esc(a.label || "")}</span>${a.skipNext ? ' <span class="pill" style="color:var(--orange);">跳过下一次</span>' : ""}</div>
+            <div class="row-sub">${esc(a.desc || "")} · ${esc(next)}</div>
+          </div>
+          <div class="btn-row">
+            <label class="switch"><input type="checkbox" class="al-toggle" data-id="${esc(a.id)}" ${a.enabled ? "checked" : ""}><span class="slider"></span></label>
+            <button class="btn btn-sm al-edit" data-id="${esc(a.id)}">编辑</button>
+            <button class="btn btn-sm al-skip" data-id="${esc(a.id)}">${a.skipNext ? "取消跳过" : "跳过一次"}</button>
+            <button class="btn btn-sm btn-danger al-del" data-id="${esc(a.id)}">删除</button>
+          </div>
+        </div>`;
+    }).join("");
+
+    $$(".al-toggle", box).forEach((sw) => sw.addEventListener("change", () =>
+      api("/api/alarms/toggle", { method: "POST", json: { id: sw.dataset.id, enabled: sw.checked } })
+        .then(() => loadAlarms()).catch((e) => toast(e.message))));
+    $$(".al-edit", box).forEach((b) => b.addEventListener("click", () => {
+      const a = state.alarms.find((x) => x.id === b.dataset.id);
+      if (a) openAlarmModal(JSON.parse(JSON.stringify(a)));
+    }));
+    $$(".al-skip", box).forEach((b) => b.addEventListener("click", () =>
+      api("/api/alarms/skip", { method: "POST", json: { id: b.dataset.id } })
+        .then(() => loadAlarms()).catch((e) => toast(e.message))));
+    $$(".al-del", box).forEach((b) => b.addEventListener("click", () => {
+      if (!confirm("确定删除这条闹钟？")) return;
+      api("/api/alarms?id=" + encodeURIComponent(b.dataset.id), { method: "DELETE" })
+        .then(() => { toast("已删除闹钟"); loadAlarms(); }).catch((e) => toast(e.message));
+    }));
+  }
+
+  function mondayIsoOfToday() {
+    const d = new Date();
+    const day = d.getDay();
+    const diff = day === 0 ? -6 : (1 - day);
+    d.setDate(d.getDate() + diff);
+    return d.toISOString().slice(0, 10);
+  }
+
+  function defaultRule(kind) {
+    const today = new Date().toISOString().slice(0, 10);
+    switch (kind) {
+      case "once": return { kind, date: today };
+      case "weekdays": return { kind, days: [1, 2, 3, 4, 5] };
+      case "interval": return { kind, days: 3, anchor: today };
+      case "monthlyDay": return { kind, day: 1 };
+      case "specificDates": return { kind, dates: ["0101"] };
+      case "shift": return { kind, anchor: today, cycle: ["day", "night", "off", "off"], dayHour: 7, dayMinute: 30, nightHour: 19, nightMinute: 30 };
+      case "bigSmallWeek": return { kind, big: true, anchorMonday: mondayIsoOfToday() };
+      default: return { kind };
+    }
+  }
+
+  function openAlarmModal(alarm) {
+    const a = alarm || {
+      id: "", hour: 7, minute: 30, enabled: true, label: "闹钟",
+      ringtone: "system", vibrate: true, fadeSec: 20, snoozeMin: 9,
+      speakWeather: false, skipNext: false, maxRingSec: 300,
+      rules: [{ kind: "daily" }]
+    };
+    if (!Array.isArray(a.rules) || !a.rules.length) a.rules = [{ kind: "daily" }];
+    state.editingAlarm = a;
+    $("#alarm-modal-title").textContent = a.id ? "编辑闹钟" : "新建闹钟";
+    $("#am-time").value = String(a.hour).padStart(2, "0") + ":" + String(a.minute).padStart(2, "0");
+    $("#am-label").value = a.label || "闹钟";
+    $("#am-ringtone").value = a.ringtone || "system";
+    $("#am-fade").value = String(a.fadeSec ?? 20);
+    $("#am-snooze").value = String(a.snoozeMin ?? 9);
+    $("#am-maxring").value = String(a.maxRingSec ?? 300);
+    $("#am-vibrate").checked = a.vibrate !== false;
+    $("#am-weather").checked = !!a.speakWeather;
+    $("#am-skip").checked = !!a.skipNext;
+    $("#am-preview").textContent = "";
+    renderAlarmRules();
+    $("#alarm-modal").classList.remove("hidden");
+  }
+
+  function renderAlarmRules() {
+    const rules = state.editingAlarm.rules;
+    const box = $("#am-rules");
+    const wkNames = ["一", "二", "三", "四", "五", "六", "日"];
+    box.innerHTML = rules.map((r, idx) => {
+      let body = "";
+      if (r.kind === "daily") body = '<span class="stat-sub">每天同一时间响铃</span>';
+      else if (r.kind === "legalWorkday") body = '<span class="stat-sub">法定工作日（自动跳过假日、含调休补班）</span>';
+      else if (r.kind === "legalRestDay") body = '<span class="stat-sub">法定休息日（周末 + 法定假日）</span>';
+      else if (r.kind === "once") body = `<input type="date" class="rule-once" data-idx="${idx}" value="${esc(r.date || "")}">`;
+      else if (r.kind === "weekdays") {
+        const ds = r.days || [];
+        body = `<div class="week-chips">${wkNames.map((n, wi) => `<button type="button" class="chip rule-wk ${ds.includes(wi + 1) ? "active" : ""}" data-idx="${idx}" data-day="${wi + 1}">周${n}</button>`).join("")}</div>`;
+      } else if (r.kind === "interval") {
+        body = `<div class="btn-row"><span class="stat-sub">每隔</span><input type="number" class="rule-int-days" data-idx="${idx}" min="2" max="365" value="${r.days || 3}" style="width:80px;"><span class="stat-sub">天 · 基准日</span><input type="date" class="rule-int-anchor" data-idx="${idx}" value="${esc(r.anchor || "")}" style="width:150px;"></div>`;
+      } else if (r.kind === "monthlyDay") {
+        body = `<div class="btn-row"><span class="stat-sub">每月</span><input type="number" class="rule-mday" data-idx="${idx}" min="-1" max="31" value="${r.day || 1}" style="width:90px;"><span class="stat-sub">号（-1 代表月末）</span></div>`;
+      } else if (r.kind === "specificDates") {
+        body = `<input type="text" class="rule-dates" data-idx="${idx}" value="${esc((r.dates || []).join(","))}" placeholder="例如：1225,2026-05-01">`;
+      } else if (r.kind === "bigSmallWeek") {
+        body = `<div class="btn-row"><select class="rule-bs-big" data-idx="${idx}" style="width:130px;"><option value="true" ${r.big ? "selected" : ""}>本周大周</option><option value="false" ${!r.big ? "selected" : ""}>本周小周</option></select><span class="stat-sub">基准周一</span><input type="date" class="rule-bs-mon" data-idx="${idx}" value="${esc(r.anchorMonday || "")}" style="width:150px;"></div>`;
+      } else if (r.kind === "shift") {
+        const cy = r.cycle || ["day", "night", "off", "off"];
+        const dh = String(r.dayHour ?? 7).padStart(2, "0") + ":" + String(r.dayMinute ?? 30).padStart(2, "0");
+        const nh = String(r.nightHour ?? 19).padStart(2, "0") + ":" + String(r.nightMinute ?? 30).padStart(2, "0");
+        body = `
+          <div class="btn-row" style="margin-bottom:6px;"><span class="stat-sub">起始日</span><input type="date" class="rule-sh-anchor" data-idx="${idx}" value="${esc(r.anchor || "")}" style="width:145px;"><span class="stat-sub">白班</span><input type="time" class="rule-sh-day" data-idx="${idx}" value="${dh}" style="width:105px;"><span class="stat-sub">夜班</span><input type="time" class="rule-sh-night" data-idx="${idx}" value="${nh}" style="width:105px;"></div>
+          <div class="shift-chips">${cy.map((c, ci) => `<button type="button" class="chip active rule-sh-cell" data-idx="${idx}" data-ci="${ci}">${c === "day" ? "白" : c === "night" ? "夜" : "休"}</button>`).join("")}
+            <button type="button" class="btn btn-sm rule-sh-add" data-idx="${idx}">+1天</button>
+            <button type="button" class="btn btn-sm rule-sh-pop" data-idx="${idx}">-1天</button></div>`;
+      }
+      return `<div class="sub-card" style="flex-direction:column; align-items:stretch;">
+        <div class="btn-row" style="justify-content:space-between;"><b>${esc(r.kind)}</b><button type="button" class="btn btn-sm btn-danger rule-del" data-idx="${idx}">移除</button></div>
+        <div>${body}</div>
+      </div>`;
+    }).join("");
+
+    $$(".rule-del", box).forEach((b) => b.addEventListener("click", () => {
+      if (rules.length <= 1) return toast("至少保留一条规则");
+      rules.splice(parseInt(b.dataset.idx, 10), 1);
+      renderAlarmRules();
+    }));
+    $$(".rule-once", box).forEach((el) => el.addEventListener("change", () => { rules[el.dataset.idx].date = el.value; }));
+    $$(".rule-wk", box).forEach((b) => b.addEventListener("click", () => {
+      const r = rules[b.dataset.idx];
+      const d = parseInt(b.dataset.day, 10);
+      r.days = r.days || [];
+      r.days = r.days.includes(d) ? r.days.filter((x) => x !== d) : r.days.concat(d).sort();
+      renderAlarmRules();
+    }));
+    $$(".rule-int-days", box).forEach((el) => el.addEventListener("change", () => { rules[el.dataset.idx].days = Math.max(2, parseInt(el.value || "3", 10)); }));
+    $$(".rule-int-anchor", box).forEach((el) => el.addEventListener("change", () => { rules[el.dataset.idx].anchor = el.value; }));
+    $$(".rule-mday", box).forEach((el) => el.addEventListener("change", () => { rules[el.dataset.idx].day = parseInt(el.value || "1", 10) || 1; }));
+    $$(".rule-dates", box).forEach((el) => el.addEventListener("change", () => { rules[el.dataset.idx].dates = el.value.split(/[,，\s]+/).filter(Boolean); }));
+    $$(".rule-bs-big", box).forEach((el) => el.addEventListener("change", () => { rules[el.dataset.idx].big = el.value === "true"; }));
+    $$(".rule-bs-mon", box).forEach((el) => el.addEventListener("change", () => { rules[el.dataset.idx].anchorMonday = el.value; }));
+    $$(".rule-sh-anchor", box).forEach((el) => el.addEventListener("change", () => { rules[el.dataset.idx].anchor = el.value; }));
+    $$(".rule-sh-day", box).forEach((el) => el.addEventListener("change", () => {
+      const [h, m] = el.value.split(":").map((n) => parseInt(n, 10));
+      rules[el.dataset.idx].dayHour = h || 0;
+      rules[el.dataset.idx].dayMinute = m || 0;
+    }));
+    $$(".rule-sh-night", box).forEach((el) => el.addEventListener("change", () => {
+      const [h, m] = el.value.split(":").map((n) => parseInt(n, 10));
+      rules[el.dataset.idx].nightHour = h || 0;
+      rules[el.dataset.idx].nightMinute = m || 0;
+    }));
+    $$(".rule-sh-cell", box).forEach((b) => b.addEventListener("click", () => {
+      const cy = rules[b.dataset.idx].cycle;
+      const ci = parseInt(b.dataset.ci, 10);
+      const order = ["day", "night", "off"];
+      cy[ci] = order[(order.indexOf(cy[ci]) + 1) % 3];
+      renderAlarmRules();
+    }));
+    $$(".rule-sh-add", box).forEach((b) => b.addEventListener("click", () => {
+      rules[b.dataset.idx].cycle.push("off");
+      renderAlarmRules();
+    }));
+    $$(".rule-sh-pop", box).forEach((b) => b.addEventListener("click", () => {
+      if (rules[b.dataset.idx].cycle.length > 1) rules[b.dataset.idx].cycle.pop();
+      renderAlarmRules();
+    }));
+  }
+
+  function collectEditingAlarm() {
+    const a = state.editingAlarm;
+    const [hh, mm] = ($("#am-time").value || "07:30").split(":").map((x) => parseInt(x, 10));
+    a.hour = Number.isNaN(hh) ? 7 : hh;
+    a.minute = Number.isNaN(mm) ? 30 : mm;
+    a.label = $("#am-label").value.trim() || "闹钟";
+    a.ringtone = $("#am-ringtone").value;
+    a.fadeSec = parseInt($("#am-fade").value, 10);
+    a.snoozeMin = parseInt($("#am-snooze").value, 10);
+    a.maxRingSec = parseInt($("#am-maxring").value, 10);
+    a.vibrate = $("#am-vibrate").checked;
+    a.speakWeather = $("#am-weather").checked;
+    a.skipNext = $("#am-skip").checked;
+    return a;
+  }
+
+  $("#am-add-kind").addEventListener("change", (e) => {
+    if (!e.target.value) return;
+    state.editingAlarm.rules.push(defaultRule(e.target.value));
+    e.target.value = "";
+    renderAlarmRules();
+  });
+  $("#btn-am-preview").addEventListener("click", () => {
+    api("/api/alarms/preview", { method: "POST", json: collectEditingAlarm() })
+      .then((r) => {
+        const i = r.nextInfo || {};
+        $("#am-preview").textContent = i.nextAtMs > 0
+          ? `预计下次响铃：${i.date} ${i.time}（${i.weekday} · ${i.desc || ""}）`
+          : "当前规则没有即将到来的响铃时间";
+      }).catch((e) => toast(e.message));
+  });
+  $("#btn-am-save").addEventListener("click", () => {
+    api("/api/alarms", { method: "POST", json: collectEditingAlarm() })
+      .then(() => {
+        $("#alarm-modal").classList.add("hidden");
+        toast("闹钟已保存");
+        loadAlarms();
+      }).catch((e) => toast(e.message));
+  });
+
+  async function loadHolidays() {
+    const st = await api("/api/holidays");
+    renderHolidayStatus(st);
+  }
+
+  function renderHolidayStatus(st) {
+    if (st.stale || !(st.years || []).length) {
+      $("#holiday-status").textContent = "节假日数据未加载，法定工作日暂按周一至周五计算";
+    } else {
+      $("#holiday-status").textContent = `已加载 ${(st.years || []).join("、")} 年 · 共 ${st.days || 0} 条记录（含 ${st.offDays || 0} 个调休/假日）`;
+    }
+  }
+
+  function renderTimers(list) {
+    const box = $("#timer-list");
+    if (!list.length) {
+      box.innerHTML = '<div class="stat-sub">当前没有运行中的倒计时</div>';
+      return;
+    }
+    box.innerHTML = list.map((t) => {
+      const m = Math.floor((t.remainSec || 0) / 60);
+      const s = (t.remainSec || 0) % 60;
+      return `<div class="sub-card"><div><b>${esc(t.label || "倒计时")}</b></div><div class="pill">剩余 ${m} 分 ${s} 秒</div></div>`;
+    }).join("");
+  }
+
+  // ─── 相册浏览器与照片列表 ───
+  async function loadFolder(path) {
+    const res = await api("/api/album/folders?path=" + encodeURIComponent(path || ""));
+    state.folderCur = res.current || "";
+    state.folderParent = res.parent || "";
+    state.folderBuiltin = res.builtinFolder || "";
+    $("#folder-cur-path").textContent = "当前：" + state.folderCur;
+    const box = $("#folder-list");
+    if (res.blocked) {
+      box.innerHTML = '<div class="stat-sub">设备未授外部存储权限，可点上方「使用内置上传目录」并通过网页上传照片</div>';
+      return;
+    }
+    const folders = res.folders || [];
+    box.innerHTML = folders.length ? folders.map((f) => `
+      <div class="sub-card" style="cursor:pointer;" data-path="${esc(f.path)}">
+        <div><div class="row-title">${esc(f.name)}</div><div class="row-sub">${f.count || 0} 张图片</div></div>
+        <span class="pill">打开</span>
+      </div>`).join("") : '<div class="stat-sub">该目录下没有子文件夹，可点「选用当前目录」</div>';
+    $$(".sub-card[data-path]", box).forEach((el) => el.addEventListener("click", () => loadFolder(el.dataset.path)));
+  }
+
+  async function loadAlbumPhotos() {
+    const res = await api("/api/album/photos");
+    const grid = $("#album-photos");
+    const list = res.photos || [];
+    if (!list.length) {
+      grid.innerHTML = '<div class="stat-sub">当前目录暂无图片，可点击「上传照片」直接从浏览器传图到音箱</div>';
+      return;
+    }
+    grid.innerHTML = list.slice(0, 60).map((p) => `
+      <div class="photo-tile">
+        <img loading="lazy" src="/api/album/thumb?path=${encodeURIComponent(p.path)}" alt="${esc(p.name)}">
+        ${p.deletable ? `<button class="photo-del" data-name="${esc(p.name)}" title="删除">×</button>` : ""}
+      </div>`).join("");
+    $$(".photo-del", grid).forEach((b) => b.addEventListener("click", () => {
+      api("/api/album/photo?name=" + encodeURIComponent(b.dataset.name), { method: "DELETE" })
+        .then(() => { toast("已删除照片"); loadAlbumPhotos(); }).catch((e) => toast(e.message));
+    }));
+  }
+
+  // ─── 启动 ───
+  initWebTheme();
+  $$("#nav .nav-item").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+  bindConfigControls();
+  bindActions();
+  checkAuthAndBoot().catch((e) => toast(e.message));
+})();

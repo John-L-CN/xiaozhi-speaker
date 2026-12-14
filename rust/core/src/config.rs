@@ -20,6 +20,17 @@ pub struct Config {
     pub music: MusicConfig,
     pub skills: SkillsCfg,
     pub xiaozhi: XiaozhiCfg,
+    pub web: WebCfg,
+}
+
+/// 内置局域网 Web 后台管理配置。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WebCfg {
+    pub enabled: bool,
+    pub port: u16,
+    pub pin: String,
+    pub show_hint: bool,
 }
 
 /// 小智 AI 云端（官方 OTA + WebSocket 协议）。
@@ -167,6 +178,17 @@ impl Default for SkillsCfg {
     }
 }
 
+impl Default for WebCfg {
+    fn default() -> Self {
+        WebCfg {
+            enabled: true,
+            port: 8080,
+            pin: String::new(),
+            show_hint: true,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -182,6 +204,7 @@ impl Default for Config {
             music: MusicConfig::default(),
             skills: SkillsCfg::default(),
             xiaozhi: XiaozhiCfg::default(),
+            web: WebCfg::default(),
         }
     }
 }
@@ -355,15 +378,22 @@ mod tests {
         let c2 = Config::from_json(&j);
         assert_eq!(c2.dialog.barge_in, "keyword");
         assert_eq!(c2.wake.words.len(), 3);
+        assert!(c2.web.enabled);
+        assert_eq!(c2.web.port, 8080);
+        assert!(c2.web.pin.is_empty());
+        assert!(c2.web.show_hint);
     }
 
     #[test]
     fn partial_patch_keeps_other_fields() {
         let mut c = Config::default();
-        c.apply_json(r#"{"dialog":{"bargeIn":"any"}}"#);
+        c.apply_json(r#"{"dialog":{"bargeIn":"any"},"web":{"port":9090,"pin":"1234"}}"#);
         assert_eq!(c.dialog.barge_in, "any");
         assert!(c.dialog.continuous);
         assert_eq!(c.weather.city, "北京");
+        assert_eq!(c.web.port, 9090);
+        assert_eq!(c.web.pin, "1234");
+        assert!(c.web.enabled);
     }
 
     #[test]

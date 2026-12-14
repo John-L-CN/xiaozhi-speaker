@@ -29,6 +29,8 @@ public final class Notifier {
     public static final int ID_LISTEN = 1001;
     /** 闹钟通知 id。 */
     public static final int ID_ALARM = 1002;
+    /** Web 后台服务通知 id。 */
+    public static final int ID_WEB = 1003;
 
     /** 通知强调色（系统 accent 蓝，避免 service 层依赖 Theme）。 */
     private static final int ACCENT = 0xFF0A84FF;
@@ -103,6 +105,30 @@ public final class Notifier {
         } catch (Throwable t) {
             // 个别 ROM 在无通知权限时会拒绝包 notification 内容，退化为最简通知
             Log.w(TAG, "buildAlarm detail failed", t);
+        }
+        return finish(b);
+    }
+
+    /** 构建 Web 后台常驻通知（副标题显示局域网访问地址，点击进入 Web 设置页）。 */
+    public static Notification buildWebAdmin(Context c, String subtitle) {
+        Notification.Builder b = builder(c, false);
+        try {
+            b.setSmallIcon(R.mipmap.ic_launcher);
+            b.setContentTitle("小智音响 · Web 后台");
+            String body = subtitle == null || subtitle.length() == 0
+                    ? "局域网浏览器可远程管理全部设置" : subtitle;
+            b.setContentText(body);
+            b.setOngoing(true);
+            b.setOnlyAlertOnce(true);
+            b.setAutoCancel(false);
+            b.setShowWhen(false);
+
+            Intent open = new Intent();
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            open.setClassName(c.getPackageName(), "com.xiaozhi.speaker.ui.settings.WebSettingsActivity");
+            b.setContentIntent(PendingIntent.getActivity(c, 2, open, immu()));
+        } catch (Throwable t) {
+            Log.w(TAG, "buildWebAdmin detail failed", t);
         }
         return finish(b);
     }

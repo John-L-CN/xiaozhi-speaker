@@ -1,0 +1,783 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>小智音响 · Web 后台管理</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-orb"></div>
+        <div>
+          <div class="brand-title">小智音响</div>
+          <div class="brand-sub" id="side-model">Web 后台管理</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-tab="overview">总览与遥控</button>
+        <button class="nav-item" data-tab="xiaozhi">小智 AI &amp; 服务端</button>
+        <button class="nav-item" data-tab="wake">唤醒与音频</button>
+        <button class="nav-item" data-tab="dialog">打断与对话</button>
+        <button class="nav-item" data-tab="music">音乐与技能</button>
+        <button class="nav-item" data-tab="alarms">闹钟与倒计时</button>
+        <button class="nav-item" data-tab="weather">天气设置</button>
+        <button class="nav-item" data-tab="display">外观与相册</button>
+        <button class="nav-item" data-tab="system">后台安全与备份</button>
+      </nav>
+
+      <div class="side-footer">
+        <div id="side-url">-</div>
+        <div class="btn-row">
+          <button class="btn btn-sm" id="btn-theme-web">切换网页明暗</button>
+          <button class="btn btn-sm hidden" id="btn-logout">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main">
+      <div id="conn-banner" class="banner hidden">与设备断开连接，正在重试…</div>
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="topbar-title" id="page-title">总览与遥控</h1>
+        </div>
+        <div class="topbar-right">
+          <span class="pill"><span class="dot" id="pill-voice-dot"></span><span id="pill-voice-text">待机</span></span>
+          <span class="pill"><span class="dot" id="pill-xz-dot"></span><span id="pill-xz-text">小智</span></span>
+          <button class="btn btn-sm btn-primary" id="btn-top-listen">唤醒对话</button>
+          <button class="btn btn-sm btn-danger" id="btn-top-stop">停止播报</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- 1. 总览与遥控 -->
+        <section class="tab-pane" data-pane="overview">
+          <div class="grid-3">
+            <div class="card">
+              <div class="card-title">常驻聆听服务</div>
+              <div class="stat-value" id="ov-svc-state">未运行</div>
+              <div class="stat-sub" id="ov-svc-sub">麦克风权限：检测中</div>
+              <div class="btn-row" style="margin-top:12px;">
+                <label class="switch"><input type="checkbox" id="ov-svc-switch"><span class="slider"></span></label>
+                <span class="stat-sub">开关常驻聆听</span>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-title">小智 AI 状态</div>
+              <div class="stat-value" id="ov-xz-state">未连接</div>
+              <div class="stat-sub" id="ov-xz-sub">等待连接</div>
+              <div class="btn-row" style="margin-top:12px;">
+                <button class="btn btn-sm btn-primary" id="ov-xz-conn">连接</button>
+                <button class="btn btn-sm" id="ov-xz-disc">断开</button>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-title">音量与天气</div>
+              <div class="stat-value" id="ov-vol-val">0%</div>
+              <div class="stat-sub" id="ov-weather-sub">天气未获取</div>
+              <div class="btn-row" style="margin-top:10px;">
+                <input type="range" min="0" max="100" id="ov-vol-slider" style="width:130px;">
+                <button class="btn btn-sm" id="ov-mute-btn">静音</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">
+                <span>正在播放</span>
+                <span class="stat-sub" id="ov-music-state">未播放</span>
+              </div>
+              <div class="stat-value" style="font-size:17px;" id="ov-music-title">暂无播放曲目</div>
+              <div class="btn-row" style="margin-top:12px;">
+                <button class="btn btn-sm" id="ov-m-pause">暂停/继续</button>
+                <button class="btn btn-sm" id="ov-m-next">下一首</button>
+                <button class="btn btn-sm btn-danger" id="ov-m-stop">停止</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>文字遥控 &amp; 无麦测试</span>
+              </div>
+              <div class="btn-row">
+                <input type="text" id="ov-cmd-input" placeholder="输入指令或对话（如：播放晴天 / 倒计时五分钟 / 今天几号）" style="flex:1;">
+                <button class="btn btn-primary" id="ov-cmd-send">发送指令</button>
+              </div>
+              <div class="btn-row" style="margin-top:10px;">
+                <button class="btn btn-sm quick-cmd" data-text="今天天气怎么样">查天气</button>
+                <button class="btn btn-sm quick-cmd" data-text="现在几点">报时</button>
+                <button class="btn btn-sm quick-cmd" data-text="后台地址是什么">播报后台地址</button>
+                <button class="btn btn-sm quick-cmd" data-text="倒计时十分钟">10分钟倒计时</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>实时对话字幕</span>
+              <span class="stat-sub" id="ov-err-badge"></span>
+            </div>
+            <div class="caption-box" id="ov-captions">
+              <div class="stat-sub">暂无对话记录</div>
+            </div>
+            <div class="btn-row" style="margin-top:10px; justify-content:space-between;">
+              <span class="stat-sub" id="ov-last-error">最近错误：无</span>
+              <button class="btn btn-sm" id="ov-clear-err">清除错误</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">实时核心事件流</div>
+            <div class="log-box" id="ov-events">等待事件…</div>
+          </div>
+        </section>
+
+        <!-- 2. 小智 AI & 自定义语音服务端 -->
+        <section class="tab-pane hidden" data-pane="xiaozhi">
+          <div class="card">
+            <div class="card-title">小智 AI 官方云端</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">启用小智 AI</div>
+                <div class="row-sub">开启后走官方 OTA + WebSocket + Opus 语音对话</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="xiaozhi.enabled"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">识别模式（asrMode）</div>
+                <div class="row-sub">cloud = 云端 Opus 识别（省内存）；local = 端侧离线转写后再发文字</div>
+              </div>
+              <div class="seg" data-seg="xiaozhi.asrMode">
+                <button data-val="cloud">云端 Opus</button>
+                <button data-val="local">端侧离线</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">连接状态</div>
+                <div class="row-sub" id="xz-conn-detail">未连接</div>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-sm btn-primary" id="xz-btn-conn">连接</button>
+                <button class="btn btn-sm" id="xz-btn-disc">断开</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">设备绑定激活码（xiaozhi.me）</div>
+            <div class="activation-box">
+              <div class="activation-code" id="xz-act-code">— — —</div>
+              <div class="stat-sub" id="xz-act-hint">未绑定时连接小智会自动下发 6 位激活码</div>
+              <div class="btn-row" style="justify-content:center; margin-top:12px;">
+                <button class="btn btn-sm" id="xz-copy-act">复制激活码</button>
+                <button class="btn btn-sm" id="xz-regen-id">重新生成设备 MAC / UUID</button>
+              </div>
+            </div>
+            <div class="stat-sub" style="margin-top:10px;" id="xz-pkt-stats">音频包统计：上行 0 · 下行 0</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">设备参数 &amp; 手动端点</div>
+            <div class="grid-2">
+              <div class="field"><div class="field-label">OTA 地址</div><input type="url" data-cfg="xiaozhi.otaUrl"></div>
+              <div class="field"><div class="field-label">交互模式（mode）</div>
+                <select data-cfg="xiaozhi.mode">
+                  <option value="auto">auto</option>
+                  <option value="manual">manual</option>
+                  <option value="realtime">realtime</option>
+                </select>
+              </div>
+              <div class="field"><div class="field-label">设备 MAC（02:xx:xx...）</div><input type="text" data-cfg="xiaozhi.deviceMac"></div>
+              <div class="field"><div class="field-label">客户端 UUID（clientId）</div><input type="text" data-cfg="xiaozhi.clientId"></div>
+              <div class="field"><div class="field-label">直连 WebSocket 地址（留空走 OTA）</div><input type="url" data-cfg="xiaozhi.wsUrl"></div>
+              <div class="field"><div class="field-label">Token（留空走 OTA）</div><input type="password" data-cfg="xiaozhi.token" autocomplete="new-password"></div>
+            </div>
+            <div class="btn-row" style="margin-top:12px;">
+              <input type="text" id="xz-test-text" placeholder="发一句话直接测试小智云端回复" style="flex:1;">
+              <button class="btn btn-primary" id="xz-send-test">发送测试</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">自定义 ASR / LLM / TTS（小智关闭时回退使用）</div>
+            <div class="grid-2">
+              <div class="field"><div class="field-label">ASR 接口地址</div><input type="url" data-cfg="asr.endpoint" placeholder="https://.../v1"></div>
+              <div class="field"><div class="field-label">ASR API Key</div><input type="password" data-cfg="asr.apiKey" autocomplete="new-password"></div>
+              <div class="field"><div class="field-label">ASR 模型</div><input type="text" data-cfg="asr.model"></div>
+              <div class="field"><div class="field-label">ASR 语言</div><input type="text" data-cfg="asr.language"></div>
+
+              <div class="field"><div class="field-label">LLM 接口地址</div><input type="url" data-cfg="llm.endpoint" placeholder="https://.../v1"></div>
+              <div class="field"><div class="field-label">LLM API Key</div><input type="password" data-cfg="llm.apiKey" autocomplete="new-password"></div>
+              <div class="field"><div class="field-label">LLM 模型</div><input type="text" data-cfg="llm.model"></div>
+              <div class="field"><div class="field-label">Max Tokens / Temperature</div>
+                <div class="btn-row">
+                  <input type="number" min="16" max="4096" data-cfg="llm.maxTokens" style="width:110px;">
+                  <input type="number" step="0.1" min="0" max="2" data-cfg="llm.temperature" style="width:110px;">
+                </div>
+              </div>
+            </div>
+            <div class="field"><div class="field-label">System Prompt</div><textarea data-cfg="llm.systemPrompt"></textarea></div>
+            <div class="grid-2" style="margin-top:12px;">
+              <div class="field"><div class="field-label">TTS 引擎</div>
+                <select data-cfg="tts.engine">
+                  <option value="system">system（安卓本机语音）</option>
+                  <option value="cloud">cloud（OpenAI 兼容接口）</option>
+                </select>
+              </div>
+              <div class="field"><div class="field-label">系统语速（0~1） / 云端语速（0.25~4）</div>
+                <div class="btn-row">
+                  <input type="number" step="0.05" min="0" max="1" data-cfg="tts.rate" style="width:110px;">
+                  <input type="number" step="0.1" min="0.25" max="4" data-cfg="tts.speed" style="width:110px;">
+                </div>
+              </div>
+              <div class="field"><div class="field-label">TTS 接口地址</div><input type="url" data-cfg="tts.endpoint"></div>
+              <div class="field"><div class="field-label">TTS API Key</div><input type="password" data-cfg="tts.apiKey" autocomplete="new-password"></div>
+              <div class="field"><div class="field-label">TTS 模型</div><input type="text" data-cfg="tts.model"></div>
+              <div class="field"><div class="field-label">TTS 音色</div><input type="text" data-cfg="tts.voice"></div>
+            </div>
+            <div class="btn-row" style="margin-top:12px;">
+              <button class="btn" id="btn-test-llm">测试 LLM 连通</button>
+              <button class="btn" id="btn-test-tts">测试 TTS 播报</button>
+              <button class="btn btn-primary" id="btn-save-xiaozhi">保存以上全部端点设置</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. 唤醒与音频 -->
+        <section class="tab-pane hidden" data-pane="wake">
+          <div class="card">
+            <div class="card-title">离线语音唤醒</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">启用语音唤醒</div>
+                <div class="row-sub" id="wake-engine-sub">本地检测状态读取中…</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="wake.enabled"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">唤醒灵敏度</div>
+                <div class="row-sub" id="wake-sens-label">0.50</div>
+              </div>
+              <input type="range" min="0" max="1" step="0.02" data-cfg="wake.sensitivity">
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">唤醒冷却时间（ms）</div>
+                <div class="row-sub">防止同一句话连续重复触发（200–10000）</div>
+              </div>
+              <input type="number" min="200" max="10000" step="100" data-cfg="wake.cooldownMs" style="width:120px;">
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">唤醒词配置（内置免录音 + 自定义拼音音素）</div>
+            <div class="btn-row" style="margin-bottom:10px;">
+              <label class="chip"><input type="checkbox" class="wake-preset" value="小智小智"> 小智小智</label>
+              <label class="chip"><input type="checkbox" class="wake-preset" value="小智同学"> 小智同学</label>
+              <label class="chip"><input type="checkbox" class="wake-preset" value="你好小智"> 你好小智</label>
+            </div>
+            <div class="field">
+              <div class="field-label"><span>完整唤醒词列表（逗号或换行分隔，支持自定义 `x iǎo zh ì @小智`）</span></div>
+              <textarea id="wake-words-text" placeholder="小智小智,小智同学,你好小智"></textarea>
+            </div>
+            <div class="btn-row">
+              <button class="btn" id="btn-wake-validate">校验音素语法</button>
+              <button class="btn btn-primary" id="btn-wake-save">保存并热重载唤醒词</button>
+            </div>
+            <div class="stat-sub" id="wake-validate-msg" style="margin-top:8px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">麦克风与音频采集</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">输入增益</div>
+                <div class="row-sub" id="audio-gain-label">×1.00</div>
+              </div>
+              <input type="range" min="0.5" max="2" step="0.05" data-cfg="audio.inputGain">
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">硬件回声消除（AEC）</div>
+                <div class="row-sub" id="audio-aec-sub">检测设备支持中…</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="audio.aec"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">实时输入电平自检</div>
+                <div class="row-sub" id="mic-db-label">-120.0 dBFS</div>
+              </div>
+              <button class="btn btn-sm" id="btn-meter-toggle">开启电平监测</button>
+            </div>
+            <div class="meter-track"><div class="meter-fill" id="mic-meter-fill"></div></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">端侧离线识别模型（ASR） &amp; 录制模板</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">离线中文识别模型</div>
+                <div class="row-sub" id="asr-model-sub">检测中…</div>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-sm btn-primary" id="btn-asr-install">安装 / 加载</button>
+                <button class="btn btn-sm btn-danger" id="btn-asr-delete">删除模型</button>
+              </div>
+            </div>
+            <div id="wake-tpl-list" class="stat-sub" style="margin-top:10px;">无旧版录制模板</div>
+          </div>
+        </section>
+
+        <!-- 4. 打断与对话 -->
+        <section class="tab-pane hidden" data-pane="dialog">
+          <div class="card">
+            <div class="card-title">连续对话</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">启用连续对话</div>
+                <div class="row-sub">回答结束后自动等待追问，不用每次再喊唤醒词</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="dialog.continuous"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">追问等待时长</div>
+                <div class="row-sub" id="dlg-follow-label">6.0 秒</div>
+              </div>
+              <input type="range" min="2000" max="12000" step="250" data-cfg="dialog.followupMs">
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">单轮最大连续对话次数</div>
+                <div class="row-sub">1–50 轮，超限回到待机</div>
+              </div>
+              <input type="number" min="1" max="50" data-cfg="dialog.maxTurns" style="width:100px;">
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">播报打断与回声门</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">打断模式</div>
+                <div class="row-sub">无硬件降噪设备建议选「唤醒词」</div>
+              </div>
+              <div class="seg" data-seg="dialog.bargeIn">
+                <button data-val="off">关闭</button>
+                <button data-val="keyword">唤醒词</button>
+                <button data-val="any">实时打断</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">回声门倍数（bargeRatio）</div>
+                <div class="row-sub" id="dlg-ratio-label">×1.45（越大越保守）</div>
+              </div>
+              <input type="range" min="1.15" max="2.60" step="0.05" data-cfg="dialog.bargeRatio">
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">打断确认时长（ms）</div>
+                <div class="row-sub" id="dlg-min-label">320 ms</div>
+              </div>
+              <input type="range" min="160" max="800" step="20" data-cfg="dialog.bargeMinMs">
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">起播静默期（bargeGraceMs）</div>
+                <div class="row-sub">防止开播瞬间爆音误触发打断（0–2000 ms）</div>
+              </div>
+              <input type="number" min="0" max="2000" step="20" data-cfg="dialog.bargeGraceMs" style="width:110px;">
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. 音乐与技能 -->
+        <section class="tab-pane hidden" data-pane="music">
+          <div class="card">
+            <div class="card-title">洛雪音乐源配置</div>
+            <div class="field">
+              <div class="field-label"><span>一键粘贴 / 上传洛雪音源 JSON</span></div>
+              <textarea id="music-import-json" placeholder='{"name":"自定义源","apiUrl":"https://...","apiKey":"","source":"kw","quality":"320k"}'></textarea>
+            </div>
+            <div class="btn-row" style="margin-bottom:14px;">
+              <button class="btn btn-primary" id="btn-music-import">解析并导入音源 JSON</button>
+              <label class="btn">选择 JSON 文件<input type="file" id="music-import-file" accept=".json,.txt" class="hidden"></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">默认平台</div></div>
+              <div class="seg" data-seg="music.source">
+                <button data-val="kw">酷我</button>
+                <button data-val="wy">网易云</button>
+                <button data-val="tx">QQ</button>
+                <button data-val="kg">酷狗</button>
+                <button data-val="mg">咪咕</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">期望音质</div></div>
+              <div class="seg" data-seg="music.quality">
+                <button data-val="128k">128k</button>
+                <button data-val="320k">320k</button>
+                <button data-val="flac">FLAC</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">接口模式</div></div>
+              <div class="seg" data-seg="music.mode">
+                <button data-val="lx_api">聚合 API</button>
+                <button data-val="lx_source">自定义源</button>
+                <button data-val="direct">音频直链</button>
+              </div>
+            </div>
+            <div class="grid-2" style="margin-top:12px;">
+              <div class="field"><div class="field-label">音源名称</div><input type="text" data-cfg="music.sourceName"></div>
+              <div class="field"><div class="field-label">服务根地址（music.base）</div><input type="url" data-cfg="music.base"></div>
+              <div class="field"><div class="field-label">鉴权密钥（X-Request-Key）</div><input type="password" data-cfg="music.apiKey" autocomplete="new-password"></div>
+              <div class="field"><div class="field-label">直链地址（directUrl）</div><input type="url" data-cfg="music.directUrl"></div>
+              <div class="field"><div class="field-label">搜索路径模板</div><input type="text" data-cfg="music.searchPath"></div>
+              <div class="field"><div class="field-label">取流路径模板</div><input type="text" data-cfg="music.urlPath"></div>
+              <div class="field"><div class="field-label">超时毫秒（1000–120000）</div><input type="number" min="1000" max="120000" data-cfg="music.timeoutMs"></div>
+              <div class="field"><div class="field-label">搜索条数上限</div><input type="number" min="1" max="30" data-cfg="music.limit"></div>
+            </div>
+            <div class="btn-row" style="margin-top:12px;">
+              <button class="btn btn-primary" id="btn-save-music">保存音乐配置</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">搜歌与播控</div>
+            <div class="btn-row">
+              <input type="text" id="music-search-kw" placeholder="输入歌名或歌手，如：晴天 周杰伦" style="flex:1;">
+              <button class="btn btn-primary" id="btn-music-search">搜索歌曲</button>
+              <button class="btn" id="btn-music-play-kw">直接搜播</button>
+            </div>
+            <div id="music-results" class="item-list" style="margin-top:12px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">本地语音技能</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">本地技能总开关</div>
+                <div class="row-sub">倒计时、音量、音乐、报时、查后台地址等零延迟断网可用</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="skills.enabled"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">点歌前播报歌名</div>
+                <div class="row-sub">开始播放音乐前用语音念一遍歌手与歌名</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="skills.announceTrack"><span class="slider"></span></label>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. 闹钟与倒计时 -->
+        <section class="tab-pane hidden" data-pane="alarms">
+          <div class="card">
+            <div class="card-title">
+              <span>闹钟管理</span>
+              <button class="btn btn-sm btn-primary" id="btn-alarm-add">+ 新建闹钟</button>
+            </div>
+            <div id="alarm-list" class="item-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>节假日日历（法定工作日 / 调休补班）</span>
+              <button class="btn btn-sm" id="btn-holiday-refresh">更新节假日数据</button>
+            </div>
+            <div class="stat-sub" id="holiday-status">读取中…</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>倒计时</span>
+              <button class="btn btn-sm btn-danger" id="btn-timers-clear">取消全部</button>
+            </div>
+            <div class="btn-row" style="margin-bottom:10px;">
+              <input type="number" id="timer-mins" value="10" min="1" max="1440" style="width:90px;">
+              <span class="stat-sub">分钟</span>
+              <input type="text" id="timer-label" placeholder="提醒事项（可选，如：关火）" style="flex:1;">
+              <button class="btn btn-primary" id="btn-timer-create">开始倒计时</button>
+            </div>
+            <div id="timer-list" class="item-list"></div>
+          </div>
+        </section>
+
+        <!-- 7. 天气设置 -->
+        <section class="tab-pane hidden" data-pane="weather">
+          <div class="card">
+            <div class="card-title">城市与定位</div>
+            <div class="grid-2">
+              <div class="field"><div class="field-label">城市名（中文或拼音）</div><input type="text" data-cfg="weather.city" id="weather-city-input"></div>
+              <div class="field"><div class="field-label">刷新间隔（10–180 分钟）</div><input type="number" min="10" max="180" step="5" data-cfg="weather.refreshMin"></div>
+              <div class="field"><div class="field-label">纬度（lat，0 为自动解析）</div><input type="number" step="0.0001" data-cfg="weather.lat"></div>
+              <div class="field"><div class="field-label">经度（lon，0 为自动解析）</div><input type="number" step="0.0001" data-cfg="weather.lon"></div>
+            </div>
+            <div class="row" style="margin-top:8px;">
+              <div class="row-info"><div class="row-title">温度单位</div></div>
+              <div class="seg" data-seg="weather.unit">
+                <button data-val="c">摄氏 °C</button>
+                <button data-val="f">华氏 °F</button>
+              </div>
+            </div>
+            <div class="btn-row" style="margin-top:12px;">
+              <button class="btn btn-primary" id="btn-weather-save">保存并刷新天气</button>
+              <button class="btn" id="btn-weather-locate">IP 自动定位</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title">最近一次天气结果</div>
+            <div class="stat-value" id="weather-card-main">暂无数据</div>
+            <div class="stat-sub" id="weather-card-sub">点上方按钮即可拉取 Open-Meteo 实时天气</div>
+          </div>
+        </section>
+
+        <!-- 8. 外观与相册 -->
+        <section class="tab-pane hidden" data-pane="display">
+          <div class="card">
+            <div class="card-title">屏幕、主题与时钟</div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">设备界面风格</div></div>
+              <div class="seg" data-seg="ui.theme">
+                <button data-val="dark">深色护眼</button>
+                <button data-val="light">浅色高对比</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">时钟样式</div></div>
+              <div class="seg" data-seg="ui.clockStyle">
+                <button data-val="hero">超大 Hero</button>
+                <button data-val="minimal">极简 Minimal</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">24 小时制</div></div>
+              <label class="switch"><input type="checkbox" data-cfg="ui.clock24h"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">显示对话字幕</div></div>
+              <label class="switch"><input type="checkbox" data-cfg="ui.subtitles"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">字幕最大行数</div>
+                <div class="row-sub" id="ui-lines-label">3 行</div>
+              </div>
+              <input type="range" min="1" max="5" step="1" data-cfg="ui.captionLines">
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">屏幕亮度</div>
+                <div class="row-sub" id="ui-bright-label">85%</div>
+              </div>
+              <input type="range" min="0.3" max="1" step="0.05" data-cfg="ui.brightness">
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">夜间自动变暗</div></div>
+              <label class="switch"><input type="checkbox" data-cfg="ui.nightDim"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">自动息屏时间</div></div>
+              <select data-cfg="ui.screenOffMin" style="width:130px;">
+                <option value="0">常亮不息屏</option>
+                <option value="1">1 分钟</option>
+                <option value="5">5 分钟</option>
+                <option value="10">10 分钟</option>
+                <option value="30">30 分钟</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">电子相册背景</div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">开启相册背景</div></div>
+              <label class="switch"><input type="checkbox" data-cfg="album.enabled"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">当前照片文件夹</div>
+                <div class="row-sub" id="album-folder-sub">未选择（使用渐变背景）</div>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-sm" id="btn-album-browse">浏览设备目录</button>
+                <label class="btn btn-sm btn-primary">上传照片<input type="file" id="album-upload-input" accept="image/*" multiple class="hidden"></label>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">轮播间隔</div>
+                <div class="row-sub" id="album-interval-label">20 秒</div>
+              </div>
+              <input type="range" min="5" max="120" step="5" data-cfg="album.intervalSec">
+            </div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">背景暗化遮罩</div>
+                <div class="row-sub" id="album-dim-label">35%</div>
+              </div>
+              <input type="range" min="0" max="0.8" step="0.05" data-cfg="album.dim">
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">随机播放</div></div>
+              <label class="switch"><input type="checkbox" data-cfg="album.shuffle"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-info"><div class="row-title">Ken Burns 推拉动效</div></div>
+              <label class="switch"><input type="checkbox" data-cfg="album.kenBurns"><span class="slider"></span></label>
+            </div>
+            <div class="photo-grid" id="album-photos"></div>
+          </div>
+        </section>
+
+        <!-- 9. 后台安全与备份 -->
+        <section class="tab-pane hidden" data-pane="system">
+          <div class="card">
+            <div class="card-title">Web 后台服务与密码安全</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">在设备主屏底部显示访问地址</div>
+                <div class="row-sub">无触摸设备可通过语音问「后台地址是什么」获取</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="web-show-hint"><span class="slider"></span></label>
+            </div>
+            <div class="grid-2" style="margin-top:12px;">
+              <div class="field">
+                <div class="field-label">HTTP 监听端口（1024–65535）</div>
+                <input type="number" id="web-port-input" min="1024" max="65535" value="8080">
+              </div>
+              <div class="field">
+                <div class="field-label">访问密码（留空不改；点「清除密码」可恢复免密）</div>
+                <input type="password" id="web-pin-input" placeholder="输入新密码（PIN）" autocomplete="new-password">
+              </div>
+            </div>
+            <div class="btn-row" style="margin-top:12px;">
+              <button class="btn btn-primary" id="btn-web-save">保存 Web 设置</button>
+              <button class="btn" id="btn-web-clear-pin">清除密码（免密）</button>
+            </div>
+            <div class="stat-sub" id="web-urls-list" style="margin-top:10px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">配置备份、恢复与重置</div>
+            <div class="btn-row">
+              <button class="btn btn-primary" id="btn-backup-export">导出完整备份 JSON（配置 + 闹钟）</button>
+              <label class="btn">导入恢复备份<input type="file" id="backup-import-file" accept=".json" class="hidden"></label>
+              <button class="btn btn-danger" id="btn-config-reset">恢复默认设置（保留绑定与 Web 配置）</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">设备与核心诊断</div>
+            <div id="sys-device-info" class="stat-sub">读取中…</div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 登录蒙层 -->
+  <div id="login-modal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:380px;">
+      <div class="modal-head"><h2 class="modal-title">输入 Web 后台密码</h2></div>
+      <div class="field">
+        <div class="field-label">访问密码（PIN）</div>
+        <input type="password" id="login-pin" placeholder="请输入密码" autocomplete="current-password">
+      </div>
+      <div class="stat-sub" id="login-err" style="color:var(--red); margin-bottom:10px;"></div>
+      <button class="btn btn-primary" id="btn-login-submit" style="width:100%;">登录</button>
+    </div>
+  </div>
+
+  <!-- 闹钟编辑弹窗 -->
+  <div id="alarm-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 class="modal-title" id="alarm-modal-title">编辑闹钟</h2>
+        <button class="btn btn-sm" id="btn-alarm-close">关闭</button>
+      </div>
+      <div class="grid-2">
+        <div class="field"><div class="field-label">时间（HH:MM）</div><input type="time" id="am-time" value="07:30"></div>
+        <div class="field"><div class="field-label">标签</div><input type="text" id="am-label" value="闹钟"></div>
+        <div class="field"><div class="field-label">铃声</div>
+          <select id="am-ringtone">
+            <option value="system">系统闹钟</option>
+            <option value="notification">通知音</option>
+            <option value="silent">静音</option>
+          </select>
+        </div>
+        <div class="field"><div class="field-label">渐强秒数 / 贪睡分钟</div>
+          <div class="btn-row">
+            <select id="am-fade" style="width:110px;"><option value="0">0秒</option><option value="10">10秒</option><option value="20">20秒</option><option value="30">30秒</option></select>
+            <select id="am-snooze" style="width:110px;"><option value="5">5分钟</option><option value="9">9分钟</option><option value="10">10分钟</option><option value="15">15分钟</option></select>
+          </div>
+        </div>
+      </div>
+      <div class="btn-row" style="margin:8px 0 12px;">
+        <label class="chip"><input type="checkbox" id="am-vibrate" checked> 震动</label>
+        <label class="chip"><input type="checkbox" id="am-weather"> 响铃后播报天气</label>
+        <label class="chip"><input type="checkbox" id="am-skip"> 跳过下一次</label>
+        <select id="am-maxring" style="width:130px;">
+          <option value="60">响1分钟</option><option value="180">响3分钟</option>
+          <option value="300">响5分钟</option><option value="600">响10分钟</option><option value="0">一直响</option>
+        </select>
+      </div>
+      <div class="card-title" style="margin-top:8px;">
+        <span>触发规则（多条取最早）</span>
+        <select id="am-add-kind" style="width:160px;">
+          <option value="">+ 添加规则…</option>
+          <option value="daily">每天</option>
+          <option value="once">仅一次</option>
+          <option value="weekdays">每周几</option>
+          <option value="legalWorkday">法定工作日（含调休）</option>
+          <option value="legalRestDay">法定休息日</option>
+          <option value="bigSmallWeek">大小周</option>
+          <option value="shift">倒班轮转</option>
+          <option value="interval">每隔 N 天</option>
+          <option value="monthlyDay">每月某日</option>
+          <option value="specificDates">指定日期</option>
+        </select>
+      </div>
+      <div id="am-rules" class="item-list"></div>
+      <div class="stat-sub" id="am-preview" style="margin-top:10px; color:var(--accent);"></div>
+      <div class="btn-row" style="margin-top:16px; justify-content:flex-end;">
+        <button class="btn" id="btn-am-preview">预览下次响铃</button>
+        <button class="btn btn-primary" id="btn-am-save">保存闹钟</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设备目录浏览弹窗 -->
+  <div id="folder-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 class="modal-title">选择设备相册目录</h2>
+        <button class="btn btn-sm" id="btn-folder-close">关闭</button>
+      </div>
+      <div class="btn-row" style="margin-bottom:10px;">
+        <button class="btn btn-sm btn-primary" id="btn-folder-builtin">使用内置上传目录（免权限）</button>
+        <button class="btn btn-sm" id="btn-folder-up">上一级</button>
+        <button class="btn btn-sm" id="btn-folder-use">选用当前目录</button>
+      </div>
+      <div class="stat-sub" id="folder-cur-path" style="margin-bottom:10px;"></div>
+      <div id="folder-list" class="item-list"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

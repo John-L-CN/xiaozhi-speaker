@@ -169,6 +169,19 @@ public class SpeakerService extends Service {
         return RUNNING && INSTANCE != null;
     }
 
+    /** 当前语音状态（sleep / waked / listening / thinking / speaking / followup）。 */
+    public static String currentState() {
+        SpeakerService s = INSTANCE;
+        return s == null ? "sleep" : s.curState;
+    }
+
+    /** 最近一帧麦克风输入电平（dBFS）；服务或采集未启动时返回 -120。 */
+    public static float lastMicDb() {
+        SpeakerService s = INSTANCE;
+        AudioInput a = s == null ? null : s.audio;
+        return a == null ? -120f : a.levelDb();
+    }
+
     /**
      * 把一条 {@code CoreBridge.request} 命令转发给服务（服务未运行时会先自启）。
      *
@@ -236,6 +249,13 @@ public class SpeakerService extends Service {
         audio.setXiaozhi(xz);
         CoreBridge.get().addListener(coreListener);
         Prefs.addListener(prefsListener);
+        try {
+            if (Prefs.getBool(this, "web.enabled", true)) {
+                com.xiaozhi.speaker.web.WebAdminService.sync(this);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "web admin sync skipped", t);
+        }
         ThreadFactory tf = new ThreadFactory() {
             @Override
             public Thread newThread(Runnable r) {
