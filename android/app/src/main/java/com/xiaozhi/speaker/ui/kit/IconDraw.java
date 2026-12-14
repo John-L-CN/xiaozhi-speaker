@@ -18,7 +18,8 @@ public final class IconDraw {
             WEATHER_SUN = 27, WEATHER_CLOUD = 28, WEATHER_RAIN = 29, WEATHER_SNOW = 30,
             WEATHER_THUNDER = 31, WEATHER_FOG = 32, THERMOMETER = 33, HUMIDITY = 34, BACK = 35,
             DOTS = 36, HEART = 37, TRASH = 38, BELL = 39, MUSIC = 40,
-            PLAY = 41, PAUSE = 42, PREV_TRACK = 43, NEXT_TRACK = 44, SEEK_BACK = 45, SEEK_FWD = 46;
+            PLAY = 41, PAUSE = 42, PREV_TRACK = 43, NEXT_TRACK = 44, SEEK_BACK = 45, SEEK_FWD = 46,
+            REPEAT_ALL = 47, REPEAT_ONE = 48, SHUFFLE = 49;
 
     private IconDraw() {
     }
@@ -462,6 +463,50 @@ public final class IconDraw {
                 drawCenterNum(c, p, "15");
                 break;
             }
+            case REPEAT_ALL:
+                drawRepeatTrack(c, p, path);
+                break;
+            case REPEAT_ONE:
+                drawRepeatTrack(c, p, path);
+                drawCenterNum(c, p, "1");
+                break;
+            case SHUFFLE: {
+                // 交叉双箭头（shuffle 苹果风格）
+                path.reset();
+                path.moveTo(3.8f, 7.2f);
+                path.lineTo(8.2f, 7.2f);
+                path.lineTo(15.6f, 16.8f);
+                path.lineTo(20.0f, 16.8f);
+                c.drawPath(path, p);
+
+                path.reset();
+                path.moveTo(15.6f, 7.2f);
+                path.lineTo(20.0f, 7.2f);
+                c.drawPath(path, p);
+                path.reset();
+                path.moveTo(3.8f, 16.8f);
+                path.lineTo(8.2f, 16.8f);
+                path.lineTo(10.5f, 13.8f);
+                c.drawPath(path, p);
+                path.reset();
+                path.moveTo(13.5f, 9.9f);
+                path.lineTo(15.6f, 7.2f);
+                c.drawPath(path, p);
+
+                // 右上与右下箭头尖
+                path.reset();
+                path.moveTo(17.6f, 4.9f);
+                path.lineTo(20.2f, 7.2f);
+                path.lineTo(17.6f, 9.5f);
+                c.drawPath(path, p);
+
+                path.reset();
+                path.moveTo(17.6f, 14.5f);
+                path.lineTo(20.2f, 16.8f);
+                path.lineTo(17.6f, 19.1f);
+                c.drawPath(path, p);
+                break;
+            }
             default:
                 circle(c, p, 12, 12, 8.6f);
                 break;
@@ -487,6 +532,34 @@ public final class IconDraw {
     private static void roundRect(Canvas c, Paint p, float l, float t, float r, float b, float rad) {
         p.setStyle(Paint.Style.STROKE);
         c.drawRoundRect(new RectF(l, t, r, b), rad, rad, p);
+    }
+
+    private static void drawRepeatTrack(Canvas c, Paint p, Path path) {
+        path.reset();
+        path.moveTo(17.2f, 4.6f);
+        path.lineTo(19.6f, 6.8f);
+        path.lineTo(17.2f, 9.0f);
+        c.drawPath(path, p);
+
+        path.reset();
+        path.moveTo(4.4f, 11.4f);
+        path.lineTo(4.4f, 9.2f);
+        path.quadTo(4.4f, 6.8f, 6.8f, 6.8f);
+        path.lineTo(19.4f, 6.8f);
+        c.drawPath(path, p);
+
+        path.reset();
+        path.moveTo(6.8f, 19.4f);
+        path.lineTo(4.4f, 17.2f);
+        path.lineTo(6.8f, 15.0f);
+        c.drawPath(path, p);
+
+        path.reset();
+        path.moveTo(19.6f, 12.6f);
+        path.lineTo(19.6f, 14.8f);
+        path.quadTo(19.6f, 17.2f, 17.2f, 17.2f);
+        path.lineTo(4.6f, 17.2f);
+        c.drawPath(path, p);
     }
 
     private static void drawCenterNum(Canvas c, Paint srcPaint, String num) {

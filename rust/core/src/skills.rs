@@ -18,11 +18,28 @@ pub enum Intent {
     /// 设闹钟（"明天七点叫我"）
     Alarm { hour: u32, minute: u32, tomorrow: bool, weekday: Option<Vec<u32>>, label: String },
     /// 放音乐
-    MusicPlay { query: Option<String> },
+    MusicPlay {
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        play_mode: Option<String>,
+    },
     MusicPause,
     MusicResume,
+    MusicPrev,
     MusicNext,
     MusicStop,
+    /// 切换音乐/歌单播放模式（order / single / shuffle）
+    MusicPlayMode { mode: String },
+    /// 模糊搜索歌单（播报候选项，询问用户播放哪一个）
+    PlaylistSearch { query: String },
+    /// 播放歌单（支持关键词模糊匹配或序号选择，支持 order / shuffle / single）
+    PlaylistPlay {
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        play_mode: Option<String>,
+    },
     /// 播放绘本/故事（ListenBook）
     BookPlay { query: Option<String>, random: bool },
     /// 音量
@@ -376,12 +393,15 @@ pub fn parse(text: &str) -> Intent {
         }
     }
 
-    // 5) 音乐 / 绘本播放控制
+    // 5) 音乐 / 歌单 / 绘本播放控制
     if t.contains("暂停") {
         return Intent::MusicPause;
     }
     if t.contains("继续") && (t.contains("播") || t.contains("放") || t.contains("听")) {
         return Intent::MusicResume;
+    }
+    if t.contains("上一首") || t.contains("上一曲") || t.contains("上一集") || t.contains("前一首") {
+        return Intent::MusicPrev;
     }
     if t.contains("下一首") || t.contains("换一首") || t.contains("切歌") || t.contains("下一集") {
         return Intent::MusicNext;
@@ -402,14 +422,31 @@ pub fn parse(text: &str) -> Intent {
         return Intent::BookPlay { query, random: final_random };
     }
 
+    if let Some(pl_intent) = try_playlist_intent(&t) {
+        return pl_intent;
+    }
+
+    if let Some(mode_intent) = try_music_play_mode(&t) {
+        return mode_intent;
+    }
+
+    let play_mode = detect_music_play_mode(&t);
     if t.contains("放") && (t.contains("歌") || t.contains("音乐") || t.contains("曲"))
         || t.contains("来一首")
         || t.contains("来点音乐")
         || t.contains("听歌")
         || t.contains("播放")
+        || t.contains("单曲循环")
+        || t.contains("循环听")
+        || t.contains("一直循环")
     {
         let q = extract_music_query(&t);
-        return Intent::MusicPlay { query: q };
+        if q.is_none() {
+            if let Some(mode) = play_mode {
+                return Intent::MusicPlayMode { mode };
+            }
+        }
+        return Intent::MusicPlay { query: q, play_mode };
     }
 
     // 6) 查询
@@ -479,13 +516,148 @@ fn extract_book_query(t: &str) -> Option<String> {
     }
 }
 
-/// "播放周杰伦的晴天" → Some("周杰伦的晴天")
-fn extract_music_query(t: &str) -> Option<String> {
+/// 从句中提取歌单/歌曲显式播放模式要求（未指定返回 None）。
+fn detect_music_play_mode(t: &str) -> Option<String> {
+    if t.contains("取消单曲循环")
+        || t.contains("关闭单曲循环")
+        || t.contains("退出单曲循环")
+        || t.contains("取消随机")
+        || t.contains("关闭随机")
+        || t.contains("顺序播放")
+        || t.contains("列表循环")
+        || t.contains("按顺序")
+    {
+        return Some("order".into());
+    }
+    if t.contains("单曲循环")
+        || t.contains("单曲重复")
+        || t.contains("一直循环")
+        || t.contains("循环播放")
+        || t.contains("循环听")
+        || t.ends_with("循环")
+    {
+        return Some("single".into());
+    }
+    if t.contains("随机播放") || t.contains("随机听") || t.contains("随机放") || t.contains("打乱") || t.contains("乱序") {
+        return Some("shuffle".into());
+    }
+    None
+}
+
+/// 纯切换当前播放模式的指令（不含具体歌名/歌单名）。
+fn try_music_play_mode(t: &str) -> Option<Intent> {
+    if t.contains("取消单曲循环")
+        || t.contains("关闭单曲循环")
+        || t.contains("退出单曲循环")
+        || t.contains("取消循环")
+        || t.contains("关闭循环")
+        || t.contains("取消随机")
+        || t.contains("关闭随机")
+        || t.contains("恢复顺序")
+    {
+        return Some(Intent::MusicPlayMode { mode: "order".into() });
+    }
     let mut s = t.to_string();
-    for w in ["播放", "放一首", "放首", "放", "来一首", "来点", "听", "歌曲", "音乐", "歌", "吧", "好吗", "。"].iter() {
+    for w in [
+        "请帮我", "帮我", "请你", "请", "给我", "我想", "我要", "把音乐", "把歌", "把播放模式",
+        "开启", "打开", "切换成", "切换为", "改成", "改为", "设为", "换成", "变成", "用",
+        "当前歌曲", "这首歌", "当前音乐", "这一首", "这首", "一下", "吧", "好吗", "哦", "啊", "。",
+    ] {
         s = s.replace(w, "");
     }
-    let s = s.trim().to_string();
+    let clean = s.trim();
+    match clean {
+        "单曲循环" | "循环播放" | "一直循环" | "单曲重复" | "循环" => {
+            Some(Intent::MusicPlayMode { mode: "single".into() })
+        }
+        "随机播放" | "随机" | "打乱播放" | "乱序播放" => {
+            Some(Intent::MusicPlayMode { mode: "shuffle".into() })
+        }
+        "顺序播放" | "列表循环" | "按顺序播放" | "顺序" => {
+            Some(Intent::MusicPlayMode { mode: "order".into() })
+        }
+        _ => None,
+    }
+}
+
+/// 解析「第几个 / 第几号」序号（1..=10），常用于选播歌单候选列表。
+pub fn parse_ordinal_index(t: &str) -> Option<u32> {
+    let idx = t.find('第')?;
+    let after = t[idx + '第'.len_utf8()..].trim_start();
+    let num_str: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || cn_digit(*c).is_some() || *c == '十')
+        .collect();
+    if num_str.is_empty() {
+        return None;
+    }
+    let rest = after[num_str.len()..].trim_start();
+    let mentions_pl = t.contains("歌单") || t.contains("播放列表") || t.contains("曲单");
+    let valid_unit = rest.starts_with('个')
+        || rest.starts_with('张')
+        || rest.starts_with('号')
+        || rest.is_empty()
+        || (mentions_pl && rest.starts_with('首'));
+    if valid_unit {
+        let n = parse_number(&num_str)?;
+        if (1..=10).contains(&n) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn try_playlist_intent(t: &str) -> Option<Intent> {
+    let mode = detect_music_play_mode(t);
+    let mentions_playlist = t.contains("歌单") || t.contains("播放列表") || t.contains("曲单");
+    if let Some(idx) = parse_ordinal_index(t) {
+        let has_action = t.contains("播") || t.contains("放") || t.contains("听") || t.contains("选") || t.contains("来") || mentions_playlist;
+        if has_action && !t.contains("集") && !t.contains("章") {
+            return Some(Intent::PlaylistPlay {
+                query: None,
+                index: Some(idx),
+                play_mode: mode,
+            });
+        }
+    }
+    if !mentions_playlist {
+        return None;
+    }
+    let has_search = t.contains("搜") || t.contains("找") || t.contains("查") || t.contains("推荐")
+        || t.contains("有没有") || t.contains("看看") || t.contains("有哪些");
+    let explicit_play = t.contains("立刻播") || t.contains("直接播") || t.contains("马上播")
+        || ((t.contains("播放") || t.contains("放一个") || t.contains("放个") || t.contains("来一个") || t.contains("来个") || t.contains("听") || mode.is_some())
+            && !has_search);
+    if has_search && !explicit_play {
+        let q = crate::music::normalize_playlist_query(t);
+        return Some(Intent::PlaylistSearch { query: q });
+    }
+    if t.contains("播") || t.contains("放") || t.contains("听") || t.contains("来") || mode.is_some() {
+        let cleaned = crate::music::normalize_playlist_query(t);
+        let q = if cleaned.is_empty() || cleaned == "歌单" { None } else { Some(cleaned) };
+        return Some(Intent::PlaylistPlay {
+            query: q,
+            index: None,
+            play_mode: mode,
+        });
+    }
+    let q = crate::music::normalize_playlist_query(t);
+    Some(Intent::PlaylistSearch { query: q })
+}
+
+/// "播放周杰伦的晴天" / "单曲循环晴天" → Some("晴天")
+fn extract_music_query(t: &str) -> Option<String> {
+    let mut s = t.to_string();
+    for w in [
+        "帮我", "请你", "请", "给我", "我想", "我要",
+        "一直循环播放", "一直循环听", "单曲循环播放", "单曲循环", "单曲重复",
+        "循环播放", "循环听", "随机播放", "顺序播放",
+        "播放", "放一首", "放首", "放", "来一首", "来点", "听一首", "听",
+        "歌曲", "音乐", "歌", "循环", "吧", "好吗", "。",
+    ] {
+        s = s.replace(w, "");
+    }
+    let s = s.trim_matches(|c: char| c.is_whitespace() || c == '的').trim().to_string();
     if s.is_empty() || s == "点" {
         None
     } else {
@@ -571,12 +743,42 @@ mod tests {
 
     #[test]
     fn music_intents() {
-        assert_eq!(parse("播放周杰伦的晴天"), Intent::MusicPlay { query: Some("周杰伦的晴天".into()) });
-        assert_eq!(parse("来点音乐"), Intent::MusicPlay { query: None });
-        assert_eq!(parse("放首歌吧"), Intent::MusicPlay { query: None });
+        assert_eq!(parse("播放周杰伦的晴天"), Intent::MusicPlay { query: Some("周杰伦的晴天".into()), play_mode: None });
+        assert_eq!(parse("来点音乐"), Intent::MusicPlay { query: None, play_mode: None });
+        assert_eq!(parse("放首歌吧"), Intent::MusicPlay { query: None, play_mode: None });
         assert_eq!(parse("暂停"), Intent::MusicPause);
+        assert_eq!(parse("上一首"), Intent::MusicPrev);
         assert_eq!(parse("下一首"), Intent::MusicNext);
         assert_eq!(parse("停止播放"), Intent::MusicStop);
+
+        // 单曲循环 / 随机 / 顺序切换 & 点歌带循环
+        assert_eq!(parse("单曲循环"), Intent::MusicPlayMode { mode: "single".into() });
+        assert_eq!(parse("循环播放这首歌"), Intent::MusicPlayMode { mode: "single".into() });
+        assert_eq!(parse("取消单曲循环"), Intent::MusicPlayMode { mode: "order".into() });
+        assert_eq!(parse("随机播放"), Intent::MusicPlayMode { mode: "shuffle".into() });
+        assert_eq!(parse("顺序播放"), Intent::MusicPlayMode { mode: "order".into() });
+        assert_eq!(
+            parse("单曲循环周杰伦的晴天"),
+            Intent::MusicPlay { query: Some("周杰伦的晴天".into()), play_mode: Some("single".into()) }
+        );
+        assert_eq!(
+            parse("帮我循环播放稻香"),
+            Intent::MusicPlay { query: Some("稻香".into()), play_mode: Some("single".into()) }
+        );
+
+        // 歌单搜索与选播
+        assert_eq!(
+            parse("我要搜一个关于睡前的歌单"),
+            Intent::PlaylistSearch { query: "睡前".into() }
+        );
+        assert_eq!(
+            parse("播放第二个"),
+            Intent::PlaylistPlay { query: None, index: Some(2), play_mode: None }
+        );
+        assert_eq!(
+            parse("随机播放睡前歌单"),
+            Intent::PlaylistPlay { query: Some("睡前".into()), index: None, play_mode: Some("shuffle".into()) }
+        );
     }
 
     #[test]
@@ -632,7 +834,7 @@ mod tests {
         assert!(matches!(parse("给我讲个笑话"), Intent::Chat { .. }));
         assert_eq!(
             parse("播放晴天"),
-            Intent::MusicPlay { query: Some("晴天".into()) }
+            Intent::MusicPlay { query: Some("晴天".into()), play_mode: None }
         );
     }
 

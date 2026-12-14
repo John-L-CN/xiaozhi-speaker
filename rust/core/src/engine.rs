@@ -267,6 +267,8 @@ pub struct AudioPath {
     templates: Vec<Template>,
     wake_dir: PathBuf,
     last_weather_ms: u64,
+    /// 最近一次模糊搜索命中的歌单列表（用于「播放第二个」等多轮选播）
+    pub last_playlists: Vec<music::Playlist>,
 }
 
 impl AudioPath {
@@ -317,6 +319,7 @@ impl AudioPath {
             templates,
             wake_dir,
             last_weather_ms: 0,
+            last_playlists: Vec::new(),
         }
     }
 
@@ -1094,6 +1097,134 @@ impl Brain {
         });
     }
 
+    fn exec_playlist_search(
+        &self,
+        mcfg: &music::MusicConfig,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<music::Playlist>, String> {
+        let list = music::search_playlists_fuzzy(mcfg, query, limit)?;
+        self.audio.lock().unwrap().last_playlists = list.clone();
+        Ok(list)
+    }
+
+    fn resolve_target_playlist(
+        &self,
+        mcfg: &music::MusicConfig,
+        pid: &str,
+        psrc: &str,
+        pname: &str,
+        index: Option<u32>,
+        kw: &str,
+    ) -> Result<music::Playlist, String> {
+        let cache = { self.audio.lock().unwrap().last_playlists.clone() };
+        if !pid.trim().is_empty() && !psrc.trim().is_empty() {
+            let cached = cache
+                .iter()
+                .find(|p| p.id == pid.trim() && p.source.eq_ignore_ascii_case(psrc.trim()));
+            return Ok(music::Playlist {
+                id: pid.trim().to_string(),
+                source: music::normalize_source_code(psrc)
+                    .unwrap_or(psrc.trim())
+                    .to_string(),
+                name: if !pname.trim().is_empty() {
+                    pname.trim().to_string()
+                } else {
+                    cached.map(|c| c.name.clone()).unwrap_or_else(|| "精选歌单".into())
+                },
+                author: cached.map(|c| c.author.clone()).unwrap_or_default(),
+                track_count: cached.map(|c| c.track_count).unwrap_or(0),
+                play_count: cached.map(|c| c.play_count).unwrap_or(0),
+                desc: cached.map(|c| c.desc.clone()).unwrap_or_default(),
+            });
+        }
+        if let Some(p) = music::match_cached_playlist(&cache, index, kw) {
+            return Ok(p);
+        }
+        if let Some(idx) = index {
+            if cache.is_empty() {
+                return Err("当前还没有搜索过歌单，请先说要搜什么歌单".into());
+            }
+            return Err(format!("刚才只找到 {} 个歌单，没有第 {} 个", cache.len(), idx));
+        }
+        let clean = music::normalize_playlist_query(kw);
+        if clean.is_empty() {
+            return Err("请告诉我你要播放哪个歌单".into());
+        }
+        let found = self.exec_playlist_search(mcfg, &clean, 5)?;
+        found
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("没有找到「{}」相关歌单", clean))
+    }
+
+    fn exec_playlist_play(
+        &self,
+        cfg: &music::MusicConfig,
+        target: &music::Playlist,
+        mode: &str,
+    ) -> Result<music::PlaylistPlay, String> {
+        let res = music::play_playlist_with_failover(cfg, target, mode)?;
+        self.apply_failover_switch(res.switched, &res.used_source_id, &res.used_source_name);
+        Ok(res)
+    }
+
+    fn handle_playlist_voice(&self, cfg: &Config, intent: &skills::Intent) -> bool {
+        match intent {
+            skills::Intent::PlaylistSearch { query } => {
+                match self.exec_playlist_search(&cfg.music, query, 5) {
+                    Ok(list) => {
+                        let reply = format_playlist_search_speech(query, &list);
+                        self.audio.lock().unwrap().end_after_playback = false;
+                        self.shared.push_event(Event::ReplyFinal { text: reply.clone() });
+                        self.speak(cfg, &reply);
+                    }
+                    Err(e) => {
+                        let msg = format!("搜索歌单失败，{}", e);
+                        self.shared.push_event(Event::error("music", &e));
+                        self.speak(cfg, &msg);
+                    }
+                }
+                true
+            }
+            skills::Intent::PlaylistPlay { query, index, play_mode } => {
+                let kw = query.clone().unwrap_or_default();
+                let mode = play_mode.as_deref().unwrap_or("order");
+                match self.resolve_target_playlist(&cfg.music, "", "", "", *index, &kw) {
+                    Ok(target) => match self.exec_playlist_play(&cfg.music, &target, mode) {
+                        Ok(res) => {
+                            let switched_source_id = if res.switched {
+                                res.used_source_id.clone()
+                            } else {
+                                String::new()
+                            };
+                            self.shared.push_event(Event::MusicPlay {
+                                track: res.track,
+                                url: res.url,
+                                tracks: res.tracks,
+                                switched_source_id,
+                                play_mode: res.play_mode,
+                                playlist_name: res.playlist.name,
+                            });
+                            self.to_sleep();
+                        }
+                        Err(e) => {
+                            let msg = format!("歌单播放失败，{}", e);
+                            self.shared.push_event(Event::error("music", &e));
+                            self.speak(cfg, &msg);
+                        }
+                    },
+                    Err(e) => {
+                        self.shared.push_event(Event::error("music", &e));
+                        self.speak(cfg, &e);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 小智。
     fn handle_text(&self, text: String) {
         let cfg = self.cfg();
@@ -1102,8 +1233,31 @@ impl Brain {
         // 本地技能优先：倒计时/音量/音乐/绘本/报时这类操作要求零延迟或直达音箱本地接口，
         // 命中就直接执行，不再走云端大模型。
         if cfg.skills.enabled {
-            let intent = skills::parse(&text);
+            let has_cached_pl = !self.audio.lock().unwrap().last_playlists.is_empty();
+            let intent = if has_cached_pl {
+                if let Some((idx, mode)) = parse_contextual_playlist_index(&text) {
+                    skills::Intent::PlaylistPlay {
+                        query: None,
+                        index: Some(idx),
+                        play_mode: mode,
+                    }
+                } else {
+                    skills::parse(&text)
+                }
+            } else {
+                skills::parse(&text)
+            };
             match &intent {
+                skills::Intent::PlaylistSearch { .. } | skills::Intent::PlaylistPlay { .. } => {
+                    if !cfg.music.ready() {
+                        let msg = "还没有配置音乐源，请先在音乐设置里导入或配置音源";
+                        self.shared.push_event(Event::error("music", msg));
+                        self.speak(&cfg, msg);
+                        return;
+                    }
+                    self.handle_playlist_voice(&cfg, &intent);
+                    return;
+                }
                 skills::Intent::BookPlay { query, random } => {
                     if cfg.book.ready() {
                         let req = BookPlayRequest {
@@ -1118,6 +1272,8 @@ impl Brain {
                                     url: r.url,
                                     tracks: r.tracks,
                                     switched_source_id: String::new(),
+                                    play_mode: String::new(),
+                                    playlist_name: String::new(),
                                 });
                                 self.to_sleep();
                             }
@@ -1402,6 +1558,13 @@ impl Brain {
             }
             "music_play_query" => {
                 let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let play_mode = args
+                    .get("playMode")
+                    .or_else(|| args.get("play_mode"))
+                    .and_then(|v| v.as_str())
+                    .and_then(music::normalize_play_mode)
+                    .unwrap_or("")
+                    .to_string();
                 let mut mcfg = self.cfg().music;
                 if let Some(req_src) = args.get("source").and_then(|v| v.as_str()) {
                     if let Some(norm) = music::normalize_source_code(req_src) {
@@ -1417,6 +1580,8 @@ impl Brain {
                             url: res.url,
                             tracks: res.tracks,
                             switched_source_id,
+                            play_mode,
+                            playlist_name: String::new(),
                         });
                     }
                     Err(e) => {
@@ -1430,6 +1595,134 @@ impl Brain {
                         self.shared.push_event(Event::error("music", e));
                     }
                 }
+            }
+            "music_playlist_search" => {
+                let kw = args
+                    .get("keyword")
+                    .or_else(|| args.get("query"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 10) as usize;
+                let mut mcfg = self.cfg().music;
+                if let Some(req_src) = args.get("source").and_then(|v| v.as_str()) {
+                    if let Some(norm) = music::normalize_source_code(req_src) {
+                        mcfg.source = norm.to_string();
+                    }
+                }
+                match self.exec_playlist_search(&mcfg, &kw, limit) {
+                    Ok(playlists) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({
+                            "keyword": kw,
+                            "count": playlists.len(),
+                            "playlists": playlists,
+                            "reply": format!("找到 {} 个相关歌单", playlists.len()),
+                        }),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": e }),
+                    }),
+                }
+            }
+            "music_playlist_play" => {
+                let mcfg = self.cfg().music;
+                let pid = args
+                    .get("id")
+                    .or_else(|| args.get("playlistId"))
+                    .or_else(|| args.get("playlist_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let psrc = args.get("source").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let pname = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let kw = args
+                    .get("keyword")
+                    .or_else(|| args.get("query"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let idx = args.get("index").and_then(|v| v.as_u64()).map(|n| n as u32);
+                let mode = args
+                    .get("playMode")
+                    .or_else(|| args.get("play_mode"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("order");
+                match self.resolve_target_playlist(&mcfg, &pid, &psrc, &pname, idx, &kw) {
+                    Ok(target) => match self.exec_playlist_play(&mcfg, &target, mode) {
+                        Ok(res) => {
+                            let switched_source_id = if res.switched {
+                                res.used_source_id.clone()
+                            } else {
+                                String::new()
+                            };
+                            let pl_name = res.playlist.name.clone();
+                            let pmode = res.play_mode.clone();
+                            let total = res.tracks.len();
+                            self.shared.push_event(Event::MusicPlay {
+                                track: res.track.clone(),
+                                url: res.url.clone(),
+                                tracks: res.tracks.clone(),
+                                switched_source_id,
+                                play_mode: pmode.clone(),
+                                playlist_name: pl_name.clone(),
+                            });
+                            self.shared.push_event(Event::CmdResult {
+                                cmd: cmd.into(),
+                                ok: true,
+                                data: json!({
+                                    "playlist": res.playlist,
+                                    "playlistName": pl_name,
+                                    "playMode": pmode,
+                                    "track": res.track,
+                                    "url": res.url,
+                                    "tracks": res.tracks,
+                                    "total": total,
+                                    "reply": format!("正在播放歌单《{}》", pl_name),
+                                }),
+                            });
+                        }
+                        Err(e) => {
+                            self.shared.push_event(Event::error("music", &e));
+                            self.shared.push_event(Event::CmdResult {
+                                cmd: cmd.into(),
+                                ok: false,
+                                data: json!({ "reply": e }),
+                            });
+                        }
+                    },
+                    Err(e) => {
+                        self.shared.push_event(Event::error("music", &e));
+                        self.shared.push_event(Event::CmdResult {
+                            cmd: cmd.into(),
+                            ok: false,
+                            data: json!({ "reply": e }),
+                        });
+                    }
+                }
+            }
+            "skill_voice_playlist" => {
+                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let cfg = self.cfg();
+                let has_cached_pl = !self.audio.lock().unwrap().last_playlists.is_empty();
+                let intent = if has_cached_pl {
+                    parse_contextual_playlist_index(&text)
+                        .map(|(idx, mode)| skills::Intent::PlaylistPlay {
+                            query: None,
+                            index: Some(idx),
+                            play_mode: mode,
+                        })
+                        .unwrap_or_else(|| skills::parse(&text))
+                } else {
+                    skills::parse(&text)
+                };
+                self.handle_playlist_voice(&cfg, &intent);
             }
             "music_source_test" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -1508,6 +1801,8 @@ impl Brain {
                             url: r.url.clone(),
                             tracks: r.tracks.clone(),
                             switched_source_id: String::new(),
+                            play_mode: String::new(),
+                            playlist_name: String::new(),
                         });
                         self.shared.push_event(Event::CmdResult {
                             cmd: cmd.into(),
@@ -1715,6 +2010,49 @@ fn worker_loop(rx: Receiver<Job>, brain: Brain) {
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+}
+
+fn format_playlist_search_speech(query: &str, list: &[music::Playlist]) -> String {
+    let mut parts = Vec::with_capacity(list.len().min(5));
+    for (i, p) in list.iter().take(5).enumerate() {
+        parts.push(format!("第{}个，{}", i + 1, p.name));
+    }
+    let clean_q = music::normalize_playlist_query(query);
+    format!(
+        "为你找到{}个和{}相关的歌单：{}。你想播放哪一个？",
+        list.len().min(5),
+        if clean_q.is_empty() { "你要求" } else { &clean_q },
+        parts.join("；")
+    )
+}
+
+fn parse_contextual_playlist_index(text: &str) -> Option<(u32, Option<String>)> {
+    let t = text
+        .trim()
+        .trim_matches(|c: char| c.is_whitespace() || "，。！？、,.!?".contains(c));
+    if t.is_empty() || t.chars().count() > 14 {
+        return None;
+    }
+    let mode = if t.contains("随机") {
+        Some("shuffle".into())
+    } else if t.contains("顺序") {
+        Some("order".into())
+    } else {
+        None
+    };
+    if let Some(n) = skills::parse_ordinal_index(t) {
+        return Some((n, mode));
+    }
+    let mut cleaned = t.to_string();
+    for w in ["随机", "顺序", "播放", "选", "听", "放", "就", "第", "个", "号"] {
+        cleaned = cleaned.replace(w, "");
+    }
+    if let Some(n) = skills::parse_number(cleaned.trim()) {
+        if (1..=10).contains(&n) {
+            return Some((n, mode));
+        }
+    }
+    None
 }
 
 // ───────────────────────── Engine ─────────────────────────
@@ -2099,9 +2437,27 @@ impl Engine {
                 if text.is_empty() {
                     return json!({ "ok": false, "msg": "text 为空" }).to_string();
                 }
-                let intent = skills::parse(&text);
+                let has_cached_pl = !self.audio.lock().unwrap().last_playlists.is_empty();
+                let intent = if has_cached_pl {
+                    parse_contextual_playlist_index(&text)
+                        .map(|(idx, mode)| skills::Intent::PlaylistPlay {
+                            query: None,
+                            index: Some(idx),
+                            play_mode: mode,
+                        })
+                        .unwrap_or_else(|| skills::parse(&text))
+                } else {
+                    skills::parse(&text)
+                };
                 let mut handled_local = false;
                 match &intent {
+                    skills::Intent::PlaylistSearch { .. } | skills::Intent::PlaylistPlay { .. } => {
+                        handled_local = true;
+                        let _ = self.tx.send(Job::Cmd(
+                            "skill_voice_playlist".into(),
+                            json!({ "text": text }),
+                        ));
+                    }
                     skills::Intent::BookPlay { query, random } => {
                         if self.audio.lock().unwrap().cfg.book.ready() {
                             handled_local = true;
@@ -2261,7 +2617,8 @@ impl Engine {
                 }
             }
             "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "music_search"
-            | "music_resolve" | "music_play_query" | "music_source_test" | "book_test"
+            | "music_resolve" | "music_play_query" | "music_source_test"
+            | "music_playlist_search" | "music_playlist_play" | "book_test"
             | "book_list" | "book_play" => {
                 let _ = self.tx.send(Job::Cmd(cmd.clone(), v.clone()));
                 json!({ "ok": true, "queued": true }).to_string()

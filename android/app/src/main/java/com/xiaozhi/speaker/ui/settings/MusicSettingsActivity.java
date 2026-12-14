@@ -55,6 +55,9 @@ public class MusicSettingsActivity extends Activity {
     private static final String[] MODES = {"lx_api", "lx_source", "direct"};
     private static final String[] SOURCES = {"all", "kw", "wy", "tx", "kg", "mg"};
     private static final String[] QUALITIES = {"128k", "320k", "flac"};
+    private static final String[] PLAY_MODES = {
+            MusicPlayer.MODE_ORDER, MusicPlayer.MODE_SINGLE, MusicPlayer.MODE_SHUFFLE
+    };
 
     private static final String SAMPLE_JSON = "{\n"
             + "  \"name\": \"洛雪自定义音源\",\n"
@@ -78,6 +81,7 @@ public class MusicSettingsActivity extends Activity {
     private SegmentedControl modeSeg;
     private SegmentedControl sourceSeg;
     private SegmentedControl qualitySeg;
+    private SegmentedControl playModeSeg;
 
     private EditText baseInput;
     private EditText apiKeyInput;
@@ -86,14 +90,18 @@ public class MusicSettingsActivity extends Activity {
     private EditText directInput;
     private EditText timeoutInput;
     private EditText keywordInput;
+    private EditText playlistKeywordInput;
     private EditText bookBaseInput;
     private EditText bookTokenInput;
     private EditText bookKeywordInput;
 
     private TextView statusText;
+    private TextView playlistStatusText;
     private TextView bookStatusText;
     private SoftCard resultsCard;
     private LinearLayout resultsBox;
+    private SoftCard playlistResultsCard;
+    private LinearLayout playlistResultsBox;
     private LinearLayout sourcesBox;
     private LinearLayout advContainer;
     private SettingsRow advToggleRow;
@@ -834,6 +842,19 @@ public class MusicSettingsActivity extends Activity {
                     }
                 });
         qualitySeg = findSeg(qRow);
+
+        String curPlayMode = MusicPlayer.get(this).playMode();
+        SettingsRow pmRow = sec.segmentRow(IconDraw.REPEAT_ALL, "播放模式",
+                new String[]{"顺序播放", "单曲循环", "随机播放"},
+                indexOf(PLAY_MODES, curPlayMode), new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int idx) {
+                        MusicPlayer mp = MusicPlayer.get(MusicSettingsActivity.this);
+                        mp.setPlayMode(PLAY_MODES[idx]);
+                        Toast2.show(MusicSettingsActivity.this, "已切换为" + mp.playModeText());
+                    }
+                });
+        playModeSeg = findSeg(pmRow);
     }
 
     private void patchPrefsField(String key, String value) {
@@ -958,6 +979,53 @@ public class MusicSettingsActivity extends Activity {
         resultsCard.addView(col, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         page.custom(resultsCard);
+
+        SettingsSection plSec = page.section("搜歌单（模糊搜索 · 顺序 / 随机播放）");
+        LinearLayout plBox = Ui.column(this);
+        plBox.setPadding(Ui.dp(16), Ui.dp(12), Ui.dp(16), Ui.dp(14));
+
+        playlistKeywordInput = input("输入主题或心情，如：睡前、助眠、开车、老歌", "");
+        plBox.addView(playlistKeywordInput, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        playlistStatusText = Ui.text(this, "支持模糊匹配，搜索后返回前 5 个歌单供选播。",
+                Theme.T_SUB, Theme.TEXT_FAINT, Theme.regular());
+        playlistStatusText.setLineSpacing(Ui.dp(3), 1f);
+        LinearLayout.LayoutParams psp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        psp.topMargin = Ui.dp(8);
+        plBox.addView(playlistStatusText, psp);
+
+        TextView plSearchBtn = Ui.text(this, "模糊搜索歌单", Theme.T_SUB, 0xFFFFFFFF, Theme.medium());
+        plSearchBtn.setGravity(Gravity.CENTER);
+        plSearchBtn.setPadding(Ui.dp(10), Ui.dp(11), Ui.dp(10), Ui.dp(11));
+        plSearchBtn.setMinHeight(Ui.dp(42));
+        Ui.pressable(plSearchBtn, 12, Theme.ACCENT, Theme.mix(Theme.ACCENT, 0xFF000000, 0.16f));
+        Ui.clickable(plSearchBtn, new Runnable() {
+            @Override
+            public void run() {
+                doPlaylistSearch();
+            }
+        });
+        LinearLayout.LayoutParams pbp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        pbp.topMargin = Ui.dp(10);
+        plBox.addView(plSearchBtn, pbp);
+        plSec.addFull(plBox);
+
+        playlistResultsCard = new SoftCard(this);
+        playlistResultsCard.fill(Theme.CARD);
+        playlistResultsCard.setVisibility(View.GONE);
+        LinearLayout plCol = Ui.column(this);
+        plCol.addView(Ui.text(this, "歌单结果", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular()));
+        playlistResultsBox = Ui.column(this);
+        LinearLayout.LayoutParams prlp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        prlp.topMargin = Ui.dp(6);
+        plCol.addView(playlistResultsBox, prlp);
+        playlistResultsCard.addView(plCol, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        page.custom(playlistResultsCard);
     }
 
     // ---------------------------------------------------------------- 语音技能
@@ -1056,6 +1124,9 @@ public class MusicSettingsActivity extends Activity {
         }
         if (qualitySeg != null) {
             qualitySeg.setSelected(indexOf(QUALITIES, curQuality), false);
+        }
+        if (playModeSeg != null) {
+            playModeSeg.setSelected(indexOf(PLAY_MODES, MusicPlayer.get(this).playMode()), false);
         }
         if (baseInput != null) {
             baseInput.setText(Prefs.getString(this, "music.base", ""));
@@ -1269,11 +1340,36 @@ public class MusicSettingsActivity extends Activity {
             row.addView(texts, new LinearLayout.LayoutParams(0,
                     LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
+            TextView loopBtn = Ui.text(this, "循环", Theme.T_SUB, Theme.ACCENT, Theme.medium());
+            loopBtn.setGravity(Gravity.CENTER);
+            loopBtn.setMinWidth(Ui.dp(52));
+            loopBtn.setMinHeight(Ui.dp(40));
+            loopBtn.setPadding(Ui.dp(10), Ui.dp(10), Ui.dp(10), Ui.dp(10));
+            Ui.pressable(loopBtn, 10, Theme.alpha(Theme.ACCENT, 0.14f), Theme.alpha(Theme.ACCENT, 0.28f));
+            Ui.clickable(loopBtn, new Runnable() {
+                @Override
+                public void run() {
+                    MusicPlayer mp = MusicPlayer.get(MusicSettingsActivity.this);
+                    mp.setPlayMode(MusicPlayer.MODE_SINGLE);
+                    mp.playTrack(t);
+                    if (playModeSeg != null) {
+                        playModeSeg.setSelected(indexOf(PLAY_MODES, MusicPlayer.MODE_SINGLE), false);
+                    }
+                    statusText.setTextColor(Theme.TEXT_DIM);
+                    statusText.setText("正在单曲循环「" + name
+                            + (artist.length() > 0 ? " - " + artist : "") + "」…");
+                }
+            });
+            LinearLayout.LayoutParams lbp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            lbp.rightMargin = Ui.dp(6);
+            row.addView(loopBtn, lbp);
+
             TextView play = Ui.text(this, "播放", Theme.T_SUB, 0xFFFFFFFF, Theme.medium());
             play.setGravity(Gravity.CENTER);
-            play.setMinWidth(Ui.dp(60));
+            play.setMinWidth(Ui.dp(56));
             play.setMinHeight(Ui.dp(40));
-            play.setPadding(Ui.dp(14), Ui.dp(10), Ui.dp(14), Ui.dp(10));
+            play.setPadding(Ui.dp(12), Ui.dp(10), Ui.dp(12), Ui.dp(10));
             Ui.pressable(play, 10, Theme.ACCENT, Theme.mix(Theme.ACCENT, 0xFF000000, 0.15f));
             Ui.clickable(play, new Runnable() {
                 @Override
@@ -1297,6 +1393,138 @@ public class MusicSettingsActivity extends Activity {
         }
     }
 
+    private void doPlaylistSearch() {
+        String kw = text(playlistKeywordInput);
+        if (kw.length() == 0) {
+            Toast2.show(this, "先输入歌单关键词，如：睡前");
+            return;
+        }
+        playlistStatusText.setTextColor(Theme.TEXT_DIM);
+        playlistStatusText.setText("正在模糊搜索「" + kw + "」相关歌单…");
+        try {
+            JSONObject req = new JSONObject();
+            req.put("cmd", "music_playlist_search");
+            req.put("keyword", kw);
+            req.put("source", curSource);
+            req.put("limit", 5);
+            SpeakerService.command(this, req.toString());
+        } catch (Throwable t) {
+            playlistStatusText.setTextColor(Theme.RED);
+            playlistStatusText.setText("歌单搜索请求失败");
+        }
+        if (playlistResultsCard != null) {
+            playlistResultsCard.setVisibility(View.GONE);
+        }
+    }
+
+    private void renderPlaylistResults(JSONArray playlists) {
+        if (playlistResultsBox == null || playlistResultsCard == null) {
+            return;
+        }
+        playlistResultsBox.removeAllViews();
+        if (playlists == null || playlists.length() == 0) {
+            playlistResultsCard.setVisibility(View.GONE);
+            return;
+        }
+        playlistResultsCard.setVisibility(View.VISIBLE);
+        int n = Math.min(10, playlists.length());
+        for (int i = 0; i < n; i++) {
+            final JSONObject p = playlists.optJSONObject(i);
+            if (p == null) {
+                continue;
+            }
+            final String id = p.optString("id", "");
+            final String source = p.optString("source", "");
+            final String name = p.optString("name", "未命名歌单");
+            final String author = p.optString("author", "");
+            final int count = p.optInt("trackCount", 0);
+            StringBuilder subSb = new StringBuilder();
+            String pl = platLabel(source);
+            if (pl.length() > 0) {
+                subSb.append('[').append(pl).append("] ");
+            }
+            subSb.append(count).append(" 首");
+            if (author.length() > 0) {
+                subSb.append(" · ").append(author);
+            }
+
+            LinearLayout row = Ui.row(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(Ui.dp(48));
+            row.setPadding(Ui.dp(2), Ui.dp(4), 0, Ui.dp(4));
+
+            LinearLayout texts = Ui.column(this);
+            TextView title = Ui.text(this, (i + 1) + ". " + name, Theme.T_BODY, Theme.TEXT, Theme.regular());
+            title.setSingleLine(true);
+            TextView sub = Ui.text(this, subSb.toString(), Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
+            sub.setSingleLine(true);
+            texts.addView(title);
+            texts.addView(sub);
+            row.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView shufBtn = Ui.text(this, "随机", Theme.T_SUB, Theme.ACCENT, Theme.medium());
+            shufBtn.setGravity(Gravity.CENTER);
+            shufBtn.setMinWidth(Ui.dp(48));
+            shufBtn.setMinHeight(Ui.dp(38));
+            shufBtn.setPadding(Ui.dp(10), Ui.dp(8), Ui.dp(10), Ui.dp(8));
+            Ui.pressable(shufBtn, 10, Theme.alpha(Theme.ACCENT, 0.14f), Theme.alpha(Theme.ACCENT, 0.28f));
+            Ui.clickable(shufBtn, new Runnable() {
+                @Override
+                public void run() {
+                    triggerPlaylistPlay(id, source, name, MusicPlayer.MODE_SHUFFLE);
+                }
+            });
+            LinearLayout.LayoutParams sbp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            sbp.rightMargin = Ui.dp(6);
+            row.addView(shufBtn, sbp);
+
+            TextView ordBtn = Ui.text(this, "顺序", Theme.T_SUB, 0xFFFFFFFF, Theme.medium());
+            ordBtn.setGravity(Gravity.CENTER);
+            ordBtn.setMinWidth(Ui.dp(48));
+            ordBtn.setMinHeight(Ui.dp(38));
+            ordBtn.setPadding(Ui.dp(10), Ui.dp(8), Ui.dp(10), Ui.dp(8));
+            Ui.pressable(ordBtn, 10, Theme.ACCENT, Theme.mix(Theme.ACCENT, 0xFF000000, 0.15f));
+            Ui.clickable(ordBtn, new Runnable() {
+                @Override
+                public void run() {
+                    triggerPlaylistPlay(id, source, name, MusicPlayer.MODE_ORDER);
+                }
+            });
+            row.addView(ordBtn);
+            playlistResultsBox.addView(row, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+
+            if (i < n - 1) {
+                View divider = new View(this);
+                divider.setBackgroundColor(Theme.HAIRLINE);
+                playlistResultsBox.addView(divider, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                        Math.max(1, Ui.dp(0.7f))));
+            }
+        }
+    }
+
+    private void triggerPlaylistPlay(String id, String source, String name, String playMode) {
+        try {
+            MusicPlayer.get(this).setPlayMode(playMode);
+            if (playModeSeg != null) {
+                playModeSeg.setSelected(indexOf(PLAY_MODES, playMode), false);
+            }
+            JSONObject cmd = new JSONObject()
+                    .put("cmd", "music_playlist_play")
+                    .put("id", id)
+                    .put("source", source)
+                    .put("name", name)
+                    .put("playMode", playMode);
+            playlistStatusText.setTextColor(Theme.TEXT_DIM);
+            playlistStatusText.setText("正在加载《" + name + "》("
+                    + (MusicPlayer.MODE_SHUFFLE.equals(playMode) ? "随机" : "顺序") + ")…");
+            SpeakerService.command(this, cmd.toString());
+        } catch (Throwable t) {
+            Toast2.show(this, "播放歌单请求失败");
+        }
+    }
+
     // ---------------------------------------------------------------- 状态 & 事件
 
     private void updatePlayerStatus() {
@@ -1304,10 +1532,14 @@ public class MusicSettingsActivity extends Activity {
             return;
         }
         MusicPlayer m = MusicPlayer.get(this);
+        if (playModeSeg != null) {
+            playModeSeg.setSelected(indexOf(PLAY_MODES, m.playMode()), false);
+        }
         String text = m.stateText();
         if (m.state() == MusicPlayer.S_PLAYING && m.currentName().length() > 0) {
             String artist = m.currentArtist();
-            text = "正在播放：" + m.currentName() + (artist.length() > 0 ? " - " + artist : "");
+            text = "正在播放：" + m.currentName() + (artist.length() > 0 ? " - " + artist : "")
+                    + " · " + m.playModeText();
         }
         statusText.setTextColor(m.isPlaying() ? Theme.GREEN : Theme.TEXT_FAINT);
         statusText.setText(text);
@@ -1375,10 +1607,16 @@ public class MusicSettingsActivity extends Activity {
                 boolean paused = o.optBoolean("paused", false);
                 String name = o.optString("name", "");
                 String artist = o.optString("artist", "");
+                String pm = o.optString("playMode", "");
+                String pmText = o.optString("playModeText", "");
+                if (playModeSeg != null && pm.length() > 0) {
+                    playModeSeg.setSelected(indexOf(PLAY_MODES, pm), false);
+                }
                 statusText.setTextColor(playing ? Theme.GREEN : Theme.TEXT_DIM);
                 if (name.length() > 0 && (playing || paused)) {
                     statusText.setText((paused ? "已暂停：" : "正在播放：") + name
-                            + (artist.length() > 0 ? " - " + artist : ""));
+                            + (artist.length() > 0 ? " - " + artist : "")
+                            + (pmText.length() > 0 ? " · " + pmText : ""));
                 } else {
                     statusText.setText(o.optString("text", "未播放"));
                 }
@@ -1394,6 +1632,23 @@ public class MusicSettingsActivity extends Activity {
                 String reply = o.optString("reply", "");
                 if ("music_source_test".equals(cmd)) {
                     Toast2.show(this, reply.length() > 0 ? reply : (ok ? "音源测试通过" : "音源不可用"));
+                } else if ("music_playlist_search".equals(cmd) && playlistStatusText != null) {
+                    if (ok) {
+                        JSONArray list = o.optJSONArray("playlists");
+                        int cnt = list == null ? 0 : list.length();
+                        playlistStatusText.setTextColor(cnt > 0 ? Theme.GREEN : Theme.ORANGE);
+                        playlistStatusText.setText(cnt > 0
+                                ? "找到 " + cnt + " 个相关歌单，点击右侧「顺序」或「随机」播放"
+                                : "没有找到匹配歌单");
+                        renderPlaylistResults(list);
+                    } else {
+                        playlistStatusText.setTextColor(Theme.RED);
+                        playlistStatusText.setText(reply.length() > 0 ? reply : "歌单搜索失败");
+                        renderPlaylistResults(null);
+                    }
+                } else if ("music_playlist_play".equals(cmd) && playlistStatusText != null) {
+                    playlistStatusText.setTextColor(ok ? Theme.GREEN : Theme.RED);
+                    playlistStatusText.setText(reply.length() > 0 ? reply : (ok ? "正在播放歌单" : "歌单播放失败"));
                 } else if ("book_test".equals(cmd) && bookStatusText != null) {
                     bookStatusText.setTextColor(ok ? Theme.GREEN : Theme.RED);
                     bookStatusText.setText(reply.length() > 0 ? reply : (ok ? "连接成功" : "连接失败"));

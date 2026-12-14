@@ -6,9 +6,11 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.os.Build;
 import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -32,6 +34,7 @@ public final class ApplePlayerCard extends LinearLayout {
         void onNext();
         void onSeekBy(int deltaMs);
         void onSeekTo(int positionMs);
+        void onCyclePlayMode();
         void onStop();
         void onOpenDetail();
     }
@@ -43,9 +46,12 @@ public final class ApplePlayerCard extends LinearLayout {
     private final TextView subtitleView;
     private final GlyphButton stopBtn;
     private final MediaScrubber scrubber;
+    private final LinearLayout timesRow;
     private final TextView posView;
     private final TextView statusHintView;
     private final TextView durView;
+    private final ControlsRow controlsRow;
+    private final GlyphButton modeBtn;
     private final GlyphButton prevBtn;
     private final GlyphButton back15Btn;
     private final GlyphButton playPauseBtn;
@@ -53,9 +59,11 @@ public final class ApplePlayerCard extends LinearLayout {
     private final GlyphButton nextBtn;
 
     private Listener listener;
+    private boolean compact = false;
     private boolean lastIsBook = false;
     private boolean lastPaused = false;
     private int lastState = MusicPlayer.S_IDLE;
+    private String lastPlayMode = MusicPlayer.MODE_ORDER;
 
     public ApplePlayerCard(Context c) {
         super(c);
@@ -102,7 +110,7 @@ public final class ApplePlayerCard extends LinearLayout {
         mlp.weight = 1f;
         top.addView(metaCol, mlp);
 
-        stopBtn = new GlyphButton(c, Ui.dp(32f), IconDraw.CLOSE, false);
+        stopBtn = new GlyphButton(c, Ui.dp(30f), IconDraw.CLOSE, false);
         stopBtn.setContentDescription("停止播放");
         Ui.clickable(stopBtn, new Runnable() {
             @Override
@@ -112,7 +120,7 @@ public final class ApplePlayerCard extends LinearLayout {
                 }
             }
         });
-        LinearLayout.LayoutParams stLp = Ui.llp(Ui.dp(32f), Ui.dp(32f));
+        LinearLayout.LayoutParams stLp = Ui.llp(Ui.dp(30f), Ui.dp(30f));
         stLp.leftMargin = Ui.dp(8f);
         top.addView(stopBtn, stLp);
 
@@ -135,12 +143,12 @@ public final class ApplePlayerCard extends LinearLayout {
                 }
             }
         });
-        LinearLayout.LayoutParams scLp = Ui.llp(LayoutParams.MATCH_PARENT, Ui.dp(24f));
-        scLp.topMargin = Ui.dp(10f);
+        LinearLayout.LayoutParams scLp = Ui.llp(LayoutParams.MATCH_PARENT, Ui.dp(22f));
+        scLp.topMargin = Ui.dp(9f);
         addView(scrubber, scLp);
 
-        LinearLayout times = Ui.row(c);
-        times.setGravity(Gravity.CENTER_VERTICAL);
+        timesRow = Ui.row(c);
+        timesRow.setGravity(Gravity.CENTER_VERTICAL);
         posView = Ui.text(c, "00:00", 11.5f, Theme.TEXT_DIM, Theme.medium());
         statusHintView = Ui.text(c, "", 11f, Theme.TEXT_FAINT, Theme.regular());
         statusHintView.setGravity(Gravity.CENTER);
@@ -149,61 +157,118 @@ public final class ApplePlayerCard extends LinearLayout {
         applyTabular(posView);
         applyTabular(durView);
 
-        times.addView(posView, Ui.llp(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        timesRow.addView(posView, Ui.llp(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams shLp = Ui.llp(0, LayoutParams.WRAP_CONTENT);
         shLp.weight = 1f;
-        times.addView(statusHintView, shLp);
-        times.addView(durView, Ui.llp(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        timesRow.addView(statusHintView, shLp);
+        timesRow.addView(durView, Ui.llp(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams tRowLp = Ui.llp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         tRowLp.topMargin = Ui.dp(1f);
-        addView(times, tRowLp);
+        addView(timesRow, tRowLp);
 
-        // 3) 底部：上一首 / -15s / 播放暂停 / +15s / 下一首
-        LinearLayout controls = Ui.row(c);
-        controls.setGravity(Gravity.CENTER);
-
-        prevBtn = new GlyphButton(c, Ui.dp(38f), IconDraw.PREV_TRACK, false);
+        // 3) 底部：播放模式 / 上一首 / -15s / 播放暂停 / +15s / 下一首（按可用宽度自适应缩放，永不截断）
+        modeBtn = new GlyphButton(c, Ui.dp(34f), IconDraw.REPEAT_ALL, false);
+        modeBtn.setContentDescription("顺序播放");
+        prevBtn = new GlyphButton(c, Ui.dp(36f), IconDraw.PREV_TRACK, false);
         prevBtn.setContentDescription("上一首");
-        back15Btn = new GlyphButton(c, Ui.dp(40f), IconDraw.SEEK_BACK, false);
+        back15Btn = new GlyphButton(c, Ui.dp(38f), IconDraw.SEEK_BACK, false);
         back15Btn.setContentDescription("后退 15 秒");
-        playPauseBtn = new GlyphButton(c, Ui.dp(48f), IconDraw.PAUSE, true);
+        playPauseBtn = new GlyphButton(c, Ui.dp(46f), IconDraw.PAUSE, true);
         playPauseBtn.setContentDescription("播放或暂停");
-        fwd15Btn = new GlyphButton(c, Ui.dp(40f), IconDraw.SEEK_FWD, false);
+        fwd15Btn = new GlyphButton(c, Ui.dp(38f), IconDraw.SEEK_FWD, false);
         fwd15Btn.setContentDescription("快进 15 秒");
-        nextBtn = new GlyphButton(c, Ui.dp(38f), IconDraw.NEXT_TRACK, false);
+        nextBtn = new GlyphButton(c, Ui.dp(36f), IconDraw.NEXT_TRACK, false);
         nextBtn.setContentDescription("下一首");
 
+        Ui.clickable(modeBtn, () -> { if (listener != null) listener.onCyclePlayMode(); });
         Ui.clickable(prevBtn, () -> { if (listener != null) listener.onPrev(); });
         Ui.clickable(back15Btn, () -> { if (listener != null) listener.onSeekBy(-SEEK_STEP_MS); });
         Ui.clickable(playPauseBtn, () -> { if (listener != null) listener.onPlayPause(); });
         Ui.clickable(fwd15Btn, () -> { if (listener != null) listener.onSeekBy(SEEK_STEP_MS); });
         Ui.clickable(nextBtn, () -> { if (listener != null) listener.onNext(); });
 
-        addControlButton(controls, prevBtn, 0);
-        addControlButton(controls, back15Btn, 10f);
-        addControlButton(controls, playPauseBtn, 14f);
-        addControlButton(controls, fwd15Btn, 14f);
-        addControlButton(controls, nextBtn, 10f);
+        controlsRow = new ControlsRow(c, modeBtn, prevBtn, back15Btn, playPauseBtn, fwd15Btn, nextBtn);
 
         LinearLayout.LayoutParams cLp = Ui.llp(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        cLp.topMargin = Ui.dp(10f);
-        addView(controls, cLp);
+        cLp.topMargin = Ui.dp(8f);
+        addView(controlsRow, cLp);
 
+        applyCompactStyle();
         applyTheme();
     }
 
-    private void addControlButton(LinearLayout row, View btn, float leftGapDp) {
-        int size = ((LayoutParams) btn.getLayoutParams()) != null
-                ? btn.getLayoutParams().width
-                : Ui.dp(40f);
-        if (btn instanceof GlyphButton) {
-            size = ((GlyphButton) btn).boxSize();
+    public void setCompact(boolean on) {
+        if (compact == on) {
+            return;
         }
-        LinearLayout.LayoutParams lp = Ui.llp(size, size);
-        if (leftGapDp > 0f) {
-            lp.leftMargin = Ui.dp(leftGapDp);
+        compact = on;
+        applyCompactStyle();
+        requestLayout();
+        invalidate();
+    }
+
+    private void applyCompactStyle() {
+        if (compact) {
+            Ui.pad(this, 12f, 9f, 12f, 9f);
+            Ui.pad(badgeView, 6f, 2f, 6f, 2f);
+            badgeView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(10f));
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(14f));
+            subtitleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(11.5f));
+            stopBtn.setPreferredSize(Ui.dp(26f));
+            ViewGroup.LayoutParams stLp = stopBtn.getLayoutParams();
+            if (stLp != null) {
+                stLp.width = Ui.dp(26f);
+                stLp.height = Ui.dp(26f);
+                stopBtn.setLayoutParams(stLp);
+            }
+            LinearLayout.LayoutParams scLp = (LinearLayout.LayoutParams) scrubber.getLayoutParams();
+            if (scLp != null) {
+                scLp.height = Ui.dp(17f);
+                scLp.topMargin = Ui.dp(5f);
+                scrubber.setLayoutParams(scLp);
+            }
+            posView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(10.5f));
+            statusHintView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(10f));
+            durView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(10.5f));
+            LinearLayout.LayoutParams cLp = (LinearLayout.LayoutParams) controlsRow.getLayoutParams();
+            if (cLp != null) {
+                cLp.topMargin = Ui.dp(4f);
+                controlsRow.setLayoutParams(cLp);
+            }
+            controlsRow.setDesired(
+                    new int[]{Ui.dp(28f), Ui.dp(30f), Ui.dp(32f), Ui.dp(38f), Ui.dp(32f), Ui.dp(30f)},
+                    new int[]{Ui.dp(5f), Ui.dp(6f), Ui.dp(8f), Ui.dp(8f), Ui.dp(6f)});
+        } else {
+            Ui.pad(this, 16f, 13f, 16f, 13f);
+            Ui.pad(badgeView, 8f, 3f, 8f, 3f);
+            badgeView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(Theme.T_TINY));
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(16f));
+            subtitleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(12.5f));
+            stopBtn.setPreferredSize(Ui.dp(30f));
+            ViewGroup.LayoutParams stLp = stopBtn.getLayoutParams();
+            if (stLp != null) {
+                stLp.width = Ui.dp(30f);
+                stLp.height = Ui.dp(30f);
+                stopBtn.setLayoutParams(stLp);
+            }
+            LinearLayout.LayoutParams scLp = (LinearLayout.LayoutParams) scrubber.getLayoutParams();
+            if (scLp != null) {
+                scLp.height = Ui.dp(22f);
+                scLp.topMargin = Ui.dp(9f);
+                scrubber.setLayoutParams(scLp);
+            }
+            posView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(11.5f));
+            statusHintView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(11f));
+            durView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(11.5f));
+            LinearLayout.LayoutParams cLp = (LinearLayout.LayoutParams) controlsRow.getLayoutParams();
+            if (cLp != null) {
+                cLp.topMargin = Ui.dp(8f);
+                controlsRow.setLayoutParams(cLp);
+            }
+            controlsRow.setDesired(
+                    new int[]{Ui.dp(34f), Ui.dp(36f), Ui.dp(38f), Ui.dp(46f), Ui.dp(38f), Ui.dp(36f)},
+                    new int[]{Ui.dp(8f), Ui.dp(8f), Ui.dp(12f), Ui.dp(12f), Ui.dp(8f)});
         }
-        row.addView(btn, lp);
     }
 
     public void setListener(Listener listener) {
@@ -218,9 +283,11 @@ public final class ApplePlayerCard extends LinearLayout {
         lastState = mp.state();
         lastPaused = mp.isPaused();
         lastIsBook = mp.isPictureBook();
+        lastPlayMode = mp.playMode();
 
         String name = mp.currentName();
         String artist = mp.currentArtist();
+        String plName = mp.playlistName();
         int idx = mp.queueIndex();
         int tot = mp.queueTotal();
         String stateText = mp.stateText();
@@ -229,7 +296,7 @@ public final class ApplePlayerCard extends LinearLayout {
             setVisibility(View.VISIBLE);
         }
 
-        badgeView.setText(lastIsBook ? "绘本" : "音乐");
+        badgeView.setText(lastIsBook ? "绘本" : (plName.length() > 0 ? "歌单" : "音乐"));
         updateAccentColors();
 
         String displayTitle = name != null && name.length() > 0 ? name : stateText;
@@ -240,6 +307,12 @@ public final class ApplePlayerCard extends LinearLayout {
         StringBuilder sub = new StringBuilder();
         if (artist != null && artist.length() > 0) {
             sub.append(artist);
+        }
+        if (plName != null && plName.length() > 0) {
+            if (sub.length() > 0) {
+                sub.append(" · ");
+            }
+            sub.append("《").append(plName).append("》");
         }
         if (tot > 1 && idx > 0) {
             if (sub.length() > 0) {
@@ -255,12 +328,27 @@ public final class ApplePlayerCard extends LinearLayout {
         subtitleView.setText(sub.toString());
 
         playPauseBtn.setIcon(lastPaused ? IconDraw.PLAY : IconDraw.PAUSE);
+        if (MusicPlayer.MODE_SINGLE.equals(lastPlayMode)) {
+            modeBtn.setIcon(IconDraw.REPEAT_ONE);
+            modeBtn.setActive(true);
+            modeBtn.setContentDescription("单曲循环");
+        } else if (MusicPlayer.MODE_SHUFFLE.equals(lastPlayMode)) {
+            modeBtn.setIcon(IconDraw.SHUFFLE);
+            modeBtn.setActive(true);
+            modeBtn.setContentDescription("随机播放");
+        } else {
+            modeBtn.setIcon(IconDraw.REPEAT_ALL);
+            modeBtn.setActive(false);
+            modeBtn.setContentDescription("顺序播放");
+        }
 
         if (lastState == MusicPlayer.S_SEARCHING || lastState == MusicPlayer.S_RESOLVING
                 || lastState == MusicPlayer.S_PREPARING) {
             statusHintView.setText(stateText);
         } else if (lastPaused) {
             statusHintView.setText("已暂停");
+        } else if (!MusicPlayer.MODE_ORDER.equals(lastPlayMode)) {
+            statusHintView.setText(mp.playModeText());
         } else {
             statusHintView.setText("");
         }
@@ -292,6 +380,7 @@ public final class ApplePlayerCard extends LinearLayout {
         durView.setTextColor(Theme.TEXT_DIM);
 
         stopBtn.refreshTheme();
+        modeBtn.refreshTheme();
         prevBtn.refreshTheme();
         back15Btn.refreshTheme();
         playPauseBtn.refreshTheme();
@@ -329,14 +418,153 @@ public final class ApplePlayerCard extends LinearLayout {
         }
     }
 
+    /** 根据可用宽度等比缩放按钮尺寸与间距，保证所有控制按钮在窄左栏中也完整不截断。 */
+    static int[] computeScaledSizes(int availW, int[] desiredSizes, int[] desiredGaps) {
+        int n = desiredSizes.length;
+        int m = desiredGaps.length;
+        int[] out = new int[n + m];
+        int totalDesired = 0;
+        for (int s : desiredSizes) {
+            totalDesired += Math.max(0, s);
+        }
+        for (int g : desiredGaps) {
+            totalDesired += Math.max(0, g);
+        }
+        float scale = (availW > 0 && totalDesired > availW)
+                ? Math.max(0.45f, availW / (float) totalDesired)
+                : 1f;
+        int sum = 0;
+        for (int i = 0; i < n; i++) {
+            out[i] = Math.max(1, Math.round(desiredSizes[i] * scale));
+            sum += out[i];
+        }
+        for (int i = 0; i < m; i++) {
+            out[n + i] = desiredGaps[i] <= 0 ? 0 : Math.max(1, Math.round(desiredGaps[i] * scale));
+            sum += out[n + i];
+        }
+        // 消除四舍五入可能产生的 1~3px 溢出
+        if (availW > 0) {
+            int guard = 0;
+            while (sum > availW && guard++ < 64) {
+                boolean shrunk = false;
+                for (int i = 0; i < m && sum > availW; i++) {
+                    if (out[n + i] > 1) {
+                        out[n + i]--;
+                        sum--;
+                        shrunk = true;
+                    }
+                }
+                for (int i = 0; i < n && sum > availW; i++) {
+                    if (out[i] > 12) {
+                        out[i]--;
+                        sum--;
+                        shrunk = true;
+                    }
+                }
+                if (!shrunk) {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static final class ControlsRow extends ViewGroup {
+        private final View[] buttons;
+        private int[] desiredSizes;
+        private int[] desiredGaps;
+        private int[] curSizes;
+        private int[] curGaps;
+
+        ControlsRow(Context c, View... buttons) {
+            super(c);
+            this.buttons = buttons;
+            this.desiredSizes = new int[buttons.length];
+            this.curSizes = new int[buttons.length];
+            this.desiredGaps = new int[Math.max(0, buttons.length - 1)];
+            this.curGaps = new int[Math.max(0, buttons.length - 1)];
+            for (View b : buttons) {
+                addView(b);
+            }
+        }
+
+        void setDesired(int[] sizes, int[] gaps) {
+            this.desiredSizes = sizes;
+            this.desiredGaps = gaps;
+            requestLayout();
+        }
+
+        @Override
+        protected void onMeasure(int wSpec, int hSpec) {
+            int wMode = MeasureSpec.getMode(wSpec);
+            int wSize = MeasureSpec.getSize(wSpec);
+            int availW = (wMode != MeasureSpec.UNSPECIFIED && wSize > 0)
+                    ? Math.max(0, wSize - getPaddingLeft() - getPaddingRight())
+                    : 0;
+            int[] packed = computeScaledSizes(availW, desiredSizes, desiredGaps);
+            int n = buttons.length;
+            int maxH = 0;
+            int totalW = 0;
+            for (int i = 0; i < n; i++) {
+                curSizes[i] = packed[i];
+                totalW += curSizes[i];
+                if (curSizes[i] > maxH) {
+                    maxH = curSizes[i];
+                }
+                int exact = MeasureSpec.makeMeasureSpec(curSizes[i], MeasureSpec.EXACTLY);
+                buttons[i].measure(exact, exact);
+            }
+            for (int i = 0; i < curGaps.length; i++) {
+                curGaps[i] = packed[n + i];
+                totalW += curGaps[i];
+            }
+            int wantW = totalW + getPaddingLeft() + getPaddingRight();
+            int wantH = maxH + getPaddingTop() + getPaddingBottom();
+            int measuredW = wMode == MeasureSpec.EXACTLY ? wSize
+                    : (wMode == MeasureSpec.AT_MOST ? Math.max(wantW, Math.min(wSize, wantW)) : wantW);
+            if (wMode != MeasureSpec.UNSPECIFIED && measuredW < wSize) {
+                measuredW = wSize;
+            }
+            setMeasuredDimension(measuredW, resolveSize(wantH, hSpec));
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int n = buttons.length;
+            if (n == 0) {
+                return;
+            }
+            int contentW = 0;
+            for (int i = 0; i < n; i++) {
+                contentW += curSizes[i];
+                if (i < curGaps.length) {
+                    contentW += curGaps[i];
+                }
+            }
+            int innerW = (r - l) - getPaddingLeft() - getPaddingRight();
+            int innerH = (b - t) - getPaddingTop() - getPaddingBottom();
+            int x = getPaddingLeft() + Math.max(0, (innerW - contentW) / 2);
+            for (int i = 0; i < n; i++) {
+                int s = curSizes[i];
+                int top = getPaddingTop() + Math.max(0, (innerH - s) / 2);
+                buttons[i].layout(x, top, x + s, top + s);
+                x += s;
+                if (i < curGaps.length) {
+                    x += curGaps[i];
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- 内置苹果风按钮
 
     private static final class GlyphButton extends View {
-        private final int sizePx;
+        private int sizePx;
         private final boolean primary;
         private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private int icon;
         private boolean pressed;
+        private boolean active;
 
         GlyphButton(Context c, int sizePx, int icon, boolean primary) {
             super(c);
@@ -346,13 +574,24 @@ public final class ApplePlayerCard extends LinearLayout {
             setClickable(true);
         }
 
-        int boxSize() {
-            return sizePx;
+        void setPreferredSize(int sizePx) {
+            if (this.sizePx != sizePx) {
+                this.sizePx = sizePx;
+                requestLayout();
+                invalidate();
+            }
         }
 
         void setIcon(int icon) {
             if (this.icon != icon) {
                 this.icon = icon;
+                invalidate();
+            }
+        }
+
+        void setActive(boolean active) {
+            if (this.active != active) {
+                this.active = active;
                 invalidate();
             }
         }
@@ -375,23 +614,36 @@ public final class ApplePlayerCard extends LinearLayout {
 
         @Override
         protected void onMeasure(int wSpec, int hSpec) {
-            setMeasuredDimension(sizePx, sizePx);
+            int wMode = MeasureSpec.getMode(wSpec);
+            int wSize = MeasureSpec.getSize(wSpec);
+            int hMode = MeasureSpec.getMode(hSpec);
+            int hSize = MeasureSpec.getSize(hSpec);
+            int w = wMode == MeasureSpec.EXACTLY ? wSize : sizePx;
+            int h = hMode == MeasureSpec.EXACTLY ? hSize : sizePx;
+            setMeasuredDimension(w, h);
         }
 
         @Override
         protected void onDraw(Canvas c) {
-            float r = Math.min(getWidth(), getHeight()) * 0.5f;
+            int box = Math.min(getWidth(), getHeight());
+            if (box <= 0) {
+                return;
+            }
+            float r = box * 0.5f;
             float cx = getWidth() * 0.5f;
             float cy = getHeight() * 0.5f;
             if (primary) {
                 bgPaint.setColor(pressed ? Theme.mix(Theme.TEXT, Theme.CARD, 0.25f) : Theme.TEXT);
-                c.drawCircle(cx, cy, r - Theme.dp(1f), bgPaint);
-                IconDraw.draw(c, icon, cx, cy, sizePx * 0.44f, Theme.BG, 1.55f);
+                c.drawCircle(cx, cy, Math.max(1f, r - Theme.dp(1f)), bgPaint);
+                IconDraw.draw(c, icon, cx, cy, box * 0.46f, Theme.BG, 1.55f);
             } else {
-                int baseBg = Theme.alpha(Theme.CONTROL_BG, Theme.isDark() ? 0.72f : 0.85f);
+                int baseBg = active
+                        ? Theme.alpha(Theme.ACCENT, 0.22f)
+                        : Theme.alpha(Theme.CONTROL_BG, Theme.isDark() ? 0.72f : 0.85f);
+                int iconColor = active ? Theme.ACCENT : Theme.TEXT;
                 bgPaint.setColor(pressed ? Theme.CARD_PRESS : baseBg);
-                c.drawCircle(cx, cy, r - Theme.dp(1f), bgPaint);
-                IconDraw.draw(c, icon, cx, cy, sizePx * 0.46f, Theme.TEXT, 1.55f);
+                c.drawCircle(cx, cy, Math.max(1f, r - Theme.dp(1f)), bgPaint);
+                IconDraw.draw(c, icon, cx, cy, box * 0.48f, iconColor, 1.55f);
             }
         }
     }

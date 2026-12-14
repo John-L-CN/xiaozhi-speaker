@@ -408,26 +408,36 @@ public class HomeActivity extends Activity {
             stageContainer.setGravity(Gravity.CENTER_VERTICAL);
             if (mode == L_IDLE) {
                 clock.setCompact(false);
+                restoreClockFlowLayout();
                 LinearLayout.LayoutParams lLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.MATCH_PARENT);
                 leftPane.setLayoutParams(lLp);
+                leftPane.setGravity(Gravity.CENTER);
                 rightPane.setVisibility(View.GONE);
             } else if (mode == L_LAND_BOTH) {
                 clock.setCompact(true);
+                applePlayer.setCompact(true);
                 LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
-                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.45f);
+                        0, LinearLayout.LayoutParams.MATCH_PARENT, 0.46f);
                 lLp.rightMargin = Ui.dp(14f);
                 leftPane.setLayoutParams(lLp);
+                leftPane.setGravity(Gravity.CENTER_HORIZONTAL);
 
-                int pW = Math.min(Math.round(w * 0.43f), Ui.dp(440f));
-                LinearLayout.LayoutParams pLp = Ui.llp(pW, LinearLayout.LayoutParams.WRAP_CONTENT);
+                // 时钟占剩余垂直空间（ClockView 会按受限高度自动等比缩字号），保证上方时钟与下方播控卡片绝不上下截断
+                LinearLayout.LayoutParams clkLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, 0, 1f);
+                clkLp.gravity = Gravity.CENTER_HORIZONTAL;
+                clock.setLayoutParams(clkLp);
+
+                LinearLayout.LayoutParams pLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
                 pLp.gravity = Gravity.CENTER_HORIZONTAL;
-                pLp.topMargin = Ui.dp(10f);
+                pLp.topMargin = Ui.dp(6f);
                 applePlayer.setLayoutParams(pLp);
 
                 rightPane.setVisibility(View.VISIBLE);
                 LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-                        0, LinearLayout.LayoutParams.MATCH_PARENT, 0.55f);
+                        0, LinearLayout.LayoutParams.MATCH_PARENT, 0.54f);
                 rightPane.setLayoutParams(rLp);
 
                 LinearLayout.LayoutParams cLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
@@ -435,10 +445,13 @@ public class HomeActivity extends Activity {
                 captions.setLayoutParams(cLp);
             } else if (mode == L_LAND_PLAYER) {
                 clock.setCompact(h < Ui.dp(500));
+                applePlayer.setCompact(false);
+                restoreClockFlowLayout();
                 LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.43f);
                 lLp.rightMargin = Ui.dp(16f);
                 leftPane.setLayoutParams(lLp);
+                leftPane.setGravity(Gravity.CENTER);
 
                 rightPane.setVisibility(View.VISIBLE);
                 LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
@@ -451,10 +464,12 @@ public class HomeActivity extends Activity {
                 applePlayer.setLayoutParams(pLp);
             } else {
                 clock.setCompact(false);
+                restoreClockFlowLayout();
                 LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.42f);
                 lLp.rightMargin = Ui.dp(16f);
                 leftPane.setLayoutParams(lLp);
+                leftPane.setGravity(Gravity.CENTER);
 
                 rightPane.setVisibility(View.VISIBLE);
                 LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
@@ -470,13 +485,18 @@ public class HomeActivity extends Activity {
             stageContainer.setGravity(Gravity.CENTER_HORIZONTAL);
             if (mode == L_IDLE) {
                 clock.setCompact(false);
+                restoreClockFlowLayout();
                 leftPane.setLayoutParams(Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.MATCH_PARENT));
+                leftPane.setGravity(Gravity.CENTER);
                 rightPane.setVisibility(View.GONE);
             } else {
                 clock.setCompact(true);
+                applePlayer.setCompact(h < Ui.dp(640));
+                restoreClockFlowLayout();
                 leftPane.setLayoutParams(Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT));
+                leftPane.setGravity(Gravity.CENTER);
                 int pW = Math.min(Math.round(w * 0.94f), Ui.dp(520f));
                 LinearLayout.LayoutParams pLp = Ui.llp(pW, LinearLayout.LayoutParams.WRAP_CONTENT);
                 pLp.gravity = Gravity.CENTER_HORIZONTAL;
@@ -497,6 +517,17 @@ public class HomeActivity extends Activity {
                 }
             }
         }
+    }
+
+    private void restoreClockFlowLayout() {
+        if (clock == null) {
+            return;
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        clock.setLayoutParams(lp);
+        clock.setPlacement(Prefs.getString(this, "ui.clockAlign", "center"),
+                Prefs.getInt(this, "ui.clockOffsetY", 0));
     }
 
     private void buildOverlay(int w) {
@@ -733,6 +764,14 @@ public class HomeActivity extends Activity {
             @Override
             public void onSeekTo(int positionMs) {
                 MusicPlayer.get(HomeActivity.this).seekTo(positionMs);
+                syncNowPlaying();
+            }
+
+            @Override
+            public void onCyclePlayMode() {
+                MusicPlayer mp = MusicPlayer.get(HomeActivity.this);
+                mp.cyclePlayMode();
+                Toast2.show(HomeActivity.this, "播放模式：" + mp.playModeText());
                 syncNowPlaying();
             }
 

@@ -118,7 +118,7 @@ fn tool_specs(audio: &Arc<Mutex<AudioPath>>) -> Value {
         }),
         json!({
             "name": "self.music.play",
-            "description": "通过洛雪音乐接口搜索并播放歌曲。可传歌名或关键词与可选歌手名",
+            "description": "通过洛雪音乐接口搜索并播放歌曲。可传歌名、歌手名，以及 play_mode（如需单曲循环/循环播放某首歌请传 single）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -129,21 +129,84 @@ fn tool_specs(audio: &Arc<Mutex<AudioPath>>) -> Value {
                     "artist": {
                         "type": "string",
                         "description": "可选歌手名"
+                    },
+                    "play_mode": {
+                        "type": "string",
+                        "enum": ["order", "single", "shuffle"],
+                        "description": "播放模式：order 顺序播放，single 单曲循环（循环播放某首歌时必传），shuffle 随机播放"
                     }
                 },
                 "required": ["keyword"]
             }
         }),
         json!({
+            "name": "self.music.search_playlists",
+            "description": "按关键词模糊搜索音乐歌单（如睡前、助眠、放松、跑步、开车、学习、经典老歌等），返回最多 5 个编号歌单并缓存在音箱本地。拿到结果后，请向用户简洁播报这些歌单的编号与名称，并询问用户想播放哪一个；等用户选择后再调用 self.music.play_playlist。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "歌单主题、场景、心情或关键词，支持模糊搜索，例如：睡前、助眠、开车、老歌"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "返回歌单数量，默认 5"
+                    },
+                    "source": {
+                        "type": "string",
+                        "enum": ["all", "tx", "wy", "kw", "kg"],
+                        "description": "可选指定平台，默认 all 多平台聚合模糊匹配"
+                    }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "self.music.play_playlist",
+            "description": "播放指定歌单内的歌曲，支持顺序播放（order）或随机播放（shuffle）。可传 index（最近一次 search_playlists 返回的 1~5 编号）、playlist_id + source，或直接传 keyword 模糊匹配并播放。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "index": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "最近一次 search_playlists 返回的歌单序号（从 1 开始）"
+                    },
+                    "playlist_id": {
+                        "type": "string",
+                        "description": "可选歌单 ID（需搭配 source）"
+                    },
+                    "source": {
+                        "type": "string",
+                        "enum": ["tx", "wy", "kw", "kg"],
+                        "description": "可选歌单所属平台"
+                    },
+                    "keyword": {
+                        "type": "string",
+                        "description": "可选歌单名称或主题模糊关键词"
+                    },
+                    "play_mode": {
+                        "type": "string",
+                        "enum": ["order", "shuffle", "single"],
+                        "description": "播放模式：order 顺序播放（默认），shuffle 随机播放，single 单曲循环"
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "self.music.control",
-            "description": "控制音箱当前音乐/绘本播放：暂停、继续、上一首/上一集、下一首/下一集或停止",
+            "description": "控制音箱当前音乐/歌单/绘本播放：暂停、继续、上一首/上一集、下一首/下一集、停止，或切换播放模式（loop_single 单曲循环、loop_order 顺序播放/取消循环、shuffle 随机播放）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["pause", "resume", "prev", "next", "stop"],
-                        "description": "控制动作"
+                        "enum": ["pause", "resume", "prev", "next", "stop", "loop_single", "loop_order", "shuffle"],
+                        "description": "控制动作或播放模式"
                     }
                 },
                 "required": ["action"]
@@ -289,6 +352,18 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
             } else {
                 kw
             };
+            let req_mode = {
+                let raw_m = pick_str(&args, &["play_mode", "playMode", "mode", "loop_mode"]);
+                if let Some(m) = music::normalize_play_mode(&raw_m) {
+                    m.to_string()
+                } else if args.get("loop").and_then(|x| x.as_bool()) == Some(true)
+                    || args.get("single_loop").and_then(|x| x.as_bool()) == Some(true)
+                {
+                    "single".to_string()
+                } else {
+                    String::new()
+                }
+            };
             let music_cfg = { audio.lock().unwrap().cfg.music.clone() };
             if !music_cfg.ready() {
                 shared.push_event(Event::error(
@@ -339,6 +414,8 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
                         url: res.url,
                         tracks: res.tracks,
                         switched_source_id: switched_id,
+                        play_mode: req_mode.clone(),
+                        playlist_name: String::new(),
                     });
                     tool_result(
                         json!({
@@ -346,8 +423,171 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
                             "name": tname,
                             "artist": tartist,
                             "source": tsrc,
+                            "play_mode": if req_mode.is_empty() { "order" } else { &req_mode },
                             "sourceName": res.used_source_name,
-                            "message": format!("已找到并准备播放 {}", display)
+                            "message": if req_mode == "single" {
+                                format!("已找到并准备单曲循环播放 {}", display)
+                            } else {
+                                format!("已找到并准备播放 {}", display)
+                            }
+                        }),
+                        false,
+                    )
+                }
+                Err(e) => {
+                    shared.push_event(Event::error("music", &e));
+                    tool_result(json!({ "ok": false, "error": e }), true)
+                }
+            }
+        }
+        "self.music.search_playlists" => {
+            let query = pick_str(&args, &["query", "keyword", "q", "tag", "topic"]);
+            let limit = args.get("limit").and_then(|x| x.as_u64()).unwrap_or(5).clamp(1, 10) as usize;
+            let mut music_cfg = { audio.lock().unwrap().cfg.music.clone() };
+            let req_src = pick_str(&args, &["source"]);
+            if let Some(norm) = music::normalize_source_code(&req_src) {
+                music_cfg.source = norm.to_string();
+            }
+            if query.is_empty() {
+                return tool_result(
+                    json!({ "ok": false, "error": "请提供歌单搜索关键词，如睡前、助眠、跑步或老歌" }),
+                    true,
+                );
+            }
+            match music::search_playlists_fuzzy(&music_cfg, &query, limit) {
+                Ok(list) => {
+                    audio.lock().unwrap().last_playlists = list.clone();
+                    let numbered: Vec<Value> = list
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            json!({
+                                "index": i + 1,
+                                "id": p.id,
+                                "source": p.source,
+                                "name": p.name,
+                                "author": p.author,
+                                "trackCount": p.track_count,
+                                "playCount": p.play_count,
+                                "desc": p.desc
+                            })
+                        })
+                        .collect();
+                    tool_result(
+                        json!({
+                            "ok": true,
+                            "query": query,
+                            "count": numbered.len(),
+                            "playlists": numbered,
+                            "hint": "请向用户简洁播报以上歌单的编号（第1个到第N个）和名称，并询问想播放哪一个，等用户回答后调用 self.music.play_playlist"
+                        }),
+                        false,
+                    )
+                }
+                Err(e) => {
+                    shared.push_event(Event::error("music", &e));
+                    tool_result(json!({ "ok": false, "error": e }), true)
+                }
+            }
+        }
+        "self.music.play_playlist" => {
+            let (music_cfg, cache) = {
+                let a = audio.lock().unwrap();
+                (a.cfg.music.clone(), a.last_playlists.clone())
+            };
+            if !music_cfg.ready() {
+                return tool_result(
+                    json!({ "ok": false, "error": "音箱尚未配置可用的音乐源" }),
+                    true,
+                );
+            }
+            let pid = pick_str(&args, &["playlist_id", "playlistId", "id"]);
+            let psrc = pick_str(&args, &["source"]);
+            let kw = pick_str(&args, &["keyword", "query", "name", "q"]);
+            let idx = args.get("index").and_then(|x| x.as_u64()).map(|n| n as u32);
+            let raw_mode = pick_str(&args, &["play_mode", "playMode", "mode"]);
+            let mode = music::normalize_play_mode(&raw_mode).unwrap_or("order").to_string();
+
+            let target = if !pid.is_empty() && !psrc.is_empty() {
+                let cached = cache
+                    .iter()
+                    .find(|p| p.id == pid && p.source.eq_ignore_ascii_case(&psrc));
+                Ok(music::Playlist {
+                    id: pid,
+                    source: music::normalize_source_code(&psrc).unwrap_or(&psrc).to_string(),
+                    name: cached.map(|c| c.name.clone()).unwrap_or_else(|| {
+                        if kw.is_empty() { "精选歌单".into() } else { kw.clone() }
+                    }),
+                    author: cached.map(|c| c.author.clone()).unwrap_or_default(),
+                    track_count: cached.map(|c| c.track_count).unwrap_or(0),
+                    play_count: cached.map(|c| c.play_count).unwrap_or(0),
+                    desc: cached.map(|c| c.desc.clone()).unwrap_or_default(),
+                })
+            } else if let Some(found) = music::match_cached_playlist(&cache, idx, &kw) {
+                Ok(found)
+            } else if let Some(n) = idx {
+                Err(if cache.is_empty() {
+                    "当前还没有搜索过歌单，请先调用 self.music.search_playlists 搜索歌单".into()
+                } else {
+                    format!("上次搜索共 {} 个歌单，没有第 {} 个", cache.len(), n)
+                })
+            } else if !kw.is_empty() {
+                match music::search_playlists_fuzzy(&music_cfg, &kw, 5) {
+                    Ok(list) => {
+                        audio.lock().unwrap().last_playlists = list.clone();
+                        list.into_iter()
+                            .next()
+                            .ok_or_else(|| format!("未找到「{}」相关歌单", kw))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Err("请提供歌单序号 index、playlist_id 或关键词 keyword".into())
+            };
+
+            let playlist = match target {
+                Ok(p) => p,
+                Err(e) => return tool_result(json!({ "ok": false, "error": e }), true),
+            };
+            match music::play_playlist_with_failover(&music_cfg, &playlist, &mode) {
+                Ok(res) => {
+                    let switched_id = if res.switched {
+                        res.used_source_id.clone()
+                    } else {
+                        String::new()
+                    };
+                    {
+                        let mut a = audio.lock().unwrap();
+                        if res.switched {
+                            a.cfg.music.active_source_id = res.used_source_id.clone();
+                            a.cfg.music.sync_legacy_from_active();
+                        }
+                        a.end_after_playback = true;
+                    }
+                    let first_display = res.track.display();
+                    let first_name = res.track.name.clone();
+                    let first_artist = res.track.artist.clone();
+                    let pl_name = res.playlist.name.clone();
+                    let total = res.tracks.len();
+                    shared.push_event(Event::MusicPlay {
+                        track: res.track,
+                        url: res.url,
+                        tracks: res.tracks,
+                        switched_source_id: switched_id,
+                        play_mode: res.play_mode.clone(),
+                        playlist_name: pl_name.clone(),
+                    });
+                    tool_result(
+                        json!({
+                            "ok": true,
+                            "playlistName": pl_name,
+                            "playMode": res.play_mode,
+                            "totalTracks": total,
+                            "firstTrack": first_name,
+                            "artist": first_artist,
+                            "message": format!("即将{}歌单《{}》（共 {} 首），首播 {}",
+                                if res.play_mode == "shuffle" { "随机播放" } else if res.play_mode == "single" { "单曲循环" } else { "顺序播放" },
+                                pl_name, total, first_display)
                         }),
                         false,
                     )
@@ -384,6 +624,8 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
                 url,
                 tracks: vec![track],
                 switched_source_id: String::new(),
+                play_mode: String::new(),
+                playlist_name: String::new(),
             });
             tool_result(
                 json!({
@@ -430,6 +672,8 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
                         url: r.url,
                         tracks: r.tracks,
                         switched_source_id: String::new(),
+                        play_mode: String::new(),
+                        playlist_name: String::new(),
                     });
                     tool_result(
                         json!({
@@ -473,12 +717,21 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
         }
         "self.music.control" => {
             let action = pick_str(&args, &["action"]);
-            let intent_name = match action.as_str() {
-                "pause" => "musicPause",
-                "resume" | "play" => "musicResume",
-                "prev" | "previous" => "musicPrev",
-                "next" | "skip" => "musicNext",
-                "stop" => "musicStop",
+            let skill_payload = match action.as_str() {
+                "pause" => json!({ "intent": "musicPause", "silent": true }),
+                "resume" | "play" => json!({ "intent": "musicResume", "silent": true }),
+                "prev" | "previous" => json!({ "intent": "musicPrev", "silent": true }),
+                "next" | "skip" => json!({ "intent": "musicNext", "silent": true }),
+                "stop" => json!({ "intent": "musicStop", "silent": true }),
+                "loop_single" | "single" | "repeat_one" => {
+                    json!({ "intent": "musicPlayMode", "mode": "single", "silent": true })
+                }
+                "loop_order" | "order" | "repeat_all" => {
+                    json!({ "intent": "musicPlayMode", "mode": "order", "silent": true })
+                }
+                "shuffle" | "random" => {
+                    json!({ "intent": "musicPlayMode", "mode": "shuffle", "silent": true })
+                }
                 _ => {
                     return tool_result(
                         json!({ "ok": false, "error": format!("不支持的音乐控制动作: {}", action) }),
@@ -487,7 +740,7 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
                 }
             };
             shared.push_event(Event::Skill {
-                intent: json!({ "intent": intent_name, "silent": true }),
+                intent: skill_payload,
             });
             tool_result(json!({ "ok": true, "action": action }), false)
         }
@@ -566,10 +819,28 @@ mod tests {
         let vl: Value = serde_json::from_str(&list).unwrap();
         let tools = vl["payload"]["result"]["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "self.music.play"));
+        assert!(tools.iter().any(|t| t["name"] == "self.music.search_playlists"));
+        assert!(tools.iter().any(|t| t["name"] == "self.music.play_playlist"));
         assert!(tools.iter().any(|t| t["name"] == "self.music.control"));
         assert!(tools.iter().any(|t| t["name"] == "self.audio_speaker.set_volume"));
         assert!(tools.iter().any(|t| t["name"] == "self.audio.play_url"));
         assert!(!tools.iter().any(|t| t["name"] == "self.book.play"));
+
+        let ctrl_loop = handle(
+            &s,
+            &a,
+            "sess-1",
+            &json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"self.music.control","arguments":{"action":"loop_single"}}}),
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&ctrl_loop).unwrap()["payload"]["result"]["isError"], false);
+        match s.poll_event() {
+            Some(Event::Skill { intent }) => {
+                assert_eq!(intent["intent"], "musicPlayMode");
+                assert_eq!(intent["mode"], "single");
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
 
         a.lock().unwrap().cfg.book = book::BookConfig {
             enabled: true,
