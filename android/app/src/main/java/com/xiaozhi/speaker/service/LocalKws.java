@@ -1,7 +1,6 @@
 package com.xiaozhi.speaker.service;
 
 import android.content.Context;
-import android.util.Log;
 
 import com.k2fsa.sherpa.onnx.FeatureConfig;
 import com.k2fsa.sherpa.onnx.KeywordSpotter;
@@ -13,6 +12,7 @@ import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig;
 import com.k2fsa.sherpa.onnx.SherpaNative;
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -227,7 +227,7 @@ public final class LocalKws {
                     KeywordSpotterResult r = k.getResult(s);
                     String hit = r == null || r.keyword == null ? "" : r.keyword.trim();
                     if (hit.length() > 0) {
-                        Log.i(TAG, "raw hit=" + hit);
+                        Logs.i(TAG, "raw hit=" + hit);
                         k.reset(s);
                         long now = android.os.SystemClock.elapsedRealtime();
                         if (now - lastHitAtMs >= HIT_COOLDOWN_MS) {
@@ -240,7 +240,7 @@ public final class LocalKws {
                 }
             }
         } catch (Throwable t) {
-            Log.w(TAG, "kws feed failed", t);
+            Logs.w(TAG, "kws feed failed", t);
             setUnavailable("唤醒引擎运行时异常：" + t.getClass().getSimpleName());
         }
         return null;
@@ -266,12 +266,12 @@ public final class LocalKws {
     /** 调试/测试用：临时只让外部喂帧（不打断音频线程的其它逻辑）。 */
     public void setPaused(boolean p) {
         paused = p;
-        Log.i(TAG, "mic feed paused=" + p);
+        Logs.i(TAG, "mic feed paused=" + p);
     }
 
     /** 把一次命中发给核心（唤醒 / 唤醒词打断由核心仲裁）。 */
     public void dispatchHit(String hit) {
-        Log.i(TAG, "wake hit: " + hit);
+        Logs.i(TAG, "wake hit: " + hit);
         try {
             JSONObject j = new JSONObject();
             j.put("cmd", "wake_hit");
@@ -279,7 +279,7 @@ public final class LocalKws {
             j.put("score", 1.0);
             CoreBridge.request(j.toString());
         } catch (Throwable t) {
-            Log.w(TAG, "dispatch wake_hit failed", t);
+            Logs.w(TAG, "dispatch wake_hit failed", t);
         }
     }
 
@@ -305,7 +305,7 @@ public final class LocalKws {
             String wordsInput = wordsInput(c);
             WakeWords.Built built = WakeWords.build(wordsInput, tokens);
             for (String w : built.warnings) {
-                Log.i(TAG, w);
+                Logs.i(TAG, w);
             }
 
             boolean sameModel = spotter != null && stream != null;
@@ -350,7 +350,7 @@ public final class LocalKws {
             }
         } catch (Throwable t) {
             why = describe(t);
-            Log.w(TAG, "local kws unavailable: " + why, t);
+            Logs.w(TAG, "local kws unavailable: " + why, t);
         }
 
         synchronized (lock) {
@@ -359,7 +359,7 @@ public final class LocalKws {
             if (ok) {
                 ready = true;
                 reason = "";
-                Log.i(TAG, "kws ready: " + activeWords + " threshold=" + threshold);
+                Logs.i(TAG, "kws ready: " + activeWords + " threshold=" + threshold);
             } else {
                 ready = false;
                 if (spotter == null) {
@@ -433,7 +433,7 @@ public final class LocalKws {
             copyAsset(c, ASSET_DIR + "/" + n, out);
         }
         writeFile(marker, MARKER_VALUE);
-        Log.i(TAG, "kws model installed to " + dir);
+        Logs.i(TAG, "kws model installed to " + dir);
         return dir;
     }
 
@@ -533,7 +533,7 @@ public final class LocalKws {
             j.put("words", activeWords());
             CoreBridge.request(j.toString());
         } catch (Throwable t) {
-            Log.w(TAG, "report kws_ready failed", t);
+            Logs.w(TAG, "report kws_ready failed", t);
             reported = -1;
         }
     }

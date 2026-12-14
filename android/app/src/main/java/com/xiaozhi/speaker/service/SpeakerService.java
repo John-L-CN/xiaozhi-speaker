@@ -10,10 +10,10 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.util.Log;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.util.Perms;
 
 import org.json.JSONObject;
@@ -138,7 +138,7 @@ public class SpeakerService extends Service {
         } catch (Throwable t) {
             // Android 12+ 从后台启动前台服务会被拒（ForegroundServiceStartNotAllowedException），
             // 或 ROM 限制后台服务；此时只能等用户回到前台再启动
-            Log.w(TAG, "start rejected", t);
+            Logs.w(TAG, "start rejected", t);
         }
     }
 
@@ -152,7 +152,7 @@ public class SpeakerService extends Service {
         try {
             app.stopService(new Intent(app, SpeakerService.class));
         } catch (Throwable t) {
-            Log.w(TAG, "stopService failed", t);
+            Logs.w(TAG, "stopService failed", t);
         }
     }
 
@@ -204,7 +204,7 @@ public class SpeakerService extends Service {
             app.startService(i);
         } catch (Throwable t) {
             // Android 8+ 后台 startService 会抛 IllegalStateException；静默放弃，UI 侧有超时处理
-            Log.w(TAG, "command dispatch failed", t);
+            Logs.w(TAG, "command dispatch failed", t);
         }
     }
 
@@ -254,7 +254,7 @@ public class SpeakerService extends Service {
                 com.xiaozhi.speaker.web.WebAdminService.sync(this);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "web admin sync skipped", t);
+            Logs.w(TAG, "web admin sync skipped", t);
         }
         ThreadFactory tf = new ThreadFactory() {
             @Override
@@ -275,7 +275,7 @@ public class SpeakerService extends Service {
             }
         };
         asrExec = Executors.newSingleThreadExecutor(atf);
-        Log.i(TAG, "created");
+        Logs.i(TAG, "created");
     }
 
     @Override
@@ -289,7 +289,7 @@ public class SpeakerService extends Service {
         // 必须第一时间进前台，否则 5s 内会被系统回收
         boolean fg = enterForeground();
         if (!fg) {
-            Log.w(TAG, "foreground rejected, service will be short lived");
+            Logs.w(TAG, "foreground rejected, service will be short lived");
         }
         if (intent != null && ACTION_CMD.equals(intent.getAction())) {
             enqueueCmd(intent.getStringExtra(EXTRA_CMD));
@@ -306,7 +306,7 @@ public class SpeakerService extends Service {
 
     @Override
     public void onDestroy() {
-        Log.i(TAG, "destroy");
+        Logs.i(TAG, "destroy");
         RUNNING = false;
         // 1) 反注册监听，避免销毁过程中还收到事件
         CoreBridge.get().removeListener(coreListener);
@@ -318,7 +318,7 @@ public class SpeakerService extends Service {
             try {
                 a.stop();
             } catch (Throwable t) {
-                Log.w(TAG, "audio stop failed", t);
+                Logs.w(TAG, "audio stop failed", t);
             }
         }
         TtsPlayer p = tts;
@@ -327,7 +327,7 @@ public class SpeakerService extends Service {
             try {
                 p.release();
             } catch (Throwable t) {
-                Log.w(TAG, "tts release failed", t);
+                Logs.w(TAG, "tts release failed", t);
             }
         }
         XiaozhiAudio z = xz;
@@ -336,7 +336,7 @@ public class SpeakerService extends Service {
             try {
                 z.release();
             } catch (Throwable t) {
-                Log.w(TAG, "xiaozhi audio release failed", t);
+                Logs.w(TAG, "xiaozhi audio release failed", t);
             }
         }
         speaking = false;
@@ -363,12 +363,12 @@ public class SpeakerService extends Service {
         try {
             LocalAsr.get().release();
         } catch (Throwable t) {
-            Log.w(TAG, "local asr release failed", t);
+            Logs.w(TAG, "local asr release failed", t);
         }
         try {
             LocalKws.get().release();
         } catch (Throwable t) {
-            Log.w(TAG, "local kws release failed", t);
+            Logs.w(TAG, "local kws release failed", t);
         }
         // 5) wake lock 与前台通知
         releaseWakeLock();
@@ -376,7 +376,7 @@ public class SpeakerService extends Service {
         try {
             SkillRouter.get(this).release();
         } catch (Throwable t) {
-            Log.w(TAG, "skill router release failed", t);
+            Logs.w(TAG, "skill router release failed", t);
         }
         try {
             stopForeground(true);
@@ -426,7 +426,7 @@ public class SpeakerService extends Service {
             }
         } catch (Throwable t) {
             // native 库加载失败 / 内存不足 / 唤醒词模板损坏
-            Log.e(TAG, "core init crash", t);
+            Logs.e(TAG, "core init crash", t);
             broadcastError("core", "语音核心初始化异常：" + t.getClass().getSimpleName());
         }
         if (INSTANCE != this) {
@@ -513,7 +513,7 @@ public class SpeakerService extends Service {
             a.start();
         } catch (Throwable t) {
             // AudioRecord 构造/线程创建失败（设备无麦克风、被占用）
-            Log.e(TAG, "start audio failed", t);
+            Logs.e(TAG, "start audio failed", t);
             broadcastError("mic", "麦克风启动失败");
         }
     }
@@ -540,7 +540,7 @@ public class SpeakerService extends Service {
                 i.putExtra(EXTRA_JSON, json.toString());
                 sendBroadcast(i);
             } catch (Throwable t) {
-                Log.w(TAG, "broadcast state failed", t);
+                Logs.w(TAG, "broadcast state failed", t);
             }
             return;
         }
@@ -604,7 +604,7 @@ public class SpeakerService extends Service {
                 i.putExtra(EXTRA_JSON, json.toString());
                 sendBroadcast(i);
             } catch (Throwable t) {
-                Log.w(TAG, "broadcast diag failed", t);
+                Logs.w(TAG, "broadcast diag failed", t);
             }
         }
         // 本地技能 / 音乐：交给 SkillRouter 执行（倒计时、闹钟、音量、报时、播放）。
@@ -681,7 +681,7 @@ public class SpeakerService extends Service {
             // 小智云端 Opus 下行：TtsPlayer 不参与（不建 AudioTrack），由 XiaozhiAudio 解码播放
             XiaozhiAudio a = xz;
             if (a == null || !a.startPlayback(sampleRate)) {
-                Log.w(TAG, "opus playback unavailable");
+                Logs.w(TAG, "opus playback unavailable");
                 finishSpeaking(null, true);
             }
             return;
@@ -699,7 +699,7 @@ public class SpeakerService extends Service {
             }
         } catch (Throwable t) {
             // TTS/AudioTrack 构造失败：立刻收口，别让回声门一直开着
-            Log.w(TAG, "speak start failed", t);
+            Logs.w(TAG, "speak start failed", t);
             finishSpeaking(null, true);
         }
     }
@@ -725,7 +725,7 @@ public class SpeakerService extends Service {
             try {
                 p.stop();
             } catch (Throwable t) {
-                Log.w(TAG, "tts stop failed", t);
+                Logs.w(TAG, "tts stop failed", t);
             }
         }
         // 停完才关回声门：flush 之后才没有残余声音，避免尾音被当成用户说话
@@ -803,7 +803,7 @@ public class SpeakerService extends Service {
                         result = CoreBridge.get().requestSync(cmd);
                     } catch (Throwable t) {
                         // native 崩溃/未初始化
-                        Log.w(TAG, "request failed", t);
+                        Logs.w(TAG, "request failed", t);
                         result = "{\"ok\":false,\"msg\":\"core error\"}";
                     }
                     final String r = result;
@@ -835,7 +835,7 @@ public class SpeakerService extends Service {
             });
         } catch (Throwable t) {
             // 线程池已关闭（服务正在销毁）
-            Log.w(TAG, "cmd dispatch failed", t);
+            Logs.w(TAG, "cmd dispatch failed", t);
         }
     }
 
@@ -877,7 +877,7 @@ public class SpeakerService extends Service {
             });
         } catch (Throwable t) {
             // 线程池已关闭（服务正在销毁）
-            Log.w(TAG, "asr dispatch failed", t);
+            Logs.w(TAG, "asr dispatch failed", t);
             sendAsrFailed(id, "识别线程已关闭");
         }
     }
@@ -890,7 +890,7 @@ public class SpeakerService extends Service {
         try {
             n = takeUtterance(buf);
         } catch (Throwable t) {
-            Log.w(TAG, "take utterance failed", t);
+            Logs.w(TAG, "take utterance failed", t);
             n = 0;
         }
         if (n <= 0) {
@@ -902,7 +902,7 @@ public class SpeakerService extends Service {
         try {
             text = LocalAsr.get().recognize(pcm, sampleRate);
         } catch (Throwable t) {
-            Log.e(TAG, "local asr crashed", t);
+            Logs.e(TAG, "local asr crashed", t);
             sendAsrFailed(id, "识别异常：" + t.getClass().getSimpleName());
             return;
         }
@@ -916,7 +916,7 @@ public class SpeakerService extends Service {
             sendAsrFailed(id, "没听清");
             return;
         }
-        Log.i(TAG, "asr#" + id + " ok in " + ms + "ms: " + text);
+        Logs.i(TAG, "asr#" + id + " ok in " + ms + "ms: " + text);
         sendAsrResult(id, text);
     }
 
@@ -947,7 +947,7 @@ public class SpeakerService extends Service {
             Object r = m.invoke(CoreBridge.get(), new Object[]{dst});
             return r instanceof Integer ? ((Integer) r).intValue() : 0;
         } catch (Throwable t) {
-            Log.w(TAG, "nativeTakeUtterance unavailable", t);
+            Logs.w(TAG, "nativeTakeUtterance unavailable", t);
             return 0;
         }
     }
@@ -960,7 +960,7 @@ public class SpeakerService extends Service {
             j.put("text", text);
             CoreBridge.request(j.toString());
         } catch (Throwable t) {
-            Log.w(TAG, "report asr_result failed", t);
+            Logs.w(TAG, "report asr_result failed", t);
         }
     }
 
@@ -972,7 +972,7 @@ public class SpeakerService extends Service {
             j.put("reason", reason == null ? "" : reason);
             CoreBridge.request(j.toString());
         } catch (Throwable t) {
-            Log.w(TAG, "report asr_failed failed", t);
+            Logs.w(TAG, "report asr_failed failed", t);
         }
     }
 
@@ -989,7 +989,7 @@ public class SpeakerService extends Service {
             sendBroadcast(i);
         } catch (Throwable t) {
             // 广播队列溢出或应用被冻结
-            Log.w(TAG, "broadcast event failed", t);
+            Logs.w(TAG, "broadcast event failed", t);
         }
     }
 
@@ -1001,7 +1001,7 @@ public class SpeakerService extends Service {
             j.put("msg", msg == null ? "" : msg);
             broadcastEvent("error", j.toString(), null);
         } catch (Throwable t) {
-            Log.w(TAG, "broadcast error failed", t);
+            Logs.w(TAG, "broadcast error failed", t);
         }
     }
 
@@ -1021,7 +1021,7 @@ public class SpeakerService extends Service {
             return true;
         } catch (Throwable t) {
             // 后台启动前台服务被拒 / 通知权限被永久关闭（部分 ROM 会抛）
-            Log.w(TAG, "startForeground failed", t);
+            Logs.w(TAG, "startForeground failed", t);
             return false;
         }
     }
@@ -1038,7 +1038,7 @@ public class SpeakerService extends Service {
             wake = w;
         } catch (Throwable t) {
             // 没有 WAKE_LOCK 权限（ROM 裁剪）或系统拒绝
-            Log.w(TAG, "wake lock failed", t);
+            Logs.w(TAG, "wake lock failed", t);
         }
     }
 

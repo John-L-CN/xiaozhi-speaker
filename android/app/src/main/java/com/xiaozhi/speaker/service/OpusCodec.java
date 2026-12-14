@@ -1,7 +1,7 @@
 package com.xiaozhi.speaker.service;
 
-import android.util.Log;
 
+import com.xiaozhi.speaker.util.Logs;
 import io.github.jaredmdobson.concentus.OpusApplication;
 import io.github.jaredmdobson.concentus.OpusDecoder;
 import io.github.jaredmdobson.concentus.OpusEncoder;
@@ -185,6 +185,6 @@ public final class OpusCodec {
     private void fail(String what) {
         fails++;
         // 只打日志不打堆栈：码流异常会是高频事件，堆栈会把 logcat 冲爆
-        Log.w(TAG, what + " (total " + fails + ")");
+        Logs.w(TAG, what + " (total " + fails + ")");
     }
 }

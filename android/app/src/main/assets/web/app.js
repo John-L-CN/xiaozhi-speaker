@@ -18,7 +18,11 @@
     meterTimer: null,
     pollTimer: null,
     toastTimer: null,
-    patchTimers: {}
+    patchTimers: {},
+    logs: [],
+    logSeq: 0,
+    logPaused: false,
+    logTimer: null
   };
 
   const TAB_TITLES = {
@@ -30,7 +34,8 @@
     alarms: "闹钟与倒计时",
     weather: "天气设置",
     display: "外观与相册",
-    system: "后台安全与备份"
+    system: "后台安全与备份",
+    logs: "运行日志"
   };
 
   function toast(msg) {
@@ -132,6 +137,11 @@
       loadAlbumPhotos().catch(() => {});
     } else if (tab === "wake") {
       loadTemplates().catch(() => {});
+    }
+    if (tab === "logs") {
+      startLogPolling();
+    } else {
+      stopLogPolling();
     }
   }
 
@@ -1038,10 +1048,180 @@
     }));
   }
 
+  // ─── 运行日志 ───
+  const LOG_LEVEL_NUM = { V: 2, D: 3, I: 4, W: 5, E: 6 };
+
+  function logLevelNum(lvl) {
+    return LOG_LEVEL_NUM[lvl] || 4;
+  }
+
+  function pad2(n, width) {
+    let s = String(n);
+    const w = width || 2;
+    while (s.length < w) s = "0" + s;
+    return s;
+  }
+
+  function logTimeText(ts) {
+    const d = new Date(ts);
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds())
+      + "." + pad2(d.getMilliseconds(), 3);
+  }
+
+  function fileSizeText(bytes) {
+    if (!bytes) return "无";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / 1048576).toFixed(1) + " MB";
+  }
+
+  function stopLogPolling() {
+    if (state.logTimer) {
+      clearInterval(state.logTimer);
+      state.logTimer = null;
+    }
+  }
+
+  function startLogPolling() {
+    stopLogPolling();
+    state.logTimer = setInterval(pollLogs, 1500);
+    pollLogs();
+  }
+
+  async function pollLogs() {
+    if (state.logPaused || state.tab !== "logs" || document.hidden) return;
+    try {
+      const r = await api("/api/logs?since=" + state.logSeq + "&limit=500");
+      if (r.seq) state.logSeq = Math.max(state.logSeq, r.seq);
+      if (Array.isArray(r.entries) && r.entries.length) {
+        state.logs = state.logs.concat(r.entries).slice(-3000);
+        renderLogs();
+      }
+      if (typeof r.fileBytes === "number") {
+        $("#log-file-info").textContent = "落盘日志：" + fileSizeText(r.fileBytes)
+          + "（内存 " + (r.total || 0) + " 条）";
+      }
+    } catch (e) {
+      // 轮询失败交给主轮询的断连横幅提示，这里不打断页面
+    }
+  }
+
+  function renderLogs() {
+    const box = $("#log-list");
+    if (!box) return;
+    const minLvl = parseInt($("#log-level").value || "2", 10);
+    const tag = $("#log-tag-filter").value.trim().toLowerCase();
+    const q = $("#log-text-filter").value.trim().toLowerCase();
+    const rows = state.logs.filter((e) => {
+      if (logLevelNum(e.lvl) < minLvl) return false;
+      if (tag && String(e.tag || "").toLowerCase().indexOf(tag) < 0) return false;
+      if (q) {
+        const hay = (e.msg || "") + "\n" + (e.stack || "");
+        if (hay.toLowerCase().indexOf(q) < 0) return false;
+      }
+      return true;
+    });
+    const shown = rows.slice(-500);
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 28;
+    const keepTop = box.scrollTop;
+    box.innerHTML = shown.length ? shown.map((e) => {
+      const lvl = String(e.lvl || "I");
+      const stack = e.stack ? '<div class="log-stack">' + esc(e.stack) + "</div>" : "";
+      return '<div class="log-row lvl-' + lvl.toLowerCase() + '">'
+        + '<span class="log-time">' + logTimeText(e.ts) + "</span>"
+        + '<span class="log-lvl">' + esc(lvl) + "</span>"
+        + '<span class="log-tag">' + esc(e.tag) + "</span>"
+        + '<span class="log-msg">' + esc(e.msg) + stack + "</span></div>";
+    }).join("") : '<div class="stat-sub">暂无日志，稍等一下或换个级别 / 关键字</div>';
+    $("#log-count").textContent = rows.length + " / " + state.logs.length + " 条";
+    if ($("#log-autoscroll").checked && atBottom) {
+      box.scrollTop = box.scrollHeight;
+    } else {
+      box.scrollTop = keepTop;
+    }
+  }
+
+  async function downloadLogExport(format) {
+    const params = new URLSearchParams();
+    params.set("format", format);
+    params.set("logcat", $("#log-inc-logcat").checked ? "1" : "0");
+    params.set("threads", $("#log-inc-threads").checked ? "1" : "0");
+    toast(format === "zip" ? "正在打包诊断包…" : "正在生成日志文件…");
+    try {
+      const resp = await fetch("/api/logs/export?" + params.toString(), { credentials: "same-origin" });
+      if (resp.status === 401) {
+        showLogin(true);
+        throw new Error("请先输入访问密码");
+      }
+      if (!resp.ok) {
+        const text = await resp.text();
+        let msg = text;
+        try {
+          msg = JSON.parse(text).msg || text;
+        } catch (_) {
+          // 非 JSON 直接展示原文
+        }
+        throw new Error(msg || ("导出失败 (" + resp.status + ")"));
+      }
+      const blob = await resp.blob();
+      const d = new Date();
+      const name = "xiaozhi-log-" + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate())
+        + "-" + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds())
+        + "." + (format === "zip" ? "zip" : "txt");
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      toast("已开始下载 " + name);
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  function bindLogActions() {
+    const exportTxt = () => downloadLogExport("txt");
+    const exportZip = () => downloadLogExport("zip");
+    $("#btn-log-export-txt").addEventListener("click", exportTxt);
+    $("#btn-log-export-zip").addEventListener("click", exportZip);
+    $("#btn-backup-log").addEventListener("click", exportTxt);
+    $("#btn-log-clear").addEventListener("click", async () => {
+      if (!confirm("清空设备上的运行日志（内存与落盘文件）？已导出的文件不受影响。")) return;
+      try {
+        const r = await api("/api/logs/clear", { method: "POST" });
+        state.logs = [];
+        state.logSeq = 0;
+        renderLogs();
+        toast("已清空 " + (r.cleared || 0) + " 条设备日志");
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+    $("#btn-log-clear-view").addEventListener("click", () => {
+      state.logs = [];
+      renderLogs();
+      toast("已清空页面视图");
+    });
+    $("#btn-log-pause").addEventListener("click", () => {
+      state.logPaused = !state.logPaused;
+      $("#btn-log-pause").textContent = state.logPaused ? "继续刷新" : "暂停刷新";
+      $("#btn-log-pause").classList.toggle("btn-primary", state.logPaused);
+      if (!state.logPaused) pollLogs();
+    });
+    ["#log-level", "#log-tag-filter", "#log-text-filter", "#log-autoscroll"].forEach((sel) => {
+      $(sel).addEventListener("input", renderLogs);
+      $(sel).addEventListener("change", renderLogs);
+    });
+  }
+
   // ─── 启动 ───
   initWebTheme();
   $$("#nav .nav-item").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   bindConfigControls();
   bindActions();
+  bindLogActions();
   checkAuthAndBoot().catch((e) => toast(e.message));
 })();

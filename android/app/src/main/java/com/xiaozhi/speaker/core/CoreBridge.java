@@ -3,7 +3,7 @@ package com.xiaozhi.speaker.core;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
+import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONObject;
 
@@ -37,7 +37,7 @@ public final class CoreBridge {
         try {
             System.loadLibrary("xiaozhi_core");
         } catch (Throwable t) {
-            Log.e(TAG, "loadLibrary failed", t);
+            Logs.e(TAG, "loadLibrary failed", t);
         }
     }
 
@@ -79,7 +79,7 @@ public final class CoreBridge {
             com.xiaozhi.speaker.data.HolidaySeed.ensure(ctx);
             ok = nativeInit(ctx.getFilesDir().getAbsolutePath(), configJson);
         } catch (Throwable t) {
-            Log.e(TAG, "nativeInit failed", t);
+            Logs.e(TAG, "nativeInit failed", t);
         }
         inited = ok;
         return ok;
@@ -109,7 +109,7 @@ public final class CoreBridge {
                     try {
                         raw = pollEvent();
                     } catch (Throwable t) {
-                        Log.e(TAG, "pollEvent failed", t);
+                        Logs.e(TAG, "pollEvent failed", t);
                     }
                     if (raw == null || raw.length() == 0) {
                         try {
@@ -134,7 +134,7 @@ public final class CoreBridge {
                                 try {
                                     l.onEvent(type, json);
                                 } catch (Throwable t) {
-                                    Log.e(TAG, "listener crash", t);
+                                    Logs.e(TAG, "listener crash", t);
                                 }
                             }
                         }
@@ -211,7 +211,7 @@ public final class CoreBridge {
         try {
             return nativeStart();
         } catch (Throwable t) {
-            Log.e(TAG, "start failed", t);
+            Logs.e(TAG, "start failed", t);
             return false;
         }
     }

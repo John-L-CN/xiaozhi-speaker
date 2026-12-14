@@ -6,9 +6,9 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.os.Process;
-import android.util.Log;
 
 import com.xiaozhi.speaker.core.CoreBridge;
+import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONObject;
 
@@ -160,7 +160,7 @@ public final class XiaozhiAudio {
                 track.play();
             } catch (Throwable t) {
                 // 上一次 flush 后 track 状态异常 / 被系统回收
-                Log.w(TAG, "track.play failed", t);
+                Logs.w(TAG, "track.play failed", t);
                 playing = false;
                 return false;
             }
@@ -349,7 +349,7 @@ public final class XiaozhiAudio {
                     t.write(pcmOut, 0, samples);
                     wroteAny = true;
                 } catch (Throwable e) {
-                    Log.w(TAG, "track.write failed", e);
+                    Logs.w(TAG, "track.write failed", e);
                     playing = false;
                     break;
                 }
@@ -416,7 +416,7 @@ public final class XiaozhiAudio {
             return true;
         } catch (Throwable t) {
             // AudioTrack 数量耗尽 / 参数不被 HAL 支持
-            Log.w(TAG, "new AudioTrack(" + sr + ") failed", t);
+            Logs.w(TAG, "new AudioTrack(" + sr + ") failed", t);
             return false;
         }
     }
@@ -457,7 +457,7 @@ public final class XiaozhiAudio {
             return;
         }
         reported = true;
-        Log.w(TAG, "opus codec failed " + f + " time(s), keep running");
+        Logs.w(TAG, "opus codec failed " + f + " time(s), keep running");
         if (app == null) {
             return;
         }

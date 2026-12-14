@@ -9,11 +9,11 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.media.AudioManager;
 import android.os.Build;
-import android.util.Log;
 
 import com.xiaozhi.speaker.data.Alarm;
 import com.xiaozhi.speaker.data.AlarmStore;
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -194,12 +194,12 @@ public final class SkillRouter {
                     SkillTts.get(app).stop();
                     break;
                 default:
-                    Log.i(TAG, "unknown intent " + intent);
+                    Logs.i(TAG, "unknown intent " + intent);
                     break;
             }
         } catch (Throwable t) {
             // 任何执行异常都不能把服务打崩
-            Log.w(TAG, "skill " + intent + " failed", t);
+            Logs.w(TAG, "skill " + intent + " failed", t);
             say("这个操作没做成");
         }
     }
@@ -274,11 +274,11 @@ public final class SkillRouter {
                 am.setExact(AlarmManager.RTC_WAKEUP, at, pi);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "setExact failed, fallback to set()", t);
+            Logs.w(TAG, "setExact failed, fallback to set()", t);
             try {
                 am.set(AlarmManager.RTC_WAKEUP, at, pi);
             } catch (Throwable t2) {
-                Log.w(TAG, "set() also failed", t2);
+                Logs.w(TAG, "set() also failed", t2);
                 try {
                     res.put("ok", false);
                     res.put("msg", "定时器排不上，可能被系统限制");
@@ -323,7 +323,7 @@ public final class SkillRouter {
                     count++;
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "cancel timer failed", t);
+                Logs.w(TAG, "cancel timer failed", t);
             }
         }
         saveTimers(new JSONArray());
@@ -371,7 +371,7 @@ public final class SkillRouter {
             }
             r.saveTimers(keep);
         } catch (Throwable t) {
-            Log.w(TAG, "timer bookkeeping failed", t);
+            Logs.w(TAG, "timer bookkeeping failed", t);
         }
     }
 
@@ -478,7 +478,7 @@ public final class SkillRouter {
                 when = "每天 " + timeText(hour, minute);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "build alarm rule failed", t);
+            Logs.w(TAG, "build alarm rule failed", t);
             a.rules.put(Alarm.rule("daily"));
             when = "每天 " + timeText(hour, minute);
         }
@@ -487,7 +487,7 @@ public final class SkillRouter {
             // 排期（nextAtMs）由 AlarmStore 问 Rust 算，Java 不自己算一套
             AlarmStore.save(app, a);
         } catch (Throwable t) {
-            Log.w(TAG, "save alarm failed", t);
+            Logs.w(TAG, "save alarm failed", t);
             say("闹钟没存上，可能存储不可用");
             return;
         }
@@ -555,7 +555,7 @@ public final class SkillRouter {
             }
         } catch (Throwable t) {
             // 免打扰/固定音量设备（部分车机）禁止改音量
-            Log.w(TAG, "volume change failed", t);
+            Logs.w(TAG, "volume change failed", t);
             say("改不了音量，可能被系统限制");
             return;
         }
@@ -583,7 +583,7 @@ public final class SkillRouter {
             say(on ? "已静音" : "已取消静音");
         } catch (Throwable t) {
             // 部分 ROM 禁止第三方静音媒体流
-            Log.w(TAG, "mute failed", t);
+            Logs.w(TAG, "mute failed", t);
             say(on ? "静音没成功" : "取消静音没成功");
         }
     }
@@ -632,7 +632,7 @@ public final class SkillRouter {
         try {
             SpeakerService.command(app, "{\"cmd\":\"weather_refresh\"}");
         } catch (Throwable t) {
-            Log.w(TAG, "weather refresh dispatch failed", t);
+            Logs.w(TAG, "weather refresh dispatch failed", t);
         }
         say(city.length() > 0
                 ? "还没获取到" + city + "的天气，正在刷新，稍后再问我一次"
@@ -682,7 +682,7 @@ public final class SkillRouter {
                 try {
                     lastWeather = new JSONObject(raw);
                 } catch (Throwable t) {
-                    Log.w(TAG, "weather parse failed", t);
+                    Logs.w(TAG, "weather parse failed", t);
                 }
             }
         };
@@ -695,7 +695,7 @@ public final class SkillRouter {
             }
         } catch (Throwable t) {
             // 注册失败只是问天气时会说「还没获取到」，不影响其它技能
-            Log.w(TAG, "weather cache register failed", t);
+            Logs.w(TAG, "weather cache register failed", t);
             weatherReceiver = null;
         }
     }
@@ -740,7 +740,7 @@ public final class SkillRouter {
             o.put("label", label == null ? "" : label);
             arr.put(o);
         } catch (Throwable t) {
-            Log.w(TAG, "remember timer failed", t);
+            Logs.w(TAG, "remember timer failed", t);
             return;
         }
         saveTimers(arr);

@@ -25,6 +25,7 @@ import com.xiaozhi.speaker.service.SkillRouter;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.service.WakeWords;
 import com.xiaozhi.speaker.service.XiaozhiAudio;
+import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.util.Perms;
 
 import org.json.JSONArray;
@@ -41,6 +42,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -49,8 +51,11 @@ import java.util.UUID;
  */
 public final class WebApiHandler implements HttpServer.Handler {
 
+    private static final String TAG = "XZApi";
     private static final String SP_NAME = "xiaozhi";
     private static final String KEY_LAST_ERROR = "last_error";
+    /** 导出时内存日志的默认上限；超过就只取尾部，避免报告过大。 */
+    private static final int EXPORT_LOG_LIMIT = 4000;
 
     private final Context app;
     private final WebAdminServer server;
@@ -63,6 +68,8 @@ public final class WebApiHandler implements HttpServer.Handler {
         this.server = server;
         this.auth = auth;
         this.hub = hub;
+        // Web 后台先于业务线程初始化日志目录也安全，init 幂等
+        Logs.init(this.app);
     }
 
     @Override
@@ -71,7 +78,36 @@ public final class WebApiHandler implements HttpServer.Handler {
         if (!path.startsWith("/api/")) {
             return handleStatic(req);
         }
+        long t0 = System.currentTimeMillis();
+        HttpServer.Response resp = routeApi(req, path);
+        if (!isNoisyApi(path)) {
+            Logs.d(TAG, req.method + " " + safeLogText(path) + " → " + resp.status
+                    + " (" + (System.currentTimeMillis() - t0) + "ms)");
+        }
+        return resp;
+    }
 
+    /** 请求路径来自客户端，落日志前去掉控制字符，避免伪造日志行。 */
+    private static String safeLogText(String raw) {
+        if (raw == null || raw.length() == 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            sb.append(c < 0x20 || c == 0x7f ? '?' : c);
+        }
+        return sb.toString();
+    }
+
+    /** 轮询类接口不记请求日志，免得把 1.5s 一次的轮询刷满日志环。 */
+    private static boolean isNoisyApi(String path) {
+        return "/api/status".equals(path)
+                || "/api/logs".equals(path)
+                || "/api/album/thumb".equals(path);
+    }
+
+    private HttpServer.Response routeApi(HttpServer.Request req, String path) {
         if (!auth.isPublicPath(path) && !auth.isAuthorized(req)) {
             return error(401, "未登录或密码错误");
         }
@@ -91,6 +127,15 @@ public final class WebApiHandler implements HttpServer.Handler {
             }
             if ("/api/diag".equals(path) && isGet(req)) {
                 return handleDiag();
+            }
+            if ("/api/logs".equals(path) && isGet(req)) {
+                return handleLogs(req);
+            }
+            if ("/api/logs/export".equals(path) && isGet(req)) {
+                return handleLogsExport(req);
+            }
+            if ("/api/logs/clear".equals(path) && isPost(req)) {
+                return handleLogsClear();
             }
             if ("/api/error/clear".equals(path) && isPost(req)) {
                 return handleErrorClear();
@@ -237,8 +282,10 @@ public final class WebApiHandler implements HttpServer.Handler {
             }
             return error(404, "未知 API 路径：" + path);
         } catch (JSONException e) {
+            Logs.w(TAG, "API 参数解析失败：" + path, e);
             return error(400, "JSON 格式错误：" + e.getMessage());
         } catch (Throwable t) {
+            Logs.e(TAG, "API 处理异常：" + path, t);
             return error(500, t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
         }
     }
@@ -315,6 +362,11 @@ public final class WebApiHandler implements HttpServer.Handler {
             since = Long.parseLong(req.queryParam("since", "0"));
         } catch (NumberFormatException ignored) {
         }
+        return ok(buildStatusJson(since));
+    }
+
+    /** 组装完整状态快照：Web 轮询与日志导出共用同一份结构。 */
+    private JSONObject buildStatusJson(long since) throws JSONException {
         WebStateHub.Snapshot snap = hub.snapshot(since);
         JSONObject root = new JSONObject();
 
@@ -435,7 +487,242 @@ public final class WebApiHandler implements HttpServer.Handler {
         root.put("device", deviceInfoJson());
         root.put("timers", SkillRouter.get(app).listTimers());
 
-        return ok(root);
+        return root;
+    }
+
+    // ---------------------------------------------------------------- 运行日志
+
+    /** 增量日志查询：GET /api/logs?since=&limit=&level=&tag=&q= */
+    private HttpServer.Response handleLogs(HttpServer.Request req) throws JSONException {
+        long since = parseLong(req.queryParam("since", "0"), 0L);
+        int limit = clampInt(parseInt(req.queryParam("limit", "300"), 300), 1, 1000);
+        int minLevel = parseLevel(req.queryParam("level", ""), Logs.V);
+        List<Logs.Entry> list = Logs.tail(since, limit, minLevel,
+                req.queryParam("tag", ""), req.queryParam("q", ""));
+
+        JSONArray arr = new JSONArray();
+        for (Logs.Entry e : list) {
+            JSONObject o = new JSONObject();
+            o.put("seq", e.seq);
+            o.put("ts", e.ts);
+            o.put("lvl", e.levelChar());
+            o.put("tag", e.tag);
+            o.put("thread", e.thread);
+            o.put("msg", e.msg);
+            if (e.stack.length() > 0) {
+                o.put("stack", e.stack);
+            }
+            arr.put(o);
+        }
+        JSONObject out = new JSONObject();
+        out.put("seq", Logs.seq());
+        out.put("total", Logs.size());
+        out.put("dropped", Logs.droppedCount());
+        out.put("fileBytes", Logs.logFileBytes());
+        out.put("entries", arr);
+        return ok(out);
+    }
+
+    /**
+     * 导出日志：GET /api/logs/export?format=txt|zip&logcat=1&threads=1
+     *
+     * <p>txt = 单文件报告（设备信息 + 状态 + 配置 + 事件 + 内存日志 + 线程 + logcat）；
+     * zip = 诊断包（report.txt + 各 JSON + logs/app.log + threads.txt + logcat.txt）。
+     */
+    private HttpServer.Response handleLogsExport(HttpServer.Request req) {
+        String format = req.queryParam("format", "txt").trim().toLowerCase(Locale.US);
+        boolean wantLogcat = !"0".equals(req.queryParam("logcat", "1"));
+        boolean wantThreads = !"0".equals(req.queryParam("threads", "1"));
+        boolean isZip = "zip".equals(format);
+
+        JSONObject status;
+        JSONObject config;
+        JSONArray events;
+        try {
+            status = buildStatusJson(0L);
+            config = WebConfigHelper.maskSecretsForExport(
+                    WebConfigHelper.maskConfigForRead(Prefs.config(app)));
+        } catch (JSONException e) {
+            status = new JSONObject();
+            config = new JSONObject();
+        }
+        events = new JSONArray();
+        for (JSONObject ev : hub.recentEvents(0L)) {
+            events.put(ev);
+        }
+
+        List<Logs.Entry> entries = Logs.snapshot();
+        if (entries.size() > EXPORT_LOG_LIMIT) {
+            entries = new ArrayList<Logs.Entry>(
+                    entries.subList(entries.size() - EXPORT_LOG_LIMIT, entries.size()));
+        }
+        String threads = wantThreads ? LogExporter.captureThreads() : "";
+        String logcat = wantLogcat ? LogExporter.captureLogcat(1200) : "";
+
+        JSONObject meta = exportMetaJson(status);
+        long now = System.currentTimeMillis();
+        try {
+            if (!isZip) {
+                String report = LogExporter.buildReport(meta, status, config, events,
+                        entries, true, threads, logcat);
+                String name = LogExporter.fileName("xiaozhi-log", "txt", now);
+                Logs.i(TAG, "导出日志（txt）：" + name + "，内存 " + entries.size() + " 条");
+                return HttpServer.Response.text(200, "text/plain; charset=utf-8", report)
+                        .header("Content-Disposition", "attachment; filename=\"" + name + "\"")
+                        .header("Cache-Control", "no-store");
+            }
+
+            String report = LogExporter.buildReport(meta, status, config, events,
+                    entries, false, threads, logcat);
+            Map<String, String> texts = LogExporter.orderedMap();
+            texts.put("report.txt", report);
+            texts.put("status.json", jsonText(status));
+            texts.put("config.json", jsonText(config));
+            texts.put("events.json", jsonText(events));
+            texts.put("threads.txt", threads.length() == 0 ? "（未采集）\n" : threads);
+            texts.put("logcat.txt", logcat.length() == 0 ? "（未采集）\n" : logcat);
+            String history = Logs.fileTail(2000);
+            if (history.length() > 0) {
+                texts.put("logs/history-tail.log", history);
+            }
+            Map<String, byte[]> raw = LogExporter.newRawMap();
+            byte[] live = Logs.dumpText(0L, Logs.V).getBytes("UTF-8");
+            if (live.length > 0) {
+                raw.put("logs/app.log", live);
+            }
+            byte[] zip = LogExporter.buildZip(texts, raw);
+            String name = LogExporter.fileName("xiaozhi-log", "zip", now);
+            Logs.i(TAG, "导出日志（zip）：" + name + "，" + zip.length + " 字节");
+            return HttpServer.Response.bytes(200, "application/zip", zip)
+                    .header("Content-Disposition", "attachment; filename=\"" + name + "\"")
+                    .header("Cache-Control", "no-store");
+        } catch (Throwable t) {
+            Logs.e(TAG, "导出日志失败", t);
+            return error(500, "导出日志失败：" + t.getMessage());
+        }
+    }
+
+    private HttpServer.Response handleLogsClear() throws JSONException {
+        int n = Logs.clear();
+        Logs.i(TAG, "设备日志已清空（" + n + " 条）");
+        return ok(new JSONObject().put("cleared", n));
+    }
+
+    /** 导出报告头部：把设备、进程、存储等环境信息汇总成扁平 JSON。 */
+    private JSONObject exportMetaJson(JSONObject status) {
+        JSONObject meta = new JSONObject();
+        try {
+            JSONObject dev = status.optJSONObject("device");
+            if (dev != null) {
+                meta.put("应用版本", dev.optString("appVersion", "未知"));
+                meta.put("机型", dev.optString("model", "未知"));
+                meta.put("设备代号", dev.optString("device", "未知"));
+                meta.put("系统", dev.optString("android", "未知"));
+                meta.put("ABI", dev.optString("abi", "未知"));
+            }
+            meta.put("包名", app.getPackageName());
+            meta.put("进程 PID", android.os.Process.myPid());
+            meta.put("进程运行时长", durationText(Logs.uptimeMs()));
+            Runtime rt = Runtime.getRuntime();
+            meta.put("JVM 堆（已用/上限）", sizeText(rt.totalMemory() - rt.freeMemory())
+                    + " / " + sizeText(rt.maxMemory()));
+            File filesDir = app.getFilesDir();
+            if (filesDir != null) {
+                meta.put("files 目录", filesDir.getAbsolutePath());
+                meta.put("files 可用空间", sizeText(availableBytes(filesDir)));
+            }
+            meta.put("日志文件", Logs.logFileOrNull() == null ? "未启用" : Logs.logFileOrNull().getAbsolutePath());
+            meta.put("内存日志条数", Logs.size());
+            meta.put("落盘丢弃条数", Logs.droppedCount());
+        } catch (Throwable t) {
+            try {
+                meta.put("采集异常", String.valueOf(t));
+            } catch (JSONException ignored) {
+            }
+        }
+        return meta;
+    }
+
+    private static long availableBytes(File dir) {
+        try {
+            return dir.getUsableSpace();
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    private static String sizeText(long bytes) {
+        if (bytes < 1024L) {
+            return bytes + " B";
+        }
+        if (bytes < 1024L * 1024L) {
+            return (bytes / 1024L) + " KB";
+        }
+        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
+    private static String durationText(long ms) {
+        long sec = ms / 1000L;
+        if (sec < 60L) {
+            return sec + " 秒";
+        }
+        long min = sec / 60L;
+        if (min < 60L) {
+            return min + " 分 " + (sec % 60L) + " 秒";
+        }
+        return (min / 60L) + " 小时 " + (min % 60L) + " 分";
+    }
+
+    private static String jsonText(JSONObject o) {
+        return o == null ? "{}" : o.toString();
+    }
+
+    private static String jsonText(JSONArray a) {
+        return a == null ? "[]" : a.toString();
+    }
+
+    private static long parseLong(String raw, long def) {
+        try {
+            return Long.parseLong(raw == null ? "" : raw.trim());
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    private static int parseInt(String raw, int def) {
+        try {
+            return Integer.parseInt(raw == null ? "" : raw.trim());
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    private static int clampInt(int v, int min, int max) {
+        return v < min ? min : (v > max ? max : v);
+    }
+
+    private static int parseLevel(String raw, int def) {
+        String s = raw == null ? "" : raw.trim().toUpperCase(Locale.US);
+        if (s.length() == 0) {
+            return def;
+        }
+        char c = s.charAt(0);
+        if (c == 'V') {
+            return Logs.V;
+        }
+        if (c == 'D') {
+            return Logs.D;
+        }
+        if (c == 'I') {
+            return Logs.I;
+        }
+        if (c == 'W') {
+            return Logs.W;
+        }
+        if (c == 'E') {
+            return Logs.E;
+        }
+        return def;
     }
 
     private HttpServer.Response handleDiag() throws JSONException {

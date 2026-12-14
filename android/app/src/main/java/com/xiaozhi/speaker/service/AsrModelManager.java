@@ -1,7 +1,7 @@
 package com.xiaozhi.speaker.service;
 
 import android.content.Context;
-import android.util.Log;
+import com.xiaozhi.speaker.util.Logs;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -204,7 +204,7 @@ public final class AsrModelManager {
         }
         File d = dir();
         if (!d.isDirectory() && !d.mkdirs()) {
-            Log.w(TAG, "无法创建模型目录：" + d);
+            Logs.w(TAG, "无法创建模型目录：" + d);
             return false;
         }
         try {
@@ -216,18 +216,18 @@ public final class AsrModelManager {
                     continue;
                 }
                 if (!copyAsset(c, ASSET_DIR + "/" + name, out)) {
-                    Log.w(TAG, "内置模型缺少 " + name);
+                    Logs.w(TAG, "内置模型缺少 " + name);
                     return false;
                 }
                 if (want > 0 && out.length() != want) {
-                    Log.w(TAG, "内置模型大小不符： " + name + " " + out.length() + " != " + want);
+                    Logs.w(TAG, "内置模型大小不符： " + name + " " + out.length() + " != " + want);
                     return false;
                 }
             }
-            Log.i(TAG, "端侧模型已从 APK 内置资源安装：" + d);
+            Logs.i(TAG, "端侧模型已从 APK 内置资源安装：" + d);
             return isInstalled();
         } catch (Throwable t) {
-            Log.w(TAG, "install from assets failed", t);
+            Logs.w(TAG, "install from assets failed", t);
             return false;
         }
     }
@@ -291,7 +291,7 @@ public final class AsrModelManager {
                     cancelled = true;
                 } catch (Throwable e) {
                     err = describe(e);
-                    Log.w(TAG, "download failed", e);
+                    Logs.w(TAG, "download failed", e);
                 } finally {
                     downloading.set(false);
                     current = null;
@@ -369,7 +369,7 @@ public final class AsrModelManager {
             }
             emit(cb, done, total, local);
         }
-        Log.i(TAG, "model installed: " + d + " (" + sizeText(installedBytes()) + ")");
+        Logs.i(TAG, "model installed: " + d + " (" + sizeText(installedBytes()) + ")");
     }
 
     /** 下单个文件（支持续传），返回本次新增字节数。 */
@@ -487,7 +487,7 @@ public final class AsrModelManager {
         try {
             cb.onProgress(Math.min(done, total <= 0 ? done : total), total, file);
         } catch (Throwable t) {
-            Log.w(TAG, "progress callback crashed", t);
+            Logs.w(TAG, "progress callback crashed", t);
         }
     }
 
@@ -510,7 +510,7 @@ public final class AsrModelManager {
     private static void deleteQuiet(File f) {
         try {
             if (f != null && f.exists() && !f.delete()) {
-                Log.w(TAG, "delete failed: " + f);
+                Logs.w(TAG, "delete failed: " + f);
             }
         } catch (Throwable ignored) {
             // ignore

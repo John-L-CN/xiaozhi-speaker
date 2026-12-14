@@ -3,9 +3,9 @@ package com.xiaozhi.speaker.web;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
 
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.Logs;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -81,10 +81,10 @@ public final class WebAdminServer {
             int bound = http.start(port, 10);
             lastError = "";
             nsd.register(bound);
-            Log.i(TAG, "Web Admin listening on " + primaryUrl() + " (all: " + allUrls() + ")");
+            Logs.i(TAG, "Web Admin listening on " + primaryUrl() + " (all: " + allUrls() + ")");
         } catch (Throwable t) {
             lastError = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
-            Log.w(TAG, "Web Admin failed to start on port " + port, t);
+            Logs.w(TAG, "Web Admin failed to start on port " + port, t);
         }
         notifyListeners();
     }

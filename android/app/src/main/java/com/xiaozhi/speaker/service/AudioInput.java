@@ -6,10 +6,10 @@ import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.os.Process;
-import android.util.Log;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.Logs;
 
 /**
  * 麦克风采集线程：16 kHz / 单声道 / 16 bit，一帧 320 采样（20 ms）直接喂 Rust 核心。
@@ -208,7 +208,7 @@ public final class AudioInput {
                 }
                 cleanExit = true;
             } catch (Throwable t) {
-                Log.w(TAG, "capture retry #" + (fails + 1), t);
+                Logs.w(TAG, "capture retry #" + (fails + 1), t);
             } finally {
                 active = false;
                 rec = null;
@@ -284,7 +284,7 @@ public final class AudioInput {
             }
         } catch (Throwable t) {
             // 无录音权限 / 设备被占用 / 该 source 不被 HAL 支持
-            Log.w(TAG, "open source " + source + " failed", t);
+            Logs.w(TAG, "open source " + source + " failed", t);
         }
         if (r != null) {
             try {
@@ -312,7 +312,7 @@ public final class AudioInput {
             return a;
         } catch (Throwable t) {
             // 部分 ROM 的 audiofx 实现不支持录音会话 AEC，create/setEnabled 会抛异常
-            Log.w(TAG, "AEC attach failed", t);
+            Logs.w(TAG, "AEC attach failed", t);
             return null;
         }
     }

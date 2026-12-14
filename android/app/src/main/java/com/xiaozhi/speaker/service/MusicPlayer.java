@@ -7,9 +7,9 @@ import android.media.MediaPlayer;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
 
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -171,7 +171,7 @@ public final class MusicPlayer {
             SpeakerService.command(app, req.toString());
         } catch (Throwable t) {
             // JSON 组装失败/服务调度失败
-            Log.w(TAG, "search dispatch failed", t);
+            Logs.w(TAG, "search dispatch failed", t);
             fail("搜索请求发送失败");
         }
     }
@@ -259,7 +259,7 @@ public final class MusicPlayer {
             broadcast();
         } catch (Throwable t) {
             // 播放器已被系统回收
-            Log.w(TAG, "pause failed", t);
+            Logs.w(TAG, "pause failed", t);
             fail("暂停失败");
         }
     }
@@ -278,7 +278,7 @@ public final class MusicPlayer {
             state = S_PLAYING;
             broadcast();
         } catch (Throwable t) {
-            Log.w(TAG, "resume failed", t);
+            Logs.w(TAG, "resume failed", t);
             fail("继续播放失败");
         }
     }
@@ -382,7 +382,7 @@ public final class MusicPlayer {
             req.put("track", t);
             SpeakerService.command(app, req.toString());
         } catch (Throwable e) {
-            Log.w(TAG, "resolve dispatch failed", e);
+            Logs.w(TAG, "resolve dispatch failed", e);
             fail("取流请求发送失败");
         }
     }
@@ -428,7 +428,7 @@ public final class MusicPlayer {
                         broadcast();
                     } catch (Throwable t) {
                         // 音频焦点被抢（通话中）/ 设备无输出
-                        Log.w(TAG, "start failed", t);
+                        Logs.w(TAG, "start failed", t);
                         fail("开始播放失败");
                     }
                 }
@@ -449,7 +449,7 @@ public final class MusicPlayer {
                     if (g != gen) {
                         return true;
                     }
-                    Log.w(TAG, "media error what=" + what + " extra=" + extra);
+                    Logs.w(TAG, "media error what=" + what + " extra=" + extra);
                     handleTrackFailure("播放出错（网络或解码失败）");
                     return true;
                 }
@@ -460,7 +460,7 @@ public final class MusicPlayer {
             p.prepareAsync();
         } catch (Throwable t) {
             // URL 非法 / 媒体框架忙 / 播放器数量耗尽
-            Log.w(TAG, "setDataSource failed", t);
+            Logs.w(TAG, "setDataSource failed", t);
             try {
                 p.release();
             } catch (Throwable ignored) {
@@ -476,7 +476,7 @@ public final class MusicPlayer {
         if (queue.size() > 1 && consecutiveErrors < 3 && index + 1 < queue.size()) {
             consecutiveErrors++;
             index++;
-            Log.i(TAG, "skipping failed track (" + msg + "), retry index=" + index);
+            Logs.i(TAG, "skipping failed track (" + msg + "), retry index=" + index);
             resolveCurrent();
             return;
         }
@@ -569,7 +569,7 @@ public final class MusicPlayer {
             app.sendBroadcast(i);
         } catch (Throwable t) {
             // 广播队列满 / 应用被冻结
-            Log.w(TAG, "broadcast failed", t);
+            Logs.w(TAG, "broadcast failed", t);
         }
     }
 

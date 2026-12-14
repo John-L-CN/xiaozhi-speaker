@@ -3,10 +3,10 @@ package com.xiaozhi.speaker.service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.util.Log;
 
 import com.xiaozhi.speaker.data.Alarm;
 import com.xiaozhi.speaker.data.AlarmStore;
+import com.xiaozhi.speaker.util.Logs;
 
 /**
  * 闹钟触发接收器：响铃 → 拉全屏界面 → 立刻排下一次。
@@ -36,7 +36,7 @@ public class AlarmReceiver extends BroadcastReceiver {
             a = AlarmStore.get(context, id);
         } catch (Throwable t) {
             // alarms.json 读取失败（IO/文件损坏），没法判断是否启用，直接放弃本次
-            Log.w(TAG, "read alarm failed", t);
+            Logs.w(TAG, "read alarm failed", t);
             return;
         }
         if (a == null) {
@@ -52,7 +52,7 @@ public class AlarmReceiver extends BroadcastReceiver {
             AlarmSoundService.start(context, id);
         } catch (Throwable t) {
             // 后台启动受限/系统禁止；界面仍会拉起，用户可从界面点停止
-            Log.w(TAG, "start sound service failed", t);
+            Logs.w(TAG, "start sound service failed", t);
         }
 
         // 2) 全屏响铃界面（字符串切类，避免编译期依赖 ui 包）
@@ -64,7 +64,7 @@ public class AlarmReceiver extends BroadcastReceiver {
             context.startActivity(ring);
         } catch (Throwable t) {
             // Android 10+ 禁止后台启动 Activity，或 RingActivity 未打进包
-            Log.w(TAG, "launch RingActivity failed", t);
+            Logs.w(TAG, "launch RingActivity failed", t);
         }
 
         // 3) 排下一次：规则由 Rust 重算；算不出下一次（仅一次且日期已过）就关掉
@@ -82,7 +82,7 @@ public class AlarmReceiver extends BroadcastReceiver {
             }
         } catch (Throwable t) {
             // AlarmManager 精确闹钟被 ROM 限制 / IO 失败
-            Log.w(TAG, "reschedule failed", t);
+            Logs.w(TAG, "reschedule failed", t);
         }
     }
 }

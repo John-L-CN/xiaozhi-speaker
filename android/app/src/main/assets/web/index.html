@@ -28,6 +28,7 @@
         <button class="nav-item" data-tab="weather">天气设置</button>
         <button class="nav-item" data-tab="display">外观与相册</button>
         <button class="nav-item" data-tab="system">后台安全与备份</button>
+        <button class="nav-item" data-tab="logs">运行日志</button>
       </nav>
 
       <div class="side-footer">
@@ -678,11 +679,65 @@
               <label class="btn">导入恢复备份<input type="file" id="backup-import-file" accept=".json" class="hidden"></label>
               <button class="btn btn-danger" id="btn-config-reset">恢复默认设置（保留绑定与 Web 配置）</button>
             </div>
+            <div class="stat-sub" style="margin-top:10px;">
+              设备行为异常（唤醒不灵、没声音、连不上小智）时，导出一份运行日志包最快定位问题。
+            </div>
+            <div class="btn-row" style="margin-top:10px;">
+              <button class="btn" id="btn-backup-log">导出运行日志（TXT）</button>
+            </div>
           </div>
 
           <div class="card">
             <div class="card-title">设备与核心诊断</div>
             <div id="sys-device-info" class="stat-sub">读取中…</div>
+          </div>
+        </section>
+
+        <!-- 10. 运行日志 -->
+        <section class="tab-pane hidden" data-pane="logs">
+          <div class="card">
+            <div class="card-title">导出日志（排障用）</div>
+            <div class="stat-sub" style="margin-bottom:10px;">
+              导出内容：设备与版本、运行状态快照、脱敏配置、核心事件流、运行日志、线程堆栈与 logcat。
+              设备装好之后不方便插线跑 adb 时，用这里一键取回现场。
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-primary" id="btn-log-export-txt">导出日志（TXT）</button>
+              <button class="btn" id="btn-log-export-zip">下载诊断包（ZIP）</button>
+              <button class="btn btn-danger" id="btn-log-clear">清空设备日志</button>
+            </div>
+            <div class="btn-row" style="margin-top:10px;">
+              <label class="chip"><input type="checkbox" id="log-inc-logcat" checked> 尝试附带 logcat</label>
+              <label class="chip"><input type="checkbox" id="log-inc-threads" checked> 附带线程堆栈</label>
+              <span class="stat-sub" id="log-file-info">落盘日志：读取中…</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>实时日志</span>
+              <span class="stat-sub" id="log-count">0 条</span>
+            </div>
+            <div class="btn-row">
+              <select id="log-level" style="width:132px;">
+                <option value="2">全部级别</option>
+                <option value="3">DEBUG 以上</option>
+                <option value="4" selected>INFO 以上</option>
+                <option value="5">WARN 以上</option>
+                <option value="6">仅 ERROR</option>
+              </select>
+              <input type="text" id="log-tag-filter" placeholder="TAG 过滤（如 XZService）" style="width:180px;">
+              <input type="text" id="log-text-filter" placeholder="搜索日志内容" style="flex:1; min-width:140px;">
+              <label class="chip"><input type="checkbox" id="log-autoscroll" checked> 自动滚动</label>
+              <button class="btn btn-sm" id="btn-log-pause">暂停刷新</button>
+              <button class="btn btn-sm" id="btn-log-clear-view">清空视图</button>
+            </div>
+            <div id="log-list" class="log-view">
+              <div class="stat-sub">正在读取日志…</div>
+            </div>
+            <div class="stat-sub" style="margin-top:8px;">
+              日志每 1.5 秒增量拉取一次；「清空设备日志」会同时清掉内存与落盘文件，清空视图只影响当前页面。
+            </div>
           </div>
         </section>
       </main>

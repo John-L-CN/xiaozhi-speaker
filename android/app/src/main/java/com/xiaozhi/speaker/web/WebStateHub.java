@@ -5,10 +5,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.Build;
-import android.util.Log;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.service.SpeakerService;
+import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -100,6 +100,7 @@ public final class WebStateHub {
                 if (SpeakerService.ACTION_STATE.equals(action)) {
                     String st = intent.getStringExtra("state");
                     if (st != null && st.length() > 0) {
+                        Logs.i(TAG, "语音状态 → " + st);
                         synchronized (lock) {
                             voiceState = st;
                             lock.notifyAll();
@@ -139,7 +140,7 @@ public final class WebStateHub {
                 app.registerReceiver(rx, f);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "registerReceiver failed", t);
+            Logs.w(TAG, "registerReceiver failed", t);
         }
     }
 
@@ -210,6 +211,22 @@ public final class WebStateHub {
                 }
             }
             lock.notifyAll();
+        }
+        if (!"asr_partial".equals(type) && !"reply_delta".equals(type) && !"diag".equals(type)) {
+            logIncomingEvent(type, json);
+        }
+    }
+
+    /** 关键事件同时写进日志环：导出时与 Java 运行日志拼成同一条时间轴。 */
+    private static void logIncomingEvent(String type, JSONObject json) {
+        String raw = json.toString();
+        if (raw.length() > 600) {
+            raw = raw.substring(0, 600) + "…";
+        }
+        if ("error".equals(type)) {
+            Logs.w("XZEvent", type + " " + raw);
+        } else {
+            Logs.i("XZEvent", type + " " + raw);
         }
     }
 

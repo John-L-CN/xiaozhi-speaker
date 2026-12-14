@@ -3,10 +3,10 @@ package com.xiaozhi.speaker.service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.util.Log;
 
 import com.xiaozhi.speaker.data.AlarmStore;
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.util.Logs;
 
 /**
  * 开机接收器：重启后把闹钟全部重排，并按用户设置恢复常驻聆听。
@@ -33,14 +33,14 @@ public class BootReceiver extends BroadcastReceiver {
             AlarmStore.rescheduleAll(context);
         } catch (Throwable t) {
             // 精确闹钟权限被收回（Android 12+ SCHEDULE_EXACT_ALARM）/ files 目录 IO 失败
-            Log.w(TAG, "rescheduleAll failed", t);
+            Logs.w(TAG, "rescheduleAll failed", t);
         }
         try {
             if (Prefs.getBool(context, "web.enabled", true)) {
                 com.xiaozhi.speaker.web.WebAdminService.sync(context);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "restore web admin rejected at boot", t);
+            Logs.w(TAG, "restore web admin rejected at boot", t);
         }
         boolean on;
         try {
@@ -56,7 +56,7 @@ public class BootReceiver extends BroadcastReceiver {
         } catch (Throwable t) {
             // Android 12+ 开机阶段不允许后台启动前台服务（ForegroundServiceStartNotAllowedException），
             // 只能记日志，等用户主动打开 App
-            Log.w(TAG, "restore service rejected at boot", t);
+            Logs.w(TAG, "restore service rejected at boot", t);
         }
     }
 }

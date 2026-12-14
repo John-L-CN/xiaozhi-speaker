@@ -14,7 +14,6 @@ import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
-import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -38,6 +37,7 @@ import com.xiaozhi.speaker.ui.kit.SettingsSection;
 import com.xiaozhi.speaker.ui.kit.Theme;
 import com.xiaozhi.speaker.ui.kit.Toast2;
 import com.xiaozhi.speaker.ui.kit.Ui;
+import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONObject;
 
@@ -295,7 +295,7 @@ public class XiaozhiSettingsActivity extends Activity {
             cm.setPrimaryClip(ClipData.newPlainText("小智激活码", activation));
             Toast2.show(this, "已复制 " + activation);
         } catch (Throwable t) {
-            Log.w(TAG, "clipboard failed", t);
+            Logs.w(TAG, "clipboard failed", t);
             Toast2.show(this, "复制失败：" + t.getClass().getSimpleName());
         }
     }
@@ -757,7 +757,7 @@ public class XiaozhiSettingsActivity extends Activity {
             }
         } catch (Throwable t) {
             // 注册被系统拒绝时页面仍可用（状态靠 onResume 快照）
-            Log.w(TAG, "registerReceiver failed", t);
+            Logs.w(TAG, "registerReceiver failed", t);
             evReceiver = null;
         }
     }
@@ -901,7 +901,7 @@ public class XiaozhiSettingsActivity extends Activity {
             try {
                 r.run();
             } catch (Throwable t) {
-                Log.w(TAG, "flush write failed", t);
+                Logs.w(TAG, "flush write failed", t);
             }
         }
     }
