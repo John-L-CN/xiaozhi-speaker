@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JShortArray, JString, JValue};
+use jni::objects::{JByteArray, JClass, JShortArray, JString, JValue};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 
@@ -12,7 +12,7 @@ use crate::engine::Engine;
 
 static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
 static JVM: OnceLock<JavaVM> = OnceLock::new();
-static BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+
 
 fn jni_resolve_lx_script(
     script_file: &str,
@@ -24,9 +24,6 @@ fn jni_resolve_lx_script(
     let vm = JVM
         .get()
         .ok_or_else(|| "JVM 未初始化，无法执行 JS 音源".to_string())?;
-    let cls_ref = BRIDGE_CLASS
-        .get()
-        .ok_or_else(|| "CoreBridge 类引用未就绪".to_string())?;
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| format!("附加 JVM 线程失败：{}", e))?;
@@ -45,10 +42,12 @@ fn jni_resolve_lx_script(
         .map_err(|e| format!("构造音质参数失败：{}", e))?;
     let t_ms = timeout_ms.clamp(1_000, 60_000) as jint;
 
-    let cls_obj: &JObject = cls_ref.as_obj();
-    let cls = unsafe { JClass::from_raw(cls_obj.as_raw()) };
+    // 历史坑：这里原本把缓存的 GlobalRef(JClass) 手动转成 JClass 再传进去，
+    // 结果在某些 ART 版本上 class 句柄失效，ART 直接在 GetStaticMethodID 里
+    // abort（日志：Primitive char conversion on invalid type）→ 点歌必闪退。
+    // 改成传类名字符串，让 jni 自己在当前栈帧里 FindClass，句柄永远有效。
     let call_res = env.call_static_method(
-        &cls,
+        "com/xiaozhi/speaker/core/CoreBridge",
         "resolveLxScript",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
         &[
@@ -59,11 +58,15 @@ fn jni_resolve_lx_script(
             JValue::Int(t_ms),
         ],
     );
-    std::mem::forget(cls);
-    let ret = call_res.map_err(|e| {
-        let _ = env.exception_clear();
-        format!("调用 JS 音源引擎失败：{}", e)
-    })?;
+    let ret = match call_res {
+        Ok(v) => v,
+        Err(e) => {
+            // 打印 Java 侧异常栈到 logcat，再清掉，避免污染后续 JNI 调用
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+            return Err(format!("调用 JS 音源引擎失败：{}", e));
+        }
+    };
     let obj = ret.l().map_err(|e| format!("JS 引擎返回类型异常：{}", e))?;
     if obj.is_null() {
         return Err("JS 音源引擎返回空结果".into());
@@ -105,15 +108,12 @@ fn jstr(env: &mut JNIEnv, s: String) -> jstring {
 #[no_mangle]
 pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeInit(
     mut env: JNIEnv,
-    class: JClass,
+    _class: JClass,
     files_dir: JString,
     config_json: JString,
 ) -> jboolean {
     if let Ok(vm) = env.get_java_vm() {
         let _ = JVM.set(vm);
-    }
-    if let Ok(gref) = env.new_global_ref(&class) {
-        let _ = BRIDGE_CLASS.set(gref);
     }
     crate::music::set_script_resolver(jni_resolve_lx_script);
     let dir: String = env.get_string(&files_dir).map(|s| s.into()).unwrap_or_default();
