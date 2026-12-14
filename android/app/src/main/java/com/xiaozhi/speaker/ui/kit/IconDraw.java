@@ -17,19 +17,23 @@ public final class IconDraw {
             VOLUME = 21, WAVE = 22, INTERRUPT = 23, TEXT = 24, FOLDER = 25, BOLT = 26,
             WEATHER_SUN = 27, WEATHER_CLOUD = 28, WEATHER_RAIN = 29, WEATHER_SNOW = 30,
             WEATHER_THUNDER = 31, WEATHER_FOG = 32, THERMOMETER = 33, HUMIDITY = 34, BACK = 35,
-            DOTS = 36, HEART = 37, TRASH = 38, BELL = 39;
+            DOTS = 36, HEART = 37, TRASH = 38, BELL = 39, MUSIC = 40;
 
     private IconDraw() {
     }
 
     public static void draw(Canvas c, int icon, float cx, float cy, float sizePx, int color, float strokeDp) {
+        float s = sizePx / 24f;
+        if (s <= 0.01f) {
+            return;
+        }
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         p.setColor(color);
         p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(Theme.dp(strokeDp));
+        // Canvas 随后按 s 缩放 24x24 坐标系：线宽必须除以 s，高密度屏才不会加粗成黑块
+        p.setStrokeWidth(Theme.dp(strokeDp) / s);
         p.setStrokeCap(Paint.Cap.ROUND);
         p.setStrokeJoin(Paint.Join.ROUND);
-        float s = sizePx / 24f;
         c.save();
         c.translate(cx - sizePx / 2f, cy - sizePx / 2f);
         c.scale(s, s);
@@ -38,7 +42,7 @@ public final class IconDraw {
     }
 
     public static void draw(Canvas c, int icon, float cx, float cy, float sizePx, int color) {
-        draw(c, icon, cx, cy, sizePx, color, 1.7f);
+        draw(c, icon, cx, cy, sizePx, color, 1.45f);
     }
 
     private static void drawPath(Canvas c, Paint p, int icon) {
@@ -65,12 +69,12 @@ public final class IconDraw {
                 line(c, p, 4, 4, 20, 20);
                 break;
             case GEAR:
-                circle(c, p, 12, 12, 3.2f);
-                circle(c, p, 12, 12, 7.2f);
+                circle(c, p, 12, 12, 3.0f);
+                circle(c, p, 12, 12, 6.8f);
                 for (int i = 0; i < 8; i++) {
                     double a = Math.PI / 4 * i;
-                    line(c, p, 12 + (float) Math.cos(a) * 7.2f, 12 + (float) Math.sin(a) * 7.2f,
-                            12 + (float) Math.cos(a) * 9.6f, 12 + (float) Math.sin(a) * 9.6f);
+                    line(c, p, 12 + (float) Math.cos(a) * 6.8f, 12 + (float) Math.sin(a) * 6.8f,
+                            12 + (float) Math.cos(a) * 9.2f, 12 + (float) Math.sin(a) * 9.2f);
                 }
                 break;
             case CLOCK:
@@ -185,8 +189,10 @@ public final class IconDraw {
                 break;
             case MOON:
                 path.reset();
-                path.addArc(new RectF(4.4f, 3.2f, 18.4f, 20.4f), -70, 250);
-                path.quadTo(11, 17, 8.6f, 8.6f);
+                path.moveTo(19.5f, 14.5f);
+                path.arcTo(new RectF(4.0f, 3.5f, 20.0f, 19.5f), 25f, 220f, false);
+                path.cubicTo(10.5f, 7.0f, 13.0f, 14.2f, 19.5f, 14.5f);
+                path.close();
                 c.drawPath(path, p);
                 break;
             case SPEAKER:
@@ -228,12 +234,14 @@ public final class IconDraw {
                 path.quadTo(23, 12, 18, 18.4f);
                 c.drawPath(path, p);
                 break;
-            case WAVE:
+            case WAVE: {
+                float[] xs = {4.5f, 8.2f, 12f, 15.8f, 19.5f};
+                float[] hs = {3.0f, 6.2f, 8.8f, 6.2f, 3.0f};
                 for (int i = 0; i < 5; i++) {
-                    float h = 3f + (i % 2 == 0 ? 5.4f : 2.6f);
-                    line(c, p, 5 + i * 3.5f, 12 - h, 5 + i * 3.5f, 12 + h);
+                    line(c, p, xs[i], 12f - hs[i], xs[i], 12f + hs[i]);
                 }
                 break;
+            }
             case INTERRUPT:
                 path.reset();
                 path.moveTo(12, 3.4f);
@@ -371,6 +379,16 @@ public final class IconDraw {
                 path.reset();
                 path.moveTo(9.6f, 17.4f);
                 path.quadTo(12, 21.4f, 14.4f, 17.4f);
+                c.drawPath(path, p);
+                break;
+            case MUSIC:
+                circle(c, p, 7.5f, 17.2f, 2.3f);
+                circle(c, p, 17.0f, 15.6f, 2.3f);
+                path.reset();
+                path.moveTo(9.8f, 17.2f);
+                path.lineTo(9.8f, 6.2f);
+                path.lineTo(19.3f, 4.6f);
+                path.lineTo(19.3f, 15.6f);
                 c.drawPath(path, p);
                 break;
             default:

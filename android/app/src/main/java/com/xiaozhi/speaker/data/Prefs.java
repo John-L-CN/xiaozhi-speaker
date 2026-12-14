@@ -44,7 +44,7 @@ public final class Prefs {
             + "\"nightDim\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\",\"theme\":\"dark\"},"
             + "\"album\":{\"enabled\":false,\"folder\":\"\",\"intervalSec\":20,\"shuffle\":true,"
             + "\"kenBurns\":true,\"dim\":0.35},"
-            + "\"music\":{\"mode\":\"lx_api\",\"source\":\"kw\",\"quality\":\"320k\",\"apiKey\":\"\","
+            + "\"music\":{\"mode\":\"lx_api\",\"source\":\"kw\",\"quality\":\"320k\",\"sourceName\":\"\",\"apiKey\":\"\","
             + "\"base\":\"\",\"searchPath\":\"/search?keyword={keyword}&source={source}&page=1&limit={limit}\","
             + "\"urlPath\":\"/url?id={id}&source={source}&quality={quality}\",\"directUrl\":\"\",\"timeoutMs\":15000,\"limit\":8},"
             + "\"skills\":{\"enabled\":true,\"announceTrack\":true},"

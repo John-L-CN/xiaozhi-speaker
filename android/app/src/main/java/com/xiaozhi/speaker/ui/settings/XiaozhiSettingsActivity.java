@@ -251,15 +251,13 @@ public class XiaozhiSettingsActivity extends Activity {
         actHint.setLineSpacing(Ui.dp(2), 1f);
         col.addView(actHint, hlp);
 
-        LinearLayout copyRow = Ui.row(this);
-        copyRow.setGravity(Gravity.CENTER);
         copyBtn = actionButton("复制激活码");
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Ui.dp(168),
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Ui.dp(176),
                 LinearLayout.LayoutParams.WRAP_CONTENT);
+        clp.gravity = Gravity.CENTER_HORIZONTAL;
         clp.topMargin = Ui.dp(14);
-        copyRow.addView(copyBtn, clp);
-        col.addView(copyRow, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        clp.bottomMargin = Ui.dp(4);
+        col.addView(copyBtn, clp);
 
         sec.addFull(col);
 

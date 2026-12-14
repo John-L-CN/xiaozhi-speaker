@@ -26,7 +26,7 @@ public class Toolbar extends FrameLayout {
             @Override
             protected void onDraw(Canvas canvas) {
                 IconDraw.draw(canvas, IconDraw.CHEVRON_L, getWidth() / 2f, getHeight() / 2f,
-                        Ui.dp(20), Theme.ACCENT, 2f);
+                        Ui.dp(20), Theme.ACCENT, 1.8f);
             }
         };
         back.setWillNotDraw(false);

@@ -45,7 +45,7 @@ public class HomeChrome extends LinearLayout {
 
         micBtn = new DockButton(c, IconDraw.MIC);
         talkBtn = new DockButton(c, IconDraw.WAVE);
-        musicBtn = new DockButton(c, IconDraw.SPEAKER);
+        musicBtn = new DockButton(c, IconDraw.MUSIC);
         alarmBtn = new DockButton(c, IconDraw.ALARM);
         themeBtn = new DockButton(c, Theme.isDark() ? IconDraw.SUN : IconDraw.MOON);
         settingsBtn = new DockButton(c, IconDraw.GEAR);
@@ -274,7 +274,7 @@ public class HomeChrome extends LinearLayout {
                 canvas.drawCircle(cx, cy, r, p);
             }
             int iconColor = accented ? Theme.ACCENT : Theme.TEXT;
-            IconDraw.draw(canvas, icon, cx, cy, Ui.dp(19f), iconColor, 1.8f);
+            IconDraw.draw(canvas, icon, cx, cy, Ui.dp(19f), iconColor, 1.55f);
             if (dotColor != 0) {
                 p.setStyle(Paint.Style.FILL);
                 p.setColor(dotColor);

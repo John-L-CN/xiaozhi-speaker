@@ -1028,6 +1028,7 @@ impl Brain {
     fn command(&self, cmd: &str, args: Value) {
         match cmd {
             "weather_refresh" => self.weather_refresh(true),
+            "weather_locate" => self.weather_locate(args),
             "holiday_refresh" => {
                 let years: Vec<i32> = args
                     .get("years")
@@ -1201,6 +1202,81 @@ impl Brain {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn weather_locate(&self, args: Value) {
+        let mut lat = args.get("lat").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let mut lon = args.get("lon").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let mut city = args
+            .get("city")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if lat.abs() < 0.01 && lon.abs() < 0.01 {
+            match weather::ip_locate() {
+                Ok((a, b, c)) => {
+                    lat = a;
+                    lon = b;
+                    if city.is_empty() {
+                        city = c;
+                    }
+                }
+                Err(e) => {
+                    self.shared.push_event(Event::error("weather", &e));
+                    self.shared.push_event(Event::CmdResult {
+                        cmd: "weather_locate".into(),
+                        ok: false,
+                        data: json!({ "msg": e }),
+                    });
+                    return;
+                }
+            }
+        } else if city.is_empty() {
+            city = weather::reverse_geocode(lat, lon)
+                .or_else(|| weather::ip_locate().ok().map(|(_, _, c)| c))
+                .unwrap_or_else(|| "当前位置".into());
+        }
+
+        match weather::fetch(lat, lon, &city) {
+            Ok(w) => {
+                {
+                    let mut a = self.audio.lock().unwrap();
+                    a.cfg.weather.city = w.city.clone();
+                    a.cfg.weather.lat = lat;
+                    a.cfg.weather.lon = lon;
+                    a.last_weather_ms = now_ms();
+                }
+                self.shared.push_event(Event::Weather {
+                    city: w.city.clone(),
+                    temp: w.temp_c,
+                    code: w.code,
+                    high: w.high,
+                    low: w.low,
+                    desc: w.desc.clone(),
+                });
+                self.shared.push_event(Event::CmdResult {
+                    cmd: "weather_locate".into(),
+                    ok: true,
+                    data: json!({
+                        "city": w.city,
+                        "lat": lat,
+                        "lon": lon,
+                        "temp": w.temp_c,
+                        "desc": w.desc
+                    }),
+                });
+            }
+            Err(e) => {
+                self.shared.push_event(Event::error("weather", &e));
+                self.shared.push_event(Event::CmdResult {
+                    cmd: "weather_locate".into(),
+                    ok: false,
+                    data: json!({ "msg": e }),
+                });
+            }
         }
     }
 
@@ -1661,7 +1737,23 @@ impl Engine {
                 }
                 json!({ "ok": true }).to_string()
             }
-            "weather_refresh" | "test_llm" | "test_tts" | "music_search" | "music_resolve" | "music_play_query" => {
+            "music_import" => {
+                let raw = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                match music::parse_import_config(raw, &self.cfg.music) {
+                    Ok(m) => {
+                        let mut cfg = self.cfg.clone();
+                        cfg.music = m.clone();
+                        self.set_config(cfg);
+                        json!({
+                            "ok": true,
+                            "music": m,
+                        })
+                        .to_string()
+                    }
+                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+                }
+            }
+            "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "music_search" | "music_resolve" | "music_play_query" => {
                 let _ = self.tx.send(Job::Cmd(cmd.clone(), v.clone()));
                 json!({ "ok": true, "queued": true }).to_string()
             }
