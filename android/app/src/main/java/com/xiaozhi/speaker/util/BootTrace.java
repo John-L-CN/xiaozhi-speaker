@@ -30,8 +30,9 @@ import java.util.Locale;
  *   <li>{@code /data/data/com.xiaozhi.speaker/files/diag/boot.log} —— 内部</li>
  * </ul>
  *
- * <p>下次启动时 {@link #previousIncomplete(Context)} 会读回上一轮未完成启动的记录，
- * 供首页弹窗展示。
+ * <p>记录同时保留在本轮启动的 {@code boot.log} 里，Web 后台「导出诊断包」会一并带上；
+ * 上一轮异常退出时，那份记录会被导到公共「下载」目录（调试期遗留的首页弹窗已下线，
+ * 用户不会再被弹窗打断）。
  */
 public final class BootTrace {
 
@@ -106,25 +107,7 @@ public final class BootTrace {
         mark(c, OK);
     }
 
-    /** 上一轮未完成启动的最后若干行；空串表示上一轮正常起来了。 */
-    public static String previousIncomplete(Context c) {
-        if (prevTail.length() > 0) {
-            return prevTail;
-        }
-        try {
-            File f = file(c);
-            if (f.isFile()) {
-                String s = readAll(f);
-                if (s.length() > 0 && !s.contains(OK)) {
-                    return tail(s, 900);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return "";
-    }
-
-    /** 清掉记录（用户确认过之后用）。 */
+    /** 清掉记录（换机型 / 排查结束后用）。 */
     public static void clear(Context c) {
         prevTail = "";
         try {
