@@ -187,6 +187,8 @@ TTS stop（收到 233 个音频包）
 ## 6.4 AI 拍照（视觉扩展）
 
 设置页「小智 AI → 视觉 → 允许 AI 拍照」打开并授予相机权限后，设备向 MCP 网关声明
+（Web 后台「小智 AI」页同样有「允许 AI 拍照（视觉）」开关；相机权限只能在设备端授予，
+未授权时 Web 端打开会被拒绝并提示先到设备设置页授权）。
 `me.xiaozhi/vision` 扩展，网关在 `initialize`（旧版）或每轮 `tools/call` 的
 `_meta.clientCapabilities.extensions`（新版 `2026-07-28`）里下发带 token 的视觉上传地址。
 随后模型可调用 `self.camera.take_photo`：

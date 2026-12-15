@@ -327,6 +327,10 @@ public final class WebConfigHelper {
         }
 
         JSONObject xz = p.optJSONObject("xiaozhi");
+        if (xz != null && xz.has("allowPhoto")) {
+            // 视觉开关只接受布尔值，避免 "false" 之类的字符串被误判为真
+            xz.put("allowPhoto", xz.optBoolean("allowPhoto", false));
+        }
         if (xz != null && xz.has("asrMode")) {
             String am = xz.optString("asrMode", "cloud");
             if (!"cloud".equals(am) && !"local".equals(am)) {
