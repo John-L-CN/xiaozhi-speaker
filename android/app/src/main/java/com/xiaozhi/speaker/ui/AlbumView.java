@@ -110,7 +110,7 @@ public class AlbumView extends FrameLayout {
     private boolean shuffle = true;
     private float dim = 0.22f;
 
-    private String loadedSourceSig = "";
+    private final BackgroundSourceGate sourceGate = new BackgroundSourceGate();
     private String activeVideoUri = "";
     private boolean activeVideoLoop = true;
     private String loadedHtmlKey = "";
@@ -345,9 +345,7 @@ public class AlbumView extends FrameLayout {
 
         String sig = albumOn + "|" + rawMode + "|" + folder + "|" + htmlSource + "|" + videoSource + "|" + nextShuffle;
         shuffle = nextShuffle;
-        boolean changed = !sig.equals(loadedSourceSig);
-        loadedSourceSig = sig;
-        return changed;
+        return sourceGate.update(sig);
     }
 
     private void applyVisualOptionsInPlace() {
@@ -366,6 +364,7 @@ public class AlbumView extends FrameLayout {
     }
 
     private void loadPlaylistAsync(final boolean resetIndex) {
+        sourceGate.markLoaded();
         if (!albumOn || "none".equals(rawMode)) {
             gen++;
             playlist.clear();
