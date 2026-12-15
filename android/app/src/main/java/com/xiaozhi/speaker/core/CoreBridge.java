@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import com.xiaozhi.speaker.service.LxScriptEngine;
+import com.xiaozhi.speaker.service.XiaozhiCamera;
 import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONObject;
@@ -381,6 +382,18 @@ public final class CoreBridge {
      * `ClassNotFoundException: com.xiaozhi.speaker.core.CoreBridge`）。
      * 实例方法走 `GetObjectClass + GetMethodID`，不需要类加载器查找，永远可用。
      */
+    /**
+     * Rust JNI 回调：拍一张照片，返回 {@code {"ok":true,"jpeg":"<base64>"}} 或错误 JSON。
+     * 方法签名与 {@code jni_api.rs} 的 {@code jni_capture_photo} 严格一致，不可更名。
+     */
+    public String xiaozhiCapturePhoto(int cameraIndex) {
+        Context ctx = INSTANCE.appCtx;
+        if (ctx == null) {
+            return "{\"ok\":false,\"error\":\"应用尚未初始化\"}";
+        }
+        return XiaozhiCamera.capture(ctx, cameraIndex);
+    }
+
     public String resolveLxScriptFromCore(
             String scriptFile,
             String source,

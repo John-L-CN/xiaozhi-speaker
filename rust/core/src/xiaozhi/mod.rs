@@ -8,6 +8,7 @@
 
 pub mod mcp;
 pub mod ota;
+pub mod photo;
 pub mod proto;
 pub mod session;
 pub mod ws;

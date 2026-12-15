@@ -1,5 +1,6 @@
 //! JNI 出口。函数名必须与 Java `com.xiaozhi.speaker.core.CoreBridge` 严格对应。
 
+use base64::Engine as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -131,6 +132,62 @@ fn jni_resolve_lx_script(
     Err(msg.to_string())
 }
 
+/// Android 侧拍照回调：在 Java 的专用相机线程拍一帧，返回 base64 JPEG。
+/// 网络上传由 Rust 的视觉模块完成，这里只负责拿图。
+fn jni_capture_photo(camera_index: i32) -> Result<Vec<u8>, String> {
+    let vm = JVM
+        .get()
+        .ok_or_else(|| "JVM 未初始化，不能调用相机".to_string())?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("附加 JVM 线程失败：{}", e))?;
+    let bridge = BRIDGE_OBJ
+        .get()
+        .ok_or_else(|| "CoreBridge 实例引用未就绪，不能调用相机".to_string())?;
+
+    let call_res = env.call_method(
+        bridge.as_obj(),
+        "xiaozhiCapturePhoto",
+        "(I)Ljava/lang/String;",
+        &[JValue::Int(camera_index)],
+    );
+    let ret = match call_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+            return Err(format!("调用相机失败：{}", e));
+        }
+    };
+    let obj = ret.l().map_err(|e| format!("相机返回类型异常：{}", e))?;
+    if obj.is_null() {
+        return Err("相机没有返回结果".into());
+    }
+    let jstr = JString::from(obj);
+    let raw: String = env
+        .get_string(&jstr)
+        .map(|s| s.into())
+        .map_err(|e| format!("读取相机返回失败：{}", e))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("相机返回格式异常：{}", e))?;
+    if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+        let b64 = v.get("jpeg").and_then(|x| x.as_str()).unwrap_or("");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|_| "相机返回的图片数据损坏".to_string())?;
+        if bytes.is_empty() {
+            return Err("相机没有拍到画面".into());
+        }
+        return Ok(bytes);
+    }
+    Err(v
+        .get("error")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("相机不可用")
+        .to_string())
+}
+
 fn slot() -> &'static Mutex<Option<Engine>> {
     ENGINE.get_or_init(|| Mutex::new(None))
 }
@@ -166,6 +223,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeInit(
         }
     }
     crate::music::set_script_resolver(jni_resolve_lx_script);
+    crate::xiaozhi::photo::set_photo_capture(jni_capture_photo);
     let dir: String = env.get_string(&files_dir).map(|s| s.into()).unwrap_or_default();
     let json: String = env.get_string(&config_json).map(|s| s.into()).unwrap_or_default();
     let cfg = Config::from_json(&json);

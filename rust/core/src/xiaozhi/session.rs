@@ -16,7 +16,9 @@ use crate::config::Config;
 use crate::engine::{AudioPath, Shared};
 use crate::event::Event;
 use crate::state::{now_ms, State};
+use crate::xiaozhi::mcp;
 use crate::xiaozhi::ota::{self, DeviceInfo, OtaOutcome};
+use crate::xiaozhi::photo::VisionConfig;
 use crate::xiaozhi::proto::{self, ServerEvent};
 use crate::xiaozhi::ws::{WsConn, WsEvent};
 
@@ -73,6 +75,8 @@ struct Ctx {
     quit: Arc<Mutex<bool>>,
     tx: Sender<Cmd>,
     cache: Arc<Mutex<Option<CachedEndpoint>>>,
+    /// 网关下发的视觉上传配置；每次重新建连先清空。
+    vision: Arc<Mutex<VisionConfig>>,
 }
 
 impl XzSession {
@@ -82,6 +86,7 @@ impl XzSession {
         let activation = Arc::new(Mutex::new(String::new()));
         let quit = Arc::new(Mutex::new(false));
         let cache = Arc::new(Mutex::new(None));
+        let vision = Arc::new(Mutex::new(VisionConfig::default()));
         let ctx = Ctx {
             shared,
             audio,
@@ -90,6 +95,7 @@ impl XzSession {
             quit: quit.clone(),
             tx: tx.clone(),
             cache,
+            vision,
         };
         let thread = thread::Builder::new()
             .name("xz-xiaozhi".into())
@@ -145,7 +151,7 @@ fn cfg_of(audio: &Arc<Mutex<AudioPath>>) -> Config {
     audio.lock().unwrap().cfg.clone()
 }
 
-fn device_info(c: &Config) -> DeviceInfo {
+pub(crate) fn device_info(c: &Config) -> DeviceInfo {
     DeviceInfo {
         mac: if c.xiaozhi.device_mac.is_empty() {
             "02:00:00:00:00:01".to_string()
@@ -309,6 +315,8 @@ fn connect_ws_and_hello(
 }
 
 fn connect(ctx: &Ctx, rx: &Receiver<Cmd>, auto_mode: bool) -> ConnectOutcome {
+    // 每次新建连接都丢弃上一会话的视觉地址，等待网关重新下发。
+    mcp::clear_vision(&ctx.vision);
     let cfg = cfg_of(&ctx.audio);
     let x = &cfg.xiaozhi;
     if !x.enabled {
@@ -657,11 +665,18 @@ fn handle_text(ctx: &Ctx, raw: &str) -> bool {
         ServerEvent::Mcp { session_id, payload } => {
             let shared = ctx.shared.clone();
             let audio = ctx.audio.clone();
+            let vision = ctx.vision.clone();
             let tx = ctx.tx.clone();
             let _ = thread::Builder::new()
                 .name("xz-mcp".into())
                 .spawn(move || {
-                    if let Some(reply) = crate::xiaozhi::mcp::handle(&shared, &audio, &session_id, &payload) {
+                    if let Some(reply) = mcp::handle_for_session(
+                        &shared,
+                        &audio,
+                        &session_id,
+                        &payload,
+                        &vision,
+                    ) {
                         let _ = tx.send(Cmd::McpReply(reply));
                     }
                 });

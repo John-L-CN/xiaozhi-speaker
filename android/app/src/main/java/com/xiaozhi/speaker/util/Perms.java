@@ -26,6 +26,11 @@ public final class Perms {
         return granted(c, Manifest.permission.RECORD_AUDIO);
     }
 
+    /** 相机权限：AI 拍照开关打开前必须先获得。 */
+    public static boolean hasCamera(Context c) {
+        return granted(c, Manifest.permission.CAMERA);
+    }
+
     public static boolean hasNotif(Context c) {
         if (Build.VERSION.SDK_INT < 33) {
             return true;
@@ -44,7 +49,7 @@ public final class Perms {
         return hasMic(c) && hasImages(c);
     }
 
-    /** which: "mic" / "notif" / "images" */
+    /** which: "mic" / "camera" / "notif" / "images" */
     public static void ensure(Activity a, int requestCode, String... which) {
         if (Build.VERSION.SDK_INT < 23) {
             return;
@@ -53,6 +58,8 @@ public final class Perms {
         for (String w : which) {
             if ("mic".equals(w) && !hasMic(a)) {
                 req.add(Manifest.permission.RECORD_AUDIO);
+            } else if ("camera".equals(w) && !hasCamera(a)) {
+                req.add(Manifest.permission.CAMERA);
             } else if ("notif".equals(w) && !hasNotif(a) && Build.VERSION.SDK_INT >= 33) {
                 req.add("android.permission.POST_NOTIFICATIONS");
             } else if ("images".equals(w) && !hasImages(a)) {

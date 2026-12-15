@@ -1,5 +1,6 @@
 package com.xiaozhi.speaker.ui.settings;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
@@ -38,6 +39,7 @@ import com.xiaozhi.speaker.ui.kit.Theme;
 import com.xiaozhi.speaker.ui.kit.Toast2;
 import com.xiaozhi.speaker.ui.kit.Ui;
 import com.xiaozhi.speaker.util.Logs;
+import com.xiaozhi.speaker.util.Perms;
 
 import org.json.JSONObject;
 
@@ -79,6 +81,11 @@ public class XiaozhiSettingsActivity extends Activity {
     /** 连续对话等待时长行 / 打断开关行（配置变化时要改副标题）。 */
     private SettingsRow followupRow;
     private SettingsRow bargeWakeRow;
+    /** 「允许 AI 拍照」开关与权限申请状态。 */
+    private IOSSwitch photoSwitch;
+    private boolean syncingPhoto;
+    private boolean photoPermPending;
+    private static final int REQ_CAMERA = 0x5843;
     private boolean bargeRealtime;
     private boolean bargeWake;
 
@@ -114,6 +121,7 @@ public class XiaozhiSettingsActivity extends Activity {
         buildActivation();
         buildDialog();
         buildBarge();
+        buildPhoto();
         buildDevice();
         buildTest();
 
@@ -412,6 +420,99 @@ public class XiaozhiSettingsActivity extends Activity {
             return (ms / 1000) + " 秒";
         }
         return String.format(Locale.US, "%.1f 秒", ms / 1000f);
+    }
+
+    // ---------------------------------------------------------------- 视觉（拍照）
+
+    /**
+     * 允许 AI 拍照：打开时申请系统相机权限，授权成功才写入配置。
+     * 关闭时立即收回能力（工具从 tools/list 消失，旧会话也无法再调用）。
+     */
+    private void buildPhoto() {
+        SettingsSection sec = page.section("视觉");
+        boolean on = Prefs.getBool(this, "xiaozhi.allowPhoto", false)
+                && Perms.hasCamera(this);
+        SettingsRow row = sec.switchRow(IconDraw.PHOTO, "允许 AI 拍照",
+                "对话中允许小智拍一张照片，上传到小智网关下发的视觉服务做画面识别；默认关闭，只拍单张、不录视频",
+                on, new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        if (syncingPhoto) {
+                            return;
+                        }
+                        onPhotoSwitch(checked);
+                    }
+                });
+        photoSwitch = findSwitch(row);
+        if (photoSwitch != null) {
+            // 历史配置里可能有「开关开着但权限被系统收回」的情况：显示为关，并同步配置。
+            if (Prefs.getBool(this, "xiaozhi.allowPhoto", false) && !Perms.hasCamera(this)) {
+                Prefs.setBool(XiaozhiSettingsActivity.this, "xiaozhi.allowPhoto", false);
+            }
+        }
+        page.note("拍照说明：只有你在本页打开「允许 AI 拍照」并授予相机权限后，模型才看得到拍照工具；"
+                + "每次调用只拍一张 JPEG，并由小智视觉服务返回文字描述。照片不会保存在本机。");
+    }
+
+    private void onPhotoSwitch(boolean checked) {
+        if (photoPermPending) {
+            setPhotoSwitch(false);
+            return;
+        }
+        if (!checked) {
+            Prefs.setBool(this, "xiaozhi.allowPhoto", false);
+            Toast2.show(this, "已关闭 AI 拍照");
+            return;
+        }
+        if (Perms.hasCamera(this)) {
+            Prefs.setBool(this, "xiaozhi.allowPhoto", true);
+            Toast2.show(this, "已开启 AI 拍照");
+            return;
+        }
+        photoPermPending = true;
+        setPhotoSwitch(false);
+        Perms.ensure(this, REQ_CAMERA, "camera");
+    }
+
+    private void setPhotoSwitch(boolean on) {
+        if (photoSwitch == null) {
+            return;
+        }
+        syncingPhoto = true;
+        try {
+            photoSwitch.setChecked(on, false);
+        } finally {
+            syncingPhoto = false;
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_CAMERA) {
+            return;
+        }
+        photoPermPending = false;
+        boolean granted = Perms.hasCamera(this);
+        Prefs.setBool(this, "xiaozhi.allowPhoto", granted);
+        setPhotoSwitch(granted);
+        Toast2.show(this, granted ? "已开启 AI 拍照" : "没有相机权限，AI 拍照保持关闭");
+    }
+
+    private static IOSSwitch findSwitch(View v) {
+        if (v instanceof IOSSwitch) {
+            return (IOSSwitch) v;
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                IOSSwitch found = findSwitch(g.getChildAt(i));
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
     }
 
     // ---------------------------------------------------------------- 设备

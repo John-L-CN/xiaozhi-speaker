@@ -56,7 +56,8 @@
     "wsUrl": "", "token": "",
     "deviceMac": "02:xx:xx:xx:xx:xx", "clientId": "<uuid>",
     "mode": "auto",
-    "asrMode": "cloud"
+    "asrMode": "cloud",
+    "allowPhoto": false
   },
   "web": {
     "enabled": true,
@@ -75,6 +76,7 @@
 | `mode` | `auto` / `manual` / `realtime` | 预留：`realtime` 全双工，当前由 `dialog.bargeIn` 决定行为 |
 | `deviceMac` / `clientId` | MAC / UUID | OTA 认设备用；`clientId` 必须是 UUID，否则 400 `Invalid client ID` |
 | `wsUrl` / `token` | 空 = 走 OTA | 手填可跳过 OTA（调试/自建服务） |
+| `allowPhoto` | `false`（默认）/ `true` | 允许小智在对话中调用 `self.camera.take_photo` 拍照；需同时授予系统相机权限，关闭时工具不会出现在 `tools/list` 中 |
 
 **迁移**：`mig_version < 2` 的老配置会被一次性把 `asrMode` 纠成 `local`（1.4.0 起默认端侧）。
 

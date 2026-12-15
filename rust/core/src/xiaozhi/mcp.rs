@@ -13,14 +13,56 @@ use crate::book::{self, BookPlayRequest};
 use crate::engine::{AudioPath, Shared};
 use crate::event::Event;
 use crate::music::{self, is_valid_http_url, Track};
+use crate::xiaozhi::photo::{self, PhotoCapture, VisionConfig};
 use crate::xiaozhi::proto;
 
+const MCP_VERSION_MODERN: &str = "2026-07-28";
+const MCP_VERSION_LEGACY: &str = "2024-11-05";
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+/// 视觉扩展：设备声明后，网关才会下发视觉上传地址与 token。
+const META_VISION_EXTENSION: &str = "me.xiaozhi/vision";
+const SERVER_NAME: &str = "XiaoZhiSpeaker";
+const CACHE_TTL_MS: u64 = 60_000;
+
 /// 处理一条 MCP JSON-RPC 消息；若属于通知（无 id）或无 payload 则返回 None。
+///
+/// 不保存视觉地址的便捷入口，主要给单测和旧调用方使用；真实会话走
+/// [`handle_for_session`]，视觉配置保存在会话自己的状态里。
 pub fn handle(
     shared: &Arc<Shared>,
     audio: &Arc<Mutex<AudioPath>>,
     session_id: &str,
     payload: &Value,
+) -> Option<String> {
+    let vision = Mutex::new(VisionConfig::default());
+    handle_inner(shared, audio, session_id, payload, &vision, photo::photo_capture())
+}
+
+/// 处理会话内的一条 MCP 请求，并读写该会话的视觉配置。
+pub fn handle_for_session(
+    shared: &Arc<Shared>,
+    audio: &Arc<Mutex<AudioPath>>,
+    session_id: &str,
+    payload: &Value,
+    vision: &Mutex<VisionConfig>,
+) -> Option<String> {
+    handle_inner(shared, audio, session_id, payload, vision, photo::photo_capture())
+}
+
+/// 新连接建立时清掉上一会话的视觉地址，避免拿旧 token 上传。
+pub fn clear_vision(vision: &Mutex<VisionConfig>) {
+    *vision.lock().unwrap() = VisionConfig::default();
+}
+
+fn handle_inner(
+    shared: &Arc<Shared>,
+    audio: &Arc<Mutex<AudioPath>>,
+    session_id: &str,
+    payload: &Value,
+    vision: &Mutex<VisionConfig>,
+    capture: Option<PhotoCapture>,
 ) -> Option<String> {
     if !payload.is_object() {
         return None;
@@ -31,35 +73,134 @@ pub fn handle(
     };
     let method = payload.get("method").and_then(|x| x.as_str()).unwrap_or("");
     let params = payload.get("params").unwrap_or(&Value::Null);
+    let modern = is_modern_mcp(params);
 
     let reply_payload = match method {
-        "server/discover" => ok_json(
-            id,
-            json!({
-                "capabilities": { "tools": {} }
-            }),
-        ),
-        "initialize" => ok_json(
-            id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "XiaoZhiSpeaker",
-                    "version": crate::VERSION
-                }
-            }),
-        ),
+        // 新版网关先探测版本；这里连同结果元数据一起回，兼容两种版本。
+        "server/discover" => {
+            let result = json!({
+                "supportedVersions": [MCP_VERSION_MODERN, MCP_VERSION_LEGACY],
+                "capabilities": server_capabilities(audio),
+                "ttlMs": CACHE_TTL_MS,
+                "cacheScope": "private"
+            });
+            ok_json(id, with_modern_meta(result, true))
+        }
+        "initialize" => {
+            // 旧版网关把视觉配置放在 initialize.params.capabilities.vision。
+            apply_legacy_vision(vision, params);
+            ok_json(
+                id,
+                json!({
+                    "protocolVersion": MCP_VERSION_LEGACY,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": crate::VERSION
+                    }
+                }),
+            )
+        }
         "ping" => ok_json(id, json!({})),
-        "tools/list" => ok_json(id, json!({ "tools": tool_specs(audio) })),
+        "tools/list" => ok_json(
+            id,
+            with_modern_meta(tools_list_result(audio, params, modern), modern),
+        ),
         "tools/call" => {
-            let result = call_tool(shared, audio, params);
-            ok_json(id, result)
+            // 新版每条 tools/call 都会带 _meta ... extensions["me.xiaozhi/vision"]。
+            if modern {
+                apply_modern_vision(vision, params);
+            }
+            let result = call_tool(shared, audio, params, vision, capture);
+            ok_json(id, with_modern_meta(result, modern))
         }
         other => err_json(id, -32601, &format!("unsupported mcp method: {}", other)),
     };
 
     Some(proto::mcp_envelope(session_id, reply_payload))
+}
+
+fn is_modern_mcp(params: &Value) -> bool {
+    params
+        .get("_meta")
+        .and_then(|m| m.get(META_PROTOCOL_VERSION))
+        .and_then(|x| x.as_str())
+        == Some(MCP_VERSION_MODERN)
+}
+
+fn with_modern_meta(mut result: Value, modern: bool) -> Value {
+    if !modern {
+        return result;
+    }
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("resultType".into(), json!("complete"));
+        obj.insert(
+            "_meta".into(),
+            json!({
+                META_SERVER_INFO: {
+                    "name": SERVER_NAME,
+                    "version": crate::VERSION
+                }
+            }),
+        );
+    }
+    result
+}
+
+fn server_capabilities(audio: &Arc<Mutex<AudioPath>>) -> Value {
+    let allow_photo = audio.lock().unwrap().cfg.xiaozhi.allow_photo;
+    if allow_photo {
+        json!({
+            "tools": {},
+            "extensions": { META_VISION_EXTENSION: {} }
+        })
+    } else {
+        json!({ "tools": {} })
+    }
+}
+
+fn apply_legacy_vision(vision: &Mutex<VisionConfig>, params: &Value) {
+    let config = params
+        .get("capabilities")
+        .and_then(|c| c.get("vision"))
+        .and_then(photo::parse_vision_config);
+    if let Some(config) = config {
+        *vision.lock().unwrap() = config;
+    }
+}
+
+fn apply_modern_vision(vision: &Mutex<VisionConfig>, params: &Value) {
+    let config = params
+        .get("_meta")
+        .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
+        .and_then(|c| c.get("extensions"))
+        .and_then(|e| e.get(META_VISION_EXTENSION))
+        .and_then(photo::parse_vision_config);
+    if let Some(config) = config {
+        *vision.lock().unwrap() = config;
+    }
+}
+
+fn tools_list_result(
+    audio: &Arc<Mutex<AudioPath>>,
+    params: &Value,
+    modern: bool,
+) -> Value {
+    // 带 cursor 说明网关在翻页；工具目录一次给全，第二页直接空表。
+    let cursor = params.get("cursor").and_then(|x| x.as_str()).unwrap_or("");
+    if modern && !cursor.is_empty() {
+        return json!({
+            "tools": [],
+            "ttlMs": CACHE_TTL_MS,
+            "cacheScope": "private"
+        });
+    }
+    let mut result = json!({ "tools": tool_specs(audio) });
+    if modern {
+        result["ttlMs"] = json!(CACHE_TTL_MS);
+        result["cacheScope"] = json!("private");
+    }
+    result
 }
 
 fn ok_json(id: Value, result: Value) -> Value {
@@ -90,7 +231,10 @@ fn tool_result(data: Value, is_error: bool) -> Value {
 }
 
 fn tool_specs(audio: &Arc<Mutex<AudioPath>>) -> Value {
-    let book_ready = audio.lock().unwrap().cfg.book.ready();
+    let (book_ready, allow_photo) = {
+        let a = audio.lock().unwrap();
+        (a.cfg.book.ready(), a.cfg.xiaozhi.allow_photo)
+    };
     let mut tools = vec![
         json!({
             "name": "self.get_device_status",
@@ -240,6 +384,9 @@ fn tool_specs(audio: &Arc<Mutex<AudioPath>>) -> Value {
             }
         }),
     ];
+    if allow_photo {
+        tools.push(photo_tool_spec());
+    }
     if book_ready {
         tools.push(json!({
             "name": "self.book.play",
@@ -271,6 +418,28 @@ fn tool_specs(audio: &Arc<Mutex<AudioPath>>) -> Value {
     Value::Array(tools)
 }
 
+fn photo_tool_spec() -> Value {
+    json!({
+        "name": "self.camera.take_photo",
+        "description": "用本机摄像头拍一张当前画面，并返回画面的文字描述。用户问「你看到了什么」「我手上拿的是什么」「前面有人吗」这类需要看画面的问题时调用。把具体问题放进 question；camera 默认 0（通常后置），用户说「看看我」时可试 1（通常前置）。每次只拍一张，不要用这个工具拍视频或反复连拍。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "想让视觉服务回答的关于画面问题，例如「桌上有什么」「我手里拿着什么」"
+                },
+                "camera": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "摄像头编号，默认 0；0 通常后置，1 通常前置"
+                }
+            },
+            "required": ["question"]
+        }
+    })
+}
+
 fn parse_args(params: &Value) -> Value {
     match params.get("arguments") {
         Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
@@ -291,7 +460,29 @@ fn pick_str(v: &Value, keys: &[&str]) -> String {
     String::new()
 }
 
-fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value) -> Value {
+fn pick_i32(v: &Value, keys: &[&str], default: i32) -> i32 {
+    for k in keys {
+        if let Some(n) = v.get(*k).and_then(|x| x.as_i64()) {
+            return n.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        }
+        if let Some(n) = v
+            .get(*k)
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            return n;
+        }
+    }
+    default
+}
+
+fn call_tool(
+    shared: &Arc<Shared>,
+    audio: &Arc<Mutex<AudioPath>>,
+    params: &Value,
+    vision: &Mutex<VisionConfig>,
+    capture: Option<PhotoCapture>,
+) -> Value {
     let name = params.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
     let args = parse_args(params);
 
@@ -594,6 +785,54 @@ fn call_tool(shared: &Arc<Shared>, audio: &Arc<Mutex<AudioPath>>, params: &Value
                 }
                 Err(e) => {
                     shared.push_event(Event::error("music", &e));
+                    tool_result(json!({ "ok": false, "error": e }), true)
+                }
+            }
+        }
+        "self.camera.take_photo" => {
+            let cfg = { audio.lock().unwrap().cfg.clone() };
+            if !cfg.xiaozhi.allow_photo {
+                return tool_result(
+                    json!({ "ok": false, "error": "用户还没有开启「允许 AI 拍照」，请先到设置-小智 AI 打开" }),
+                    true,
+                );
+            }
+            let capture = match capture {
+                Some(f) => f,
+                None => {
+                    return tool_result(
+                        json!({ "ok": false, "error": "当前设备没有可用的相机接口" }),
+                        true,
+                    )
+                }
+            };
+            let target = vision.lock().unwrap().clone();
+            if !target.is_ready() {
+                return tool_result(
+                    json!({ "ok": false, "error": "视觉服务尚未就绪：小智网关还没有下发视觉上传地址" }),
+                    true,
+                );
+            }
+            let question = pick_str(&args, &["question", "query", "prompt"]);
+            let camera = pick_i32(&args, &["camera", "camera_index", "cameraId"], 0);
+            let info = crate::xiaozhi::session::device_info(&cfg);
+            match photo::take_photo(
+                &question,
+                camera,
+                &target,
+                &info.mac,
+                &info.client_id,
+                capture,
+            ) {
+                Ok(description) => tool_result(
+                    json!({
+                        "ok": true,
+                        "description": description
+                    }),
+                    false,
+                ),
+                Err(e) => {
+                    shared.push_event(Event::error("xiaozhi", &e));
                     tool_result(json!({ "ok": false, "error": e }), true)
                 }
             }
@@ -1011,6 +1250,236 @@ mod tests {
         assert!(matches!(s.poll_event(), Some(Event::MusicPlay { .. })));
         assert!(matches!(s.poll_event(), Some(Event::Skill { .. })));
         assert!(matches!(s.poll_event(), Some(Event::Skill { .. })));
+    }
+
+    #[test]
+    fn camera_tool_only_listed_when_user_allows_photo() {
+        let (s, a) = test_ctx(Config::default());
+        let off = handle(&s, &a, "s", &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        let off_tools = serde_json::from_str::<Value>(&off).unwrap()["payload"]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(!off_tools.iter().any(|t| t["name"] == "self.camera.take_photo"));
+        let discover_off =
+            handle(&s, &a, "s", &json!({"jsonrpc":"2.0","id":2,"method":"server/discover"})).unwrap();
+        let dv: Value = serde_json::from_str(&discover_off).unwrap();
+        assert!(dv["payload"]["result"]["capabilities"]["extensions"].is_null());
+
+        a.lock().unwrap().cfg.xiaozhi.allow_photo = true;
+        let on = handle(&s, &a, "s", &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).unwrap();
+        let on_tools = serde_json::from_str::<Value>(&on).unwrap()["payload"]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let photo = on_tools
+            .iter()
+            .find(|t| t["name"] == "self.camera.take_photo")
+            .expect("allow_photo 打开后应出现拍照工具");
+        assert_eq!(photo["inputSchema"]["required"][0], "question");
+        assert_eq!(photo["inputSchema"]["properties"]["camera"]["type"], "integer");
+
+        let discover_on =
+            handle(&s, &a, "s", &json!({"jsonrpc":"2.0","id":4,"method":"server/discover"})).unwrap();
+        let dv: Value = serde_json::from_str(&discover_on).unwrap();
+        assert!(dv["payload"]["result"]["capabilities"]["extensions"]["me.xiaozhi/vision"].is_object());
+        assert_eq!(dv["payload"]["result"]["supportedVersions"][0], "2026-07-28");
+    }
+
+    #[test]
+    fn camera_tool_reports_missing_vision_before_touching_camera() {
+        let mut cfg = Config::default();
+        cfg.xiaozhi.allow_photo = true;
+        let (s, a) = test_ctx(cfg);
+        let vision = Mutex::new(VisionConfig::default());
+        fn should_not_touch(_: i32) -> Result<Vec<u8>, String> {
+            panic!("没有视觉地址时不应调用相机");
+        }
+        let capture: PhotoCapture = should_not_touch;
+        let raw = handle_inner(
+            &s,
+            &a,
+            "s",
+            &json!({
+                "jsonrpc":"2.0","id":7,"method":"tools/call",
+                "params":{"name":"self.camera.take_photo","arguments":{"question":"这是什么"}}
+            }),
+            &vision,
+            Some(capture),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["payload"]["result"]["isError"], true);
+        let text = v["payload"]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("视觉服务尚未就绪"), "{}", text);
+    }
+
+    fn vision_server(reply: &'static str, count: usize) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..count {
+                let (mut st, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = st.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(p) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(p + 4);
+                            let hs = String::from_utf8_lossy(&head[..p]).to_ascii_lowercase();
+                            for line in hs.lines() {
+                                if let Some(v) = line.strip_prefix("content-length:") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if head.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                seen.push(String::from_utf8_lossy(&head).to_string());
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+                let _ = st.write_all(raw.as_bytes());
+            }
+            seen
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn camera_tool_uploads_photo_with_legacy_vision_config() {
+        let mut cfg = Config::default();
+        cfg.xiaozhi.allow_photo = true;
+        let (s, a) = test_ctx(cfg);
+        let vision = Mutex::new(VisionConfig::default());
+        let capture: PhotoCapture = |cam| {
+            assert_eq!(cam, 0);
+            Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])
+        };
+        let (port, server) = vision_server(r#"{"success":true,"response":"桌上有一只杯子"}"#, 1);
+
+        let init = json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"capabilities":{"vision":{
+                "url": format!("http://127.0.0.1:{}/vision", port),
+                "token":"legacy-tok"
+            }}}
+        });
+        handle_inner(&s, &a, "sess", &init, &vision, Some(capture)).unwrap();
+        assert!(vision.lock().unwrap().is_ready());
+
+        let call = json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"self.camera.take_photo","arguments":{"question":"桌上有什么","camera":0}}
+        });
+        let raw = handle_inner(&s, &a, "sess", &call, &vision, Some(capture)).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["payload"]["result"]["isError"], false, "{}", v);
+        let text = v["payload"]["result"]["content"][0]["text"].as_str().unwrap();
+        let inner: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(inner["ok"], true);
+        assert_eq!(inner["description"], "桌上有一只杯子");
+
+        let seen = server.join().unwrap();
+        let req = &seen[0];
+        assert!(req.to_ascii_lowercase().contains("authorization: bearer legacy-tok"), "{}", req);
+        assert!(req.contains("name=\"question\"\r\n\r\n桌上有什么\r\n"));
+        assert!(req.contains("filename=\"camera.jpg\""));
+        assert!(req.contains("Content-Type: image/jpeg"));
+
+        // 断开重连：视觉地址必须清空，下一次拍照在拿到新下发前直接报错
+        clear_vision(&vision);
+        let again = handle_inner(&s, &a, "sess", &call, &vision, Some(capture)).unwrap();
+        let v: Value = serde_json::from_str(&again).unwrap();
+        assert_eq!(v["payload"]["result"]["isError"], true);
+        let text = v["payload"]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("视觉服务尚未就绪"), "{}", text);
+    }
+
+    #[test]
+    fn camera_tool_uses_modern_meta_vision_config() {
+        let mut cfg = Config::default();
+        cfg.xiaozhi.allow_photo = true;
+        let (s, a) = test_ctx(cfg);
+        let vision = Mutex::new(VisionConfig::default());
+        let capture: PhotoCapture = |cam| {
+            assert_eq!(cam, 1);
+            Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])
+        };
+        let (port, server) = vision_server(r#"{"success":true,"response":"前面有一只猫"}"#, 1);
+
+        let call = json!({
+            "jsonrpc":"2.0","id":9,"method":"tools/call",
+            "params":{
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "extensions": {
+                            "me.xiaozhi/vision": {
+                                "url": format!("http://127.0.0.1:{}/vision", port),
+                                "token": "modern-tok"
+                            }
+                        }
+                    }
+                },
+                "name":"self.camera.take_photo",
+                "arguments":{"question":"前面有人吗","camera":1}
+            }
+        });
+        let raw = handle_inner(&s, &a, "sess", &call, &vision, Some(capture)).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["payload"]["result"]["resultType"], "complete");
+        assert!(v["payload"]["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"].is_string());
+        assert_eq!(v["payload"]["result"]["isError"], false, "{}", v);
+        let text = v["payload"]["result"]["content"][0]["text"].as_str().unwrap();
+        let inner: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(inner["description"], "前面有一只猫");
+
+        let seen = server.join().unwrap();
+        assert!(seen[0].to_ascii_lowercase().contains("authorization: bearer modern-tok"));
+    }
+
+    #[test]
+    fn camera_tool_rejected_when_switch_off() {
+        let (s, a) = test_ctx(Config::default());
+        let vision = Mutex::new(VisionConfig {
+            url: "http://127.0.0.1:1/vision".into(),
+            token: String::new(),
+        });
+        let capture: PhotoCapture = |_| panic!("开关关闭时不应调用相机");
+        let raw = handle_inner(
+            &s,
+            &a,
+            "s",
+            &json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"self.camera.take_photo","arguments":{"question":"这是什么"}}
+            }),
+            &vision,
+            Some(capture),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["payload"]["result"]["isError"], true);
+        let text = v["payload"]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("允许 AI 拍照"), "{}", text);
     }
 
     #[test]

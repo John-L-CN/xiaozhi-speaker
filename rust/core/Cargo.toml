@@ -10,6 +10,7 @@ name = "xiaozhi_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64 = "0.22"
 jni = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
