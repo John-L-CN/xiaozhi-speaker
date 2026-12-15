@@ -88,7 +88,9 @@ fn handle_inner(
         }
         "initialize" => {
             // 旧版网关把视觉配置放在 initialize.params.capabilities.vision。
-            apply_legacy_vision(vision, params);
+            if apply_legacy_vision(vision, params) {
+                log_info(shared, "收到小智视觉服务配置（旧版 initialize 下发）");
+            }
             ok_json(
                 id,
                 json!({
@@ -102,14 +104,22 @@ fn handle_inner(
             )
         }
         "ping" => ok_json(id, json!({})),
-        "tools/list" => ok_json(
-            id,
-            with_modern_meta(tools_list_result(audio, params, modern), modern),
-        ),
+        "tools/list" => {
+            if audio.lock().unwrap().cfg.xiaozhi.allow_photo {
+                shared.push_event(Event::Log {
+                    level: "debug".into(),
+                    msg: "MCP tools/list 已包含 self.camera.take_photo".into(),
+                });
+            }
+            ok_json(
+                id,
+                with_modern_meta(tools_list_result(audio, params, modern), modern),
+            )
+        }
         "tools/call" => {
             // 新版每条 tools/call 都会带 _meta ... extensions["me.xiaozhi/vision"]。
-            if modern {
-                apply_modern_vision(vision, params);
+            if modern && apply_modern_vision(vision, params) {
+                log_info(shared, "收到小智视觉服务配置（新版 tools/call 下发）");
             }
             let result = call_tool(shared, audio, params, vision, capture);
             ok_json(id, with_modern_meta(result, modern))
@@ -159,26 +169,50 @@ fn server_capabilities(audio: &Arc<Mutex<AudioPath>>) -> Value {
     }
 }
 
-fn apply_legacy_vision(vision: &Mutex<VisionConfig>, params: &Value) {
-    let config = params
-        .get("capabilities")
-        .and_then(|c| c.get("vision"))
-        .and_then(photo::parse_vision_config);
-    if let Some(config) = config {
-        *vision.lock().unwrap() = config;
-    }
+fn log_info(shared: &Arc<Shared>, msg: &str) {
+    shared.push_event(Event::Log {
+        level: "info".into(),
+        msg: msg.to_string(),
+    });
 }
 
-fn apply_modern_vision(vision: &Mutex<VisionConfig>, params: &Value) {
-    let config = params
+/// 日志里只留问题前几十个字，避免把模型的长提示词整段塞进运行日志。
+fn short_text(s: &str) -> String {
+    let mut out: String = s.chars().take(60).collect();
+    if s.chars().count() > 60 {
+        out.push('…');
+    }
+    out
+}
+
+/// 视觉地址/token 有变化时才更新并返回 true，避免新网关每轮 tools/call 都刷一条日志。
+fn store_vision(vision: &Mutex<VisionConfig>, config: VisionConfig) -> bool {
+    let mut cur = vision.lock().unwrap();
+    if *cur == config {
+        return false;
+    }
+    *cur = config;
+    true
+}
+
+fn apply_legacy_vision(vision: &Mutex<VisionConfig>, params: &Value) -> bool {
+    params
+        .get("capabilities")
+        .and_then(|c| c.get("vision"))
+        .and_then(photo::parse_vision_config)
+        .map(|config| store_vision(vision, config))
+        .unwrap_or(false)
+}
+
+fn apply_modern_vision(vision: &Mutex<VisionConfig>, params: &Value) -> bool {
+    params
         .get("_meta")
         .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
         .and_then(|c| c.get("extensions"))
         .and_then(|e| e.get(META_VISION_EXTENSION))
-        .and_then(photo::parse_vision_config);
-    if let Some(config) = config {
-        *vision.lock().unwrap() = config;
-    }
+        .and_then(photo::parse_vision_config)
+        .map(|config| store_vision(vision, config))
+        .unwrap_or(false)
 }
 
 fn tools_list_result(
@@ -792,29 +826,30 @@ fn call_tool(
         "self.camera.take_photo" => {
             let cfg = { audio.lock().unwrap().cfg.clone() };
             if !cfg.xiaozhi.allow_photo {
-                return tool_result(
-                    json!({ "ok": false, "error": "用户还没有开启「允许 AI 拍照」，请先到设置-小智 AI 打开" }),
-                    true,
-                );
+                let msg = "用户还没有开启「允许 AI 拍照」，请先到设置-小智 AI 打开";
+                shared.push_event(Event::error("xiaozhi", msg));
+                return tool_result(json!({ "ok": false, "error": msg }), true);
             }
             let capture = match capture {
                 Some(f) => f,
                 None => {
-                    return tool_result(
-                        json!({ "ok": false, "error": "当前设备没有可用的相机接口" }),
-                        true,
-                    )
+                    let msg = "当前设备没有可用的相机接口";
+                    shared.push_event(Event::error("xiaozhi", msg));
+                    return tool_result(json!({ "ok": false, "error": msg }), true);
                 }
             };
             let target = vision.lock().unwrap().clone();
             if !target.is_ready() {
-                return tool_result(
-                    json!({ "ok": false, "error": "视觉服务尚未就绪：小智网关还没有下发视觉上传地址" }),
-                    true,
-                );
+                let msg = "视觉服务尚未就绪：小智网关还没有下发视觉上传地址";
+                shared.push_event(Event::error("xiaozhi", msg));
+                return tool_result(json!({ "ok": false, "error": msg }), true);
             }
             let question = pick_str(&args, &["question", "query", "prompt"]);
             let camera = pick_i32(&args, &["camera", "camera_index", "cameraId"], 0);
+            log_info(
+                shared,
+                &format!("小智调用拍照工具：camera={} question={}", camera, short_text(&question)),
+            );
             let info = crate::xiaozhi::session::device_info(&cfg);
             match photo::take_photo(
                 &question,
