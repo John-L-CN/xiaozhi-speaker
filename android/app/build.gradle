@@ -8,8 +8,8 @@ android {
         applicationId 'com.xiaozhi.speaker'
         minSdk 19
         targetSdk 34
-        versionCode 20
-        versionName '1.10.0'
+        versionCode 21
+        versionName '1.11.0'
         resConfigs 'zh', 'en'
     }
 
@@ -55,6 +55,12 @@ android {
 
     packagingOptions {
         jniLibs { useLegacyPackaging true }
+    }
+
+    // 内置循环视频必须原样存储（不二次 deflate），AssetManager.openFd 才能直接播放；
+    // 同时避免 APK 里再压一份，安装后首次直接读资产。
+    androidResources {
+        noCompress += ['mp4']
     }
 }
 

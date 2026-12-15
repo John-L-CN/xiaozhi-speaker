@@ -2,6 +2,7 @@ package com.xiaozhi.speaker.data;
 
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -16,6 +17,7 @@ import android.util.LruCache;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -26,7 +28,7 @@ import java.util.Locale;
 
 /**
  * 统一背景媒体仓：支持 SAF 树形目录（外置 SD 卡 / U 盘 / 手机存储）、单个 SAF 文件、
- * 本地文件夹、私有导入文件与内置《星月夜》，统一识别图片、视频与 HTML（不支持的格式自动跳过）。
+ * 本地文件夹、私有导入文件与内置动态壁纸/《星月夜》，统一识别图片、视频与 HTML（不支持的格式自动跳过）。
  */
 public final class PhotoStore {
 
@@ -34,7 +36,11 @@ public final class PhotoStore {
     public static final int KIND_VIDEO = 2;
     public static final int KIND_HTML = 3;
 
+    public static final String BUILTIN_STARRY_NIGHT = "builtin://starry_night";
+    /** 默认背景：app 内置的 10 秒静音往返循环视频（前 5 秒正放 + 倒放）。 */
+    public static final String BUILTIN_DEFAULT_VIDEO = "builtin://default_loop";
     public static final String ASSET_STARRY_NIGHT = "file:///android_asset/backgrounds/starry_night.html";
+    public static final String ASSET_DEFAULT_VIDEO = "backgrounds/default_loop.mp4";
 
     private static final int MAX_SCAN_ITEMS = 500;
 
@@ -117,7 +123,7 @@ public final class PhotoStore {
 
     /**
      * 统一列出支持展示的背景媒体（图片 + 视频 + HTML）。
-     * 支持 SAF {@code content://} 目录与文件、{@code builtin://starry_night}、
+     * 支持 SAF {@code content://} 目录与文件、{@code builtin://default_loop}、{@code builtin://starry_night}、
      * {@code local://...}、{@code http(s)://...} 与传统磁盘路径。不支持的文件自动跳过。
      */
     public static List<MediaItem> listMedia(Context c, String source) {
@@ -129,8 +135,12 @@ public final class PhotoStore {
         if (s.length() == 0) {
             return out;
         }
-        if ("builtin://starry_night".equalsIgnoreCase(s)) {
-            out.add(new MediaItem(ASSET_STARRY_NIGHT, "默认 · 梵高《星月夜》", KIND_HTML));
+        if (BUILTIN_DEFAULT_VIDEO.equalsIgnoreCase(s)) {
+            out.add(new MediaItem(BUILTIN_DEFAULT_VIDEO, "默认 · 动态壁纸（静音循环）", KIND_VIDEO));
+            return out;
+        }
+        if (BUILTIN_STARRY_NIGHT.equalsIgnoreCase(s)) {
+            out.add(new MediaItem(ASSET_STARRY_NIGHT, "内置 · 梵高《星月夜》", KIND_HTML));
             return out;
         }
         if (s.startsWith("local://")) {
@@ -266,8 +276,11 @@ public final class PhotoStore {
             return "未选择";
         }
         String s = raw.trim();
-        if ("builtin://starry_night".equalsIgnoreCase(s)) {
-            return "默认 · 梵高《星月夜》";
+        if (BUILTIN_DEFAULT_VIDEO.equalsIgnoreCase(s)) {
+            return "默认 · 动态壁纸（静音循环）";
+        }
+        if (BUILTIN_STARRY_NIGHT.equalsIgnoreCase(s)) {
+            return "内置 · 梵高《星月夜》";
         }
         if (s.startsWith("local://")) {
             return s.substring("local://".length());
@@ -346,6 +359,17 @@ public final class PhotoStore {
         }
     }
 
+    /**
+     * 内置默认循环视频无法用 file:///android_asset 路径直接交给 MediaPlayer/MediaMetadataRetriever，
+     * 必须通过 AssetFileDescriptor 打开未压缩资产。非内置来源返回 null。
+     */
+    public static AssetFileDescriptor openBuiltinVideoAsset(Context c, String source) throws IOException {
+        if (c == null || source == null || !BUILTIN_DEFAULT_VIDEO.equalsIgnoreCase(source.trim())) {
+            return null;
+        }
+        return c.getAssets().openFd(ASSET_DEFAULT_VIDEO);
+    }
+
     /** 提取视频首帧（用于预览缩略图与「模糊填充」模式背景），确保及时释放解析器。 */
     public static Bitmap loadVideoFrame(Context c, String uriOrPath) {
         if (uriOrPath == null || uriOrPath.trim().length() == 0) {
@@ -357,8 +381,12 @@ public final class PhotoStore {
             return cached;
         }
         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        AssetFileDescriptor afd = null;
         try {
-            if (uriOrPath.startsWith("content://") || uriOrPath.startsWith("file://")) {
+            afd = openBuiltinVideoAsset(c, uriOrPath);
+            if (afd != null) {
+                mmr.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
+            } else if (uriOrPath.startsWith("content://") || uriOrPath.startsWith("file://")) {
                 if (c == null) {
                     return null;
                 }
@@ -375,6 +403,12 @@ public final class PhotoStore {
         } catch (Throwable ignored) {
             return null;
         } finally {
+            if (afd != null) {
+                try {
+                    afd.close();
+                } catch (Throwable ignored) {
+                }
+            }
             try {
                 mmr.release();
             } catch (Throwable ignored) {
