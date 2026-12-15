@@ -373,6 +373,10 @@ fn content_type_for(filename: &str) -> &'static str {
         "audio/mp4"
     } else if lower.ends_with(".ogg") {
         "audio/ogg"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".png") {
+        "image/png"
     } else {
         "application/octet-stream"
     }

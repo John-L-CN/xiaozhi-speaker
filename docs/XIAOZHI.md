@@ -184,6 +184,31 @@ TTS stop（收到 233 个音频包）
 
 服务端还多发了一个 `{"type":"tts","state":"sentence_end"}`（文档里没有），已按「一句话结束」处理。
 
+## 6.4 AI 拍照（视觉扩展）
+
+设置页「小智 AI → 视觉 → 允许 AI 拍照」打开并授予相机权限后，设备向 MCP 网关声明
+`me.xiaozhi/vision` 扩展，网关在 `initialize`（旧版）或每轮 `tools/call` 的
+`_meta.clientCapabilities.extensions`（新版 `2026-07-28`）里下发带 token 的视觉上传地址。
+随后模型可调用 `self.camera.take_photo`：
+
+```
+模型 → MCP tools/call(self.camera.take_photo, question, camera)
+     → Android 平台 Camera 拍一张 JPEG（1280×960 附近档位，质量 85）
+     → Rust 以 multipart/form-data 上传：question 文本 + file(camera.jpg)
+       Authorization: Bearer <token>、Device-Id、Client-Id
+     → 视觉服务返回 {"success":true,"response":"画面描述"}
+     → 文字描述作为工具结果交回模型
+```
+
+设计要点：
+
+- 开关默认关闭；关闭时拍照工具不出现在 `tools/list`，直接调用也会被拒绝。
+- 视觉地址按会话保存，每次重新建连先清空，避免拿上一会话的 token 上传。
+- 图片只上传到网关下发的视觉地址，不落盘；单次只拍一张，不提供视频或连拍。
+- Android 14+ 在有相机权限且开关打开时，前台服务类型追加 `camera`，与麦克风并存。
+- 相机采集走 Android 平台 `android.hardware.Camera`（API 19+，不加第三方依赖），
+  Rust 只通过注入的 JNI 回调拿 JPEG；协议拼装、上传与响应解析都有桌面单测覆盖。
+
 ## 7. 我们的实现状态
 
 | 模块 | 状态 |
@@ -196,6 +221,7 @@ TTS stop（收到 233 个音频包）
 | 小智会话（连接/握手/上行/下行/打断/激活） | ✅ `session.rs`，Opus 包经环形缓冲交给 Java |
 | 端侧 ASR（sherpa-onnx 离线识别） | ✅ 模型内置 + JNI 封装 + 自动安装；模拟器实测 296 ms 出字，默认走端侧 |
 | 端侧唤醒词（sherpa-onnx KWS，免录制） | ✅ 模型内置（5 MB）、关键词文本生成、命中→`wake_hit`→唤醒/唤醒词打断，模拟器实测命中 |
+| AI 拍照（`self.camera.take_photo` + 视觉扩展） | ✅ 已实现：默认关闭，设置页开关 + 运行时权限；Rust 侧单测覆盖协议、上传与解析；真机需授予相机权限后实测 |
 
 ## 8. 参考项目里值得学、但不要照抄的点
 

@@ -29,7 +29,7 @@ pub fn hello() -> String {
             "channels": 1,
             "frame_duration": FRAME_DURATION_MS
         },
-        "features": { "mcp": true }
+        "features": { "mcp": true, "mcp_20260728": true }
     })
     .to_string()
 }

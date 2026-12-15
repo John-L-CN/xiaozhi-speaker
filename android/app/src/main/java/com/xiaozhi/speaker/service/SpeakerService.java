@@ -79,6 +79,8 @@ public class SpeakerService extends Service {
     private volatile boolean speaking;
     private volatile String curState = "sleep";
     private volatile boolean lastBookReady;
+    /** 上次已知的「允许 AI 拍照」开关；变化时刷新前台服务类型（相机/麦克风）。 */
+    private volatile boolean lastAllowPhoto;
     private JSONObject pendingMusicPlay;
     private Runnable pendingMusicFallback;
 
@@ -96,6 +98,23 @@ public class SpeakerService extends Service {
                 return;
             }
             CoreBridge.get().setConfig(cfg.toString());
+            boolean allowPhoto = false;
+            JSONObject xzCfg = cfg.optJSONObject("xiaozhi");
+            if (xzCfg != null) {
+                allowPhoto = xzCfg.optBoolean("allowPhoto", false);
+            }
+            if (allowPhoto != lastAllowPhoto) {
+                lastAllowPhoto = allowPhoto;
+                // 权限授权回调里 Prefs 写入会走到这里；主线程重抬一次前台，把 camera 类型加上/去掉
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (RUNNING) {
+                            enterForeground();
+                        }
+                    }
+                });
+            }
             AudioInput a = audio;
             if (a != null) {
                 a.setGain(Prefs.getFloat(SpeakerService.this, "audio.inputGain", 2.2f));
@@ -1210,8 +1229,20 @@ public class SpeakerService extends Service {
         try {
             Notification n = Notifier.build(this, "正在聆听…");
             if (Build.VERSION.SDK_INT >= 34) {
-                // Android 14 要求显式声明前台类型（麦克风）
-                Api29.startWithType(this, n);
+                // Android 14 要求显式声明前台类型：基础是麦克风；用户打开 AI 拍照且有相机权限时追加 camera
+                boolean withCamera = Prefs.getBool(this, "xiaozhi.allowPhoto", false)
+                        && Perms.hasCamera(this);
+                if (withCamera) {
+                    try {
+                        Api29.startWithCamera(this, n);
+                    } catch (Throwable t) {
+                        // 后台启动时系统可能拒绝 CAMERA 类型；退回纯麦克风前台，保证聆听服务存活
+                        Logs.w(TAG, "camera foreground type rejected, fallback to microphone", t);
+                        Api29.startWithType(this, n);
+                    }
+                } else {
+                    Api29.startWithType(this, n);
+                }
             } else {
                 // 29~33 与更早版本用两参版本即可（类型由 manifest 声明）
                 startForeground(Notifier.ID_LISTEN, n);
@@ -1266,6 +1297,13 @@ public class SpeakerService extends Service {
     private static final class Api29 {
         static void startWithType(SpeakerService s, Notification n) {
             s.startForeground(Notifier.ID_LISTEN, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+        }
+
+        /** 麦克风 + 相机：仅在用户开启 AI 拍照且已授予 CAMERA 权限时使用。 */
+        static void startWithCamera(SpeakerService s, Notification n) {
+            s.startForeground(Notifier.ID_LISTEN, n,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                            | ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
         }
     }
 }

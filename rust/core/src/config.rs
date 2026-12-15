@@ -49,6 +49,8 @@ pub struct XiaozhiCfg {
     pub mode: String,
     /// "local"（端侧 ASR 出文本后 detect）| "cloud"（上行 Opus 由云端识别）
     pub asr_mode: String,
+    /// 是否允许小智调用本机相机拍照并把照片上传到视觉服务（默认关闭）
+    pub allow_photo: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -187,6 +189,7 @@ impl Default for XiaozhiCfg {
             mode: "auto".into(),
             // 默认小智云端识别（上行 Opus）；端侧引擎仅负责三组唤醒词
             asr_mode: "cloud".into(),
+            allow_photo: false,
         }
     }
 }
