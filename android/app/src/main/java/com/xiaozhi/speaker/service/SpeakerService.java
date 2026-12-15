@@ -114,6 +114,19 @@ public class SpeakerService extends Service {
                         }
                     }
                 });
+                // 拍照工具与视觉扩展只在 MCP 握手/拉工具时声明；开关变化后必须重连，
+                // 网关才会重新 discover 并拿到带拍照工具的新清单，否则满血会话里模型仍看不到能力。
+                if (coreReady && Prefs.getBool(SpeakerService.this, "xiaozhi.enabled", true)) {
+                    enqueueCmd("{\"cmd\":\"xz_disconnect\"}");
+                    main.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (coreReady && Prefs.getBool(SpeakerService.this, "xiaozhi.enabled", true)) {
+                                enqueueCmd("{\"cmd\":\"xz_connect\"}");
+                            }
+                        }
+                    }, 400L);
+                }
             }
             AudioInput a = audio;
             if (a != null) {
