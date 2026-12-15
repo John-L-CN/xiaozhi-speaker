@@ -375,7 +375,11 @@
       const path = el.dataset.cfg;
       if (el.type === "checkbox") {
         el.addEventListener("change", () => {
-          patchConfig(buildPatch(path, el.checked)).catch((e) => toast(e.message));
+          // 保存失败（例如未授予相机权限）时把开关拨回配置里的真实值
+          patchConfig(buildPatch(path, el.checked)).catch((e) => {
+            toast(e.message);
+            syncConfigToDom();
+          });
         });
       } else if (el.type === "range") {
         el.addEventListener("input", () => {

@@ -804,6 +804,11 @@ public final class WebApiHandler implements HttpServer.Handler {
         JSONObject rawPatch = bodyJson(req);
         JSONObject cur = Prefs.config(app);
         JSONObject clean = WebConfigHelper.sanitizePatch(rawPatch, cur);
+        JSONObject xzClean = clean.optJSONObject("xiaozhi");
+        if (xzClean != null && xzClean.optBoolean("allowPhoto", false) && !Perms.hasCamera(app)) {
+            // 相机权限只能在设备上授予：Web 端先拒绝打开，避免工具露出却每次拍照都失败
+            return error(400, "需要先在设备上授予相机权限：设备上的「设置 → 小智 AI → 视觉 → 允许 AI 拍照」");
+        }
         Prefs.patch(app, clean);
         JSONObject xzPatch = clean.optJSONObject("xiaozhi");
         if (xzPatch != null && xzPatch.has("enabled")

@@ -5,6 +5,8 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 /**
  * 导出脱敏单测：apiKey / token / pin 等敏感字段在日志包里必须打码。
@@ -59,6 +61,16 @@ public class WebConfigHelperTest {
         assertEquals("s1", src.getString("id"));
         assertEquals("lx_api", src.getString("mode"));
         assertEquals("https://a.example.com", src.getString("base"));
+    }
+
+    @Test
+    public void allowPhotoIsCoercedToBoolean() throws Exception {
+        JSONObject patch = new JSONObject().put("xiaozhi", new JSONObject().put("allowPhoto", "false"));
+        assertFalse(WebConfigHelper.sanitizePatch(patch, new JSONObject())
+                .getJSONObject("xiaozhi").getBoolean("allowPhoto"));
+        JSONObject patch2 = new JSONObject().put("xiaozhi", new JSONObject().put("allowPhoto", true));
+        assertTrue(WebConfigHelper.sanitizePatch(patch2, new JSONObject())
+                .getJSONObject("xiaozhi").getBoolean("allowPhoto"));
     }
 
     @Test
