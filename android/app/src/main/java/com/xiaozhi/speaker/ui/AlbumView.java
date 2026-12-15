@@ -6,6 +6,7 @@ import android.animation.ObjectAnimator;
 import android.animation.PropertyValuesHolder;
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
@@ -99,10 +100,10 @@ public class AlbumView extends FrameLayout {
     private boolean released;
 
     private boolean albumOn = true;
-    private String rawMode = "html";
+    private String rawMode = "video";
     private String folder = "";
     private String htmlSource = "builtin://starry_night";
-    private String videoSource = "";
+    private String videoSource = PhotoStore.BUILTIN_DEFAULT_VIDEO;
     private String scaleMode = "cover";
     private String transition = "fade";
     private String motion = "ken_burns";
@@ -301,11 +302,11 @@ public class AlbumView extends FrameLayout {
         Context c = getContext();
         albumOn = Prefs.getBool(c, "album.enabled", true);
         folder = Prefs.getString(c, "album.folder", "").trim();
-        htmlSource = Prefs.getString(c, "album.htmlSource", "builtin://starry_night").trim();
+        htmlSource = Prefs.getString(c, "album.htmlSource", PhotoStore.BUILTIN_STARRY_NIGHT).trim();
         if (htmlSource.length() == 0) {
-            htmlSource = "builtin://starry_night";
+            htmlSource = PhotoStore.BUILTIN_STARRY_NIGHT;
         }
-        videoSource = Prefs.getString(c, "album.videoSource", "").trim();
+        videoSource = Prefs.getString(c, "album.videoSource", PhotoStore.BUILTIN_DEFAULT_VIDEO).trim();
 
         String m = Prefs.getString(c, "album.mode", "").trim().toLowerCase();
         if (!albumOn || "none".equals(m)) {
@@ -313,7 +314,10 @@ public class AlbumView extends FrameLayout {
         } else if ("html".equals(m) || "video".equals(m) || "photos".equals(m) || "auto".equals(m)) {
             rawMode = m;
         } else {
-            rawMode = folder.length() > 0 ? "photos" : "html";
+            rawMode = folder.length() > 0 ? "photos" : "video";
+        }
+        if ("video".equals(rawMode) && videoSource.length() == 0) {
+            videoSource = PhotoStore.BUILTIN_DEFAULT_VIDEO;
         }
 
         String sm = Prefs.getString(c, "album.scaleMode", "cover").trim().toLowerCase();
@@ -412,7 +416,7 @@ public class AlbumView extends FrameLayout {
                 one.add(new PhotoStore.MediaItem(htmlSrc, htmlSrc, PhotoStore.KIND_HTML));
                 return one;
             }
-            return PhotoStore.listMedia(c, "builtin://starry_night");
+            return PhotoStore.listMedia(c, PhotoStore.BUILTIN_STARRY_NIGHT);
         }
         if ("video".equals(mode)) {
             List<PhotoStore.MediaItem> items = PhotoStore.listMedia(c, videoSrc);
@@ -817,6 +821,7 @@ public class AlbumView extends FrameLayout {
         videoH = 0;
 
         MediaPlayer mp = new MediaPlayer();
+        AssetFileDescriptor afd = null;
         try {
             Surface s = new Surface(videoSurfaceTexture);
             videoSurface = s;
@@ -877,7 +882,12 @@ public class AlbumView extends FrameLayout {
                     return true;
                 }
             });
-            mp.setDataSource(getContext(), Uri.parse(uri));
+            afd = PhotoStore.openBuiltinVideoAsset(getContext(), uri);
+            if (afd != null) {
+                mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
+            } else {
+                mp.setDataSource(getContext(), Uri.parse(uri));
+            }
             videoPlayer = mp;
             mp.prepareAsync();
         } catch (Throwable t) {
@@ -889,6 +899,13 @@ public class AlbumView extends FrameLayout {
             releaseVideoPlayer();
             if (playlist.size() > 1 && resumed) {
                 ui.postDelayed(advance, 400L);
+            }
+        } finally {
+            if (afd != null) {
+                try {
+                    afd.close();
+                } catch (Throwable ignored) {
+                }
             }
         }
     }

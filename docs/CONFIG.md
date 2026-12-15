@@ -159,7 +159,10 @@
 - `tts.engine`: `"system"`（安卓自带 TTS，离线可用）或 `"cloud"`（OpenAI 兼容 `/audio/speech`）。
 - `tts.rate`：系统 TTS 语速 0..1，映射 `setSpeechRate(0.6 + 0.8*rate)`。
 - `weather.lat/lon` 为 0 时由 `geocode(city)` 自动补全。
-- `album.folder`：绝对路径，空 = 使用内置渐变背景。
+- `album.mode`：背景来源，`video`（默认，内置 10 秒静音循环视频）、`html`、`photos`、`none`。
+- `album.videoSource`：视频来源，默认 `builtin://default_loop`（内置循环视频，前 5 秒正放 + 倒放）。
+- `album.htmlSource`：HTML 来源，默认 `builtin://starry_night`（内置《星月夜》）。
+- `album.folder`：相册目录绝对路径（`photos` 模式使用）。
 
 ## 闹钟规则（`Alarm.rules`，多选 OR）
 

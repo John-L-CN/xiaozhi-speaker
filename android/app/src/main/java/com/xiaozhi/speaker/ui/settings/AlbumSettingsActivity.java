@@ -135,7 +135,7 @@ public class AlbumSettingsActivity extends Activity {
                     @Override
                     public void onChanged(boolean checked) {
                         if (checked && "none".equals(Prefs.getString(AlbumSettingsActivity.this, "album.mode", "html"))) {
-                            Prefs.patch(AlbumSettingsActivity.this, "{\"album\":{\"enabled\":true,\"mode\":\"html\"}}");
+                            Prefs.patch(AlbumSettingsActivity.this, "{\"album\":{\"enabled\":true,\"mode\":\"video\",\"videoSource\":\"builtin://default_loop\"}}");
                         } else {
                             Prefs.setBool(AlbumSettingsActivity.this, "album.enabled", checked);
                         }
@@ -170,19 +170,19 @@ public class AlbumSettingsActivity extends Activity {
             }
         });
 
-        SettingsRow restoreRow = sec.row(IconDraw.WEATHER_SUN, "恢复默认《星月夜》",
-                "使用内置梵高《星月夜》3D 动态景深 HTML 壁纸", false);
+        SettingsRow restoreRow = sec.row(IconDraw.WEATHER_SUN, "恢复默认动态壁纸",
+                "使用内置 10 秒静音循环视频（前 5 秒正放 + 倒放）", false);
         Ui.clickable(restoreRow, new Runnable() {
             @Override
             public void run() {
                 Prefs.patch(AlbumSettingsActivity.this,
-                        "{\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\",\"folder\":\"\"}}");
+                        "{\"album\":{\"enabled\":true,\"mode\":\"video\",\"videoSource\":\"builtin://default_loop\",\"folder\":\"\"}}");
                 if (enableSwitch != null) {
                     enableSwitch.setChecked(true, false);
                 }
                 refreshLabels();
                 loadPreview();
-                Toast2.show(AlbumSettingsActivity.this, "已恢复默认《星月夜》动态背景");
+                Toast2.show(AlbumSettingsActivity.this, "已恢复默认动态壁纸");
             }
         });
     }
@@ -321,7 +321,7 @@ public class AlbumSettingsActivity extends Activity {
 
     private void showQuickSourceMenu() {
         final String[] opts = {"系统相册选择（文件夹，支持 SD 卡）", "选择单个文件（HTML / 视频 / 图片）",
-                "输入网络网页或视频链接", "恢复默认《星月夜》"};
+                "输入网络网页或视频链接", "恢复默认动态壁纸"};
         new AlertDialog.Builder(this)
                 .setTitle("更换背景壁纸来源")
                 .setItems(opts, new DialogInterface.OnClickListener() {
@@ -335,10 +335,10 @@ public class AlbumSettingsActivity extends Activity {
                             showUrlDialog();
                         } else {
                             Prefs.patch(AlbumSettingsActivity.this,
-                                    "{\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\",\"folder\":\"\"}}");
+                                    "{\"album\":{\"enabled\":true,\"mode\":\"video\",\"videoSource\":\"builtin://default_loop\",\"folder\":\"\"}}");
                             refreshLabels();
                             loadPreview();
-                            Toast2.show(AlbumSettingsActivity.this, "已恢复默认《星月夜》");
+                            Toast2.show(AlbumSettingsActivity.this, "已恢复默认动态壁纸");
                         }
                     }
                 })
@@ -441,10 +441,10 @@ public class AlbumSettingsActivity extends Activity {
             return "已关闭（纯色）";
         }
         if ("html".equals(m)) {
-            return PhotoStore.friendlySourceLabel(this, Prefs.getString(this, "album.htmlSource", "builtin://starry_night"));
+            return PhotoStore.friendlySourceLabel(this, Prefs.getString(this, "album.htmlSource", PhotoStore.BUILTIN_STARRY_NIGHT));
         }
         if ("video".equals(m)) {
-            return PhotoStore.friendlySourceLabel(this, Prefs.getString(this, "album.videoSource", ""));
+            return PhotoStore.friendlySourceLabel(this, Prefs.getString(this, "album.videoSource", PhotoStore.BUILTIN_DEFAULT_VIDEO));
         }
         return PhotoStore.friendlySourceLabel(this, Prefs.getString(this, "album.folder", ""));
     }
@@ -484,9 +484,9 @@ public class AlbumSettingsActivity extends Activity {
         }
         final String sourceSpec;
         if ("html".equals(mode)) {
-            sourceSpec = Prefs.getString(this, "album.htmlSource", "builtin://starry_night");
+            sourceSpec = Prefs.getString(this, "album.htmlSource", PhotoStore.BUILTIN_STARRY_NIGHT);
         } else if ("video".equals(mode)) {
-            sourceSpec = Prefs.getString(this, "album.videoSource", "");
+            sourceSpec = Prefs.getString(this, "album.videoSource", PhotoStore.BUILTIN_DEFAULT_VIDEO);
         } else {
             sourceSpec = Prefs.getString(this, "album.folder", "");
         }

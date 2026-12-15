@@ -44,7 +44,7 @@ public final class Prefs {
             + "\"ui\":{\"subtitles\":true,\"captionLines\":6,\"clock24h\":true,\"brightness\":0.85,"
             + "\"clockScale\":1.0,\"clockAlign\":\"center\",\"clockOffsetY\":0,\"autoHideMs\":5000,"
             + "\"nightDim\":true,\"keepScreenOn\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\",\"theme\":\"dark\",\"siriEffects\":true},"
-            + "\"album\":{\"enabled\":true,\"mode\":\"html\",\"htmlSource\":\"builtin://starry_night\",\"videoSource\":\"\",\"folder\":\"\","
+            + "\"album\":{\"enabled\":true,\"mode\":\"video\",\"htmlSource\":\"builtin://starry_night\",\"videoSource\":\"builtin://default_loop\",\"folder\":\"\","
             + "\"scaleMode\":\"cover\",\"transition\":\"fade\",\"motion\":\"ken_burns\",\"intervalSec\":20,\"shuffle\":true,"
             + "\"kenBurns\":true,\"dim\":0.22},"
             + "\"music\":{\"mode\":\"lx_api\",\"source\":\"all\",\"quality\":\"320k\",\"sourceName\":\"\",\"apiKey\":\"\","
@@ -70,8 +70,9 @@ public final class Prefs {
      * 5 = 提升默认麦克风增益至 ×2.2 与更容易打断、开启 Siri 动效/增大字幕、默认开启星月夜 HTML 背景
      * 6 = 开启远场自适应 AGC、默认屏幕常亮、壁纸缩放/切换/画面特效字段、提高默认唤醒灵敏度至 0.62
      * 9 = 默认开启洛雪风格全平台聚合搜索（music.source: kw -> all）
+     * 10 = 默认背景由内置《星月夜》HTML 换成内置 10 秒静音循环视频（只迁移仍在使用旧默认的用户）
      */
-    private static final int MIG_VERSION = 9;
+    private static final int MIG_VERSION = 10;
 
     private Prefs() {
     }
@@ -368,6 +369,20 @@ public final class Prefs {
                     String s9 = mus9.optString("source", "").trim();
                     if (s9.isEmpty() || "kw".equals(s9)) {
                         mus9.put("source", "all");
+                    }
+                }
+            }
+            if (mig < 10) {
+                // 默认背景换成内置循环视频；用户自定义的网页/视频/相册保持不动
+                JSONObject alb10 = cfg.optJSONObject("album");
+                if (alb10 != null) {
+                    String mode10 = alb10.optString("mode", "").trim().toLowerCase(java.util.Locale.US);
+                    String html10 = alb10.optString("htmlSource", "").trim();
+                    boolean oldDefault = (mode10.isEmpty() || "html".equals(mode10))
+                            && (html10.isEmpty() || "builtin://starry_night".equalsIgnoreCase(html10));
+                    if (oldDefault) {
+                        alb10.put("mode", "video");
+                        alb10.put("videoSource", "builtin://default_loop");
                     }
                 }
             }

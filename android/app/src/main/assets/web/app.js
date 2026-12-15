@@ -244,7 +244,7 @@
       $("#bg-html-input").value = getPath(cfg, "album.htmlSource", "builtin://starry_night");
     }
     if (document.activeElement !== $("#bg-video-input")) {
-      $("#bg-video-input").value = getPath(cfg, "album.videoSource", "");
+      $("#bg-video-input").value = getPath(cfg, "album.videoSource", "builtin://default_loop");
     }
 
     renderMusicSources();
@@ -964,10 +964,9 @@
         .then(() => toast("已应用 HTML 网页背景"))
         .catch((e) => toast(e.message));
     });
-    $("#btn-bg-starry").addEventListener("click", () => {
-      $("#bg-html-input").value = "builtin://starry_night";
-      patchConfig({ album: { enabled: true, mode: "html", htmlSource: "builtin://starry_night" } })
-        .then(() => toast("已恢复默认梵高《星月夜》"))
+    $("#btn-bg-default").addEventListener("click", () => {
+      patchConfig({ album: { enabled: true, mode: "video", videoSource: "builtin://default_loop" } })
+        .then(() => toast("已恢复默认动态壁纸"))
         .catch((e) => toast(e.message));
     });
     $("#btn-bg-video-apply").addEventListener("click", () => {
