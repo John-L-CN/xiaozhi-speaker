@@ -35,7 +35,7 @@ import java.util.concurrent.ArrayBlockingQueue;
  *
  * <p>线程模型：
  * <ul>
- *   <li>{@link #init(Context)} 起一条 {@code xz-kws-init} 线程把 assets 里的模型
+ *   <li>{@link #init(Context)} 起一条 {@code xz-kws-load} 线程把 assets 里的模型
  *       落到 {@code files/kws/}、生成 keywords.txt、加载引擎（约 200~400 ms）；</li>
  *   <li>{@link #feed(short[], int)} 由采集线程每 20 ms 调一次，命中就通过
  *       {@code CoreBridge.request({"cmd":"wake_hit"})} 告诉核心，核心再决定是
@@ -69,8 +69,15 @@ public final class LocalKws {
     private final Object lock = new Object();
 
     private volatile Context app;
-    private volatile boolean loading;
-    private volatile boolean loaded;
+    /** 以下加载状态都由 {@link #lock} 保护：同一时刻只允许一个加载线程。 */
+    private boolean loading;
+    /** 加载期间又来了 reload：本次加载结束后再按最新配置重载一次（合并多次请求）。 */
+    private boolean pendingReload;
+    /** release() 取消了尚未结束的加载；此时若又有 init()，要在当前加载线程收尾时补一次。 */
+    private boolean cancelled;
+    /** 每次 release()/开始下一轮加载都会自增；旧加载线程发现代数不匹配就丢弃自己新建的引擎。 */
+    private int generation;
+
     private volatile boolean ready;
     private volatile String reason = "尚未初始化";
     private volatile String activeWords = "";
@@ -159,64 +166,103 @@ public final class LocalKws {
             return;
         }
         app = ctx.getApplicationContext();
-        synchronized (lock) {
-            if (loading || loaded) {
-                return;
-            }
-            loading = true;
-        }
-        Thread t = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                load();
-            }
-        }, "xz-kws-init");
-        t.setDaemon(true);
-        t.start();
+        requestLoad(false);
     }
 
-    /** 唤醒词 / 灵敏度改过：重载关键词（模型不重下）。 */
+    /** 唤醒词 / 门限 / 灵敏度改过：按最新配置重载（模型文件不重下；旧引擎在加载期间继续工作）。 */
     public void reload(Context ctx) {
         Context c = ctx == null ? app : ctx.getApplicationContext();
         if (c == null) {
             return;
         }
         app = c;
+        requestLoad(true);
+    }
+
+    /**
+     * 串行加载。加载中再来的 reload 只置一个 pending 标记，结束后按最新 Prefs 重载一次，
+     * 不会出现两个线程互相推倒对方引擎的竞态。init() 在已就绪时是幂等的；
+     * 上次加载失败（ready=false）时再次 init() 会重试。
+     */
+    private void requestLoad(boolean force) {
+        boolean start = false;
         synchronized (lock) {
-            loaded = false;
+            if (loading) {
+                // 加载中又有 reload（或 release 后重新 init）：合并成结束后再加载一次；
+                // 加载线程存活期间永远不新开第二条加载线程，彻底避免并发互相 release。
+                if (force || cancelled) {
+                    pendingReload = true;
+                }
+                return;
+            }
+            if (!force && ready) {
+                return;
+            }
             loading = true;
-            // 强制重建：唤醒词/门限改了，不能走「同模型直接复用」的快捷路径
-            loadedWordsInput = "";
-            loadedThreshold = -1f;
+            pendingReload = false;
+            cancelled = false;
+            start = true;
+        }
+        if (!start) {
+            return;
         }
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                load();
+                loaderLoop();
             }
-        }, "xz-kws-reload");
+        }, "xz-kws-load");
         t.setDaemon(true);
         t.start();
     }
 
+    private void loaderLoop() {
+        while (true) {
+            final int myGen;
+            synchronized (lock) {
+                if (!loading) {
+                    return;
+                }
+                cancelled = false;
+                myGen = ++generation;
+            }
+            loadOnce(myGen);
+            synchronized (lock) {
+                if (pendingReload) {
+                    pendingReload = false;
+                    continue;
+                }
+                loading = false;
+                cancelled = false;
+                return;
+            }
+        }
+    }
+
     public void release() {
         stopWorker();
+        OnlineStream s;
+        KeywordSpotter k;
         synchronized (lock) {
-            loaded = false;
-            loading = false;
+            // 让还在跑的加载线程作废，它会在收尾时释放自己新建的引擎。
+            // loading 保持原值直到加载线程退出——期间再 init() 会合并成 pendingReload，
+            // 保证始终只有一条加载线程。
+            generation++;
+            cancelled = true;
+            pendingReload = false;
             ready = false;
             reason = "尚未初始化";
+            s = stream;
+            stream = null;
+            k = spotter;
+            spotter = null;
         }
-        OnlineStream s = stream;
-        stream = null;
         if (s != null) {
             try {
                 s.release();
             } catch (Throwable ignored) {
             }
         }
-        KeywordSpotter k = spotter;
-        spotter = null;
         if (k != null) {
             try {
                 k.release();
@@ -234,11 +280,6 @@ public final class LocalKws {
         if (!ready || pcm == null || len <= 0) {
             return null;
         }
-        KeywordSpotter k = spotter;
-        OnlineStream s = stream;
-        if (k == null || s == null) {
-            return null;
-        }
         float[] buf = scratch;
         if (buf == null || buf.length < len) {
             buf = new float[len];
@@ -249,6 +290,13 @@ public final class LocalKws {
         }
         try {
             synchronized (lock) {
+                // 在锁内取引擎引用：reload 换引擎/ release 释放旧引擎都在同一把锁下，
+                // 不会出现 feed 拿着已释放的 stream 去解码。
+                KeywordSpotter k = spotter;
+                OnlineStream s = stream;
+                if (!ready || k == null || s == null) {
+                    return null;
+                }
                 s.acceptWaveform(buf, 16000);
                 boolean rdy = k.isReady(s);
                 while (rdy) {
@@ -361,10 +409,23 @@ public final class LocalKws {
 
     // ---------------------------------------------------------------- 加载
 
-    private void load() {
-        boolean ok = false;
+    /**
+     * 一次完整加载：在锁外把新引擎建好，再在 {@code lock} 内原子替换旧引擎。
+     * 旧引擎在加载期间仍然可用（不会出现 reload 窗口的“尚未初始化”）；加载失败也保留旧引擎。
+     * 加载期间若 release() 让代数变化，新引擎直接丢弃释放，绝不写回状态。
+     */
+    private void loadOnce(int gen) {
         String why = "";
         String thrNote = "";
+        float sens = 0f;
+        float manualThr = 0f;
+        float thr = 0f;
+        float boost = 0f;
+        String wordsInput = "";
+        WakeWords.Built built = null;
+        KeywordSpotter builtK = null;
+        OnlineStream builtS = null;
+        boolean ok = false;
         try {
             Context c = app;
             if (c == null) {
@@ -377,54 +438,66 @@ public final class LocalKws {
             String tokensTxt = readFile(new File(dir, FILE_TOKENS));
             Set<String> tokens = WakeWords.parseTokenSet(tokensTxt);
 
-            float sens = Prefs.getFloat(c, "wake.sensitivity", 0.62f);
+            sens = Prefs.getFloat(c, "wake.sensitivity", 0.62f);
             // 门限优先级：用户手调 wake.kwsThreshold（>0）直接用；为 0 时才按灵敏度自动换算。
-            float manualThr = WakeWords.clampKwsThreshold(
+            manualThr = WakeWords.clampKwsThreshold(
                     Prefs.getFloat(c, "wake.kwsThreshold", WakeWords.DEFAULT_KWS_THRESHOLD));
-            float thr = manualThr > 0f ? manualThr : WakeWords.thresholdFloat(sens);
-            float boost = WakeWords.clampKwsBoost(
+            thr = manualThr > 0f ? manualThr : WakeWords.thresholdFloat(sens);
+            boost = WakeWords.clampKwsBoost(
                     Prefs.getFloat(c, "wake.kwsScore", WakeWords.DEFAULT_KWS_BOOST));
             thrNote = manualThr > 0f ? "(手调)" : "(灵敏度 " + sens + ")";
-            String wordsInput = wordsInput(c);
-            WakeWords.Built built = WakeWords.build(wordsInput, tokens, manualThr, boost);
+            wordsInput = wordsInput(c);
+            built = WakeWords.build(wordsInput, tokens, manualThr, boost);
             for (String w : built.warnings) {
                 Logs.i(TAG, w);
             }
 
-            boolean sameModel = spotter != null && stream != null;
-            if (sameModel && wordsInput.equals(loadedWordsInput)
-                    && Math.abs(thr - loadedThreshold) < 1e-4f
-                    && Math.abs(boost - loadedBoost) < 1e-4f) {
-                ok = true;
-            } else {
-                release();
-                File keywordsFile = new File(dir, FILE_KEYWORDS);
-                writeFile(keywordsFile, built.keywordsText);
+            File keywordsFile = new File(dir, FILE_KEYWORDS);
+            writeFile(keywordsFile, built.keywordsText);
 
-                OnlineModelConfig mc = new OnlineModelConfig();
-                mc.transducer = new OnlineTransducerModelConfig(
-                        new File(dir, FILE_ENCODER).getAbsolutePath(),
-                        new File(dir, FILE_DECODER).getAbsolutePath(),
-                        new File(dir, FILE_JOINER).getAbsolutePath());
-                mc.tokens = new File(dir, FILE_TOKENS).getAbsolutePath();
-                mc.numThreads = Runtime.getRuntime().availableProcessors() >= 4 ? 2 : 1;
-                mc.provider = "cpu";
-                mc.modelType = "zipformer2";
-                mc.debug = false;
+            OnlineModelConfig mc = new OnlineModelConfig();
+            mc.transducer = new OnlineTransducerModelConfig(
+                    new File(dir, FILE_ENCODER).getAbsolutePath(),
+                    new File(dir, FILE_DECODER).getAbsolutePath(),
+                    new File(dir, FILE_JOINER).getAbsolutePath());
+            mc.tokens = new File(dir, FILE_TOKENS).getAbsolutePath();
+            mc.numThreads = Runtime.getRuntime().availableProcessors() >= 4 ? 2 : 1;
+            mc.provider = "cpu";
+            mc.modelType = "zipformer2";
+            mc.debug = false;
 
-                KeywordSpotterConfig cfg = new KeywordSpotterConfig();
-                cfg.featConfig = new FeatureConfig(16000, 80);
-                cfg.modelConfig = mc;
-                cfg.maxActivePaths = 4;
-                cfg.keywordsFile = keywordsFile.getAbsolutePath();
-                cfg.keywordsScore = boost;
-                cfg.keywordsThreshold = thr;
-                cfg.numTrailingBlanks = 2;
+            KeywordSpotterConfig cfg = new KeywordSpotterConfig();
+            cfg.featConfig = new FeatureConfig(16000, 80);
+            cfg.modelConfig = mc;
+            cfg.maxActivePaths = 4;
+            cfg.keywordsFile = keywordsFile.getAbsolutePath();
+            cfg.keywordsScore = boost;
+            cfg.keywordsThreshold = thr;
+            cfg.numTrailingBlanks = 2;
 
-                KeywordSpotter k = new KeywordSpotter(cfg);
-                OnlineStream s = k.createStream();
-                spotter = k;
-                stream = s;
+            builtK = new KeywordSpotter(cfg);
+            builtS = builtK.createStream();
+            ok = true;
+        } catch (Throwable t) {
+            why = describe(t);
+            Logs.w(TAG, "local kws unavailable: " + why, t);
+            releaseLocal(builtK, builtS);
+            builtK = null;
+            builtS = null;
+        }
+
+        OnlineStream oldS = null;
+        KeywordSpotter oldK = null;
+        boolean stale = false;
+        boolean changed = false;
+        synchronized (lock) {
+            if (gen != generation) {
+                stale = true;
+            } else if (ok && builtK != null && builtS != null) {
+                oldS = stream;
+                oldK = spotter;
+                stream = builtS;
+                spotter = builtK;
                 loadedWordsInput = wordsInput;
                 loadedThreshold = thr;
                 loadedManualThr = manualThr;
@@ -433,30 +506,47 @@ public final class LocalKws {
                 threshold = thr;
                 this.boost = boost;
                 activeWords = join(built.labels);
-                ok = true;
-            }
-        } catch (Throwable t) {
-            why = describe(t);
-            Logs.w(TAG, "local kws unavailable: " + why, t);
-        }
-
-        synchronized (lock) {
-            loading = false;
-            loaded = true;
-            if (ok) {
                 ready = true;
                 reason = "";
-                Logs.i(TAG, "kws ready: " + activeWords + " threshold=" + threshold
-                        + thrNote + " boost=" + boost);
+                changed = true;
             } else {
-                ready = false;
-                if (spotter == null) {
-                    release();
+                // 加载失败：旧引擎（若仍在正常工作）继续用，不把正在工作的唤醒也停掉；
+                // 若旧引擎本身已因运行时异常停用，则保持停用并沿用原原因。
+                if (spotter == null || stream == null) {
+                    ready = false;
+                    reason = why.length() == 0 ? "唤醒引擎未就绪" : why;
+                } else if (ready) {
+                    reason = "";
                 }
-                reason = why.length() == 0 ? "唤醒引擎未就绪" : why;
             }
         }
+        if (stale) {
+            // release() 已作废这次加载：释放刚建好的引擎，不碰共享状态
+            releaseLocal(builtK, builtS);
+            return;
+        }
+        if (changed) {
+            releaseLocal(oldK, oldS);
+            Logs.i(TAG, "kws ready: " + activeWords + " threshold=" + threshold
+                    + thrNote + " boost=" + boost);
+        }
         report(ready, reason);
+    }
+
+    /** 释放引擎对象（先 stream 后 spotter）；空引用/重复释放都安全。 */
+    private static void releaseLocal(KeywordSpotter k, OnlineStream s) {
+        if (s != null) {
+            try {
+                s.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (k != null) {
+            try {
+                k.release();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private static String join(List<String> labels) {
