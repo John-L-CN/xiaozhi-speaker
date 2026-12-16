@@ -7,6 +7,7 @@ import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 
 import com.xiaozhi.speaker.data.Prefs;
@@ -33,6 +34,11 @@ import java.util.Random;
  * <p>为什么命令走 {@link SpeakerService#command}：那个入口在服务没起来时会先把服务拉起来，
  * 并把命令排队到核心初始化完成之后（服务里 {@code flushPendingCmds}），
  * 于是「设置页点播放 → 服务还没启动」也不会丢请求，也不会踩到「核心未初始化」。
+ *
+ * <p>线程模型：公开方法（主线程 / Web 线程）只推进状态机与队列；所有 MediaPlayer 调用
+ * （建档、setDataSource、prepareAsync、start/pause/seek/release、位置轮询）都在专属
+ * {@code xz-music-player} 线程串行执行。主线程刷新进度只读 {@link #currentPositionMs()}
+ * 的缓存值，不做 binder 调用，也不阻塞 UI / 壁纸视频。
  *
  * <p>状态机（{@link #state}）：
  * <pre>
@@ -87,11 +93,41 @@ public final class MusicPlayer {
     private final List<Integer> shuffleHistory = new ArrayList<>();
     private final Random rng = new Random();
 
-    private MediaPlayer player;
-    private int index;
-    private int state = S_IDLE;
-    /** 代次：每次换歌/停止 +1，旧播放器的回调一律丢弃。 */
-    private int gen;
+    /**
+     * 所有 MediaPlayer 调用都在这个专属线程上串行执行：
+     * MediaPlayer 不是线程安全的；网络流的 setDataSource / prepareAsync 与 getCurrentPosition
+     * 会同步阻塞调用线程（线程内 binder 等待 mediaserver），放在主线程会让界面与壁纸视频掉帧。
+     */
+    private HandlerThread playerThread;
+    private volatile Handler playerHandler;
+    /** 仅 playerHandler 线程读写。 */
+    private MediaPlayer hostPlayer;
+    /** 后台轮询缓存的位置（主线程 / Web 线程只读这个字段，绝不同步调用 MediaPlayer）。 */
+    private volatile int cachedPositionMs;
+    private volatile int pollGen = -1;
+    private final Runnable positionPoll = new Runnable() {
+        @Override
+        public void run() {
+            final int g = pollGen;
+            final MediaPlayer p = hostPlayer;
+            if (g < 0 || p == null || g != gen) {
+                return;
+            }
+            try {
+                cachedPositionMs = Math.max(0, p.getCurrentPosition());
+            } catch (Throwable ignored) {
+                // 已释放 / 状态切换中：下一轮按 gen 判定退出
+            }
+            Handler h = playerHandler;
+            if (h != null && pollGen == g) {
+                h.postDelayed(this, 250L);
+            }
+        }
+    };
+    private volatile int index;
+    private volatile int state = S_IDLE;
+    /** 代次：每次换歌/停止 +1，旧播放器的回调一律丢弃（player 线程也会读，必须 volatile）。 */
+    private volatile int gen;
     /** 连续失败计数：队列里自动跳过不可播曲目，最多连跳 3 首。 */
     private int consecutiveErrors;
     private boolean singleFallbackTried;
@@ -219,20 +255,16 @@ public final class MusicPlayer {
         return bufferedPercent;
     }
 
+    /** 读后台缓存的位置：不碰 MediaPlayer、无 binder 调用，主线程 4Hz 刷新也零阻塞。 */
     public int currentPositionMs() {
-        MediaPlayer p = player;
-        if (p == null || !prepared || (state != S_PLAYING && state != S_PAUSED)) {
+        if (!prepared || (state != S_PLAYING && state != S_PAUSED)) {
             return 0;
         }
-        try {
-            int pos = Math.max(0, p.getCurrentPosition());
-            if (durationMs > 0 && pos > durationMs) {
-                return durationMs;
-            }
-            return pos;
-        } catch (Throwable ignored) {
-            return 0;
+        int pos = Math.max(0, cachedPositionMs);
+        if (durationMs > 0 && pos > durationMs) {
+            return durationMs;
         }
+        return pos;
     }
 
     /** 状态的中文描述（UI 直接用）。 */
@@ -471,22 +503,34 @@ public final class MusicPlayer {
         resolveCurrent();
     }
 
-    /** 跳转到指定毫秒位置（仅在媒体准备完毕后生效）。 */
+    /** 跳转到指定毫秒位置（仅在媒体准备完毕后生效；seek 在播放器线程执行）。 */
     public void seekTo(int positionMs) {
-        MediaPlayer p = player;
-        if (p == null || !prepared || (state != S_PLAYING && state != S_PAUSED)) {
+        if (!prepared || (state != S_PLAYING && state != S_PAUSED)) {
             return;
         }
         int target = Math.max(0, positionMs);
         if (durationMs > 0) {
             target = Math.min(target, Math.max(0, durationMs - 200));
         }
-        try {
-            p.seekTo(target);
-            broadcast();
-        } catch (Throwable t) {
-            Logs.w(TAG, "seekTo failed", t);
-        }
+        final int fTarget = target;
+        final int g = gen;
+        cachedPositionMs = fTarget;
+        postPlayer(new Runnable() {
+            @Override
+            public void run() {
+                MediaPlayer p = hostPlayer;
+                if (p == null || g != gen) {
+                    return;
+                }
+                try {
+                    p.seekTo(fTarget);
+                    cachedPositionMs = fTarget;
+                } catch (Throwable t) {
+                    Logs.w(TAG, "seekTo failed", t);
+                }
+            }
+        });
+        broadcast();
     }
 
     /** 相对当前位置快进/快退（如 -15000 / +15000 毫秒）。 */
@@ -499,41 +543,69 @@ public final class MusicPlayer {
 
     /** 暂停（没有在放就忽略）。 */
     public void pause() {
-        MediaPlayer p = player;
-        if (p == null) {
+        if (!prepared || state != S_PLAYING) {
             return;
         }
-        if (state != S_PLAYING) {
-            return;
-        }
-        try {
-            p.pause();
-            state = S_PAUSED;
-            broadcast();
-        } catch (Throwable t) {
-            // 播放器已被系统回收
-            Logs.w(TAG, "pause failed", t);
-            fail("暂停失败");
-        }
+        final int g = gen;
+        state = S_PAUSED;
+        broadcast();
+        postPlayer(new Runnable() {
+            @Override
+            public void run() {
+                MediaPlayer p = hostPlayer;
+                if (p == null || g != gen) {
+                    return;
+                }
+                try {
+                    p.pause();
+                } catch (final Throwable t) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (g != gen) {
+                                return;
+                            }
+                            // 播放器已被系统回收
+                            Logs.w(TAG, "pause failed", t);
+                            fail("暂停失败");
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /** 继续播放（暂停中才有意义）。 */
     public void resume() {
-        MediaPlayer p = player;
-        if (p == null) {
+        if (!prepared || state != S_PAUSED) {
             return;
         }
-        if (state != S_PAUSED) {
-            return;
-        }
-        try {
-            p.start();
-            state = S_PLAYING;
-            broadcast();
-        } catch (Throwable t) {
-            Logs.w(TAG, "resume failed", t);
-            fail("继续播放失败");
-        }
+        final int g = gen;
+        state = S_PLAYING;
+        broadcast();
+        postPlayer(new Runnable() {
+            @Override
+            public void run() {
+                MediaPlayer p = hostPlayer;
+                if (p == null || g != gen) {
+                    return;
+                }
+                try {
+                    p.start();
+                } catch (final Throwable t) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (g != gen) {
+                                return;
+                            }
+                            Logs.w(TAG, "resume failed", t);
+                            fail("继续播放失败");
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /** 停止并释放 MediaPlayer（队列保留，方便「下一首」还能接着放）。 */
@@ -677,13 +749,20 @@ public final class MusicPlayer {
     }
 
     private void applyLooping() {
-        MediaPlayer p = player;
-        if (p != null && prepared) {
-            try {
-                p.setLooping(MODE_SINGLE.equals(playMode));
-            } catch (Throwable ignored) {
+        final boolean loop = MODE_SINGLE.equals(playMode);
+        final int g = gen;
+        postPlayer(new Runnable() {
+            @Override
+            public void run() {
+                MediaPlayer p = hostPlayer;
+                if (p != null && g == gen && prepared) {
+                    try {
+                        p.setLooping(loop);
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
-        }
+        });
     }
 
     private void replaySingleTrack() {
@@ -734,7 +813,67 @@ public final class MusicPlayer {
         }
     }
 
-    /** 网络流播放：setDataSource → prepareAsync → onPrepared 里 start。 */
+    /** 播放器专属线程（懒创建，进程内单例）。 */
+    private synchronized void ensurePlayerThread() {
+        if (playerHandler != null) {
+            return;
+        }
+        HandlerThread t = new HandlerThread("xz-music-player");
+        t.start();
+        playerThread = t;
+        playerHandler = new Handler(t.getLooper());
+    }
+
+    private void postPlayer(Runnable r) {
+        ensurePlayerThread();
+        Handler h = playerHandler;
+        if (h != null) {
+            h.post(r);
+        }
+    }
+
+    private void startPositionPoll(final int g, final MediaPlayer p) {
+        pollGen = g;
+        Handler h = playerHandler;
+        if (h != null) {
+            h.removeCallbacks(positionPoll);
+            h.post(positionPoll);
+        }
+    }
+
+    private void stopPositionPoll() {
+        pollGen = -1;
+        Handler h = playerHandler;
+        if (h != null) {
+            h.removeCallbacks(positionPoll);
+        }
+    }
+
+    /** 只允许在播放器线程调用。 */
+    private static void releaseQuietly(MediaPlayer p) {
+        if (p == null) {
+            return;
+        }
+        try {
+            if (p.isPlaying()) {
+                p.stop();
+            }
+        } catch (Throwable ignored) {
+            // 已出错停止
+        }
+        try {
+            p.reset();
+        } catch (Throwable ignored) {
+            // 忽略
+        }
+        try {
+            p.release();
+        } catch (Throwable ignored) {
+            // 重复 release
+        }
+    }
+
+    /** 网络流播放：状态机在主线程推进，MediaPlayer 的建档/网络连接/prepare 全在播放器线程。 */
     private void playUrl(String url, String name, String artist, String source, boolean allowAnnounce) {
         if (url == null || url.length() == 0) {
             fail("播放地址是空的");
@@ -751,11 +890,34 @@ public final class MusicPlayer {
         broadcast();
 
         if (allowAnnounce && Prefs.getBool(app, "skills.announceTrack", true) && trackName.length() > 0) {
-            // 播报歌名：走媒体流的系统 TTS，念完紧接着出声
-            String say = "播放" + (trackArtist.length() > 0 ? trackArtist + "的" : "") + trackName;
-            SkillTts.get(app).speak(say);
+            // 播报歌名：走媒体流的系统 TTS，念完紧接着出声；TTS 在主线程调用
+            final String say = "播放" + (trackArtist.length() > 0 ? trackArtist + "的" : "") + trackName;
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        SkillTts.get(app).speak(say);
+                    } catch (Throwable ignored) {
+                        // 播报失败不影响播放
+                    }
+                }
+            });
         }
 
+        final String finalUrl = url;
+        postPlayer(new Runnable() {
+            @Override
+            public void run() {
+                prepareOnPlayerThread(g, finalUrl);
+            }
+        });
+    }
+
+    /** 播放器线程：create → setDataSource（网络 IO 在此线程，不阻塞 UI）→ prepareAsync。 */
+    private void prepareOnPlayerThread(final int g, final String url) {
+        if (g != gen) {
+            return;
+        }
         MediaPlayer p = new MediaPlayer();
         try {
             if (Build.VERSION.SDK_INT >= 21) {
@@ -778,26 +940,53 @@ public final class MusicPlayer {
                     if (g != gen) {
                         return;
                     }
-                    prepared = true;
+                    int d = 0;
                     try {
-                        durationMs = Math.max(0, mp.getDuration());
+                        d = Math.max(0, mp.getDuration());
                     } catch (Throwable ignored) {
-                        durationMs = 0;
+                        d = 0;
                     }
+                    final int dur = d;
+                    boolean started = true;
+                    Throwable startErr = null;
                     try {
                         try {
                             mp.setLooping(MODE_SINGLE.equals(playMode));
                         } catch (Throwable ignored) {
                         }
                         mp.start();
-                        consecutiveErrors = 0;
-                        state = S_PLAYING;
-                        broadcast();
                     } catch (Throwable t) {
-                        // 音频焦点被抢（通话中）/ 设备无输出
-                        Logs.w(TAG, "start failed", t);
-                        fail("开始播放失败");
+                        started = false;
+                        startErr = t;
                     }
+                    if (!started) {
+                        final Throwable err = startErr;
+                        main.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (g != gen) {
+                                    return;
+                                }
+                                Logs.w(TAG, "start failed", err);
+                                fail("开始播放失败");
+                            }
+                        });
+                        return;
+                    }
+                    startPositionPoll(g, mp);
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (g != gen) {
+                                return;
+                            }
+                            prepared = true;
+                            durationMs = dur;
+                            consecutiveErrors = 0;
+                            state = S_PLAYING;
+                            broadcast();
+                        }
+                    });
                 }
             });
             p.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
@@ -806,42 +995,64 @@ public final class MusicPlayer {
                     if (g != gen) {
                         return;
                     }
-                    if (MODE_SINGLE.equals(playMode)) {
-                        replaySingleTrack();
-                        return;
-                    }
-                    if (queue.size() > 1) {
-                        next();
-                    } else {
-                        stop();
-                    }
+                    stopPositionPoll();
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (g != gen) {
+                                return;
+                            }
+                            if (MODE_SINGLE.equals(playMode)) {
+                                replaySingleTrack();
+                                return;
+                            }
+                            if (queue.size() > 1) {
+                                next();
+                            } else {
+                                stop();
+                            }
+                        }
+                    });
                 }
             });
             p.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                 @Override
-                public boolean onError(MediaPlayer mp, int what, int extra) {
+                public boolean onError(MediaPlayer mp, final int what, final int extra) {
                     if (g != gen) {
                         return true;
                     }
-                    Logs.w(TAG, "media error what=" + what + " extra=" + extra + " host=" + safeHost(currentUrl));
-                    handleTrackFailure("播放出错（网络或解码失败）");
+                    stopPositionPoll();
+                    final String host = safeHost(url);
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (g != gen) {
+                                return;
+                            }
+                            Logs.w(TAG, "media error what=" + what + " extra=" + extra + " host=" + host);
+                            handleTrackFailure("播放出错（网络或解码失败）");
+                        }
+                    });
                     return true;
                 }
             });
             // 网络流：传入浏览器 User-Agent 与平台匹配的 Referer，避免部分音源 CDN 返回 403/416
             p.setDataSource(app, Uri.parse(url), buildMediaHeaders(url));
-            player = p;
+            hostPlayer = p;
             p.prepareAsync();
         } catch (Throwable t) {
             // URL 非法 / 媒体框架忙 / 播放器数量耗尽
             Logs.w(TAG, "setDataSource failed host=" + safeHost(url), t);
-            try {
-                p.release();
-            } catch (Throwable ignored) {
-                // 忽略
-            }
-            player = null;
-            handleTrackFailure("无法播放这个地址");
+            releaseQuietly(p);
+            hostPlayer = null;
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (g == gen) {
+                        handleTrackFailure("无法播放这个地址");
+                    }
+                }
+            });
         }
     }
 
@@ -906,28 +1117,17 @@ public final class MusicPlayer {
         prepared = false;
         durationMs = 0;
         bufferedPercent = 0;
-        MediaPlayer p = player;
-        player = null;
-        if (p == null) {
-            return;
-        }
-        try {
-            if (p.isPlaying()) {
-                p.stop();
+        cachedPositionMs = 0;
+        stopPositionPoll();
+        // 释放在播放器线程执行；与之后 post 的 prepare 按 FIFO 排序，不会误杀新播放器
+        postPlayer(new Runnable() {
+            @Override
+            public void run() {
+                MediaPlayer p = hostPlayer;
+                hostPlayer = null;
+                releaseQuietly(p);
             }
-        } catch (Throwable ignored) {
-            // 已出错停止
-        }
-        try {
-            p.reset();
-        } catch (Throwable ignored) {
-            // 忽略
-        }
-        try {
-            p.release();
-        } catch (Throwable ignored) {
-            // 重复 release
-        }
+        });
     }
 
     /** 失败收口：广播 error(code=music) 并回到空闲，不崩。 */

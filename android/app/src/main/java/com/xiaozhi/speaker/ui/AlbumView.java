@@ -39,6 +39,7 @@ import com.xiaozhi.speaker.data.PhotoStore;
 import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.ui.kit.Theme;
 import com.xiaozhi.speaker.util.Logs;
+import com.xiaozhi.speaker.util.PerfDiag;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -165,6 +166,8 @@ public class AlbumView extends FrameLayout {
 
             @Override
             public void onSurfaceTextureUpdated(SurfaceTexture surface) {
+                // 诊断：逐帧记录间隔（无分配、无 IO），/api/diag 可读
+                PerfDiag.videoFrame();
             }
         });
         videoLayer.addView(videoView, full());
@@ -769,6 +772,7 @@ public class AlbumView extends FrameLayout {
         videoLayer.setAlpha(1f);
 
         loadVideoBlurFrameAsync(item.uri);
+        PerfDiag.resetVideo();
 
         if (videoSurfaceTexture == null) {
             return;
@@ -946,6 +950,7 @@ public class AlbumView extends FrameLayout {
         if (!keepUri) {
             activeVideoUri = "";
         }
+        PerfDiag.stopVideo();
         videoGen++;
         releaseVideoPlayer();
         videoBlurBg.setImageDrawable(null);

@@ -27,6 +27,7 @@ import com.xiaozhi.speaker.service.WakeWords;
 import com.xiaozhi.speaker.service.XiaozhiAudio;
 import com.xiaozhi.speaker.util.BootTrace;
 import com.xiaozhi.speaker.util.Logs;
+import com.xiaozhi.speaker.util.PerfDiag;
 import com.xiaozhi.speaker.util.Perms;
 
 import org.json.JSONArray;
@@ -788,6 +789,9 @@ public final class WebApiHandler implements HttpServer.Handler {
         o.put("serviceRunning", SpeakerService.isRunning());
         o.put("micDb", SpeakerService.lastMicDb());
         o.put("device", deviceInfoJson());
+        // 播放期性能诊断：壁纸视频逐帧间隔 + 音乐播放时主线程帧间隔
+        o.put("videoCadence", PerfDiag.lastVideoSummary());
+        o.put("uiWhileMusic", PerfDiag.lastUiSummary());
         return ok(o);
     }
 
@@ -1386,30 +1390,26 @@ public final class WebApiHandler implements HttpServer.Handler {
                 && !"loop_order".equals(action) && !"shuffle".equals(action)) {
             return error(400, "不支持的播放控制：" + action);
         }
-        MusicPlayer mpNow = MusicPlayer.get(app);
-        String nextMode = mpNow.playMode();
-        String nextModeText = mpNow.playModeText();
-        if ("cycleMode".equals(action)) {
-            nextMode = mpNow.cyclePlayMode();
-            nextModeText = mpNow.playModeText();
-        } else if ("mode".equals(action)) {
-            nextMode = mpNow.setPlayMode(reqMode);
-            nextModeText = mpNow.playModeText();
-        } else if ("loop_single".equals(action)) {
-            nextMode = mpNow.setPlayMode(MusicPlayer.MODE_SINGLE);
-            nextModeText = mpNow.playModeText();
-        } else if ("loop_order".equals(action)) {
-            nextMode = mpNow.setPlayMode(MusicPlayer.MODE_ORDER);
-            nextModeText = mpNow.playModeText();
-        } else if ("shuffle".equals(action)) {
-            nextMode = mpNow.setPlayMode(MusicPlayer.MODE_SHUFFLE);
-            nextModeText = mpNow.playModeText();
-        } else {
-            main.post(new Runnable() {
-                @Override
-                public void run() {
+        // 所有 MusicPlayer 状态变更都排到主线程串行执行（队列/洗牌袋不是线程安全的），
+        // 这里最多等 600ms 取回模式供响应；超时也不影响动作本身。
+        final String[] out = new String[]{MusicPlayer.MODE_ORDER, ""};
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
                     MusicPlayer mp = MusicPlayer.get(app);
-                    if ("pause".equals(action)) {
+                    if ("cycleMode".equals(action)) {
+                        mp.cyclePlayMode();
+                    } else if ("mode".equals(action)) {
+                        mp.setPlayMode(reqMode);
+                    } else if ("loop_single".equals(action)) {
+                        mp.setPlayMode(MusicPlayer.MODE_SINGLE);
+                    } else if ("loop_order".equals(action)) {
+                        mp.setPlayMode(MusicPlayer.MODE_ORDER);
+                    } else if ("shuffle".equals(action)) {
+                        mp.setPlayMode(MusicPlayer.MODE_SHUFFLE);
+                    } else if ("pause".equals(action)) {
                         mp.pause();
                     } else if ("resume".equals(action)) {
                         mp.resume();
@@ -1424,9 +1424,22 @@ public final class WebApiHandler implements HttpServer.Handler {
                     } else {
                         mp.stop();
                     }
+                    out[0] = mp.playMode();
+                    out[1] = mp.playModeText();
+                } catch (Throwable t) {
+                    Logs.w(TAG, "music control failed: " + action, t);
+                } finally {
+                    latch.countDown();
                 }
-            });
+            }
+        });
+        try {
+            latch.await(600L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         }
+        String nextMode = out[0];
+        String nextModeText = out[1];
         return ok(new JSONObject()
                 .put("action", action)
                 .put("playMode", nextMode)

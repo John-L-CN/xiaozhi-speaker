@@ -15,6 +15,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
+import android.view.Choreographer;
+import android.view.Display;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -38,6 +40,8 @@ import com.xiaozhi.speaker.ui.settings.MusicSettingsActivity;
 import com.xiaozhi.speaker.ui.settings.SettingsActivity;
 import com.xiaozhi.speaker.ui.settings.WebSettingsActivity;
 import com.xiaozhi.speaker.ui.settings.XiaozhiSettingsActivity;
+import com.xiaozhi.speaker.util.Logs;
+import com.xiaozhi.speaker.util.PerfDiag;
 import com.xiaozhi.speaker.util.Perms;
 import com.xiaozhi.speaker.web.WebAdminServer;
 import com.xiaozhi.speaker.web.WebAdminService;
@@ -82,6 +86,20 @@ public class HomeActivity extends Activity {
             ui.postDelayed(this, 250L);
         }
     };
+    private static final String TAG = "XZHome";
+
+    // ---- 诊断：播放音乐期间主线程帧间隔（/api/diag 与日志可见，低开销） ----
+    private boolean uiJankOn;
+    private final Choreographer.FrameCallback jankFrame = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            PerfDiag.uiFrame(frameTimeNanos);
+            if (uiJankOn) {
+                Choreographer.getInstance().postFrameCallback(this);
+            }
+        }
+    };
+
     private final Runnable micDbTick = new Runnable() {
         @Override
         public void run() {
@@ -1065,8 +1083,35 @@ public class HomeActivity extends Activity {
         }
         updateStageLayout(false);
         ui.removeCallbacks(progressTick);
-        if (mp.isPlaying()) {
+        boolean playing = mp.isPlaying();
+        if (playing) {
             ui.post(progressTick);
+        }
+        syncUiJankMonitor(playing);
+    }
+
+    /** 只在播放音乐期间用 Choreographer 统计主线程掉帧；停止时落一条摘要日志。 */
+    private void syncUiJankMonitor(boolean playing) {
+        if (playing && !uiJankOn) {
+            uiJankOn = true;
+            float hz = 60f;
+            try {
+                Display d = getWindowManager().getDefaultDisplay();
+                if (d != null) {
+                    hz = d.getRefreshRate();
+                }
+            } catch (Throwable ignored) {
+            }
+            PerfDiag.startUiMonitor(hz);
+            Choreographer.getInstance().postFrameCallback(jankFrame);
+        } else if (!playing && uiJankOn) {
+            uiJankOn = false;
+            Choreographer.getInstance().removeFrameCallback(jankFrame);
+            PerfDiag.stopUiMonitor();
+            String s = PerfDiag.uiSummary();
+            if (!"none".equals(s)) {
+                Logs.i(TAG, "music jank summary: " + s);
+            }
         }
     }
 
@@ -1203,6 +1248,7 @@ public class HomeActivity extends Activity {
         ui.removeCallbacks(screenOff);
         ui.removeCallbacks(hideCaptionIdle);
         ui.removeCallbacks(hidePlayerPaused);
+        syncUiJankMonitor(false);
         if (siriOverlay != null) {
             siriOverlay.pause();
         }
