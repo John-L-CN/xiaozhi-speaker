@@ -222,3 +222,25 @@ TTS stop（收到 233 个音频包）
 
 复现命令（调试包）：`adb shell am broadcast -n <pkg>/.debug.DebugReceiver -a com.xiaozhi.speaker.DEBUG --es b64 <base64(json)>`
 可读 `diag` / `asr_status`；`--es wav /sdcard/x.wav --ez kwspause true` 用一段 WAV 替换麦克风跑完整链路。
+
+---
+
+# 第六轮（内置循环壁纸轻量化：播放音乐时背景视频卡顿）
+
+症状：播放音乐时主页背景视频明显卡顿（旧手机/软件解码设备上尤其明显）。
+根因：默认壁纸是 1280×720 H.264 High@4.1、3.36 Mbps 的多参考帧视频，软件解码本身已接近 CPU 上限；
+音乐播放叠加音频解码/网络流后把 CPU 吃满，视频帧被挤掉。播放卡片的进度文字又每 250 ms 无条件
+`setText`（wrap_content → 整条布局链重排），进一步抢占主线程。
+
+| 项 | 结果 |
+|---|---|
+| 内置循环视频重编码 | ✅ 1280×720 High@4.1 / 3.36 Mbps / 4.2 MB → **960×540 Constrained Baseline@3.1 / 1.56 Mbps / 1.94 MB**，24 fps、240 帧、10.0 s 无音轨、faststart |
+| `scripts/make-loop-wallpaper.sh` | ✅ 默认改为 540p 上限、CRF 23、Baseline、`ref=1:bframes=0:weightp=0`，并校验无音轨 / Baseline / 不超过上限尺寸；产物即用该脚本生成 |
+| 播放卡进度刷新 | ✅ 时间标签文字不变时跳过 `setText`（4 次/秒 → 约 1 次/秒重排），scrubber 仍按 250 ms 平滑刷新 |
+| 模拟器实测（Android 11 x86_64，1080p，120 s 直链 mp3 + 内置视频壁纸 + 音乐卡片，旧版 2 次 / 新版 4 次） | ✅ 视频解码进程（OMX service）：旧 1.11.0 **33.2–35.3 % 单核** → 新 **15.6–17.6 %**（约 −50 %）；应用进程：65.3–66.1 % → 58.3–62.5 %（模拟器为软件 GL，RenderThread 占大头） |
+| 功能回归 | ✅ 新版 APK 安装后默认壁纸正常显示、音乐正常播放（状态 `playing`，进度推进到 95 s）、无 FATAL/崩溃日志；抽帧比对 540p 画面内容与旧版一致 |
+| Rust / Java 单测 | ✅ `cargo test` 全过；`gradle :app:testDebugUnitTest` BUILD SUCCESSFUL |
+| APK 构建 | ✅ `:app:assembleDebug :app:assembleRelease` 成功，5 个 ABI 分包 + universal；`default_loop.mp4` 在 APK 内为 Stored（`openFd` 可直接播放） |
+
+> 说明：模拟器无硬件 H.264 解码，OMX service 即软件解码路径，正好等价于「旧机/低端机」的最坏情况；
+> 真机有硬件解码时该部分开销更低。自定义视频若分辨率很高且设备解码能力不足，仍可能卡顿，建议用脚本转成 540p 循环版再导入。
