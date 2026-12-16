@@ -227,8 +227,9 @@ public class VoiceSettingsActivity extends Activity {
 
     private void commitKwsThreshold(float t) {
         String tj = String.format(Locale.US, "%.3f", t);
+        // 只落盘：SpeakerService 的 prefsListener 会按新旧配置比对并触发一次 LocalKws.reload()。
+        // 这里不再直接 reload，否则一次滑块改动会并发拉起两次加载。
         Prefs.patch(this, "{\"wake\":{\"kwsThreshold\":" + tj + "}}");
-        LocalKws.get().reload(this);
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -239,8 +240,8 @@ public class VoiceSettingsActivity extends Activity {
 
     private void commitKwsBoost(float b) {
         String bj = String.format(Locale.US, "%.2f", b);
+        // 同上：reload 交给 prefsListener 统一触发，避免一次修改两次重载。
         Prefs.patch(this, "{\"wake\":{\"kwsScore\":" + bj + "}}");
-        LocalKws.get().reload(this);
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
