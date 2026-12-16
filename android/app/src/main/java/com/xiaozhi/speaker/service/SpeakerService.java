@@ -390,6 +390,8 @@ public class SpeakerService extends Service {
         });
         // 上行：同一帧 PCM 在 uplink 打开时也喂给小智编码（关闭时它自己立刻返回）
         audio.setXiaozhi(xz);
+        // 唤醒应答音「我在」：把 14KB PCM 预加载好，唤醒事件到来时零等待播放
+        WakeAck.get().preload(this);
         BootTrace.mark(this, "svc:audio");
         CoreBridge.get().addListener(coreListener);
         Prefs.addListener(prefsListener);
@@ -466,6 +468,10 @@ public class SpeakerService extends Service {
             } catch (Throwable t) {
                 Logs.w(TAG, "audio stop failed", t);
             }
+        }
+        try {
+            WakeAck.get().stop();
+        } catch (Throwable ignored) {
         }
         TtsPlayer p = tts;
         tts = null;
@@ -769,6 +775,14 @@ public class SpeakerService extends Service {
         }
         if ("wake".equals(type)) {
             pauseMusicIfPlaying();
+            // 应答「我在」：先给采集线程下静默窗口（防止应答音被自己的 VAD/ASR 当成人声），
+            // 再播放。窗口覆盖整段应答音 + 100ms 余量。
+            WakeAck ack = WakeAck.get();
+            AudioInput ain = audio;
+            if (ain != null) {
+                ain.muteFor(ack.durationMs() + 100L);
+            }
+            ack.play(this);
         }
         if ("xiaozhi_status".equals(type)) {
             String st = json.optString("state", "");

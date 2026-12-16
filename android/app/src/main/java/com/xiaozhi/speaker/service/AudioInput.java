@@ -56,6 +56,8 @@ public final class AudioInput {
     private volatile XiaozhiAudio xz;      // 小智上行（uplink 关闭时它自己立刻返回）
     /** 端侧唤醒词引擎（sherpa KWS）：开着才喂帧，模型没就绪时内部直接返回。 */
     private volatile boolean kwsOn = true;
+    /** 唤醒应答音播放期间静默投递（麦克风帧照常读，不送核心/KWS/云端上行）。 */
+    private volatile long muteUntilMs;
     /** 调试用：暂停投递（不暂停读取，节拍不变）。 */
     private volatile boolean paused;
     private Thread thread;
@@ -168,6 +170,20 @@ public final class AudioInput {
         this.kwsMuted = muted;
     }
 
+    /**
+     * 唤醒应答音期间的投递静默窗口：把这期间采集到的帧丢掉，不送 Rust 核心、KWS 与云端上行，
+     * 避免「我在」被自己的 VAD/ASR 当成用户开口。窗口结束后照常聆听。
+     */
+    public void muteFor(long ms) {
+        if (ms <= 0) {
+            return;
+        }
+        long until = android.os.SystemClock.elapsedRealtime() + ms;
+        if (until > muteUntilMs) {
+            muteUntilMs = until;
+        }
+    }
+
     /** 挂上小智上行通路：同一帧 PCM 在 uplink 打开时也会被编码成 Opus 推给核心。 */
     public void setXiaozhi(XiaozhiAudio z) {
         xz = z;
@@ -251,6 +267,11 @@ public final class AudioInput {
                             autoGain.process(frame, FRAME);
                         }
                         if (paused) {
+                            continue;
+                        }
+                        if (muteUntilMs > 0
+                                && android.os.SystemClock.elapsedRealtime() < muteUntilMs) {
+                            // 唤醒应答音期间：帧照常读（保持节拍），但不投递
                             continue;
                         }
                         bridge.pushPcm(frame, FRAME);

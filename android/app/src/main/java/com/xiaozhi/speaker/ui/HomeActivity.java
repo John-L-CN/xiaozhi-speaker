@@ -961,7 +961,7 @@ public class HomeActivity extends Activity {
     private void ding() {
         try {
             if (tone == null) {
-                tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 45);
+                tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 80);
             }
             tone.startTone(ToneGenerator.TONE_PROP_ACK, 110);
         } catch (Throwable ignored) {
@@ -1086,7 +1086,7 @@ public class HomeActivity extends Activity {
                 onState(o.optString("state", StatusOrb.SLEEP));
             }
         } else if ("wake".equals(type)) {
-            ding();
+            // 应答音「我在」由常驻服务 WakeAck 统一播放（息屏/后台也能响），主页不再重复叮一声
             onState(StatusOrb.WAKED);
         } else if ("xiaozhi_status".equals(type)) {
             if (o != null) {
