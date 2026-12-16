@@ -339,6 +339,41 @@ public class SpeakerService extends Service {
         }
     }
 
+    /**
+     * 音乐/绘本等本地媒体真正开始播放：立即退出当前实时对话，回到待机（唤醒词仍可唤醒）。
+     *
+     * <p>否则播报结束后的连续对话追问窗口、或服务端遗留的聆听态会继续留着，
+     * 外放的媒体声音会被 VAD 当成用户说话，设备反而又进入聆听。
+     */
+    public static void onMediaPlaybackStarted(Context c) {
+        if (c == null) {
+            return;
+        }
+        final SpeakerService svc = INSTANCE;
+        if (svc == null) {
+            command(c, "{\"cmd\":\"playback_started\"}");
+            return;
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            svc.leaveRealtimeDialog(c);
+        } else {
+            svc.main.post(new Runnable() {
+                @Override
+                public void run() {
+                    svc.leaveRealtimeDialog(c);
+                }
+            });
+        }
+    }
+
+    private void leaveRealtimeDialog(Context c) {
+        if (speaking) {
+            // 兜底：媒体开始播放时若确认语还没播完，先收口播报器，避免两路声音叠在一起
+            finishSpeaking(null, true);
+        }
+        command(c, "{\"cmd\":\"playback_started\"}");
+    }
+
     // ---- 生命周期 ----
 
     @Override
