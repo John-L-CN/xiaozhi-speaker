@@ -783,6 +783,50 @@ impl AudioPath {
         let _ = tx.send(Job::Utterance(pcm));
     }
 
+    /// 本地媒体（音乐/绘本）开始播放：立即退出实时对话，回到待机。
+    ///
+    /// 绘本等媒体开始播放后，设备不应该再停留在聆听/追问/思考/播报态：
+    /// 既要把云端 listen 会话停掉（或中止进行中的回复），也要清掉连续对话的追问窗口，
+    /// 否则外放的绘本语音会被 VAD 当成用户说话，反而又进入 Listening。
+    pub fn exit_conversation(&mut self, shared: &Shared) {
+        let prev = self.state;
+        if prev == State::Sleep {
+            return;
+        }
+        match prev {
+            State::Waked | State::Listening => {
+                if self.use_cloud_asr() {
+                    if let Some(xz) = &self.xz {
+                        xz.send(XzCmd::ListenStop);
+                    }
+                }
+            }
+            State::Thinking | State::Speaking => {
+                if self.cfg.xiaozhi.enabled {
+                    if let Some(xz) = &self.xz {
+                        xz.send(XzCmd::Abort);
+                    }
+                }
+                shared.tts_clear();
+                shared.clear_tts_opus();
+                shared.playing.store(false, Ordering::SeqCst);
+            }
+            State::Followup | State::Sleep => {}
+        }
+        self.gate.end();
+        self.rec.clear();
+        self.had_speech = false;
+        self.vad.clear_speech();
+        self.pending_barge_listen = false;
+        self.listen_start_pending = false;
+        self.server_ended_turn = false;
+        self.end_after_playback = false;
+        self.listen_deadline = 0;
+        self.followup_deadline = 0;
+        shared.push_event(Event::XiaozhiUplink { on: false });
+        self.set_state(shared, State::Sleep);
+    }
+
     /// 服务端通知会话结束或关闭连接：若仍在播报告别语则等播完即回 Sleep，否则立刻回 Sleep。
     pub fn on_server_session_end(&mut self, shared: &Shared) {
         self.server_ended_turn = true;
@@ -2398,6 +2442,12 @@ impl Engine {
                 let _ = self.tx.send(Job::Cmd("holiday_refresh".into(), json!({ "years": years })));
                 json!({ "ok": true, "queued": true }).to_string()
             }
+            "playback_started" => {
+                let shared = self.shared.clone();
+                let mut a = self.audio.lock().unwrap();
+                a.exit_conversation(&shared);
+                json!({ "ok": true, "state": a.state.as_str() }).to_string()
+            }
             "stop_speak" => {
                 if self.cfg.xiaozhi.enabled {
                     self.xz.send(XzCmd::Abort);
@@ -2694,6 +2744,60 @@ mod barge_tests {
         assert!(!has_barge, "平板强回声不应触发打断: {:?}", ev.iter().map(|e| e.to_json()).collect::<Vec<_>>());
         let has_fallback = ev.iter().any(|e| matches!(e, Event::Notice { .. }));
         assert!(has_fallback, "应提示已自动降级为唤醒词打断");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn playback_started_exits_conversation_to_sleep() {
+        let mut cfg = Config::default();
+        cfg.wake.enabled = false;
+        cfg.xiaozhi.enabled = false;
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xz-exit-test-{}", n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = AudioPath::new_for_test(cfg, dir.clone());
+        let shared = Shared::new();
+
+        // 连续对话追问窗口：绘本一开始播放就应退出，不再等追问
+        a.set_state(&shared, State::Followup);
+        let _ = collect(&shared);
+        a.exit_conversation(&shared);
+        assert_eq!(a.state, State::Sleep);
+        let ev = collect(&shared);
+        assert!(
+            ev.iter().any(|e| matches!(e, Event::State { state, .. } if state == "sleep")),
+            "应广播 sleep 状态"
+        );
+
+        // 仍在聆听时开始播放：立刻回到待机并关闭上行
+        a.set_state(&shared, State::Listening);
+        let _ = collect(&shared);
+        a.exit_conversation(&shared);
+        assert_eq!(a.state, State::Sleep);
+        let ev = collect(&shared);
+        assert!(ev.iter().any(|e| matches!(e, Event::XiaozhiUplink { on: false })));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn playback_started_command_wired() {
+        let mut cfg = Config::default();
+        cfg.wake.enabled = false;
+        cfg.xiaozhi.enabled = false;
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xz-exit-cmd-test-{}", n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::new(cfg, dir.clone());
+        e.start();
+        {
+            let shared = e.shared.clone();
+            let mut a = e.audio.lock().unwrap();
+            a.set_state(&shared, State::Followup);
+        }
+        let r = e.request(r#"{"cmd":"playback_started"}"#);
+        assert!(r.contains("\"ok\":true") && r.contains("\"state\":\"sleep\""), "reply: {}", r);
+        assert_eq!(e.audio.lock().unwrap().state, State::Sleep);
+        e.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

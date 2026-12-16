@@ -583,6 +583,7 @@ public final class MusicPlayer {
         final int g = gen;
         state = S_PLAYING;
         broadcast();
+        SpeakerService.onMediaPlaybackStarted(app);
         postPlayer(new Runnable() {
             @Override
             public void run() {
@@ -985,6 +986,8 @@ public final class MusicPlayer {
                             consecutiveErrors = 0;
                             state = S_PLAYING;
                             broadcast();
+                            // 媒体真正开声即退出实时对话（聆听/追问/思考），待机态仍保留唤醒词
+                            SpeakerService.onMediaPlaybackStarted(app);
                         }
                     });
                 }
