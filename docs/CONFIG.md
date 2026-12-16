@@ -162,7 +162,7 @@
 - `tts.rate`：系统 TTS 语速 0..1，映射 `setSpeechRate(0.6 + 0.8*rate)`。
 - `weather.lat/lon` 为 0 时由 `geocode(city)` 自动补全。
 - `album.mode`：背景来源，`video`（默认，内置 10 秒静音循环视频）、`html`、`photos`、`none`。
-- `album.videoSource`：视频来源，默认 `builtin://default_loop`（内置循环视频，前 5 秒正放 + 倒放）。
+- `album.videoSource`：视频来源，默认 `builtin://default_loop`（内置循环视频，前 5 秒正放 + 倒放；960×540 / 24fps 的 H.264 Constrained Baseline 轻量编码，无音轨，降低旧机在播放音乐时的解码负载）。
 - `album.htmlSource`：HTML 来源，默认 `builtin://starry_night`（内置《星月夜》）。
 - `album.folder`：相册目录绝对路径（`photos` 模式使用）。
 

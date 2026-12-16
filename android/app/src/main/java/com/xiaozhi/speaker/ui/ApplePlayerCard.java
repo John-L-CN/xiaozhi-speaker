@@ -50,6 +50,9 @@ public final class ApplePlayerCard extends LinearLayout {
     private final TextView posView;
     private final TextView statusHintView;
     private final TextView durView;
+    /** 时间标签上次真正写入的文字：相同就跳过 setText，避免每 250ms 一次整树重排。 */
+    private String lastPosText = "";
+    private String lastDurText = "";
     private final ControlsRow controlsRow;
     private final GlyphButton modeBtn;
     private final GlyphButton prevBtn;
@@ -130,9 +133,9 @@ public final class ApplePlayerCard extends LinearLayout {
         scrubber = new MediaScrubber(c, new MediaScrubber.Callback() {
             @Override
             public void onPreview(int positionMs, int durationMs) {
-                posView.setText(formatTime(positionMs));
+                showPos(formatTime(positionMs));
                 if (durationMs > 0) {
-                    durView.setText("-" + formatTime(Math.max(0, durationMs - positionMs)));
+                    showDur("-" + formatTime(Math.max(0, durationMs - positionMs)));
                 }
             }
 
@@ -359,12 +362,27 @@ public final class ApplePlayerCard extends LinearLayout {
     public void updateProgress(int posMs, int durMs, int bufferedPct) {
         scrubber.update(posMs, durMs, bufferedPct);
         if (!scrubber.isDragging()) {
-            posView.setText(formatTime(posMs));
-            if (durMs > 0) {
-                durView.setText(formatTime(durMs));
-            } else {
-                durView.setText("--:--");
-            }
+            showPos(formatTime(posMs));
+            showDur(durMs > 0 ? formatTime(durMs) : "--:--");
+        }
+    }
+
+    /**
+     * 时间标签只在文字真正变化时 setText。播放时进度每 250ms 刷新一次，
+     * 但秒数 1s 才变一次；每帧无条件 setText 会让 wrap_content 的 TextView
+     * 反复 requestLayout，在旧机上持续抢主线程/渲染线程，正好和壁纸视频解码叠加成卡顿。
+     */
+    private void showPos(String text) {
+        if (!text.equals(lastPosText)) {
+            lastPosText = text;
+            posView.setText(text);
+        }
+    }
+
+    private void showDur(String text) {
+        if (!text.equals(lastDurText)) {
+            lastDurText = text;
+            durView.setText(text);
         }
     }
 
