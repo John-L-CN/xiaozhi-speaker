@@ -228,9 +228,10 @@ TTS stop（收到 233 个音频包）
 # 第六轮（内置循环壁纸轻量化：播放音乐时背景视频卡顿）
 
 症状：播放音乐时主页背景视频明显卡顿（旧手机/软件解码设备上尤其明显）。
-根因：默认壁纸是 1280×720 H.264 High@4.1、3.36 Mbps 的多参考帧视频，软件解码本身已接近 CPU 上限；
-音乐播放叠加音频解码/网络流后把 CPU 吃满，视频帧被挤掉。播放卡片的进度文字又每 250 ms 无条件
-`setText`（wrap_content → 整条布局链重排），进一步抢占主线程。
+本题在旧机 / 软件解码设备上的额外原因：默认壁纸是 1280×720 H.264 High@4.1、3.36 Mbps 的多参考帧视频，
+软件解码本身已接近 CPU 上限；音乐播放叠加音频解码/网络流后把 CPU 吃满，视频帧被挤掉。播放卡片的
+进度文字又每 250 ms 无条件 `setText`（wrap_content → 整条布局链重排），进一步抢占主线程。
+（注意：旗舰机硬件解码下这不是主因，见第七轮的主线程 binder 阻塞。）
 
 | 项 | 结果 |
 |---|---|
@@ -244,3 +245,34 @@ TTS stop（收到 233 个音频包）
 
 > 说明：模拟器无硬件 H.264 解码，OMX service 即软件解码路径，正好等价于「旧机/低端机」的最坏情况；
 > 真机有硬件解码时该部分开销更低。自定义视频若分辨率很高且设备解码能力不足，仍可能卡顿，建议用脚本转成 540p 循环版再导入。
+
+---
+
+# 第七轮（线程 bug：播放音乐时主线程被 MediaPlayer 调用绑住 → 壁纸视频掉帧）
+
+反馈：骁龙 8 Elite Gen 5 旗舰机上播放音乐时背景视频仍然很卡 → 第六轮的「软件解码吃 CPU」不是旗舰机的主因，
+复查发现播放路径存在真正的线程问题：
+
+| 问题 | 位置 | 后果 |
+|---|---|---|
+| 主线程每 250 ms 同步调 `MediaPlayer.getCurrentPosition()` | `HomeActivity.progressTick` → `MusicPlayer.currentPositionMs()` | HTTP 流式播放器内部 `postAndAwaitResponse` 等 NuPlayer 线程；模拟器限速/停滞流实测单次阻塞 4–41 ms，每次阻塞都会冻住主线程与窗口（TextureView 壁纸靠窗口重绘），表现为 4 Hz 周期性掉帧 |
+| `setDataSource(Context, Uri, headers)`（HTTP 连接/响应头）在主线程执行 | `MusicPlayer.playUrl` | 切歌/开始播放时 UI 卡住 |
+| MediaPlayer 被多线程同时触碰 | 主线程（progressTick/回调/控制）+ Web 线程（`/api/status` 的 `musicPositionMs()`、`/api/music/control` 的 `setPlayMode`） | MediaPlayer 非线程安全，并发调用会互锁/阻塞；`/api/status` 轮询时主线程与其抢同一播放器 |
+| 状态字段跨线程可见性 | `gen/index/state` 等非 volatile | 播放器回调/Web 线程可能读到旧值 |
+
+修复：
+- `MusicPlayer` 新增专属 `xz-music-player` HandlerThread：MediaPlayer 的建档、`setDataSource`、`prepareAsync`、
+  `start/pause/seek/setLooping/release` 以及 4 Hz 位置轮询全部在该线程串行执行；回调结果 `main.post` 回主线程推进状态机。
+- 主线程/Web 线程读 `currentPositionMs()` 改为读后台缓存的 `volatile cachedPositionMs`，不再有 binder 调用；
+  `setPlayMode/暂停/继续/seek/停止` 等控制统一串行。
+- `WebApiHandler.handleMusicControl` 改为全部 `main.post` 到主线程执行（最多等 600 ms 拿回模式），队列/洗牌袋不再跨线程读写。
+- 新增 `util/PerfDiag` 轻量诊断：`AlbumView.onSurfaceTextureUpdated` 逐帧统计视频帧间隔（frames/avgFps/maxGap/over50ms），
+  `HomeActivity` 在音乐播放期间用 Choreographer 统计主线程帧间隔（maxGap/dropped）；停止时各落一条 summary 日志，
+  同时挂到 `GET /api/diag` 的 `videoCadence` / `uiWhileMusic` 字段，用于真机复现时区分「解码送帧卡」还是「主线程卡」。
+
+| 项 | 结果 |
+|---|---|
+| 编译 / 单测 | ✅ `gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease` BUILD SUCCESSFUL；Rust `cargo test` 221+4 passed |
+| 模拟器回归（Android 11 x86_64，直链 mp3 + 内置视频壁纸） | ✅ 播/暂停(4→5)/继续(5→4)/seek(→60.8s)/seekBy(-15s→46.8s)/loop_single/next(→2s)/stop(IDLE) 全部正确；无 FATAL |
+| 诊断 | ✅ `/api/diag` 返回 `videoCadence` 与 `uiWhileMusic`；`logcat` 可见 `music jank summary: frames=...`；模拟器软件 GL 下视频约 22 fps（仅代表模拟器） |
+| 说明 | ⚠️ 未在用户真机复现验证；若真机仍卡，可在复现后读取 `GET /api/diag` 或导出运行日志，看 `uiWhileMusic.maxGap/dropped` 与 `videoCadence.maxGap` 定位 |
