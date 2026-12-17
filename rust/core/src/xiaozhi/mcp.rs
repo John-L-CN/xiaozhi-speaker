@@ -6,6 +6,7 @@
 //! - `tools/call`：在后台线程执行工具，向核心投递事件并返回 MCP 标准文本结果。
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
@@ -774,8 +775,14 @@ fn call_tool(
                 Ok(p) => p,
                 Err(e) => return tool_result(json!({ "ok": false, "error": e }), true),
             };
+            let __playlist_t0 = Instant::now();
             match music::play_playlist_with_failover(&music_cfg, &playlist, &mode) {
                 Ok(res) => {
+                    let __playlist_ms = __playlist_t0.elapsed().as_millis();
+                    shared.push_event(Event::Log {
+                        level: "info".into(),
+                        msg: format!("music playlist resolved in {}ms", __playlist_ms),
+                    });
                     let switched_id = if res.switched {
                         res.used_source_id.clone()
                     } else {
@@ -818,6 +825,11 @@ fn call_tool(
                     )
                 }
                 Err(e) => {
+                    shared.push_event(Event::Log {
+                        level: "warn".into(),
+                        msg: format!("music playlist resolve failed in {}ms: {}",
+                            __playlist_t0.elapsed().as_millis(), e),
+                    });
                     shared.push_event(Event::error("music", &e));
                     tool_result(json!({ "ok": false, "error": e }), true)
                 }
