@@ -356,7 +356,7 @@ public class SettingsActivity extends Activity {
     private void buildEntries() {
         SettingsSection voice = page.section("语音");
         link(voice, IconDraw.MIC, "语音与唤醒", "三组固定唤醒词、灵敏度、麦克风电平", VoiceSettingsActivity.class);
-        link(voice, IconDraw.INTERRUPT, "打断与对话", "连续对话、打断模式与灵敏度", InterruptSettingsActivity.class);
+        link(voice, IconDraw.INTERRUPT, "打断与对话", "实时对话、打断模式与灵敏度", InterruptSettingsActivity.class);
         link(voice, IconDraw.MUSIC, "音乐与技能", "导入洛雪音源 JSON 即可播放、关键词试听与本地技能",
                 MusicSettingsActivity.class);
         link(voice, IconDraw.WAVE, "小智 AI", "云端对话与播报、激活码与设备标识",

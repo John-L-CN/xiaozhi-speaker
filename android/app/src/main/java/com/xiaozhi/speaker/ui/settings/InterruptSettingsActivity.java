@@ -64,9 +64,10 @@ public class InterruptSettingsActivity extends Activity {
     // ---------------------------------------------------------------- 连续对话
 
     private void buildDialogSection() {
-        SettingsSection sec = page.section("连续对话");
+        SettingsSection sec = page.section("实时对话");
 
-        sec.switchRow(IconDraw.INTERRUPT, "连续对话", "回答结束后继续等你追问，不用每次喊唤醒词",
+        sec.switchRow(IconDraw.INTERRUPT, "实时对话",
+                "开启：回答结束进入聆听等你说；关闭：回答结束退出聆听，需再次唤醒",
                 Prefs.getBool(this, "dialog.continuous", true), new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {
