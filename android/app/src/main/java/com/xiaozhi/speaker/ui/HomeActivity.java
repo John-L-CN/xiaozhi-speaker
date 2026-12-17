@@ -84,6 +84,9 @@ public class HomeActivity extends Activity {
             if (applePlayer != null) {
                 applePlayer.updateProgress(mp.currentPositionMs(), mp.durationMs(), mp.bufferedPercent());
             }
+            if (lyricsStrip != null && lyricsStrip.getVisibility() == View.VISIBLE) {
+                lyricsStrip.bind(mp, mp.currentPositionMs());
+            }
             ui.postDelayed(this, 250L);
         }
     };
@@ -143,6 +146,7 @@ public class HomeActivity extends Activity {
             if (MusicPlayer.get(HomeActivity.this).isPaused() && applePlayer != null) {
                 playerPausedHidden = true;
                 applePlayer.setVisibility(View.GONE);
+                syncLyrics();
                 updateStageLayout(false);
             }
         }
@@ -150,6 +154,11 @@ public class HomeActivity extends Activity {
 
     private FrameLayout root;
     private AlbumView album;
+    private LinearLayout pageBox;
+    private View topBarView;
+    private View dockWrapView;
+    private LyricsStrip lyricsStrip;
+    private String lyricPosition = "";
     private LinearLayout stageContainer;
     private LinearLayout leftPane;
     private LinearLayout rightPane;
@@ -300,12 +309,14 @@ public class HomeActivity extends Activity {
         root.addView(album, match());
 
         LinearLayout page = Ui.column(this);
+        pageBox = page;
         int hPad = compact == 1 ? Ui.dp(12f) : Ui.dp(20f);
         int vPad = compact == 1 ? Ui.dp(10f) : Ui.dp(16f);
         page.setPadding(hPad, vPad, hPad, vPad);
 
         // 1) 顶栏：左侧语音状态胶囊 + 右侧天气胶囊
         LinearLayout topBar = Ui.row(this);
+        topBarView = topBar;
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         orb = new StatusOrb(this);
         topBar.addView(orb, Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -354,6 +365,9 @@ public class HomeActivity extends Activity {
 
         // 3) 底部居中控制坞 + Web 后台地址提示
         FrameLayout dockWrap = new FrameLayout(this);
+        dockWrapView = dockWrap;
+        lyricsStrip = new LyricsStrip(this);
+        lyricsStrip.setVisibility(View.GONE);
         chrome = new HomeChrome(this);
         FrameLayout.LayoutParams dLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
@@ -852,6 +866,12 @@ public class HomeActivity extends Activity {
             captions.clear();
         }
         applePlayer.applyTheme();
+        if (lyricsStrip != null) {
+            lyricsStrip.applyTheme();
+            lyricsStrip.configure(Prefs.getString(this, "ui.lyricAlign", "center"));
+        }
+        positionLyrics();
+        syncLyrics();
 
         siriEffectsOn = Prefs.getBool(this, "ui.siriEffects", true);
         if (siriOverlay != null) {
@@ -1118,6 +1138,7 @@ public class HomeActivity extends Activity {
             playerPausedHidden = false;
             applePlayer.render(mp);
         }
+        syncLyrics();
         updateStageLayout(false);
         ui.removeCallbacks(progressTick);
         boolean playing = mp.isPlaying();
@@ -1125,6 +1146,59 @@ public class HomeActivity extends Activity {
             ui.post(progressTick);
         }
         syncUiJankMonitor(playing);
+    }
+
+    /**
+     * 按设置把歌词条安插在首页主列的顶部或底部（底部位于播放坞栏上方）。
+     * 只在位置真正变化时 remove/add，避免普通刷新导致重排与闪动。
+     */
+    private void positionLyrics() {
+        if (lyricsStrip == null || pageBox == null || topBarView == null || dockWrapView == null) {
+            return;
+        }
+        String pos = Prefs.getString(this, "ui.lyricPosition", "bottom");
+        if (!"top".equals(pos)) {
+            pos = "bottom";
+        }
+        if (pos.equals(lyricPosition) && lyricsStrip.getParent() == pageBox) {
+            return;
+        }
+        ViewGroup parent = (ViewGroup) lyricsStrip.getParent();
+        if (parent != null) {
+            parent.removeView(lyricsStrip);
+        }
+        int index;
+        if ("top".equals(pos)) {
+            int topIdx = pageBox.indexOfChild(topBarView);
+            index = topIdx < 0 ? 0 : topIdx + 1;
+        } else {
+            int dockIdx = pageBox.indexOfChild(dockWrapView);
+            index = dockIdx < 0 ? pageBox.getChildCount() : dockIdx;
+        }
+        LinearLayout.LayoutParams lp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(4f);
+        lp.bottomMargin = Ui.dp(4f);
+        pageBox.addView(lyricsStrip, index, lp);
+        lyricPosition = pos;
+    }
+
+    /** 只有「开启歌词 + 正在播放音乐 + 已取到歌词 + 播控卡可见」时才展示歌词条。 */
+    private void syncLyrics() {
+        if (lyricsStrip == null || applePlayer == null) {
+            return;
+        }
+        MusicPlayer mp = MusicPlayer.get(this);
+        boolean enabled = Prefs.getBool(this, "ui.lyrics", true);
+        boolean show = enabled && mp.isActive() && !mp.isPictureBook() && mp.hasLyrics()
+                && applePlayer.getVisibility() == View.VISIBLE;
+        if (!show) {
+            lyricsStrip.setVisibility(View.GONE);
+            return;
+        }
+        positionLyrics();
+        lyricsStrip.setVisibility(View.VISIBLE);
+        lyricsStrip.bind(mp, mp.currentPositionMs());
     }
 
     /** 只在播放音乐期间用 Choreographer 统计主线程掉帧；停止时落一条摘要日志。 */

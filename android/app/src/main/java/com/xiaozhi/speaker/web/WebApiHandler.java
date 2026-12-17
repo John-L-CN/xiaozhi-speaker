@@ -504,6 +504,7 @@ public final class WebApiHandler implements HttpServer.Handler {
         music.put("positionMs", mp.currentPositionMs());
         music.put("durationMs", mp.durationMs());
         music.put("bufferedPercent", mp.bufferedPercent());
+        music.put("hasLyrics", mp.hasLyrics());
         music.put("text", mp.stateText());
         root.put("music", music);
 
