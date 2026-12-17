@@ -6,6 +6,7 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.os.Process;
+import android.os.SystemClock;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.util.Logs;
@@ -53,6 +54,9 @@ public final class XiaozhiAudio {
     private volatile boolean playing;
     private volatile boolean streamEnded;
     private volatile boolean wroteAny;
+    /** 本次播放从 startPlayback 起已写入的采样帧数与 head 基准，用于精确判断“真的播完”。 */
+    private long framesWritten;
+    private long playbackBaseFrames;
     private volatile OnDrained onDrained;
     private volatile OnFirstAudio onFirstAudio;
     private Thread thread;
@@ -166,9 +170,11 @@ public final class XiaozhiAudio {
             codec.setDownRate(trackRate);
             streamEnded = false;
             wroteAny = false;
+            framesWritten = 0;
             playing = true;
             try {
                 track.play();
+                playbackBaseFrames = track.getPlaybackHeadPosition() & 0xffffffffL;
             } catch (Throwable t) {
                 // 上一次 flush 后 track 状态异常 / 被系统回收
                 Logs.w(TAG, "track.play failed", t);
@@ -322,10 +328,9 @@ public final class XiaozhiAudio {
             if (n <= 0) {
                 if (streamEnded) {
                     if (wroteAny) {
-                        // 给 AudioTrack 硬件缓冲约 220 ms 收尾时间，避免最后一两个字被吞掉
-                        for (int ms = 0; ms < 220 && playing && run; ms += 25) {
-                            sleepQuiet(25);
-                        }
+                        // 按 AudioTrack 实际播放头排空，不能用固定 220ms：32KB 缓冲约 680ms，
+                        // 固定等待会在 TTS 还没播完时回调 OnDrained，导致音乐提前开播打断尾音。
+                        waitPlaybackDrained();
                     }
                     boolean fire = false;
                     synchronized (lock) {
@@ -358,7 +363,10 @@ public final class XiaozhiAudio {
                 }
                 try {
                     // write 是阻塞的，天然按 60 ms 一包节流；stopPlayback 的 pause/flush 会让它立刻返回
-                    t.write(pcmOut, 0, samples);
+                    int written = t.write(pcmOut, 0, samples);
+                    if (written > 0) {
+                        framesWritten += written;
+                    }
                     if (!wroteAny) {
                         wroteAny = true;
                         fireFirst = true;
@@ -381,6 +389,31 @@ public final class XiaozhiAudio {
             if (thread == Thread.currentThread()) {
                 thread = null;
             }
+        }
+    }
+
+    /** 等 AudioTrack 把已写入的最后一段真正播放完（最多 1.2s 防呆）。 */
+    private void waitPlaybackDrained() {
+        final long deadline = SystemClock.elapsedRealtime() + 1200L;
+        while (playing && run && SystemClock.elapsedRealtime() < deadline) {
+            AudioTrack t = track;
+            if (t == null) {
+                return;
+            }
+            long head;
+            try {
+                head = t.getPlaybackHeadPosition() & 0xffffffffL;
+            } catch (Throwable ignored) {
+                break;
+            }
+            long played = head - playbackBaseFrames;
+            if (played < 0) {
+                played += (1L << 32);
+            }
+            if (played >= framesWritten) {
+                return;
+            }
+            sleepQuiet(20);
         }
     }
 
