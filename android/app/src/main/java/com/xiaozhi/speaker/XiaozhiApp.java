@@ -6,6 +6,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.update.UpdateManager;
 import com.xiaozhi.speaker.util.BootTrace;
 import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.web.WebAdminServer;
@@ -31,6 +32,12 @@ public class XiaozhiApp extends Application {
         if (Prefs.getBool(this, "web.enabled", true)) {
             WebAdminServer.get(this).syncFromPrefs();
             BootTrace.mark(this, "app:WebAdminServer");
+        }
+        try {
+            // 静默检查 GitHub Release（国内镜像优先），每日最多一次，发现新版自动下载
+            UpdateManager.get(this).autoCheck();
+        } catch (Throwable t) {
+            Logs.w("XZApp", "自动更新检查启动失败", t);
         }
     }
 
