@@ -227,9 +227,13 @@ pub struct AudioPath {
     /// 睡眠与追问保护期用本基线，聆听时用它判断人声开口 / 静音收尾。
     ambient_db: f32,
     ambient_ready: bool,
+    /// 待机期环境声连续高于 ambient_db 的时长；够久（>=1.5s）才认为环境底噪真的变响了
+    ambient_loud_ms: u32,
     listen_ambient_db: f32,
     /// 本轮聆听中连续低于「人声门槛」的毫秒数（替代 VAD silent_ms 做说完判定）
     voice_idle_ms: u32,
+    /// 本轮聆听中连续高于人声门槛的毫秒数（需持续够久才置 had_speech，滤掉切音源瞬间的爆音）
+    voice_run_ms: u32,
     listen_deadline: u64,
     pub followup_deadline: u64,
     followup_guard_until_ms: u64,
@@ -297,8 +301,10 @@ impl AudioPath {
             had_speech: false,
             ambient_db: -60.0,
             ambient_ready: false,
+            ambient_loud_ms: 0,
             listen_ambient_db: -60.0,
             voice_idle_ms: 0,
+            voice_run_ms: 0,
             listen_deadline: 0,
             followup_deadline: 0,
             followup_guard_until_ms: 0,
@@ -470,9 +476,15 @@ impl AudioPath {
                 let voiced = self.ambient_ready && vf.rms_db > self.listen_ambient_db + 6.0;
                 let frame_ms = (frame.len() * 1000 / SR as usize).max(1) as u32;
                 if voiced {
-                    self.had_speech = true;
+                    self.voice_run_ms = self.voice_run_ms.saturating_add(frame_ms);
+                    // 连续开口够久才确认是真人说话：AudioRecord 从 MIC 切 VOICE_COMMUNICATION
+                    // 的瞬间常有一两帧爆音，单帧过门槛会把整轮聆听污染成「用户说过话」。
+                    if self.voice_run_ms >= 160 {
+                        self.had_speech = true;
+                    }
                     self.voice_idle_ms = 0;
                 } else {
+                    self.voice_run_ms = 0;
                     self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
                 }
                 let elapsed_ms = (self.rec.len() * 1000 / SR as usize) as u32;
@@ -562,15 +574,22 @@ impl AudioPath {
         }
     }
 
-    /// 睡眠/待机用：环境变安静时快速跟随，变吵时只极慢上移，避免把唤醒词/偶发声响算进底噪。
+    /// 睡眠/待机用：环境变安静时快速跟随；变吵时先观察 1.5s（短于此的唤醒词/偶发声
+    /// 不抬高底噪），确认是持续环境噪声后才快速跟随。这样冷启动时开机环境很安静、
+    /// 随后房间变吵（风扇/电视）也不会让底噪长期停在旧值，导致聆听把噪声误判成人声。
     fn track_ambient_quiet(&mut self, rms_db: f32, alpha_down: f32) {
         if !self.ambient_ready {
             self.ambient_db = rms_db;
             self.ambient_ready = true;
+            self.ambient_loud_ms = 0;
         } else if rms_db <= self.ambient_db {
             self.ambient_db += alpha_down * (rms_db - self.ambient_db);
+            self.ambient_loud_ms = 0;
         } else {
-            self.ambient_db += 0.0005 * (rms_db - self.ambient_db);
+            self.ambient_loud_ms = self.ambient_loud_ms.saturating_add(20);
+            if self.ambient_loud_ms >= 1_500 {
+                self.ambient_db += 0.12 * (rms_db - self.ambient_db);
+            }
         }
     }
 
@@ -755,6 +774,7 @@ impl AudioPath {
         self.rec.clear();
         self.had_speech = false;
         self.voice_idle_ms = 0;
+        self.voice_run_ms = 0;
         self.listen_ambient_db = if self.ambient_ready { self.ambient_db } else { self.vad.noise_db() };
         self.server_ended_turn = false;
         self.end_after_playback = false;
