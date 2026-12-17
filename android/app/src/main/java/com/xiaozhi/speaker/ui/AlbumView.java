@@ -1026,14 +1026,14 @@ public class AlbumView extends FrameLayout {
                 final Bitmap bmp = PhotoStore.loadBitmap(getContext(), item.uri, maxW, maxH);
                 if (bmp == null) {
                     Logs.w(TAG, "background image decode failed: " + item.uri);
-                    ui.post(new Runnable() {
+                    ui.postDelayed(new Runnable() {
                         @Override
                         public void run() {
                             if (g == gen && resumed && playlist.size() > 1) {
                                 advanceNow();
                             }
                         }
-                    });
+                    }, 150L);
                     return;
                 }
                 final Bitmap blur = PhotoStore.makeBlurred(bmp);
