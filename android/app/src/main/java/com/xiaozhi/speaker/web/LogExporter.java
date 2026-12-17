@@ -47,7 +47,7 @@ public final class LogExporter {
                                      JSONArray events, List<Logs.Entry> entries,
                                      boolean includeEntries, String threads, String logcat) {
         StringBuilder sb = new StringBuilder(16 * 1024);
-        sb.append("小智音响 · 运行日志包\n");
+        sb.append("小智音箱 · 运行日志包\n");
         sb.append("==============================\n");
         sb.append("生成时间：").append(formatNow()).append('\n');
         sb.append("说明：本文件由设备内置 Web 后台导出，含设备信息、运行状态、脱敏配置、事件流与日志。\n\n");

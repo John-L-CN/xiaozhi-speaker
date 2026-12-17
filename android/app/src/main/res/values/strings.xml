@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">小智音响</string>
+    <string name="app_name">小智音箱</string>
     <string name="settings">设置</string>
     <string name="settings_voice">唤醒与语音</string>
     <string name="settings_interrupt">打断与对话</string>

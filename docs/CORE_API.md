@@ -1,4 +1,4 @@
-# 小智音响 · Rust 核心接口契约（唯一真相）
+# 小智音箱 · Rust 核心接口契约（唯一真相）
 
 crate 名 `xiaozhi_core`，产物 `libxiaozhi_core.so`（cdylib + rlib）。
 纯 Rust 依赖只允许：`jni`、`serde`、`serde_json`、`ureq`(rustls)。**禁止**引入 tokio/async-std/onnx/fftw/ring 之外的重型依赖；FFT 必须手写。
