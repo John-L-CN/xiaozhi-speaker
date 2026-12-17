@@ -22,6 +22,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -204,6 +205,7 @@ public final class LxScriptEngine {
         try {
             String codeB64 = b64Encode(codeBytes);
             String version = script.length() + ":" + script.lastModified();
+            String compiledB64 = readCompiledCache(scriptFile.trim(), version);
             String codeStr = new String(codeBytes, StandardCharsets.UTF_8);
             Map<String, String> meta = parseScriptMeta(codeStr);
 
@@ -212,6 +214,7 @@ public final class LxScriptEngine {
             payload.put("scriptKey", scriptFile.trim());
             payload.put("version", version);
             payload.put("codeB64", codeB64);
+            payload.put("compiledB64", compiledB64 == null ? "" : compiledB64);
             payload.put("meta", new JSONObject(meta));
             payload.put("source", source == null ? "" : source.trim().toLowerCase(Locale.ROOT));
             payload.put("trackJson", (trackJson == null || trackJson.isEmpty()) ? "{}" : trackJson);
@@ -251,6 +254,82 @@ public final class LxScriptEngine {
         } finally {
             pendingResolves.remove(reqKey);
             cancelHttpForResolve(reqKey);
+        }
+    }
+
+    /** 读取脚本编译缓存（旧设备 Chromium 61 用 Babel 转译 90KB+ 脚本要 20s+，按版本缓存）。 */
+    private String readCompiledCache(String scriptFile, String version) {
+        try {
+            File f = cacheFile(scriptFile);
+            if (f == null || !f.isFile() || f.length() <= 0 || f.length() > MAX_SCRIPT_BYTES * 2) {
+                return "";
+            }
+            byte[] all = readFileBytes(f);
+            int nl = -1;
+            for (int i = 0; i < Math.min(all.length, 128); i++) {
+                if (all[i] == '\n') {
+                    nl = i;
+                    break;
+                }
+            }
+            if (nl <= 0) {
+                return "";
+            }
+            String cachedVer = new String(all, 0, nl, StandardCharsets.UTF_8);
+            if (!version.equals(cachedVer)) {
+                return "";
+            }
+            byte[] code = Arrays.copyOfRange(all, nl + 1, all.length);
+            if (code.length <= 0) {
+                return "";
+            }
+            return b64Encode(code);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private File cacheFile(String scriptFile) {
+        if (!isSafeScriptName(scriptFile)) {
+            return null;
+        }
+        File dir = new File(appCtx.getCacheDir(), "lx-js-compiled");
+        return new File(dir, scriptFile.trim() + ".cache");
+    }
+
+    private void saveCompiledCache(String scriptFile, String version, String codeB64) {
+        try {
+            if (!isSafeScriptName(scriptFile) || version == null || version.length() == 0) {
+                return;
+            }
+            byte[] code = b64Decode(codeB64 == null ? "" : codeB64);
+            if (code.length <= 0 || code.length > MAX_SCRIPT_BYTES * 2) {
+                return;
+            }
+            File out = cacheFile(scriptFile);
+            if (out == null) {
+                return;
+            }
+            File dir = out.getParentFile();
+            if (dir == null || (!dir.isDirectory() && !dir.mkdirs())) {
+                return;
+            }
+            File tmp = new File(dir, out.getName() + ".tmp");
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(code.length + version.length() + 1);
+            bos.write(version.getBytes(StandardCharsets.UTF_8));
+            bos.write('\n');
+            bos.write(code);
+            try (FileOutputStream os = new FileOutputStream(tmp)) {
+                os.write(bos.toByteArray());
+                os.flush();
+            }
+            if (out.isFile()) {
+                out.delete();
+            }
+            if (!tmp.renameTo(out)) {
+                tmp.delete();
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -473,6 +552,19 @@ public final class LxScriptEngine {
         public void onHostReady() {
             hostReady = true;
             readyLatch.countDown();
+        }
+
+        /** 缓存 Babel 转译后的脚本，下次进程重启直接复用，避免再等 20s+。 */
+        @JavascriptInterface
+        public void cacheCompiledScript(String scriptFile, String version, String codeB64) {
+            saveCompiledCache(scriptFile, version, codeB64);
+        }
+
+        @JavascriptInterface
+        public void logTiming(String msg) {
+            if (msg != null && msg.length() > 0) {
+                Logs.i(TAG, msg);
+            }
         }
 
         @JavascriptInterface
@@ -1469,33 +1561,42 @@ public final class LxScriptEngine {
             + "  }\n"
             + "  var sharedLx = makeSharedLx();\n"
             + "  g.lx = window.lx = sharedLx;\n"
-            + "  function getOrLoadScript(key, ver, codeB64, meta) {\n"
+            + "  function getOrLoadScript(key, ver, codeB64, meta, compiledB64) {\n"
             + "    var cur = scriptCache[key];\n"
             + "    if (cur && cur.version === ver && cur.state.handler) return cur.state;\n"
             + "    var rawCode = bytesToUtf8(b64ToBytes(codeB64));\n"
             + "    var code = rawCode;\n"
             + "    var compiled = null;\n"
-            + "    try {\n"
-            + "      compiled = new Function('lx', code);\n"
-            + "    } catch (firstErr) {\n"
-            + "      // Android 8.1 自带 Chromium 61：?. / ?? 等 ES2020 语法会直接报 Unexpected token .，\n"
-            + "      // 用随包内置的 Babel standalone 按 chrome 61 目标降级后重编译。\n"
-            + "      if (window.Babel && typeof window.Babel.transform === 'function') {\n"
-            + "        try {\n"
-            + "          code = window.Babel.transform(code, {\n"
-            + "            presets: [['env', { targets: { chrome: '61' }, modules: false }]],\n"
-            + "            sourceType: 'script',\n"
-            + "            comments: false,\n"
-            + "            compact: false\n"
-            + "          }).code;\n"
-            + "          compiled = new Function('lx', code);\n"
-            + "        } catch (babelErr) {\n"
-            + "          throw new Error((babelErr && babelErr.message) ? babelErr.message : String(babelErr || firstErr.message));\n"
+            + "    var __t0 = Date.now();\n"
+            + "    var __cacheHit = false;\n"
+            + "    if (compiledB64) {\n"
+            + "      try { compiled = new Function('lx', bytesToUtf8(b64ToBytes(compiledB64))); __cacheHit = true; } catch (_) { compiled = null; }\n"
+            + "    }\n"
+            + "    if (!compiled) {\n"
+            + "      try {\n"
+            + "        compiled = new Function('lx', code);\n"
+            + "      } catch (firstErr) {\n"
+            + "        // Android 8.1 自带 Chromium 61：?. / ?? 等 ES2020 语法会直接报 Unexpected token .，\n"
+            + "        // 用随包内置的 Babel standalone 按 chrome 61 目标降级后重编译。\n"
+            + "        if (window.Babel && typeof window.Babel.transform === 'function') {\n"
+            + "          try {\n"
+            + "            code = window.Babel.transform(code, {\n"
+            + "              presets: [['env', { targets: { chrome: '61' }, modules: false }]],\n"
+            + "              sourceType: 'script',\n"
+            + "              comments: false,\n"
+            + "              compact: false\n"
+            + "            }).code;\n"
+            + "            compiled = new Function('lx', code);\n"
+            + "            try { _xzNative.cacheCompiledScript(key, ver, bytesToB64(utf8ToBytes(code))); } catch (_) {}\n"
+            + "          } catch (babelErr) {\n"
+            + "            throw new Error((babelErr && babelErr.message) ? babelErr.message : String(babelErr || firstErr.message));\n"
+            + "          }\n"
+            + "        } else {\n"
+            + "          throw firstErr;\n"
             + "        }\n"
-            + "      } else {\n"
-            + "        throw firstErr;\n"
             + "      }\n"
             + "    }\n"
+            + "    try { _xzNative.logTiming('lx script ' + key + ' ' + (__cacheHit ? 'from-cache' : 'compiled') + ' ' + (Date.now() - __t0) + 'ms'); } catch (_) {}\n"
             + "    meta = meta || {};\n"
             + "    var state = { handler: null, inited: false, initedData: null, updateAlert: null, waiters: [] };\n"
             + "    var localLx = {\n"
@@ -1610,8 +1711,9 @@ public final class LxScriptEngine {
             + "        if (timer) clearTimeout(timer);\n"
             + "        try { _xzNative.onResolveResult(p.reqKey, JSON.stringify(obj)); } catch (_) {}\n"
             + "      }\n"
+            + "      var __resolveStart = Date.now();\n"
             + "      try {\n"
-            + "        var st = getOrLoadScript(p.scriptKey, p.version, p.codeB64, p.meta);\n"
+            + "        var st = getOrLoadScript(p.scriptKey, p.version, p.codeB64, p.meta, p.compiledB64);\n"
             + "        // 计时从脚本编译/转译完成后开始，避免旧设备上首次 Babel 转译吃掉请求超时\n"
             + "        timer = setTimeout(function() {\n"
             + "          reply({ ok: false, msg: 'JS 脚本请求超时' });\n"
@@ -1636,6 +1738,7 @@ public final class LxScriptEngine {
             + "            var u = (typeof res === 'string') ? res : (res && typeof res.url === 'string' ? res.url : '');\n"
             + "            u = String(u || '').trim();\n"
             + "            if (u.indexOf('http://') === 0 || u.indexOf('https://') === 0) {\n"
+            + "              try { _xzNative.logTiming('lx resolve ' + p.scriptKey + ' total=' + (Date.now() - __resolveStart) + 'ms'); } catch (_) {}\n"
             + "              reply({ ok: true, url: u });\n"
             + "            } else {\n"
             + "              reply({ ok: false, msg: formatScriptErr(st, 'JS 音源脚本未返回有效音频直链') });\n"

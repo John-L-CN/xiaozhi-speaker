@@ -133,9 +133,14 @@ public final class SkillRouter {
                     onAlarm(j, silent);
                     break;
                 case "musicPlay": {
-                    String q = j.optString("query", "");
-                    String mode = j.optString("play_mode", j.optString("playMode", ""));
-                    music.playByQuery(q, "", mode);
+                    final String q = j.optString("query", "");
+                    final String mode = j.optString("play_mode", j.optString("playMode", ""));
+                    deferMusic(new Runnable() {
+                        @Override
+                        public void run() {
+                            music.playByQuery(q, "", mode);
+                        }
+                    });
                     if (!silent && q.length() == 0) {
                         say(MusicPlayer.MODE_SINGLE.equals(MusicPlayer.normalizePlayMode(mode))
                                 && mode.length() > 0 ? "好的，单曲循环播放" : "好的，放音乐");
@@ -149,26 +154,51 @@ public final class SkillRouter {
                     }
                     break;
                 case "musicResume":
-                    music.resume();
+                    deferMusic(new Runnable() {
+                        @Override
+                        public void run() {
+                            music.resume();
+                        }
+                    });
                     if (!silent) {
                         say("继续播放");
                     }
                     break;
                 case "musicNext":
-                    music.next();
+                    deferMusic(new Runnable() {
+                        @Override
+                        public void run() {
+                            music.next();
+                        }
+                    });
                     if (!silent) {
                         say("下一首");
                     }
                     break;
                 case "musicPrev":
-                    music.previous();
+                    deferMusic(new Runnable() {
+                        @Override
+                        public void run() {
+                            music.previous();
+                        }
+                    });
                     if (!silent) {
                         say("上一首");
                     }
                     break;
                 case "musicPlayMode": {
                     String m = j.optString("mode", "order");
+                    final boolean wasPaused = music.isPaused();
                     music.setPlayMode(m);
+                    if (wasPaused) {
+                        // 唤醒时音乐被临时暂停：切完随机/顺序模式后要接着播，不能一直停在暂停态。
+                        deferMusic(new Runnable() {
+                            @Override
+                            public void run() {
+                                music.resume();
+                            }
+                        });
+                    }
                     if (!silent) {
                         say("已切换为" + music.playModeText());
                     }
@@ -244,6 +274,11 @@ public final class SkillRouter {
             Logs.w(TAG, "skill " + intent + " failed", t);
             say("这个操作没做成");
         }
+    }
+
+    /** 音乐动作排到本轮播报结束后执行，避免一开播就把助手的确认语打断。 */
+    private void deferMusic(Runnable action) {
+        SpeakerService.runAfterSpeaking(app, action);
     }
 
     /** 缓存最近一次天气（供 Web 后台总览使用）。 */

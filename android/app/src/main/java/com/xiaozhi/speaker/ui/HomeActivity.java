@@ -1110,6 +1110,15 @@ public class HomeActivity extends Activity {
         }
         syncMicDbLoop();
         syncChrome();
+        // 低端机保 TTS/ASR：对话期间暂停动态壁纸（视频解码/HTML canvas 会吃掉两个核），
+        // 回到待机再恢复；Activity 不在前台时由生命周期负责暂停，这里不抢回。
+        if (resumedUi && album != null) {
+            if (StatusOrb.SLEEP.equals(orbState)) {
+                album.resume();
+            } else {
+                album.pause();
+            }
+        }
         // 说话/聆听时把控件亮出来，方便用户看到状态与按钮
         if (!StatusOrb.SLEEP.equals(orbState) && !chromeShown) {
             setChromeVisible(true);
@@ -1425,6 +1434,10 @@ public class HomeActivity extends Activity {
         ui.removeCallbacks(tick);
         ui.post(tick);
         album.resume();
+        if (!StatusOrb.SLEEP.equals(orbState)) {
+            // 回到前台时若对话仍在进行，继续保持动态壁纸暂停以让出 CPU
+            album.pause();
+        }
         clock.setOnWallpaper(album.hasVisualBackground());
         if (siriOverlay != null) {
             siriOverlay.resume();

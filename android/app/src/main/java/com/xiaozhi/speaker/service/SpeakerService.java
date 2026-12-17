@@ -89,6 +89,9 @@ public class SpeakerService extends Service {
     private volatile boolean lastAllowPhoto;
     private JSONObject pendingMusicPlay;
     private Runnable pendingMusicFallback;
+    /** 等本轮 TTS 播完再执行的本地音乐动作（切歌 / 继续播放 / 随机播放后恢复）。 */
+    private final List<Runnable> pendingAfterSpeak = new ArrayList<>();
+    private Runnable afterSpeakCheck;
 
     private final CoreBridge.Listener coreListener = new CoreBridge.Listener() {
         @Override
@@ -586,6 +589,13 @@ public class SpeakerService extends Service {
         CoreBridge.get().removeListener(coreListener);
         Prefs.removeListener(prefsListener);
         // 2) 停采集与播报（先关麦克风，再关核心）
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                clearPendingMusicPlay();
+                clearPendingAfterSpeak();
+            }
+        });
         AudioInput a = audio;
         audio = null;
         if (a != null) {
@@ -821,18 +831,34 @@ public class SpeakerService extends Service {
                 if (speaking || "speaking".equals(curState) || "thinking".equals(curState)) {
                     clearPendingMusicPlay();
                     pendingMusicPlay = json;
-                    pendingMusicFallback = new Runnable() {
-                        @Override
-                        public void run() {
-                            flushPendingMusicPlay();
-                        }
-                    };
-                    main.postDelayed(pendingMusicFallback, 4500L);
+                    schedulePendingMusicFallback();
                 } else {
                     MusicPlayer.get(SpeakerService.this).playResolved(json, false);
                 }
             }
         });
+    }
+
+    /**
+     * 只在 TTS 真正说完后再开播音乐。不能用固定 4.5 秒强启：长回复还在播时会
+     * 触发 onMediaPlaybackStarted -> leaveRealtimeDialog，反而把助手自己打断。
+     * 这里持续检查，等 speaking/thinking 结束或 finishSpeaking 回调收口。
+     */
+    private void schedulePendingMusicFallback() {
+        pendingMusicFallback = new Runnable() {
+            @Override
+            public void run() {
+                if (pendingMusicPlay == null) {
+                    return;
+                }
+                if (speaking || "speaking".equals(curState) || "thinking".equals(curState)) {
+                    main.postDelayed(this, 1000L);
+                } else {
+                    flushPendingMusicPlay();
+                }
+            }
+        };
+        main.postDelayed(pendingMusicFallback, 1000L);
     }
 
     private void flushPendingMusicPlay() {
@@ -848,6 +874,82 @@ public class SpeakerService extends Service {
         if (pendingMusicFallback != null) {
             main.removeCallbacks(pendingMusicFallback);
             pendingMusicFallback = null;
+        }
+    }
+
+    /**
+     * 把“开始/继续/切歌/切换播放模式后恢复”等媒体动作排到本轮播报结束之后，
+     * 避免一开播就调用 onMediaPlaybackStarted 把助手确认语打断。
+     */
+    public static void runAfterSpeaking(Context c, final Runnable action) {
+        if (action == null) {
+            return;
+        }
+        final SpeakerService s = INSTANCE;
+        if (s == null) {
+            action.run();
+            return;
+        }
+        s.main.post(new Runnable() {
+            @Override
+            public void run() {
+                boolean busy = s.speaking || "speaking".equals(s.curState)
+                        || "thinking".equals(s.curState);
+                if (!busy) {
+                    action.run();
+                    return;
+                }
+                s.pendingAfterSpeak.add(action);
+                s.scheduleAfterSpeakCheck();
+            }
+        });
+    }
+
+    private void scheduleAfterSpeakCheck() {
+        if (afterSpeakCheck != null) {
+            return;
+        }
+        afterSpeakCheck = new Runnable() {
+            @Override
+            public void run() {
+                afterSpeakCheck = null;
+                if (pendingAfterSpeak.isEmpty()) {
+                    return;
+                }
+                if (speaking || "speaking".equals(curState) || "thinking".equals(curState)) {
+                    scheduleAfterSpeakCheck();
+                    return;
+                }
+                runPendingAfterSpeak();
+            }
+        };
+        main.postDelayed(afterSpeakCheck, 500L);
+    }
+
+    private void runPendingAfterSpeak() {
+        if (pendingAfterSpeak.isEmpty()) {
+            return;
+        }
+        if (afterSpeakCheck != null) {
+            main.removeCallbacks(afterSpeakCheck);
+            afterSpeakCheck = null;
+        }
+        List<Runnable> copy = new ArrayList<>(pendingAfterSpeak);
+        pendingAfterSpeak.clear();
+        for (Runnable r : copy) {
+            try {
+                r.run();
+            } catch (Throwable t) {
+                Logs.w(TAG, "after-speak action failed", t);
+            }
+        }
+    }
+
+    private void clearPendingAfterSpeak() {
+        pendingAfterSpeak.clear();
+        if (afterSpeakCheck != null) {
+            main.removeCallbacks(afterSpeakCheck);
+            afterSpeakCheck = null;
         }
     }
 
@@ -1143,6 +1245,7 @@ public class SpeakerService extends Service {
                 @Override
                 public void run() {
                     flushPendingMusicPlay();
+                    runPendingAfterSpeak();
                 }
             }, 150L);
         } else {
@@ -1150,6 +1253,7 @@ public class SpeakerService extends Service {
                 @Override
                 public void run() {
                     clearPendingMusicPlay();
+                    clearPendingAfterSpeak();
                 }
             });
         }

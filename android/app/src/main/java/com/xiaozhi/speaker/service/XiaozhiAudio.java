@@ -420,7 +420,9 @@ public final class XiaozhiAudio {
         if (min <= 0) {
             return false;
         }
-        int bytes = Math.max(min * 2, 8192);
+        // 低端机在 WebView/壁纸并发时会有几百毫秒调度抖动：把输出缓冲从 8KB 扩到 32KB
+        // （24k/16bit 约 680ms），吸收 TTS 首包抖动，避免开头 underrun 破音/卡顿。
+        int bytes = Math.max(min * 4, 32768);
         try {
             AudioTrack t = new AudioTrack(AudioManager.STREAM_MUSIC, sr, AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, bytes, AudioTrack.MODE_STREAM);
