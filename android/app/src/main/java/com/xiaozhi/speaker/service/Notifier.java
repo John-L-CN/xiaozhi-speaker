@@ -58,6 +58,11 @@ public final class Notifier {
         return buildListening(c, "小智音箱 · 正在聆听", text);
     }
 
+    /** 麦克风静音时的常驻通知：服务仍在运行（音乐/闹钟不受影响），只是不采集麦克风。 */
+    public static Notification buildMuted(Context c, String text) {
+        return buildListening(c, "小智音箱 · 麦克风已静音", text);
+    }
+
     /** 更新常驻聆听通知正文（不重建通道）。 */
     @SuppressWarnings("deprecation")
     public static void update(Context c, String text) {
@@ -71,6 +76,22 @@ public final class Notifier {
             }
         } catch (Throwable t) {
             Logs.w(TAG, "update failed", t);
+        }
+    }
+
+    /** 更新静音态常驻通知正文（不重建通道）。 */
+    @SuppressWarnings("deprecation")
+    public static void updateMuted(Context c, String text) {
+        if (c == null) {
+            return;
+        }
+        try {
+            NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(ID_LISTEN, buildMuted(c, text));
+            }
+        } catch (Throwable t) {
+            Logs.w(TAG, "update muted failed", t);
         }
     }
 

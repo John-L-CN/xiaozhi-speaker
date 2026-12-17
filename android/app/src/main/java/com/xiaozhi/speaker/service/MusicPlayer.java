@@ -18,6 +18,10 @@ import com.xiaozhi.speaker.util.Logs;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1089,8 +1093,19 @@ public final class MusicPlayer {
                     return true;
                 }
             });
-            // 网络流：传入浏览器 User-Agent 与平台匹配的 Referer，避免部分音源 CDN 返回 403/416
-            p.setDataSource(app, Uri.parse(url), buildMediaHeaders(url));
+            // 网络流：传入浏览器 User-Agent 与平台匹配的 Referer，避免部分音源 CDN 返回 403/416。
+            // 部分 ROM（Android 8.1 实测）的 setDataSource(Context, Uri, headers) 不认 http(s)，
+            // 会抛 "No content provider"；此时退回 String 路径重载。
+            Map<String, String> headers = buildMediaHeaders(url);
+            if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                try {
+                    p.setDataSource(app, Uri.parse(url), headers);
+                } catch (FileNotFoundException noProvider) {
+                    setHttpDataSource(p, url, headers);
+                }
+            } else {
+                p.setDataSource(app, Uri.parse(url), headers);
+            }
             hostPlayer = p;
             p.prepareAsync();
         } catch (Throwable t) {
@@ -1107,6 +1122,28 @@ public final class MusicPlayer {
                 }
             });
         }
+    }
+
+    /**
+     * http(s) 数据源：优先反射调用带请求头的 setDataSource(String, Map)（公开 SDK 未暴露），
+     * 反射被拦截时退回 setDataSource(String)。两种方式都能被老机器 AWPlayer 识别为网络流。
+     */
+    private static void setHttpDataSource(MediaPlayer p, String url, Map<String, String> headers)
+            throws IOException {
+        try {
+            Method m = MediaPlayer.class.getMethod("setDataSource", String.class, Map.class);
+            m.invoke(p, url, headers);
+            return;
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException) {
+                throw (IOException) cause;
+            }
+            // 其它异常（隐藏 API 受限/ROM 差异）退回公开 String 重载
+        } catch (Throwable ignored) {
+            // 隐藏 API 受限或 ROM 无此方法：退回公开 String 重载（不带自定义请求头）
+        }
+        p.setDataSource(url);
     }
 
     private static Map<String, String> buildMediaHeaders(String url) {

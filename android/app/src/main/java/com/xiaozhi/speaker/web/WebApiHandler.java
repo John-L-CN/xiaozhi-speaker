@@ -163,6 +163,9 @@ public final class WebApiHandler implements HttpServer.Handler {
             if ("/api/service".equals(path) && isPost(req)) {
                 return handleServiceToggle(req);
             }
+            if ("/api/mic".equals(path) && isPost(req)) {
+                return handleMicMute(req);
+            }
             if ("/api/volume".equals(path) && isPost(req)) {
                 return handleVolume(req);
             }
@@ -416,6 +419,7 @@ public final class WebApiHandler implements HttpServer.Handler {
         JSONObject svc = new JSONObject();
         svc.put("running", svcRunning);
         svc.put("enabled", svcWanted);
+        svc.put("micMuted", Prefs.micMuted(app));
         svc.put("voiceState", svcRunning ? SpeakerService.currentState() : snap.voiceState);
         svc.put("micPermission", Perms.hasMic(app));
         svc.put("imagesPermission", Perms.hasImages(app));
@@ -873,6 +877,7 @@ public final class WebApiHandler implements HttpServer.Handler {
             if (!Perms.hasMic(app)) {
                 return error(400, "设备尚未授予麦克风权限，请在设备上确认录音权限后开启");
             }
+            SpeakerService.setMicMuted(app, false);
             SpeakerService.start(app);
         } else {
             SpeakerService.stop(app);
@@ -881,6 +886,16 @@ public final class WebApiHandler implements HttpServer.Handler {
         out.put("enabled", Prefs.serviceOn(app));
         out.put("running", SpeakerService.isRunning());
         return ok(out);
+    }
+
+    /** 麦克风静音开关：只停采集/聆听，不停止常驻服务与音乐播放。 */
+    private HttpServer.Response handleMicMute(HttpServer.Request req) throws JSONException {
+        JSONObject body = bodyJson(req);
+        boolean muted = body.optBoolean("muted", !Prefs.micMuted(app));
+        SpeakerService.setMicMuted(app, muted);
+        return ok(new JSONObject()
+                .put("micMuted", Prefs.micMuted(app))
+                .put("running", SpeakerService.isRunning()));
     }
 
     private HttpServer.Response handleVolume(HttpServer.Request req) throws JSONException {

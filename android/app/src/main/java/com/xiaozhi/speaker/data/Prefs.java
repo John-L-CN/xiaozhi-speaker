@@ -571,6 +571,15 @@ public final class Prefs {
         sp(c).edit().putBoolean("service_on", on).apply();
     }
 
+    /** 麦克风静音：只停采集/聆听，常驻服务（音乐、闹钟、天气）继续运行。 */
+    public static boolean micMuted(Context c) {
+        return sp(c).getBoolean("mic_muted", false);
+    }
+
+    public static void setMicMuted(Context c, boolean muted) {
+        sp(c).edit().putBoolean("mic_muted", muted).apply();
+    }
+
     public static JSONArray words(Context c) {
         JSONObject w = config(c).optJSONObject("wake");
         return w == null ? new JSONArray() : w.optJSONArray("words");
