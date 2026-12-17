@@ -37,6 +37,8 @@ const FRAME: usize = 320; // 20ms @16k
 const HOP: usize = 160; // 10ms @16k
 const SR: u32 = 16000;
 const PRE_ROLL_FRAMES: usize = 15; // 300ms
+/// 播报排空后进入追问窗口的额外静音保护（Java 侧 OnDrained 已等过硬件缓冲，80ms 足够）。
+const FOLLOWUP_GUARD_MS: u64 = 80;
 const MAX_UTTERANCE_MS: u32 = 12_000;
 const END_SILENCE_MS: u32 = 1100;
 const LISTEN_TIMEOUT_MS: u64 = 8000;
@@ -237,6 +239,8 @@ pub struct AudioPath {
     listen_deadline: u64,
     pub followup_deadline: u64,
     followup_guard_until_ms: u64,
+    /// 追问窗口内云端上行是否已提前打开（避免只在检测到说话后才开，漏掉句首）。
+    followup_uplink_started: bool,
     last_wake_ms: u64,
     gate: EchoGate,
     pub(crate) state: State,
@@ -308,6 +312,7 @@ impl AudioPath {
             listen_deadline: 0,
             followup_deadline: 0,
             followup_guard_until_ms: 0,
+            followup_uplink_started: false,
             last_wake_ms: 0,
             gate,
             state: State::Sleep,
@@ -509,28 +514,66 @@ impl AudioPath {
                 }
             }
             State::Followup => {
-                // 保护期与没达到开口门槛的帧都用来快速跟踪当前真实环境底噪；
-                // 追问开口判断用自己标定的 ambient_db，不依赖可能被冻结在旧值的 VAD noise_db。
+                // 保护期只做底噪跟踪；保护期结束立刻开云端上行并开始录音缓存，
+                // 不能等 VAD 检测到说话后再开始（会丢掉用户紧接着说的第一个字）。
                 if now < self.followup_guard_until_ms {
                     self.track_ambient(vf.rms_db, 0.25);
                     return;
                 }
-                let strong_speech = self.ambient_ready
-                    && vf.is_speech
-                    && vf.speech_ms >= 200
-                    && vf.rms_db > self.ambient_db + 8.0;
-                if strong_speech {
-                    self.begin_listen(shared, now, false, 0);
-                    self.rec.extend_from_slice(frame);
-                    self.had_speech = true;
-                } else {
-                    self.track_ambient(vf.rms_db, 0.03);
-                    if now > self.followup_deadline {
-                        self.rec.clear();
-                        self.had_speech = false;
-                        self.vad.clear_speech();
-                        self.set_state(shared, State::Sleep);
+                if !self.followup_uplink_started {
+                    self.followup_uplink_started = true;
+                    self.vad.clear_speech();
+                    self.voice_idle_ms = 0;
+                    self.voice_run_ms = 0;
+                    self.rec.clear();
+                    self.had_speech = false;
+                    self.listen_ambient_db = if self.ambient_ready {
+                        self.ambient_db
+                    } else {
+                        self.vad.noise_db()
+                    };
+                    if self.use_cloud_asr() {
+                        if let Some(xz) = &self.xz {
+                            xz.send(XzCmd::ListenStart);
+                        }
                     }
+                }
+                self.rec.extend_from_slice(frame);
+                let voiced = self.ambient_ready && vf.rms_db > self.listen_ambient_db + 6.0;
+                let frame_ms = (frame.len() * 1000 / SR as usize).max(1) as u32;
+                if voiced {
+                    self.voice_run_ms = self.voice_run_ms.saturating_add(frame_ms);
+                    if self.voice_run_ms >= 160 {
+                        self.had_speech = true;
+                    }
+                    self.voice_idle_ms = 0;
+                } else {
+                    self.voice_run_ms = 0;
+                    self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
+                }
+                if self.had_speech {
+                    // 确认用户开口后切到 Listening（STT 只在该状态被接受），
+                    // 录音缓存与上行都不重置，句首已经完整保留。
+                    if self.state == State::Followup {
+                        self.listen_deadline = now + LISTEN_TIMEOUT_MS;
+                        self.set_state(shared, State::Listening);
+                    }
+                    let elapsed_ms = (self.rec.len() * 1000 / SR as usize) as u32;
+                    let end_by_silence = self.voice_idle_ms >= END_SILENCE_MS && elapsed_ms > 500;
+                    if end_by_silence {
+                        self.finalize_utterance(shared, tx, now);
+                    }
+                } else if now > self.followup_deadline {
+                    if self.use_cloud_asr() {
+                        if let Some(xz) = &self.xz {
+                            xz.send(XzCmd::ListenStop);
+                        }
+                    }
+                    self.rec.clear();
+                    self.had_speech = false;
+                    self.vad.clear_speech();
+                    self.followup_uplink_started = false;
+                    self.set_state(shared, State::Sleep);
                 }
             }
             State::Speaking => {
@@ -771,6 +814,7 @@ impl AudioPath {
     }
 
     fn begin_listen(&mut self, shared: &Shared, now: u64, from_wake: bool, guard_ms: u64) {
+        self.followup_uplink_started = false;
         self.rec.clear();
         self.had_speech = false;
         self.voice_idle_ms = 0;
@@ -904,6 +948,7 @@ impl AudioPath {
         self.end_after_playback = false;
         self.listen_deadline = 0;
         self.followup_deadline = 0;
+        self.followup_uplink_started = false;
         shared.push_event(Event::XiaozhiUplink { on: false });
         self.set_state(shared, State::Sleep);
     }
@@ -959,8 +1004,9 @@ impl AudioPath {
         if continuous {
             let now = now_ms();
             self.vad.clear_speech();
-            self.followup_guard_until_ms = now + 400;
-            self.followup_deadline = now + 400 + self.cfg.dialog.followup_ms as u64;
+            self.followup_guard_until_ms = now + FOLLOWUP_GUARD_MS;
+            self.followup_deadline = now + FOLLOWUP_GUARD_MS + self.cfg.dialog.followup_ms as u64;
+            self.followup_uplink_started = false;
             self.rec.clear();
             self.had_speech = false;
             self.set_state(shared, State::Followup);
@@ -1568,7 +1614,10 @@ impl Brain {
         a.had_speech = false;
         let shared = self.shared.clone();
         if cfg.dialog.continuous && a.session.turns < cfg.dialog.max_turns.max(1) {
-            a.followup_deadline = now_ms() + cfg.dialog.followup_ms as u64;
+            let now = now_ms();
+            a.followup_guard_until_ms = now;
+            a.followup_deadline = now + cfg.dialog.followup_ms as u64;
+            a.followup_uplink_started = false;
             a.set_state(&shared, State::Followup);
         } else {
             a.set_state(&shared, State::Sleep);
@@ -2875,6 +2924,44 @@ mod barge_tests {
         assert_eq!(a.state, State::Sleep);
         let ev = collect(&shared);
         assert!(ev.iter().any(|e| matches!(e, Event::XiaozhiUplink { on: false })));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn followup_keeps_audio_from_first_syllable() {
+        let mut cfg = Config::default();
+        cfg.wake.enabled = false;
+        cfg.xiaozhi.enabled = false;
+        cfg.dialog.continuous = true;
+        cfg.dialog.max_turns = 5;
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xz-followup-test-{}", n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = AudioPath::new_for_test(cfg, dir.clone());
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        let mut now = 1000u64;
+        // 先标定环境底噪
+        for _ in 0..40 {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        assert_eq!(a.state, State::Followup);
+        let mut now = a.followup_guard_until_ms + 1;
+        // 紧接播报结束后立刻说话：200ms 强语音应全部进入录音缓存，不能被 VAD 检测门槛吞掉句首
+        for _ in 0..10 {
+            a.on_frame(&frame(-20.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert_eq!(a.state, State::Listening, "确认开口后应切换到 Listening");
+        assert!(a.had_speech, "应判定为真人说话");
+        assert!(
+            a.rec.len() >= 10 * FRAME,
+            "句首 200ms 应完整保留在录音缓存中，实际 {} 采样",
+            a.rec.len()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

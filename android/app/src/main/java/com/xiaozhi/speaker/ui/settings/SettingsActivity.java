@@ -8,11 +8,18 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.util.DisplayMetrics;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -75,6 +82,7 @@ public class SettingsActivity extends Activity {
         setContentView(page);
         buildStatusCard();
         buildEntries();
+        buildCredit();
         page.note("所有改动即时生效，不用重启。主页底栏或状态胶囊均可快捷控制。");
         adaptWidth();
         registerEvents();
@@ -391,6 +399,46 @@ public class SettingsActivity extends Activity {
                 startActivity(new Intent(SettingsActivity.this, target));
             }
         });
+    }
+
+    /** 设置页底部署名：B 站粉底 bilibili 徽标 + UP主 牛巨眼（名字同样粉红色）。 */
+    private void buildCredit() {
+        final int biliPink = 0xFFFB7299;
+        SoftCard card = new SoftCard(this);
+        card.fill(Theme.CARD);
+        LinearLayout row = Ui.row(this);
+        row.setGravity(Gravity.CENTER);
+        row.setPadding(Ui.dp(10), Ui.dp(8), Ui.dp(10), Ui.dp(8));
+
+        TextView bili = Ui.text(this, "bilibili", 15, 0xFFFFFFFF, Theme.medium());
+        GradientDrawable badge = new GradientDrawable();
+        badge.setShape(GradientDrawable.RECTANGLE);
+        badge.setColor(biliPink);
+        badge.setCornerRadius(Ui.dp(7));
+        bili.setBackground(badge);
+        bili.setPadding(Ui.dp(12), Ui.dp(4), Ui.dp(12), Ui.dp(4));
+        row.addView(bili, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        String text = "UP主 牛巨眼";
+        SpannableString sp = new SpannableString(text);
+        int start = text.indexOf("牛巨眼");
+        if (start >= 0) {
+            sp.setSpan(new ForegroundColorSpan(biliPink), start, start + 3,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sp.setSpan(new StyleSpan(Typeface.BOLD), start, start + 3,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        TextView up = Ui.text(this, "", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
+        up.setText(sp);
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ulp.leftMargin = Ui.dp(10);
+        row.addView(up, ulp);
+
+        card.addView(row, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        page.custom(card);
     }
 
     // ---------------------------------------------------------------- 事件

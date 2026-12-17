@@ -10,6 +10,7 @@ import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Vibrator;
@@ -40,7 +41,10 @@ public class AlarmSoundService extends Service {
     private static final long FADE_STEP_MS = 200L;
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private MediaPlayer player;
+    /** 所有 MediaPlayer 调用（含 start/setVolume/release）都在此线程串行执行。 */
+    private HandlerThread playerThread;
+    private Handler playerHandler;
+    private volatile MediaPlayer player;
     private Vibrator vibrator;
     private String alarmId;
     private long startedAt;
@@ -48,6 +52,7 @@ public class AlarmSoundService extends Service {
     private android.media.ToneGenerator tone;
     private boolean toneRunning;
     private volatile boolean stopped;
+    private volatile int ringGen;
 
     private final Runnable fadeTick = new Runnable() {
         @Override
@@ -76,7 +81,10 @@ public class AlarmSoundService extends Service {
             if (v >= 0.999f) {
                 return;
             }
-            main.postDelayed(this, FADE_STEP_MS);
+            Handler h = playerHandler;
+            if (h != null) {
+                h.postDelayed(this, FADE_STEP_MS);
+            }
         }
     };
 
@@ -121,6 +129,18 @@ public class AlarmSoundService extends Service {
     public void onCreate() {
         super.onCreate();
         Notifier.createChannel(this);
+        ensurePlayerThread();
+    }
+
+    private void ensurePlayerThread() {
+        if (playerHandler != null) {
+            return;
+        }
+        HandlerThread t = new HandlerThread("xz-alarm-player");
+        t.setPriority(Thread.MAX_PRIORITY);
+        t.start();
+        playerThread = t;
+        playerHandler = new Handler(t.getLooper());
     }
 
     @Override
@@ -174,23 +194,9 @@ public class AlarmSoundService extends Service {
     @Override
     public void onDestroy() {
         stopped = true;
+        ringGen++;
         main.removeCallbacksAndMessages(null);
-        MediaPlayer p = player;
-        player = null;
-        if (p != null) {
-            try {
-                if (p.isPlaying()) {
-                    p.stop();
-                }
-            } catch (Throwable ignored) {
-                // 已经出错停止/被系统回收
-            }
-            try {
-                p.release();
-            } catch (Throwable ignored) {
-                // 重复 release
-            }
-        }
+        releasePlayerAsync();
         Vibrator v = vibrator;
         vibrator = null;
         if (v != null) {
@@ -225,7 +231,8 @@ public class AlarmSoundService extends Service {
         updateNotification(a);
         stopped = false;
         startedAt = System.currentTimeMillis();
-        prepareAndPlay(ringUri(a));
+        ringGen++;
+        prepareAndPlay(ringUri(a), ringGen);
         if (wantVibrate) {
             startVibrate();
         }
@@ -282,15 +289,35 @@ public class AlarmSoundService extends Service {
         }
     };
 
-    /** setDataSource/prepare 属于 IO，放工作线程；start 之后才走主线程渐强。 */
-    private void prepareAndPlay(final Uri uri) {
-        if (uri == null) {
-            Logs.w(TAG, "no ringtone uri available");
+    /**
+     * 所有 MediaPlayer 操作（含 start）都必须在 player 线程执行：实测这台 Android 8.1
+     * 设备的 mediaserver 会在 start() 的 binder 调用上永不返回，放主线程会直接 ANR 卡死。
+     */
+    private void prepareAndPlay(final Uri uri, final int gen) {
+        ensurePlayerThread();
+        Handler h = playerHandler;
+        if (h == null) {
             return;
         }
-        Thread t = new Thread(new Runnable() {
+        if (uri == null) {
+            Logs.w(TAG, "no ringtone uri available");
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (gen == ringGen) {
+                        startToneFallback();
+                    }
+                }
+            });
+            return;
+        }
+        h.post(new Runnable() {
             @Override
             public void run() {
+                if (stopped || gen != ringGen) {
+                    return;
+                }
+                releasePlayerLocked();
                 MediaPlayer p = new MediaPlayer();
                 try {
                     if (Build.VERSION.SDK_INT >= 21) {
@@ -303,51 +330,73 @@ public class AlarmSoundService extends Service {
                     p.setLooping(true);
                     p.setVolume(0.1f, 0.1f);
                     p.prepare();
+                    if (stopped || gen != ringGen) {
+                        releaseQuietly(p);
+                        return;
+                    }
+                    player = p;
+                    p.start();
+                    if (stopped || gen != ringGen) {
+                        releasePlayerLocked();
+                        return;
+                    }
+                    h.postDelayed(fadeTick, FADE_STEP_MS);
                 } catch (Throwable t) {
                     // 铃声文件丢失 / 无 SD 卡读取权限 / 媒体框架忙 / 该 ROM 没带闹钟铃声
-                    Logs.w(TAG, "prepare failed", t);
-                    try {
-                        p.release();
-                    } catch (Throwable ignored) {
-                        // 忽略
-                    }
+                    Logs.w(TAG, "prepare/start failed", t);
+                    releaseQuietly(p);
+                    player = null;
                     // 兜底：系统没有可用铃声时用 ToneGenerator 循环打点，
                     // 保证「闹钟一定会响」，而不是静默地什么都没发生。
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            startToneFallback();
+                            if (!stopped && gen == ringGen) {
+                                startToneFallback();
+                            }
                         }
                     });
-                    return;
                 }
-                final MediaPlayer fp = p;
-                main.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (stopped) {
-                            try {
-                                fp.release();
-                            } catch (Throwable ignored) {
-                                // 忽略
-                            }
-                            return;
-                        }
-                        player = fp;
-                        try {
-                            fp.start();
-                        } catch (Throwable t) {
-                            // 音频焦点被抢占（通话中）或设备无扬声器
-                            Logs.w(TAG, "start failed", t);
-                            return;
-                        }
-                        main.postDelayed(fadeTick, FADE_STEP_MS);
-                    }
-                });
             }
-        }, "xz-alarm");
-        t.setDaemon(true);
-        t.start();
+        });
+    }
+
+    /** 在 player 线程释放播放器（调用方保证当前不在 binder 卡死路径里）。 */
+    private void releasePlayerLocked() {
+        MediaPlayer p = player;
+        player = null;
+        releaseQuietly(p);
+    }
+
+    private static void releaseQuietly(MediaPlayer p) {
+        if (p == null) {
+            return;
+        }
+        try {
+            p.stop();
+        } catch (Throwable ignored) {
+            // 已经出错停止/被系统回收
+        }
+        try {
+            p.release();
+        } catch (Throwable ignored) {
+            // 重复 release
+        }
+    }
+
+    /** 销毁时把释放投递到 player 线程，主线程绝不触碰 MediaPlayer。 */
+    private void releasePlayerAsync() {
+        Handler h = playerHandler;
+        if (h == null) {
+            return;
+        }
+        h.removeCallbacks(fadeTick);
+        h.post(new Runnable() {
+            @Override
+            public void run() {
+                releasePlayerLocked();
+            }
+        });
     }
 
     private void startVibrate() {
