@@ -1303,33 +1303,51 @@ impl Brain {
                     return;
                 }
                 skills::Intent::BookPlay { query, random } => {
-                    if cfg.book.ready() {
-                        let req = BookPlayRequest {
-                            query: query.clone().unwrap_or_default(),
-                            random: *random || query.is_none(),
-                            ..BookPlayRequest::default()
-                        };
-                        match book::resolve_play(&cfg.book, &req) {
-                            Ok(r) => {
-                                self.shared.push_event(Event::MusicPlay {
-                                    track: r.track,
-                                    url: r.url,
-                                    tracks: r.tracks,
-                                    switched_source_id: String::new(),
-                                    play_mode: String::new(),
-                                    playlist_name: String::new(),
-                                });
-                                self.to_sleep();
-                            }
-                            Err(e) => {
-                                let msg = format!("绘本播放失败，{}", e);
-                                self.shared.push_event(Event::error("book", &e));
-                                self.speak(&cfg, &msg);
-                            }
+                    if !cfg.book.ready() {
+                        // 家庭绘本馆没配置/没启用时，不能把「播放绘本」丢给云端：
+                        // 云端没有本机绘本工具，只会凭空编一句「正在播放第 N 集」，既不播也不退出聆听。
+                        // 本地直接说明原因，播完立刻回待机（不再停在追问/聆听窗口）。
+                        let msg = "还没有配置家庭绘本馆服务，请先在音乐与技能设置里填写绘本服务地址";
+                        self.shared.push_event(Event::error("book", "尚未配置并启用家庭绘本馆服务"));
+                        self.shared.push_event(Event::Notice {
+                            level: "warn".into(),
+                            msg: msg.into(),
+                        });
+                        {
+                            let mut a = self.audio.lock().unwrap();
+                            a.end_after_playback = true;
                         }
+                        self.speak(&cfg, msg);
                         return;
                     }
-                    // 未配置/未启用家庭绘本馆时继续走云端小智
+                    let req = BookPlayRequest {
+                        query: query.clone().unwrap_or_default(),
+                        random: *random || query.is_none(),
+                        ..BookPlayRequest::default()
+                    };
+                    match book::resolve_play(&cfg.book, &req) {
+                        Ok(r) => {
+                            self.shared.push_event(Event::MusicPlay {
+                                track: r.track,
+                                url: r.url,
+                                tracks: r.tracks,
+                                switched_source_id: String::new(),
+                                play_mode: String::new(),
+                                playlist_name: String::new(),
+                            });
+                            self.to_sleep();
+                        }
+                        Err(e) => {
+                            let msg = format!("绘本播放失败，{}", e);
+                            self.shared.push_event(Event::error("book", &e));
+                            {
+                                let mut a = self.audio.lock().unwrap();
+                                a.end_after_playback = true;
+                            }
+                            self.speak(&cfg, &msg);
+                        }
+                    }
+                    return;
                 }
                 _ if intent.is_local() => {
                     self.shared.push_event(Event::Skill {
