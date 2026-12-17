@@ -654,6 +654,10 @@ public class AlbumView extends FrameLayout {
         }
         try {
             WallpaperWebView wv = new WallpaperWebView(getContext());
+            // ⚠️ 强制软件渲染：部分老设备（实测 XHF Android 8.1）GPU 硬件加速对全屏 WebView
+            // 会有纹理损坏（整幅/整列花屏条纹，重启不复现消除）。壁纸只是渐变+星空 canvas，
+            // 软件渲染完全够用，换来所有设备上确定性的正确显示。
+            wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
             WebSettings ws = wv.getSettings();
             ws.setJavaScriptEnabled(true);
             ws.setDomStorageEnabled(true);
