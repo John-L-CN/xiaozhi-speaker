@@ -1,7 +1,6 @@
 package com.xiaozhi.speaker.service;
 
 import android.content.Context;
-import android.content.res.AssetManager;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
@@ -11,27 +10,22 @@ import android.os.Looper;
 
 import com.xiaozhi.speaker.util.Logs;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 
 /**
- * 唤醒应答音（「我在」）。
+ * 唤醒应答音：清晰的苹果风双音上行提示音（不再播报「我在」）。
  *
- * <p>以前是主页 {@code ding()} 的 110ms 蜂鸣（ToneGenerator 音量 45），只在 HomeActivity 存活时能响，
- * 又短又轻。现在改由常驻服务直接播放一段预置的 16kPCM 语音：整段按峰值归一化（约 +3dB），
- * 走媒体流，任何界面状态/息屏都能响，也不再依赖主页广播接收者。
- *
- * <p>播放期间调用方通过 {@link AudioInput#muteFor(long)} 把麦克风帧静音，避免应答音被自己的 VAD/ASR
- * 当成用户说话（应答期间用户同时开口的话，那几个字会被应答音盖住，静音后从应答结束处开始聆听）。
+ * <p>整段 PCM 由代码合成并预加载（约 0.42s，16 kHz 单声道），走媒体流并在任意界面/息屏状态播放。
+ * 唤醒后先给采集线程下静默窗口，再播提示音，避免提示音被自己的 VAD/ASR 当成用户说话。
  */
 public final class WakeAck {
 
     private static final String TAG = "XZWakeAck";
-    private static final String ASSET = "audio/wake_ack.pcm";
     private static final int SAMPLE_RATE = 16000;
+    /** 提示音总时长（秒）：两个清脆的上行音，短促不拖沓。 */
+    private static final float CHIME_SEC = 0.42f;
     /** 个别设备不支持 16k 输出时，线性插值到 44.1k 再试一次。 */
     private static final int FALLBACK_RATE = 44100;
     /** 资源缺失时的蜂鸣兜底时长（ToneGenerator 220ms + 余量）。 */
@@ -69,47 +63,61 @@ public final class WakeAck {
     private Runnable releaseTask;
     private int gen;
 
-    /** 服务启动时预加载（14KB，首次从 assets 读一次）。 */
+    /** 服务启动时预加载：唤醒提示音由代码合成，不依赖 assets。 */
     public void preload(Context c) {
-        if (c == null) {
-            return;
-        }
         synchronized (lock) {
             if (loadTried) {
                 return;
             }
             loadTried = true;
             try {
-                AssetManager am = c.getApplicationContext().getAssets();
-                InputStream in = am.open(ASSET);
-                ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                try {
-                    byte[] buf = new byte[4096];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        bos.write(buf, 0, n);
-                    }
-                } finally {
-                    try {
-                        in.close();
-                    } catch (Throwable ignored) {
-                    }
-                }
-                byte[] raw = bos.toByteArray();
-                if (raw.length < 2 || (raw.length & 1) != 0) {
-                    throw new IllegalStateException("bad pcm size " + raw.length);
-                }
-                short[] p = new short[raw.length / 2];
-                for (int i = 0; i < p.length; i++) {
-                    int lo = raw[i * 2] & 0xff;
-                    int hi = raw[i * 2 + 1];
-                    p[i] = (short) ((hi << 8) | lo);
-                }
-                pcm = p;
+                pcm = buildChime();
             } catch (Throwable t) {
-                Logs.w(TAG, "preload wake ack failed", t);
+                Logs.w(TAG, "build wake chime failed", t);
                 pcm = null;
             }
+        }
+    }
+
+    /**
+     * 合成苹果风双音上行提示音：E6 (1318.5Hz) → A6 (1760Hz)。
+     * 每个音带二次/三次泛音与指数衰减包络，起音加 4ms 淡入避免爆音；整体归一到约 -4dBFS。
+     */
+    private static short[] buildChime() {
+        final int total = Math.round(SAMPLE_RATE * CHIME_SEC);
+        final float[] mix = new float[total];
+        // 第一个音略短，第二个音承接并自然衰减
+        addNote(mix, 0.0f, 0.13f, 1318.51f, 0.55f);
+        addNote(mix, 0.105f, 0.30f, 1760.0f, 0.62f);
+        float peak = 0.0001f;
+        for (int i = 0; i < total; i++) {
+            peak = Math.max(peak, Math.abs(mix[i]));
+        }
+        final float gain = 0.62f / peak;
+        final short[] out = new short[total];
+        for (int i = 0; i < total; i++) {
+            float x = mix[i] * gain;
+            if (x > 1f) x = 1f;
+            if (x < -1f) x = -1f;
+            out[i] = (short) Math.round(x * 32767f);
+        }
+        return out;
+    }
+
+    private static void addNote(float[] mix, float startSec, float durSec, float freq, float amp) {
+        final int start = Math.round(startSec * SAMPLE_RATE);
+        final int len = Math.round(durSec * SAMPLE_RATE);
+        final int fade = Math.max(1, Math.round(SAMPLE_RATE * 0.004f));
+        for (int i = 0; i < len && start + i < mix.length; i++) {
+            float t = i / (float) SAMPLE_RATE;
+            // 钟声感：基频 + 少量泛音
+            float v = (float) (Math.sin(2 * Math.PI * freq * t)
+                    + 0.22 * Math.sin(2 * Math.PI * freq * 2f * t)
+                    + 0.08 * Math.sin(2 * Math.PI * freq * 3f * t));
+            float env = (float) Math.exp(-t / (durSec * 0.32f));
+            float attack = i < fade ? i / (float) fade : 1f;
+            float tail = i > len - fade ? (len - i) / (float) fade : 1f;
+            mix[start + i] += v * env * attack * Math.min(1f, tail) * amp;
         }
     }
 
@@ -167,7 +175,7 @@ public final class WakeAck {
                 return;
             }
         }
-        Logs.i(TAG, "wake ack start sr=" + sr + " samples=" + out.length);
+        Logs.i(TAG, "wake chime start sr=" + sr + " samples=" + out.length);
         try {
             writer.execute(new Runnable() {
                 @Override

@@ -1,6 +1,7 @@
 package com.xiaozhi.speaker.service;
 
 import android.content.Context;
+import android.os.SystemClock;
 
 import com.k2fsa.sherpa.onnx.FeatureConfig;
 import com.k2fsa.sherpa.onnx.KeywordSpotter;
@@ -434,6 +435,7 @@ public final class LocalKws {
             if (!SherpaNative.load()) {
                 throw new IllegalStateException(SherpaNative.lastError());
             }
+            long tPrep = SystemClock.elapsedRealtime();
             File dir = prepareFiles(c);
             String tokensTxt = readFile(new File(dir, FILE_TOKENS));
             Set<String> tokens = WakeWords.parseTokenSet(tokensTxt);
@@ -461,6 +463,7 @@ public final class LocalKws {
                     new File(dir, FILE_DECODER).getAbsolutePath(),
                     new File(dir, FILE_JOINER).getAbsolutePath());
             mc.tokens = new File(dir, FILE_TOKENS).getAbsolutePath();
+            // 推理本身按帧调用；低端四核上用 2 线程即可，线程过多反而与录音/播放抢核。
             mc.numThreads = Runtime.getRuntime().availableProcessors() >= 4 ? 2 : 1;
             mc.provider = "cpu";
             mc.modelType = "zipformer2";
@@ -475,8 +478,12 @@ public final class LocalKws {
             cfg.keywordsThreshold = thr;
             cfg.numTrailingBlanks = 2;
 
+            long tBuild = SystemClock.elapsedRealtime();
             builtK = new KeywordSpotter(cfg);
+            long tDone = SystemClock.elapsedRealtime();
             builtS = builtK.createStream();
+            Logs.i(TAG, "kws load timing: prepare=" + (tBuild - tPrep) + "ms engine="
+                    + (tDone - tBuild) + "ms total=" + (tDone - tPrep) + "ms");
             ok = true;
         } catch (Throwable t) {
             why = describe(t);
@@ -695,8 +702,18 @@ public final class LocalKws {
         report(false, why);
     }
 
+    /** 核心就绪后补发当前状态（提前并行加载时，首次 report 可能早于 CoreBridge.init）。 */
+    public void publishStatus() {
+        report(ready, reason);
+    }
+
     /** 只把状态变化告诉核心（避免同一失败刷屏）。 */
     private void report(boolean isReady, String why) {
+        if (!CoreBridge.get().isInited()) {
+            // 核心还没初始化：这次状态不算已上报，等 initCore 完成后 publishStatus 补发
+            reported = -1;
+            return;
+        }
         String r = why == null ? "" : why;
         if (reported == (isReady ? 1 : 0) && r.equals(lastReportedReason)) {
             return;

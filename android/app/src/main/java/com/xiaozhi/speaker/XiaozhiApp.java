@@ -6,6 +6,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.service.LocalKws;
 import com.xiaozhi.speaker.update.UpdateManager;
 import com.xiaozhi.speaker.util.BootTrace;
 import com.xiaozhi.speaker.util.Logs;
@@ -27,6 +28,15 @@ public class XiaozhiApp extends Application {
         installCrashLogger();
         Logs.i("XZApp", "进程启动 pid=" + android.os.Process.myPid()
                 + "，机型 " + android.os.Build.MODEL + "，Android " + android.os.Build.VERSION.RELEASE);
+        // 唤醒引擎不依赖服务/核心：进程一起就并行加载（ARMv7 老设备构建 ONNX 图约 12~14s），
+        // 尽量让「小智小智」在开机/重启后最早就绪。
+        try {
+            if (Prefs.getBool(this, "wake.enabled", true)) {
+                LocalKws.get().init(this);
+            }
+        } catch (Throwable t) {
+            Logs.w("XZApp", "early wake-engine init failed", t);
+        }
         WebStateHub.get(this).ensureStarted();
         BootTrace.mark(this, "app:WebStateHub");
         if (Prefs.getBool(this, "web.enabled", true)) {

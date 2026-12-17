@@ -571,9 +571,12 @@ fn handle_cmd(ctx: &Ctx, conn: &mut WsConn, c: Cmd) -> Result<(), String> {
 fn handle_text(ctx: &Ctx, raw: &str) -> bool {
     match proto::parse(raw) {
         ServerEvent::Stt(text) => {
-            // 只有正在聆听时才接受 stt。打断后服务端可能把上一轮迟到的 stt 发过来，
+            // 只有正在聆听/追问预听时才接受 stt。打断后服务端可能把上一轮迟到的 stt 发过来，
             // 若照单全收就会把状态又拽回「思考中」，用户看到的就是打断后一直转圈。
-            let listening = { ctx.audio.lock().unwrap().state == State::Listening };
+            let listening = {
+                let st = ctx.audio.lock().unwrap().state;
+                st == State::Listening || st == State::Followup
+            };
             if !listening {
                 ctx.shared.push_event(Event::Log {
                     level: "debug".into(),

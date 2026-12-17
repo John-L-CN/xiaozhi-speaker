@@ -516,7 +516,7 @@ public class SpeakerService extends Service {
         });
         // 上行：同一帧 PCM 在 uplink 打开时也喂给小智编码（关闭时它自己立刻返回）
         audio.setXiaozhi(xz);
-        // 唤醒应答音「我在」：把 14KB PCM 预加载好，唤醒事件到来时零等待播放
+        // 唤醒提示音：预合成苹果风双音峰鸣，唤醒事件到来时零等待播放
         WakeAck.get().preload(this);
         BootTrace.mark(this, "svc:audio");
         CoreBridge.get().addListener(coreListener);
@@ -677,6 +677,9 @@ public class SpeakerService extends Service {
             return;
         }
         coreInitStarted = true;
+        // 唤醒引擎不依赖 Rust 核心：与核心初始化并行加载，避免核心启动后才开始
+        // 15~20 秒的 ONNX 模型构建，让唤醒词更早可用。
+        LocalKws.get().init(getApplicationContext());
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -701,8 +704,10 @@ public class SpeakerService extends Service {
                 broadcastError("core", "语音核心启动失败");
             }
             if (ok) {
-                // 端侧唤醒词引擎（sherpa KWS，固定 3 组唤醒词）：结果经 kws_ready 回报核心
+                // 端侧唤醒词引擎（sherpa KWS，固定 3 组唤醒词）：结果经 kws_ready 回报核心。
+                // 初始化已在 ensureCore() 提前并行启动；这里补发一次状态（若已就绪则立即回报）。
                 LocalKws.get().init(this);
+                LocalKws.get().publishStatus();
                 if ("local".equals(Prefs.getString(this, "xiaozhi.asrMode", "cloud"))
                         && AsrModelManager.get(this).isInstalled()
                         && !LocalAsr.get().isReady()) {
@@ -904,7 +909,7 @@ public class SpeakerService extends Service {
             if (micMuted) {
                 return;
             }
-            // 唤醒词打断：喊唤醒词让正在播报的音箱停下时，也给一声「我在」，
+            // 唤醒词打断：喊唤醒词让正在播报的音箱停下时，也给一声清晰的提示音，
             // 否则用户只能听到 TTS 突然静音、没有任何「已唤醒」反馈。
             if ("keyword".equals(json.optString("mode", ""))) {
                 WakeAck ack = WakeAck.get();
@@ -922,8 +927,8 @@ public class SpeakerService extends Service {
                 return;
             }
             pauseMusicIfPlaying();
-            // 应答「我在」：先给采集线程下静默窗口（防止应答音被自己的 VAD/ASR 当成人声），
-            // 再播放。窗口覆盖整段应答音 + 100ms 余量。
+            // 唤醒提示音：先给采集线程下静默窗口（防止提示音被自己的 VAD/ASR 当成人声），
+            // 再播放。窗口覆盖整段提示音 + 100ms 余量。
             WakeAck ack = WakeAck.get();
             AudioInput ain = audio;
             if (ain != null) {
