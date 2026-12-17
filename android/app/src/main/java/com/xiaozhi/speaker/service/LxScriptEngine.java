@@ -219,7 +219,6 @@ public final class LxScriptEngine {
         pendingResolves.put(reqKey, pending);
 
         try {
-            String codeB64 = b64Encode(codeBytes);
             String version = "quickjs:" + script.length() + ":" + script.lastModified();
             String codeStr = new String(codeBytes, StandardCharsets.UTF_8);
             Map<String, String> meta = parseScriptMeta(codeStr);
@@ -228,7 +227,8 @@ public final class LxScriptEngine {
             payload.put("reqKey", reqKey);
             payload.put("scriptKey", scriptFile.trim());
             payload.put("version", version);
-            payload.put("codeB64", codeB64);
+            // QuickJS 直接吃 UTF-8 字符串，避免在 JS 里逐字节 base64/TextDecoder 解码大脚本（低端机可达几十秒）。
+            payload.put("code", codeStr);
             payload.put("meta", new JSONObject(meta));
             payload.put("source", source == null ? "" : source.trim().toLowerCase(Locale.ROOT));
             payload.put("trackJson", (trackJson == null || trackJson.isEmpty()) ? "{}" : trackJson);
@@ -1573,10 +1573,9 @@ public final class LxScriptEngine {
             + "  }\n"
             + "  var sharedLx = makeSharedLx();\n"
             + "  g.lx = window.lx = sharedLx;\n"
-            + "  function getOrLoadScript(key, ver, codeB64, meta) {\n"
+            + "  function getOrLoadScript(key, ver, rawCode, meta) {\n"
             + "    var cur = scriptCache[key];\n"
             + "    if (cur && cur.version === ver && cur.state.handler) return cur.state;\n"
-            + "    var rawCode = bytesToUtf8(b64ToBytes(codeB64));\n"
             + "    var __t0 = Date.now();\n"
             + "    var compiled = new Function('lx', rawCode);\n"
             + "    try { _xzNative.logTiming('lx script ' + key + ' compiled ' + (Date.now() - __t0) + 'ms (QuickJS)'); } catch (_) {}\n"
@@ -1696,7 +1695,7 @@ public final class LxScriptEngine {
             + "      }\n"
             + "      var __resolveStart = Date.now();\n"
             + "      try {\n"
-            + "        var st = getOrLoadScript(p.scriptKey, p.version, p.codeB64, p.meta);\n"
+            + "        var st = getOrLoadScript(p.scriptKey, p.version, p.code || '', p.meta);\n"
             + "        // 计时从脚本编译/转译完成后开始，避免旧设备上首次 Babel 转译吃掉请求超时\n"
             + "        timer = setTimeout(function() {\n"
             + "          reply({ ok: false, msg: 'JS 脚本请求超时' });\n"
