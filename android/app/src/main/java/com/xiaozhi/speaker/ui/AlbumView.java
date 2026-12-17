@@ -61,6 +61,8 @@ public class AlbumView extends FrameLayout {
     private static final long TRANS_PUSH_MS = 650L;
     private static final int MIN_INTERVAL_MS = 4000;
     private static final int MAX_HTML_CONTENT_BYTES = 8 * 1024 * 1024;
+    /** setDataSource 卡在 binder 里的判定上限；超时即放弃本次视频并兜底回退。 */
+    private static final long VIDEO_OPEN_TIMEOUT_MS = 8000L;
     private static final String[] TRANS_CHOICES = {"fade", "slide", "zoom_fade", "push"};
     private static final String[] MOTION_CHOICES = {"ken_burns", "zoom_in", "zoom_out", "float"};
 
@@ -86,6 +88,10 @@ public class AlbumView extends FrameLayout {
 
     private HandlerThread workerThread;
     private Handler worker;
+
+    /** 视频 setDataSource/prepare 专用线程：卡死时只烧掉这一条，绝不阻塞主线程与解码线程。 */
+    private HandlerThread videoThread;
+    private Handler videoHandler;
 
     private final List<PhotoStore.MediaItem> playlist = new ArrayList<PhotoStore.MediaItem>();
     private PhotoSlide frontSlide;
@@ -299,6 +305,15 @@ public class AlbumView extends FrameLayout {
         if (wt != null) {
             try {
                 wt.quit();
+            } catch (Throwable ignored) {
+            }
+        }
+        HandlerThread vt = videoThread;
+        videoThread = null;
+        videoHandler = null;
+        if (vt != null) {
+            try {
+                vt.quit();
             } catch (Throwable ignored) {
             }
         }
@@ -830,112 +845,184 @@ public class AlbumView extends FrameLayout {
         videoPrepared = false;
         videoW = 0;
         videoH = 0;
-
-        MediaPlayer mp = new MediaPlayer();
-        AssetFileDescriptor afd = null;
-        try {
-            Surface s = new Surface(videoSurfaceTexture);
-            videoSurface = s;
-            mp.setSurface(s);
-            mp.setVolume(0f, 0f);
-            // 不用 MediaPlayer 自带循环：部分设备的 AWPlayer 在 EOS 后内部 restart 会报
-            // "invalid start() call" 并停在最后一帧（播完一遍就静止）。统一关闭框架循环，
-            // 由下面的 OnCompletionListener 播完后重建 MediaPlayer 继续循环。
-            mp.setLooping(false);
-            mp.setOnVideoSizeChangedListener(new MediaPlayer.OnVideoSizeChangedListener() {
-                @Override
-                public void onVideoSizeChanged(MediaPlayer player, int width, int height) {
-                    if (g != videoGen) {
-                        return;
-                    }
-                    videoW = width;
-                    videoH = height;
-                    applyVideoTransform();
+        ensureVideoWorker();
+        final Handler vh = videoHandler;
+        if (vh == null) {
+            return;
+        }
+        // Surface 归主线程创建与释放，工作线程只引用它去 setSurface。
+        final Surface s = new Surface(videoSurfaceTexture);
+        videoSurface = s;
+        // ⚠️ setDataSource 是同步 binder 调用：实测部分老设备（XHF，Android 8.1）对内置 mp4
+        // 会永不返回，主线程调用直接 ANR 卡死整个应用。创建/设源/prepare 全部挪到专用
+        // 工作线程（卡死只烧掉这一条线程），主线程只做 UI；超过 VIDEO_OPEN_TIMEOUT_MS
+        // 仍无 prepared 即判定失败，走兜底回退。
+        vh.post(new Runnable() {
+            @Override
+            public void run() {
+                if (g != videoGen || released) {
+                    return;
                 }
-            });
-            mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                @Override
-                public void onPrepared(MediaPlayer player) {
-                    if (g != videoGen) {
-                        return;
+                final MediaPlayer mp = new MediaPlayer();
+                AssetFileDescriptor afd = null;
+                try {
+                    mp.setSurface(s);
+                    mp.setVolume(0f, 0f);
+                    // 不用 MediaPlayer 自带循环：部分设备的 AWPlayer 在 EOS 后内部 restart 会报
+                    // "invalid start() call" 并停在最后一帧（播完一遍就静止）。统一关闭框架循环，
+                    // 由 OnCompletionListener 播完后重建 MediaPlayer 继续循环。
+                    mp.setLooping(false);
+                    mp.setOnVideoSizeChangedListener(new MediaPlayer.OnVideoSizeChangedListener() {
+                        @Override
+                        public void onVideoSizeChanged(final MediaPlayer player, final int width, final int height) {
+                            ui.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (g != videoGen || released || player != videoPlayer) {
+                                        return;
+                                    }
+                                    videoW = width;
+                                    videoH = height;
+                                    applyVideoTransform();
+                                }
+                            });
+                        }
+                    });
+                    mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                        @Override
+                        public void onPrepared(final MediaPlayer player) {
+                            ui.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (g != videoGen || released || player != videoPlayer) {
+                                        return;
+                                    }
+                                    videoPrepared = true;
+                                    videoW = player.getVideoWidth();
+                                    videoH = player.getVideoHeight();
+                                    applyVideoTransform();
+                                    if (resumed) {
+                                        try {
+                                            player.start();
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                        @Override
+                        public void onCompletion(final MediaPlayer player) {
+                            ui.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (g != videoGen || released || !resumed || player != videoPlayer) {
+                                        return;
+                                    }
+                                    if (loop) {
+                                        // 单条目循环：本机 AWPlayer 在 complete 状态调 start()/seekTo()+start() 都会报
+                                        // invalid start() call 并停在最后一帧（且 Java 侧不抛异常，无法靠 catch 兜底）。
+                                        // 唯一可靠的做法是播完后重建 MediaPlayer 从 0 开始播放。
+                                        startVideoPlayback(uri, true);
+                                        return;
+                                    }
+                                    if (playlist.size() > 1) {
+                                        advanceNow();
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                        @Override
+                        public boolean onError(final MediaPlayer player, final int what, final int extra) {
+                            ui.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (g != videoGen || released || player != videoPlayer) {
+                                        return;
+                                    }
+                                    Logs.w(TAG, "video wallpaper error what=" + what + " extra=" + extra);
+                                    releaseVideoPlayer();
+                                    if (playlist.size() > 1 && resumed) {
+                                        ui.postDelayed(advance, 400L);
+                                    }
+                                }
+                            });
+                            return true;
+                        }
+                    });
+                    afd = PhotoStore.openBuiltinVideoAsset(getContext(), uri);
+                    if (afd != null) {
+                        mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
+                    } else {
+                        mp.setDataSource(getContext(), Uri.parse(uri));
                     }
-                    videoPrepared = true;
-                    videoW = player.getVideoWidth();
-                    videoH = player.getVideoHeight();
-                    applyVideoTransform();
-                    if (resumed) {
+                    // 只有 setDataSource 成功后才交给主线程释放；卡在 setDataSource 里的实例
+                    // 绝不共享字段——对它调 release 一样可能卡死，只能随线程一起废弃。
+                    if (g == videoGen && !released) {
+                        videoPlayer = mp;
+                        mp.prepareAsync();
+                    } else {
                         try {
-                            player.start();
+                            mp.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                } catch (Throwable t) {
+                    Logs.w(TAG, "open video wallpaper failed", t);
+                    try {
+                        mp.release();
+                    } catch (Throwable ignored) {
+                    }
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            onVideoOpenFailed(g);
+                        }
+                    });
+                } finally {
+                    if (afd != null) {
+                        try {
+                            afd.close();
                         } catch (Throwable ignored) {
                         }
                     }
                 }
-            });
-            mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                @Override
-                public void onCompletion(final MediaPlayer player) {
-                    if (g != videoGen || released || !resumed) {
-                        return;
-                    }
-                    if (loop) {
-                        // 单条目循环：本机 AWPlayer 在 complete 状态调 start()/seekTo()+start() 都会报
-                        // invalid start() call 并停在最后一帧（且 Java 侧不抛异常，无法靠 catch 兜底）。
-                        // 唯一可靠的做法是播完后重建 MediaPlayer 从 0 开始播放。
-                        ui.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                if (g == videoGen && !released && resumed) {
-                                    startVideoPlayback(uri, true);
-                                }
-                            }
-                        });
-                        return;
-                    }
-                    if (playlist.size() > 1) {
-                        ui.post(advance);
-                    }
+            }
+        });
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (g != videoGen || videoPrepared || released || !resumed) {
+                    return;
                 }
-            });
-            mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
-                @Override
-                public boolean onError(MediaPlayer player, int what, int extra) {
-                    if (g != videoGen) {
-                        return true;
-                    }
-                    Logs.w(TAG, "video wallpaper error what=" + what + " extra=" + extra);
-                    releaseVideoPlayer();
-                    if (playlist.size() > 1 && resumed) {
-                        ui.postDelayed(advance, 400L);
-                    }
-                    return true;
-                }
-            });
-            afd = PhotoStore.openBuiltinVideoAsset(getContext(), uri);
-            if (afd != null) {
-                mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
-            } else {
-                mp.setDataSource(getContext(), Uri.parse(uri));
+                Logs.w(TAG, "video wallpaper open timeout after " + VIDEO_OPEN_TIMEOUT_MS + "ms, fallback");
+                onVideoOpenFailed(g);
             }
-            videoPlayer = mp;
-            mp.prepareAsync();
-        } catch (Throwable t) {
-            Logs.w(TAG, "open video wallpaper failed", t);
-            try {
-                mp.release();
-            } catch (Throwable ignored) {
-            }
-            releaseVideoPlayer();
-            if (playlist.size() > 1 && resumed) {
-                ui.postDelayed(advance, 400L);
-            }
-        } finally {
-            if (afd != null) {
-                try {
-                    afd.close();
-                } catch (Throwable ignored) {
-                }
-            }
+        }, VIDEO_OPEN_TIMEOUT_MS);
+    }
+
+    /** 视频打开失败（异常或 binder 卡死超时）的统一兜底：摘掉视频层，能轮换就轮换，否则退回纯色背景。 */
+    private void onVideoOpenFailed(int g) {
+        if (g != videoGen || released || !resumed) {
+            return;
         }
+        stopVideoLayer(false);
+        if (playlist.size() > 1) {
+            ui.postDelayed(advance, 400L);
+        }
+    }
+
+    private void ensureVideoWorker() {
+        if (videoHandler != null) {
+            return;
+        }
+        videoThread = new HandlerThread("album-video-open");
+        videoThread.setPriority(Thread.MIN_PRIORITY);
+        videoThread.start();
+        videoHandler = new Handler(videoThread.getLooper());
     }
 
     private void applyVideoTransform() {
