@@ -166,6 +166,12 @@ pub struct UiCfg {
     pub clock_style: String,
     pub theme: String,
     pub siri_effects: bool,
+    /// 是否在首页显示底部歌词
+    pub lyrics: bool,
+    /// 歌词位置：`bottom`（默认）/ `top`
+    pub lyric_position: String,
+    /// 歌词对齐：`left` / `center`（默认）/ `right`
+    pub lyric_align: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -359,6 +365,9 @@ impl Default for UiCfg {
             clock_style: "hero".to_string(),
             theme: "light".to_string(),
             siri_effects: true,
+            lyrics: true,
+            lyric_position: "bottom".to_string(),
+            lyric_align: "center".to_string(),
         }
     }
 }

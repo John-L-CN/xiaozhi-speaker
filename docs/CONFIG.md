@@ -42,7 +42,8 @@
   "ui": {
     "subtitles": true, "captionLines": 3, "clock24h": true,
     "brightness": 0.85, "nightDim": true, "screenOffMin": 0,
-    "clockStyle": "hero"
+    "clockStyle": "hero", "lyrics": true,
+    "lyricPosition": "bottom", "lyricAlign": "center"
   },
   "album": { "enabled": true, "folder": "", "intervalSec": 20, "shuffle": true, "kenBurns": true, "dim": 0.35 },
   "music": {
@@ -162,6 +163,12 @@
 - `ui.clockOffsetY`：时钟上下偏移 -60~60（dp，正数向下）。
 - `ui.autoHideMs`：底部控制栏与 Web 提示无操作后自动隐藏的毫秒数（左上角状态与右上角天气常驻），
   默认 5000；`0` = 不自动隐藏；点屏幕或双击可唤回。范围 0~60000。
+- `ui.lyrics`（默认 `true`）：播放音乐时是否在首页显示同步歌词；绘本、纯音乐或取不到歌词时自动隐藏。
+  歌词优先从已配置的洛雪聚合源 `/lyric` 获取，失败后依次回退 QQ 音乐、网易云的公开歌词接口；
+  匹配会同时核对歌名与歌手，避免翻唱/同名曲套错歌词。
+- `ui.lyricPosition`：歌词条位置，`bottom`（默认，播放坞栏上方）/ `top`（顶栏下方）。
+- `ui.lyricAlign`：歌词对齐，`left` / `center`（默认）/ `right`。应用「外观与显示 → 音乐歌词」与
+  Web 后台「外观与相册」共用这三项配置。
 - `wake.sensitivity` 0..1：UI 滑块，映射为 DTW 兜底用的 `threshold = 0.74 - 0.22 * sensitivity`
   （同时把 `wake.kwsThreshold` 置 0，让端侧 KWS 重新按灵敏度自动换算）。
 - `wake.kwsThreshold` / `wake.kwsScore`：端侧 sherpa KWS 的 `#门限` / `:加权`，见上文唤醒词小节。

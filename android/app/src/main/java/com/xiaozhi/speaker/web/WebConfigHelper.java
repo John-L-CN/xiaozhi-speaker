@@ -190,6 +190,23 @@ public final class WebConfigHelper {
             if (ui.has("autoHideMs")) {
                 ui.put("autoHideMs", clampInt(ui.optInt("autoHideMs", 5000), 0, 60000));
             }
+            if (ui.has("lyrics")) {
+                ui.put("lyrics", ui.optBoolean("lyrics", true));
+            }
+            if (ui.has("lyricPosition")) {
+                String lp = ui.optString("lyricPosition", "bottom").trim().toLowerCase(Locale.US);
+                if (!"top".equals(lp) && !"bottom".equals(lp)) {
+                    lp = "bottom";
+                }
+                ui.put("lyricPosition", lp);
+            }
+            if (ui.has("lyricAlign")) {
+                String la = ui.optString("lyricAlign", "center").trim().toLowerCase(Locale.US);
+                if (!"left".equals(la) && !"right".equals(la) && !"center".equals(la)) {
+                    la = "center";
+                }
+                ui.put("lyricAlign", la);
+            }
         }
 
         JSONObject album = p.optJSONObject("album");

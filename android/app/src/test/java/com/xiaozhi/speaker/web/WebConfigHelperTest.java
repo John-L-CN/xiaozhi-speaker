@@ -64,6 +64,27 @@ public class WebConfigHelperTest {
     }
 
     @Test
+    public void sanitizesLyricSwitchPositionAndAlignment() throws Exception {
+        JSONObject patch = new JSONObject().put("ui", new JSONObject()
+                .put("lyrics", false)
+                .put("lyricPosition", "unsupported")
+                .put("lyricAlign", "right"));
+        JSONObject ui = WebConfigHelper.sanitizePatch(patch, new JSONObject()).getJSONObject("ui");
+        assertFalse(ui.getBoolean("lyrics"));
+        assertEquals("bottom", ui.getString("lyricPosition"));
+        assertEquals("right", ui.getString("lyricAlign"));
+
+        JSONObject top = new JSONObject().put("ui", new JSONObject()
+                .put("lyrics", true)
+                .put("lyricPosition", "TOP")
+                .put("lyricAlign", "bad"));
+        JSONObject ui2 = WebConfigHelper.sanitizePatch(top, new JSONObject()).getJSONObject("ui");
+        assertTrue(ui2.getBoolean("lyrics"));
+        assertEquals("top", ui2.getString("lyricPosition"));
+        assertEquals("center", ui2.getString("lyricAlign"));
+    }
+
+    @Test
     public void allowPhotoIsCoercedToBoolean() throws Exception {
         JSONObject patch = new JSONObject().put("xiaozhi", new JSONObject().put("allowPhoto", "false"));
         assertFalse(WebConfigHelper.sanitizePatch(patch, new JSONObject())

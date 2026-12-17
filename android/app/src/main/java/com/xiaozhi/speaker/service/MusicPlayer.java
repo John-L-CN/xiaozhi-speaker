@@ -11,6 +11,8 @@ import android.os.HandlerThread;
 import android.os.Looper;
 
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.lyrics.LrcLine;
+import com.xiaozhi.speaker.lyrics.LyricsRepository;
 import com.xiaozhi.speaker.util.Logs;
 
 import org.json.JSONArray;
@@ -23,6 +25,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
 
 /**
  * 音乐播放器（进程内单例，由 {@link SkillRouter} / 服务持有）。
@@ -142,6 +148,23 @@ public final class MusicPlayer {
     private String trackArtist = "";
     private String trackSource = "";
     private String currentUrl = "";
+    /** 当前曲目的完整元数据（取歌词时用来带上平台 songmid/hash）。 */
+    private volatile JSONObject currentTrack;
+    /** 当前曲目已解析出的歌词；只读快照，主线程的歌词视图 4Hz 读取。 */
+    private volatile List<LrcLine> lyricLines = Collections.emptyList();
+    private volatile String lyricTrackKey = "";
+    /** 取歌词代次：切歌/停止后旧请求的回包直接丢弃。 */
+    private volatile int lyricGen;
+    private volatile Future<?> lyricFuture;
+    /** 歌词联网请求在小型后台池执行，绝不占用主线程/播放器线程；切歌不会排在上一个超时请求后面。 */
+    private final ExecutorService lyricExecutor = Executors.newFixedThreadPool(3, new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "xz-lyrics");
+            t.setDaemon(true);
+            return t;
+        }
+    });
 
     private MusicPlayer(Context app) {
         this.app = app;
@@ -175,6 +198,15 @@ public final class MusicPlayer {
 
     public String currentSource() {
         return trackSource;
+    }
+
+    /** 当前曲目的时间轴歌词（已排序；无歌词时为空列表）。 */
+    public List<LrcLine> lyrics() {
+        return lyricLines;
+    }
+
+    public boolean hasLyrics() {
+        return !lyricLines.isEmpty();
     }
 
     public boolean isPictureBook() {
@@ -323,6 +355,7 @@ public final class MusicPlayer {
                 index = 0;
                 consecutiveErrors = 0;
                 announceNext = true;
+                currentTrack = null;
                 playUrl(direct, "直链播放", "", "direct", true);
                 return;
             }
@@ -334,6 +367,7 @@ public final class MusicPlayer {
             index = 0;
             consecutiveErrors = 0;
             announceNext = true;
+            currentTrack = null;
             playUrl(direct, q, "", "direct", true);
             return;
         }
@@ -342,6 +376,8 @@ public final class MusicPlayer {
         index = 0;
         consecutiveErrors = 0;
         announceNext = true;
+        currentTrack = null;
+        clearLyrics();
         state = S_SEARCHING;
         broadcast();
         try {
@@ -438,6 +474,7 @@ public final class MusicPlayer {
         }
         boolean shouldAnnounce = announce || (state == S_SEARCHING && announceNext);
         consecutiveErrors = 0;
+        currentTrack = queue.isEmpty() ? track : queue.get(Math.min(index, queue.size() - 1));
         playUrl(url, name, artist, src, shouldAnnounce);
         announceNext = true;
     }
@@ -464,6 +501,7 @@ public final class MusicPlayer {
         String direct = Prefs.getString(app, "music.directUrl", "");
         if (queue.isEmpty()) {
             if (direct.length() > 0) {
+                currentTrack = null;
                 playUrl(direct, "直链播放", "", "direct", false);
             } else {
                 stop();
@@ -484,6 +522,7 @@ public final class MusicPlayer {
         String direct = Prefs.getString(app, "music.directUrl", "");
         if (queue.isEmpty()) {
             if (direct.length() > 0) {
+                currentTrack = null;
                 playUrl(direct, "直链播放", "", "direct", false);
             } else {
                 stop();
@@ -613,6 +652,7 @@ public final class MusicPlayer {
     public void stop() {
         gen++;
         state = S_IDLE;
+        clearLyrics();
         releasePlayer();
         broadcast();
     }
@@ -631,6 +671,8 @@ public final class MusicPlayer {
         trackName = "";
         trackArtist = "";
         trackSource = "";
+        currentTrack = null;
+        clearLyrics();
     }
 
     // ---------------------------------------------------------------- 事件
@@ -687,6 +729,7 @@ public final class MusicPlayer {
         String name = json.optString("name", "");
         String artist = json.optString("artist", "");
         String src = json.optString("source", "");
+        JSONObject track = json.optJSONObject("track");
         if (!queue.isEmpty()) {
             JSONObject cur = queue.get(Math.min(index, queue.size() - 1));
             if (name.length() == 0) {
@@ -698,7 +741,11 @@ public final class MusicPlayer {
             if (src.length() == 0) {
                 src = cur.optString("source", "");
             }
+            if (track == null) {
+                track = cur;
+            }
         }
+        currentTrack = track;
         playUrl(url, name, artist, src, announceNext);
         announceNext = true;
     }
@@ -795,6 +842,8 @@ public final class MusicPlayer {
         trackName = t.optString("name", "");
         trackArtist = t.optString("artist", "");
         trackSource = t.optString("source", "");
+        currentTrack = t;
+        clearLyrics();
         String preUrl = t.optString("url", "").trim();
         if (Prefs.isValidHttpUrl(preUrl)) {
             playUrl(preUrl, trackName, trackArtist, trackSource, announceNext);
@@ -886,6 +935,7 @@ public final class MusicPlayer {
         currentUrl = url;
         gen++;
         final int g = gen;
+        startLyricFetch();
         releasePlayer();
         state = S_PREPARING;
         broadcast();
@@ -1146,8 +1196,103 @@ public final class MusicPlayer {
         sendEvent("error", j.toString());
         gen++;
         state = S_IDLE;
+        clearLyrics();
         releasePlayer();
         broadcast();
+    }
+
+    // ---------------------------------------------------------------- 歌词
+
+    /** 停止/切歌时丢弃旧歌词与仍在途的取词请求。 */
+    private void clearLyrics() {
+        lyricGen++;
+        lyricTrackKey = "";
+        lyricLines = Collections.emptyList();
+        Future<?> f = lyricFuture;
+        lyricFuture = null;
+        if (f != null) {
+            f.cancel(true);
+        }
+    }
+
+    /**
+     * 异步获取当前曲目的 LRC 歌词。
+     *
+     * <p>只有一首歌刚开始播放且本地尚未缓存同一首歌的歌词时才发请求；取回结果时校验代次，
+     * 过期的回包不会覆盖新歌。获取失败只是不显示歌词，不影响播放。
+     */
+    private void startLyricFetch() {
+        final String name = trackName == null ? "" : trackName.trim();
+        final String artist = trackArtist == null ? "" : trackArtist.trim();
+        if (name.length() == 0 || "直链播放".equals(name) || isPictureBook()) {
+            clearLyrics();
+            return;
+        }
+        final String key = (name + "\n" + artist).toLowerCase(Locale.ROOT);
+        if (key.equals(lyricTrackKey) && !lyricLines.isEmpty()) {
+            // 单曲循环/同一首重播：直接复用已取到的歌词，避免闪一下
+            return;
+        }
+        clearLyrics();
+        lyricTrackKey = key;
+        final int token = lyricGen;
+        final JSONObject track = currentTrack;
+        final String source = track != null && track.optString("source", "").length() > 0
+                ? track.optString("source", "") : trackSource;
+        final String trackId = trackIdOf(track, source);
+        final String interval = track == null ? "" : track.optString("interval", "");
+        final String base = Prefs.getString(app, "music.base", "");
+        final String apiKey = Prefs.getString(app, "music.apiKey", "");
+        final int timeoutMs = Prefs.getInt(app, "music.timeoutMs", 4000);
+        try {
+            lyricFuture = lyricExecutor.submit(new Runnable() {
+                @Override
+                public void run() {
+                    final List<LrcLine> got = LyricsRepository.fetch(
+                            name, artist, source, trackId, interval, base, apiKey, timeoutMs);
+                    Logs.i(TAG, "lyrics " + (got.isEmpty() ? "not found" : "loaded lines=" + got.size())
+                            + " track=" + name);
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (token != lyricGen) {
+                                return;
+                            }
+                            lyricLines = got.isEmpty()
+                                    ? Collections.<LrcLine>emptyList()
+                                    : Collections.unmodifiableList(new ArrayList<LrcLine>(got));
+                            broadcast();
+                        }
+                    });
+                }
+            });
+        } catch (Throwable t) {
+            Logs.w(TAG, "lyric fetch dispatch failed", t);
+            lyricLines = Collections.emptyList();
+        }
+    }
+
+    /** 按平台挑出最合适的歌曲 ID：QQ 用 songmid、酷狗用 hash，其余用 id。 */
+    private static String trackIdOf(JSONObject track, String source) {
+        if (track == null) {
+            return "";
+        }
+        String src = source == null ? "" : source.toLowerCase(Locale.ROOT);
+        String[] keys;
+        if ("tx".equals(src)) {
+            keys = new String[]{"songmid", "mid", "songId", "song_id", "id"};
+        } else if ("kg".equals(src)) {
+            keys = new String[]{"hash", "FileHash", "songmid", "id"};
+        } else {
+            keys = new String[]{"id", "songmid", "songId", "song_id", "hash"};
+        }
+        for (String k : keys) {
+            String v = track.optString(k, "").trim();
+            if (v.length() > 0) {
+                return v;
+            }
+        }
+        return "";
     }
 
     /** 广播播放状态（UI 靠它刷新「正在播放 xxx」）。 */
@@ -1170,6 +1315,7 @@ public final class MusicPlayer {
             j.put("positionMs", currentPositionMs());
             j.put("durationMs", durationMs());
             j.put("bufferedPercent", bufferedPercent);
+            j.put("hasLyrics", hasLyrics());
             j.put("text", stateText());
         } catch (Throwable ignored) {
             // 忽略

@@ -57,11 +57,13 @@ public class DisplaySettingsActivity extends Activity {
 
         buildThemeSection();
         buildCaptionSection();
+        buildLyricSection();
         buildScreenSection();
         buildClockSection();
         buildLauncherSection();
 
         page.note("字幕只在有对话时出现，不说话约 10 秒自动隐藏；暂停音乐约 15 秒后播放控件也会收起，点屏幕即可唤出。");
+        page.note("底部歌词只在播放音乐且取到歌词后显示，当前句高亮、下一句预告；纯音乐、绘本或关闭开关时自动隐藏。");
         page.note("亮度是实时预览；关闭「屏幕常亮」后将遵循息屏时间或系统休眠策略。");
     }
 
@@ -137,6 +139,44 @@ public class DisplaySettingsActivity extends Activity {
                     @Override
                     public void onChanged(boolean checked) {
                         Prefs.setBool(DisplaySettingsActivity.this, "ui.clock24h", checked);
+                    }
+                });
+    }
+
+    // ---------------------------------------------------------------- 歌词
+
+    private void buildLyricSection() {
+        SettingsSection sec = page.section("音乐歌词");
+
+        sec.switchRow(IconDraw.MUSIC, "显示底部歌词", "播放音乐时在首页逐行显示同步歌词，自动匹配当前曲目",
+                Prefs.getBool(this, "ui.lyrics", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(DisplaySettingsActivity.this, "ui.lyrics", checked);
+                    }
+                });
+
+        String pos = Prefs.getString(this, "ui.lyricPosition", "bottom");
+        int pi = "top".equals(pos) ? 1 : 0;
+        sec.segmentRow(IconDraw.MUSIC, "歌词位置",
+                new String[]{"底部", "顶部"}, pi,
+                new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int index) {
+                        Prefs.setString(DisplaySettingsActivity.this, "ui.lyricPosition",
+                                index == 1 ? "top" : "bottom");
+                    }
+                });
+
+        String align = Prefs.getString(this, "ui.lyricAlign", "center");
+        int ai = "left".equals(align) ? 0 : ("right".equals(align) ? 2 : 1);
+        sec.segmentRow(IconDraw.MUSIC, "歌词对齐",
+                new String[]{"靠左", "居中", "靠右"}, ai,
+                new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int index) {
+                        Prefs.setString(DisplaySettingsActivity.this, "ui.lyricAlign",
+                                CLOCK_ALIGNS[index]);
                     }
                 });
     }
