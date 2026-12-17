@@ -12,9 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::book::{self, BookPlayRequest};
 use crate::config::Config;
 use crate::engine::{AudioPath, Shared};
 use crate::event::Event;
+use crate::skills;
 use crate::state::{now_ms, State};
 use crate::xiaozhi::mcp;
 use crate::xiaozhi::ota::{self, DeviceInfo, OtaOutcome};
@@ -578,6 +580,66 @@ fn handle_text(ctx: &Ctx, raw: &str) -> bool {
                     msg: "忽略迟到的 stt（当前不在聆听）".into(),
                 });
                 return true;
+            }
+            // 云端识别模式下音频由小智云端做 ASR + LLM + TTS，本机技能解析默认不参与；
+            // 但绘本点播必须走本机家庭绘本馆。未配置时云端会凭空编造「正在播放第 N 集」，
+            // 配置了云端也不会驱动本机播放器。因此拿到云端 stt 文本后立刻短路绘本意图：
+            // 中止云端本轮回复 → 退出聆听 → 本机解析/播报或给出未配置提示。
+            let cfg = cfg_of(&ctx.audio);
+            if cfg.skills.enabled {
+                if let skills::Intent::BookPlay { query, random } = skills::parse(&text) {
+                    let _ = ctx.tx.send(Cmd::Abort);
+                    ctx.shared.clear_tts_opus();
+                    ctx.shared.tts_clear();
+                    ctx.shared.playing.store(false, Ordering::SeqCst);
+                    ctx.shared.push_event(Event::XiaozhiUplink { on: false });
+                    ctx.shared.push_event(Event::AsrFinal { text: text.clone() });
+                    // 清掉本轮录音并把状态收回 Sleep；顺带排队 ListenStop 给占用中的云会话
+                    ctx.audio.lock().unwrap().exit_conversation(&ctx.shared);
+                    if !cfg.book.ready() {
+                        let msg = "还没有配置家庭绘本馆服务，请先在音乐与技能设置里填写绘本服务地址";
+                        ctx.shared.push_event(Event::error("book", "尚未配置并启用家庭绘本馆服务"));
+                        ctx.shared.push_event(Event::Notice {
+                            level: "warn".into(),
+                            msg: msg.into(),
+                        });
+                        return true;
+                    }
+                    // 已配置：后台线程解析章节，解析期间不阻塞 WebSocket 心跳/读循环
+                    let shared = ctx.shared.clone();
+                    let book_cfg = cfg.book.clone();
+                    let q = query.unwrap_or_default();
+                    let rand_pick = random || q.trim().is_empty();
+                    let _ = thread::Builder::new()
+                        .name("xz-book-voice".into())
+                        .spawn(move || {
+                            let req = BookPlayRequest {
+                                query: q,
+                                random: rand_pick,
+                                ..BookPlayRequest::default()
+                            };
+                            match book::resolve_play(&book_cfg, &req) {
+                                Ok(r) => {
+                                    shared.push_event(Event::MusicPlay {
+                                        track: r.track,
+                                        url: r.url,
+                                        tracks: r.tracks,
+                                        switched_source_id: String::new(),
+                                        play_mode: String::new(),
+                                        playlist_name: String::new(),
+                                    });
+                                }
+                                Err(e) => {
+                                    shared.push_event(Event::error("book", &e));
+                                    shared.push_event(Event::Notice {
+                                        level: "warn".into(),
+                                        msg: format!("绘本播放失败，{}", e),
+                                    });
+                                }
+                            }
+                        });
+                    return true;
+                }
             }
             let is_bye = crate::skills::is_goodbye_command(&text);
             if !text.trim().is_empty() {
