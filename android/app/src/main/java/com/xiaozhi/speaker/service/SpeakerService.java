@@ -746,6 +746,37 @@ public class SpeakerService extends Service {
                 flushPendingCmds();
             }
         });
+        // 空闲预热轻量 QuickJS 音源引擎：不创建 WebView，只提前建好上下文/宿主，首次点歌零初始化等待。
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject mc = Prefs.config(SpeakerService.this).optJSONObject("music");
+                    boolean useLxScript = false;
+                    if (mc != null) {
+                        if ("lx_script".equals(mc.optString("mode", ""))
+                                && mc.optString("scriptFile", "").trim().length() > 0) {
+                            useLxScript = true;
+                        } else {
+                            JSONArray sources = mc.optJSONArray("sources");
+                            for (int i = 0; sources != null && i < sources.length(); i++) {
+                                JSONObject s = sources.optJSONObject(i);
+                                if (s != null && "lx_script".equals(s.optString("mode", ""))
+                                        && s.optString("scriptFile", "").trim().length() > 0) {
+                                    useLxScript = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (useLxScript) {
+                        LxScriptEngine.get(SpeakerService.this).prewarm();
+                    }
+                } catch (Throwable t) {
+                    Logs.w(TAG, "music engine prewarm skipped", t);
+                }
+            }
+        }, 3000L);
     }
 
     private void pauseMusicIfPlaying() {

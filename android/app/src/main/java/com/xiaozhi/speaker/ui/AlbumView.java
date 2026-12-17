@@ -74,8 +74,8 @@ public class AlbumView extends FrameLayout {
     private final Backdrop backdrop;
     private WallpaperWebView webView;
 
-    private MediaPlayer videoPlayer;
-    private Surface videoSurface;
+    private volatile MediaPlayer videoPlayer;
+    private volatile Surface videoSurface;
     private SurfaceTexture videoSurfaceTexture;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -99,12 +99,12 @@ public class AlbumView extends FrameLayout {
     private int index = -1;
     private int currentKind = 0;
     private int gen;
-    private int videoGen;
-    private boolean videoPrepared;
+    private volatile int videoGen;
+    private volatile boolean videoPrepared;
     private int videoW;
     private int videoH;
-    private boolean resumed;
-    private boolean released;
+    private volatile boolean resumed;
+    private volatile boolean released;
 
     private boolean albumOn = true;
     private String rawMode = "video";
@@ -212,12 +212,21 @@ public class AlbumView extends FrameLayout {
                 } catch (Throwable ignored) {
                 }
             } else if (currentKind == PhotoStore.KIND_VIDEO && videoPlayer != null && videoPrepared) {
-                try {
-                    if (!videoPlayer.isPlaying()) {
-                        videoPlayer.start();
+                final MediaPlayer mp = videoPlayer;
+                postVideoPlayerOp(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (mp != videoPlayer || released || !resumed) {
+                            return;
+                        }
+                        try {
+                            if (!mp.isPlaying()) {
+                                mp.start();
+                            }
+                        } catch (Throwable ignored) {
+                        }
                     }
-                } catch (Throwable ignored) {
-                }
+                });
             } else if (currentKind == PhotoStore.KIND_IMAGE && frontSlide != null) {
                 startMotion(frontSlide.fg, index);
                 if (playlist.size() > 1) {
@@ -239,13 +248,22 @@ public class AlbumView extends FrameLayout {
             } catch (Throwable ignored) {
             }
         }
-        if (videoPlayer != null && videoPrepared) {
-            try {
-                if (videoPlayer.isPlaying()) {
-                    videoPlayer.pause();
+        final MediaPlayer mp = videoPlayer;
+        if (mp != null && videoPrepared) {
+            postVideoPlayerOp(new Runnable() {
+                @Override
+                public void run() {
+                    if (mp != videoPlayer) {
+                        return;
+                    }
+                    try {
+                        if (mp.isPlaying()) {
+                            mp.pause();
+                        }
+                    } catch (Throwable ignored) {
+                    }
                 }
-            } catch (Throwable ignored) {
-            }
+            });
         }
     }
 
@@ -313,7 +331,8 @@ public class AlbumView extends FrameLayout {
         videoHandler = null;
         if (vt != null) {
             try {
-                vt.quit();
+                // stopVideoLayer 刚把 release 排到该线程，quitSafely 会先跑完已到期任务再退出。
+                vt.quitSafely();
             } catch (Throwable ignored) {
             }
         }
@@ -895,6 +914,19 @@ public class AlbumView extends FrameLayout {
                     mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                         @Override
                         public void onPrepared(final MediaPlayer player) {
+                            // 回调在 album-video-open 线程：getVideoWidth/start 都是 binder 调用，
+                            // 留在工作线程执行，主线程只更新尺寸/画面变换。
+                            if (g != videoGen || released || player != videoPlayer) {
+                                return;
+                            }
+                            final int w = player.getVideoWidth();
+                            final int h = player.getVideoHeight();
+                            if (resumed) {
+                                try {
+                                    player.start();
+                                } catch (Throwable ignored) {
+                                }
+                            }
                             ui.post(new Runnable() {
                                 @Override
                                 public void run() {
@@ -902,14 +934,24 @@ public class AlbumView extends FrameLayout {
                                         return;
                                     }
                                     videoPrepared = true;
-                                    videoW = player.getVideoWidth();
-                                    videoH = player.getVideoHeight();
+                                    videoW = w;
+                                    videoH = h;
                                     applyVideoTransform();
                                     if (resumed) {
-                                        try {
-                                            player.start();
-                                        } catch (Throwable ignored) {
-                                        }
+                                        postVideoPlayerOp(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                if (player != videoPlayer || released || !resumed) {
+                                                    return;
+                                                }
+                                                try {
+                                                    if (!player.isPlaying()) {
+                                                        player.start();
+                                                    }
+                                                } catch (Throwable ignored) {
+                                                }
+                                            }
+                                        });
                                     }
                                 }
                             });
@@ -1073,34 +1115,52 @@ public class AlbumView extends FrameLayout {
         videoLayer.setVisibility(View.GONE);
     }
 
+    /** 把某个 MediaPlayer 操作排到视频工作线程；主线程不做任何同步 binder 调用。 */
+    private void postVideoPlayerOp(Runnable op) {
+        Handler vh = videoHandler;
+        if (vh != null) {
+            vh.post(op);
+        } else {
+            op.run();
+        }
+    }
+
     private void releaseVideoPlayer() {
         videoPrepared = false;
-        MediaPlayer mp = videoPlayer;
+        final MediaPlayer mp = videoPlayer;
         videoPlayer = null;
-        if (mp != null) {
-            try {
-                if (mp.isPlaying()) {
-                    mp.stop();
-                }
-            } catch (Throwable ignored) {
-            }
-            try {
-                mp.reset();
-            } catch (Throwable ignored) {
-            }
-            try {
-                mp.release();
-            } catch (Throwable ignored) {
-            }
-        }
-        Surface s = videoSurface;
+        final Surface s = videoSurface;
         videoSurface = null;
-        if (s != null) {
-            try {
-                s.release();
-            } catch (Throwable ignored) {
-            }
+        if (mp == null && s == null) {
+            return;
         }
+        postVideoPlayerOp(new Runnable() {
+            @Override
+            public void run() {
+                if (mp != null) {
+                    try {
+                        if (mp.isPlaying()) {
+                            mp.stop();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        mp.reset();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        mp.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (s != null) {
+                    try {
+                        s.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        });
     }
 
     // ---- 照片轮播 + 模糊填充 + 切换特效 + 画面特效 ----
