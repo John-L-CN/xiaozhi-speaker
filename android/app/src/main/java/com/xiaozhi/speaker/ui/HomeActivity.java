@@ -236,7 +236,7 @@ public class HomeActivity extends Activity {
                 }
                 return;
             }
-            if (SpeakerService.ACTION_RUNNING.equals(act)) {
+            if (SpeakerService.ACTION_RUNNING.equals(act) || SpeakerService.ACTION_MIC.equals(act)) {
                 if (chrome != null) {
                     syncChrome();
                 }
@@ -952,24 +952,51 @@ public class HomeActivity extends Activity {
             SpeakerService.command(this, "{\"cmd\":\"stop_speak\"}");
             return;
         }
+        if (Prefs.micMuted(this)) {
+            // 主动点按对话：解除静音再聆听
+            SpeakerService.setMicMuted(this, false);
+            syncChrome();
+        }
         ensureServiceOn();
         SpeakerService.command(this, "{\"cmd\":\"start_listen\"}");
         ding();
     }
 
+    /**
+     * 底部坞第一个按钮：麦克风静音开关。
+     *
+     * <p>只停麦克风采集/唤醒/聆听，不再 stopService——正在播放的音乐、闹钟与天气刷新
+     * 都继续运行。常驻服务整体停用仍走设置页/通知栏的「停止」。
+     */
     private void toggleMic() {
-        boolean on = !Prefs.serviceOn(this);
-        if (on && !Perms.hasMic(this) && Build.VERSION.SDK_INT >= 23) {
-            Perms.ensure(this, REQ_PERMS, "mic", "notif");
-            updateOverlays();
-            Toast2.show(this, "请先允许麦克风权限");
+        boolean serviceUp = Prefs.serviceOn(this) || SpeakerService.isRunning();
+        boolean muted = Prefs.micMuted(this);
+        if (!serviceUp) {
+            // 服务未开：打开常驻服务并同时解除静音
+            if (!Perms.hasMic(this) && Build.VERSION.SDK_INT >= 23) {
+                Perms.ensure(this, REQ_PERMS, "mic", "notif");
+                updateOverlays();
+                Toast2.show(this, "请先允许麦克风权限");
+                return;
+            }
+            SpeakerService.setMicMuted(this, false);
+            Prefs.setServiceOn(this, true);
+            SpeakerService.start(this);
+            syncChrome();
             return;
         }
-        Prefs.setServiceOn(this, on);
-        if (on) {
-            SpeakerService.start(this);
+        if (muted) {
+            if (!Perms.hasMic(this) && Build.VERSION.SDK_INT >= 23) {
+                Perms.ensure(this, REQ_PERMS, "mic", "notif");
+                updateOverlays();
+                Toast2.show(this, "请先允许麦克风权限");
+                return;
+            }
+            SpeakerService.setMicMuted(this, false);
+            Toast2.show(this, "麦克风已开启");
         } else {
-            SpeakerService.stop(this);
+            SpeakerService.setMicMuted(this, true);
+            Toast2.show(this, "麦克风已静音，音乐不会中断");
         }
         syncChrome();
     }
@@ -1039,6 +1066,7 @@ public class HomeActivity extends Activity {
         f.addAction(SpeakerService.ACTION_EVENT);
         f.addAction(SpeakerService.ACTION_STATE);
         f.addAction(SpeakerService.ACTION_RUNNING);
+        f.addAction(SpeakerService.ACTION_MIC);
         try {
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(rx, f, Context.RECEIVER_NOT_EXPORTED);
@@ -1107,17 +1135,17 @@ public class HomeActivity extends Activity {
     /**
      * 刷新底部控制坞。
      *
-     * <p>麦克风图标的开/关只跟「用户想要的状态」（Prefs.serviceOn）走：stopService
-     * 是异步的，若按钮状态再或上 isRunning()，刚点完关闭时服务还没销毁，按钮会
-     * 一直保持「开」的样子，看起来像点不动。状态圆点另看真实存活状态，由
-     * ACTION_RUNNING 广播在 service onCreate/onDestroy 时刷新。
+     * <p>麦克风图标 = 常驻服务可用且未静音（只看目标状态，避免 stopService 异步期间
+     * 按钮保持旧样子）；状态圆点另看真实存活状态，由 ACTION_RUNNING / ACTION_MIC
+     * 广播刷新。
      */
     private void syncChrome() {
-        boolean wanted = Prefs.serviceOn(this);
         boolean running = SpeakerService.isRunning();
+        boolean serviceUp = Prefs.serviceOn(this) || running;
+        boolean micOn = serviceUp && !Prefs.micMuted(this);
         if (chrome != null) {
-            chrome.setMicOn(wanted);
-            chrome.setServiceRunning(wanted && running);
+            chrome.setMicOn(micOn);
+            chrome.setServiceRunning(micOn && running);
         }
     }
 

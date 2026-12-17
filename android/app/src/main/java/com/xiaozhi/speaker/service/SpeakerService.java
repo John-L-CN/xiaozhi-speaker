@@ -44,6 +44,8 @@ public class SpeakerService extends Service {
     public static final String ACTION_STATE = "com.xiaozhi.speaker.STATE";
     /** 常驻服务存活状态变化（创建/销毁）广播，UI 据此刷新麦克风开关。 */
     public static final String ACTION_RUNNING = "com.xiaozhi.speaker.RUNNING";
+    /** 麦克风静音状态变化广播，UI 据此刷新麦克风按钮。 */
+    public static final String ACTION_MIC = "com.xiaozhi.speaker.MIC";
     /** 自检结果广播：extras "json"。 */
     public static final String ACTION_DIAG = "com.xiaozhi.speaker.DIAG";
     /** 内部命令投递：extra "cmd"。 */
@@ -79,6 +81,8 @@ public class SpeakerService extends Service {
     private volatile boolean coreReady;
     private volatile boolean coreInitStarted;
     private volatile boolean speaking;
+    /** 麦克风静音：采集线程/唤醒/上行全部停掉，但常驻服务与音乐继续运行。 */
+    private volatile boolean micMuted;
     private volatile String curState = "sleep";
     private volatile boolean lastBookReady;
     /** 上次已知的「允许 AI 拍照」开关；变化时刷新前台服务类型（相机/麦克风）。 */
@@ -228,6 +232,76 @@ public class SpeakerService extends Service {
         SpeakerService s = INSTANCE;
         if (s != null && s.audio != null) {
             s.audio.setPaused(paused);
+        }
+    }
+
+    /** 麦克风是否处于静音状态（静音只停采集/聆听，不停止服务与音乐）。 */
+    public static boolean isMicMuted(Context c) {
+        return c != null && Prefs.micMuted(c.getApplicationContext());
+    }
+
+    /**
+     * 切换麦克风静音：只启停麦克风采集、唤醒与云端上行；常驻服务、音乐播放、
+     * 闹钟与天气刷新都保持运行。
+     */
+    public static void setMicMuted(Context c, boolean muted) {
+        if (c == null) {
+            return;
+        }
+        Context app = c.getApplicationContext();
+        Prefs.setMicMuted(app, muted);
+        final SpeakerService s = INSTANCE;
+        if (s != null) {
+            s.main.post(new Runnable() {
+                @Override
+                public void run() {
+                    s.applyMicMuted(muted);
+                }
+            });
+        }
+        broadcastMic(app);
+    }
+
+    private static void broadcastMic(Context c) {
+        if (c == null) {
+            return;
+        }
+        try {
+            Intent i = new Intent(ACTION_MIC).setPackage(c.getPackageName());
+            c.sendBroadcast(i);
+        } catch (Throwable t) {
+            Logs.w(TAG, "broadcast mic state failed", t);
+        }
+    }
+
+    /** 主线程执行静音/取消静音。 */
+    private void applyMicMuted(boolean muted) {
+        micMuted = muted;
+        if (muted) {
+            // 先退出当前聆听/播报并回到待机，再彻底停掉采集线程（释放 AudioRecord）。
+            enqueueCmd("{\"cmd\":\"stop_speak\"}");
+            AudioInput a = audio;
+            if (a != null) {
+                try {
+                    a.stop();
+                } catch (Throwable t) {
+                    Logs.w(TAG, "mic stop failed", t);
+                }
+            }
+            XiaozhiAudio z = xz;
+            if (z != null) {
+                z.setUplink(false);
+            }
+            try {
+                WakeAck.get().stop();
+            } catch (Throwable ignored) {
+            }
+            Notifier.updateMuted(this, "音乐、闹钟与天气继续运行");
+        } else {
+            Notifier.update(this, "正在聆听…");
+            if (coreReady) {
+                startAudio();
+            }
         }
     }
 
@@ -397,6 +471,7 @@ public class SpeakerService extends Service {
         BootTrace.mark(this, "svc:onCreate");
         INSTANCE = this;
         RUNNING = true;
+        micMuted = Prefs.micMuted(this);
         broadcastRunning(this);
         Notifier.createChannel(this);
         BootTrace.mark(this, "svc:notifier");
@@ -773,7 +848,7 @@ public class SpeakerService extends Service {
 
     private void startAudio() {
         AudioInput a = audio;
-        if (a == null) {
+        if (a == null || micMuted) {
             return;
         }
         if (!Perms.hasMic(this)) {
@@ -812,7 +887,7 @@ public class SpeakerService extends Service {
                 a.setKwsMuted("listening".equals(curState));
                 a.setSpeaking(speaking || "speaking".equals(curState));
             }
-            if ("listening".equals(curState)) {
+            if ("listening".equals(curState) && !micMuted) {
                 pauseMusicIfPlaying();
             }
             try {
@@ -826,6 +901,9 @@ public class SpeakerService extends Service {
             return;
         }
         if ("barge_in".equals(type)) {
+            if (micMuted) {
+                return;
+            }
             // 唤醒词打断：喊唤醒词让正在播报的音箱停下时，也给一声「我在」，
             // 否则用户只能听到 TTS 突然静音、没有任何「已唤醒」反馈。
             if ("keyword".equals(json.optString("mode", ""))) {
@@ -840,6 +918,9 @@ public class SpeakerService extends Service {
             return;
         }
         if ("wake".equals(type)) {
+            if (micMuted) {
+                return;
+            }
             pauseMusicIfPlaying();
             // 应答「我在」：先给采集线程下静默窗口（防止应答音被自己的 VAD/ASR 当成人声），
             // 再播放。窗口覆盖整段应答音 + 100ms 余量。
@@ -1097,6 +1178,10 @@ public class SpeakerService extends Service {
 
     /** 命令在单线程池里跑：request 可能阻塞几秒（LLM/TTS 测试），绝不能占主线程。 */
     private void runCmd(final String cmd) {
+        if (micMuted && cmd.contains("\"start_listen\"")) {
+            // 麦克风静音期间不启动聆听（避免又把正在播放的音乐暂停掉）
+            return;
+        }
         if (cmd.contains("\"start_listen\"")) {
             pauseMusicIfPlaying();
         }
@@ -1320,7 +1405,9 @@ public class SpeakerService extends Service {
     /** 进前台；失败返回 false（Android 12+ 后台启动受限时会发生）。 */
     private boolean enterForeground() {
         try {
-            Notification n = Notifier.build(this, "正在聆听…");
+            Notification n = micMuted
+                    ? Notifier.buildMuted(this, "音乐、闹钟与天气继续运行")
+                    : Notifier.build(this, "正在聆听…");
             if (Build.VERSION.SDK_INT >= 34) {
                 // Android 14 要求显式声明前台类型：基础是麦克风；用户打开 AI 拍照且有相机权限时追加 camera
                 boolean withCamera = Prefs.getBool(this, "xiaozhi.allowPhoto", false)

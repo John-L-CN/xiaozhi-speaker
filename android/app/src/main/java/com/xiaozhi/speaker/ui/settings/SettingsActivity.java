@@ -220,6 +220,8 @@ public class SettingsActivity extends Activity {
     private void toggleService(boolean on) {
         Prefs.setServiceOn(this, on);
         if (on) {
+            // 显式打开「常驻聆听」＝ 恢复麦克风采集
+            SpeakerService.setMicMuted(this, false);
             if (!Perms.hasMic(this)) {
                 Perms.ensure(this, REQ_MIC, "mic");
             }
