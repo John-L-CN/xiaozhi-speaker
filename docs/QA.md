@@ -276,3 +276,18 @@ TTS stop（收到 233 个音频包）
 | 模拟器回归（Android 11 x86_64，直链 mp3 + 内置视频壁纸） | ✅ 播/暂停(4→5)/继续(5→4)/seek(→60.8s)/seekBy(-15s→46.8s)/loop_single/next(→2s)/stop(IDLE) 全部正确；无 FATAL |
 | 诊断 | ✅ `/api/diag` 返回 `videoCadence` 与 `uiWhileMusic`；`logcat` 可见 `music jank summary: frames=...`；模拟器软件 GL 下视频约 22 fps（仅代表模拟器） |
 | 说明 | ⚠️ 未在用户真机复现验证；若真机仍卡，可在复现后读取 `GET /api/diag` 或导出运行日志，看 `uiWhileMusic.maxGap/dropped` 与 `videoCadence.maxGap` 定位 |
+
+---
+
+# 第八轮（默认循环壁纸恢复 720p 清晰度）
+
+反馈：1.12.2 起把内置循环壁纸降到 960×540 后「默认视频背景太模糊，至少得是 720p」。
+1.12.3 已修复真正的卡顿根因（主线程 MediaPlayer binder + 跨线程并发），降分辨率不再必要，恢复 720p 高保真。
+
+| 项 | 结果 |
+|---|---|
+| 内置资产 | ✅ 恢复 1.11.0 原始 720p 循环视频：1280×720 / 24fps / H.264 **High@4.1** / CRF 18 / 3.36 Mbps / 4.2 MB / 240 帧 / 10.0 s 无音轨 / faststart（sha256 `908dc3c1…`，前 5s 正放 + 倒放） |
+| `make-loop-wallpaper.sh` | ✅ 默认改回 `MAX_WIDTH=1280`（上限可传 160..1920）/ CRF 18 / `-profile:v high -level 4.1`；保留缩放与校验（h264/yuv420p/无音轨/尺寸上限）；实测同一输入产出 1280×720 High@4.1 4.08 MB |
+| 1.12.3 线程修复保留 | ✅ MediaPlayer 专属线程 + 缓存进度不变，卡顿修复不依赖降分辨率 |
+| 模拟器验证（Android 11 x86_64，音乐播放中） | ✅ 音乐 state=4/playing，position 正常推进，`duration=120024`；`/api/diag` `videoCadence`: avgFps 21.4（模拟器软件 GL 与 540p 时约 22 相当，未因 720p 变慢）；截图确认 1280×720 壁纸清晰、无崩溃 |
+| 单测 / 构建 | ✅ `gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease` BUILD SUCCESSFUL |
