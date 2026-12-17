@@ -442,7 +442,7 @@ public final class LxScriptEngine {
             wv.onResume();
             wv.loadDataWithBaseURL(
                     "https://lx-local.invalid/",
-                    HOST_HTML,
+                    buildHostHtml(),
                     "text/html",
                     "UTF-8",
                     null);
@@ -1095,9 +1095,140 @@ public final class LxScriptEngine {
         }
     }
 
+    /** Babel 7 standalone（ES2017 → 任意目标语法降级），供旧版系统 WebView 编译现代 JS 音源脚本。 */
+    static final String BABEL_ASSET = "lx/babel.min.js";
+
+    /**
+     * 旧系统 WebView（例如 Android 8.1 自带 Chromium 61）缺少的 ES2018+ 运行时 API 垫片。
+     * 必须放在 Babel 脚本之前执行；Babel 本身与转换后的脚本都可能用到这些方法。
+     */
+    static final String HOST_POLYFILLS = "(function(){\n"
+            + "  if (typeof window.globalThis === 'undefined') { window.globalThis = window; }\n"
+            + "  if (typeof Object.hasOwn !== 'function') {\n"
+            + "    Object.hasOwn = function(o, k) { return Object.prototype.hasOwnProperty.call(o, k); };\n"
+            + "  }\n"
+            + "  if (typeof Object.fromEntries !== 'function') {\n"
+            + "    Object.fromEntries = function(entries) {\n"
+            + "      var o = {}; for (var i = 0; i < entries.length; i++) { o[entries[i][0]] = entries[i][1]; } return o;\n"
+            + "    };\n"
+            + "  }\n"
+            + "  if (typeof Array.prototype.flat !== 'function') {\n"
+            + "    Array.prototype.flat = function(depth) {\n"
+            + "      var d = depth === undefined ? 1 : Number(depth);\n"
+            + "      var out = [];\n"
+            + "      (function walk(arr, level) {\n"
+            + "        for (var i = 0; i < arr.length; i++) {\n"
+            + "          if (level > 0 && Array.isArray(arr[i])) walk(arr[i], level - 1); else out.push(arr[i]);\n"
+            + "        }\n"
+            + "      })(this, d);\n"
+            + "      return out;\n"
+            + "    };\n"
+            + "  }\n"
+            + "  if (typeof Array.prototype.flatMap !== 'function') {\n"
+            + "    Array.prototype.flatMap = function(fn, thisArg) {\n"
+            + "      var out = [];\n"
+            + "      for (var i = 0; i < this.length; i++) {\n"
+            + "        var r = fn.call(thisArg, this[i], i, this);\n"
+            + "        if (Array.isArray(r)) { for (var j = 0; j < r.length; j++) out.push(r[j]); } else out.push(r);\n"
+            + "      }\n"
+            + "      return out;\n"
+            + "    };\n"
+            + "  }\n"
+            + "  if (typeof Array.prototype.at !== 'function') {\n"
+            + "    Array.prototype.at = function(n) { n = Math.trunc(n) || 0; if (n < 0) n += this.length; return n < 0 || n >= this.length ? undefined : this[n]; };\n"
+            + "  }\n"
+            + "  if (typeof String.prototype.at !== 'function') {\n"
+            + "    String.prototype.at = function(n) { n = Math.trunc(n) || 0; if (n < 0) n += this.length; return n < 0 || n >= this.length ? undefined : this.charAt(n); };\n"
+            + "  }\n"
+            + "  if (typeof String.prototype.replaceAll !== 'function') {\n"
+            + "    String.prototype.replaceAll = function(search, replacement) {\n"
+            + "      if (search instanceof RegExp) {\n"
+            + "        if (!search.flags || search.flags.indexOf('g') < 0) throw new TypeError('replaceAll must be called with a global RegExp');\n"
+            + "        return this.replace(search, replacement);\n"
+            + "      }\n"
+            + "      return this.split(String(search)).join(String(replacement));\n"
+            + "    };\n"
+            + "  }\n"
+            + "  if (typeof Promise.prototype.finally !== 'function') {\n"
+            + "    Promise.prototype.finally = function(onFinally) {\n"
+            + "      var P = this.constructor || Promise;\n"
+            + "      return this.then(\n"
+            + "        function(v) { return P.resolve(onFinally()).then(function(){ return v; }); },\n"
+            + "        function(e) { return P.resolve(onFinally()).then(function(){ throw e; }); }\n"
+            + "      );\n"
+            + "    };\n"
+            + "  }\n"
+            + "  if (typeof Promise.allSettled !== 'function') {\n"
+            + "    Promise.allSettled = function(list) {\n"
+            + "      var arr = Array.prototype.slice.call(list || []);\n"
+            + "      return Promise.all(arr.map(function(p) {\n"
+            + "        return Promise.resolve(p).then(\n"
+            + "          function(v) { return { status: 'fulfilled', value: v }; },\n"
+            + "          function(r) { return { status: 'rejected', reason: r }; }\n"
+            + "        );\n"
+            + "      }));\n"
+            + "    };\n"
+            + "  }\n"
+            + "  if (typeof Promise.any !== 'function') {\n"
+            + "    Promise.any = function(iter) {\n"
+            + "      var arr = Array.prototype.slice.call(iter || []);\n"
+            + "      if (!arr.length) return Promise.reject(new Error('All promises were rejected'));\n"
+            + "      return new Promise(function(resolve, reject) {\n"
+            + "        var errs = new Array(arr.length), left = arr.length;\n"
+            + "        arr.forEach(function(p, idx) {\n"
+            + "          Promise.resolve(p).then(resolve, function(e) {\n"
+            + "            errs[idx] = e;\n"
+            + "            if (--left === 0) {\n"
+            + "              var msg = errs.map(function(x){ return x && x.message ? x.message : String(x); }).join('; ');\n"
+            + "              reject(new Error(msg || 'All promises were rejected'));\n"
+            + "            }\n"
+            + "          });\n"
+            + "        });\n"
+            + "      });\n"
+            + "    };\n"
+            + "  }\n"
+            + "  if (typeof window.structuredClone !== 'function') {\n"
+            + "    window.structuredClone = function(v) { return JSON.parse(JSON.stringify(v)); };\n"
+            + "  }\n"
+            + "  if (typeof window.queueMicrotask !== 'function') {\n"
+            + "    window.queueMicrotask = function(fn) { Promise.resolve().then(fn); };\n"
+            + "  }\n"
+            + "})();\n";
+
+    /** 拼装隐藏 WebView 的页面：垫片 → Babel → 洛雪运行宿主。 */
+    private String buildHostHtml() {
+        String babel = "";
+        InputStream in = null;
+        try {
+            in = appCtx.getAssets().open(BABEL_ASSET);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(3 * 1024 * 1024);
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+            babel = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            Logs.w(TAG, "load Babel transpiler failed", t);
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return "<!DOCTYPE html><html><head><meta charset='utf-8'></head><body><script>\n"
+                + HOST_POLYFILLS
+                + "\n</script><script>\n"
+                + babel
+                + "\n</script><script>\n"
+                + HOST_JS
+                + "\n</script></body></html>";
+    }
+
     /** 注入到隐藏 WebView 中的最小洛雪自定义源运行宿主与 Promise/globalThis/Buffer 兼容层。 */
-    static final String HOST_HTML = "<!DOCTYPE html><html><head><meta charset='utf-8'></head><body><script>\n"
-            + "(function(){\n"
+    static final String HOST_JS = "(function(){\n"
             + "  var g = (typeof globalThis !== 'undefined') ? globalThis : window;\n"
             + "  if (typeof globalThis === 'undefined') { window.globalThis = g; }\n"
             + "  if (typeof Object.fromEntries !== 'function') {\n"
@@ -1341,7 +1472,30 @@ public final class LxScriptEngine {
             + "  function getOrLoadScript(key, ver, codeB64, meta) {\n"
             + "    var cur = scriptCache[key];\n"
             + "    if (cur && cur.version === ver && cur.state.handler) return cur.state;\n"
-            + "    var code = bytesToUtf8(b64ToBytes(codeB64));\n"
+            + "    var rawCode = bytesToUtf8(b64ToBytes(codeB64));\n"
+            + "    var code = rawCode;\n"
+            + "    var compiled = null;\n"
+            + "    try {\n"
+            + "      compiled = new Function('lx', code);\n"
+            + "    } catch (firstErr) {\n"
+            + "      // Android 8.1 自带 Chromium 61：?. / ?? 等 ES2020 语法会直接报 Unexpected token .，\n"
+            + "      // 用随包内置的 Babel standalone 按 chrome 61 目标降级后重编译。\n"
+            + "      if (window.Babel && typeof window.Babel.transform === 'function') {\n"
+            + "        try {\n"
+            + "          code = window.Babel.transform(code, {\n"
+            + "            presets: [['env', { targets: { chrome: '61' }, modules: false }]],\n"
+            + "            sourceType: 'script',\n"
+            + "            comments: false,\n"
+            + "            compact: false\n"
+            + "          }).code;\n"
+            + "          compiled = new Function('lx', code);\n"
+            + "        } catch (babelErr) {\n"
+            + "          throw new Error((babelErr && babelErr.message) ? babelErr.message : String(babelErr || firstErr.message));\n"
+            + "        }\n"
+            + "      } else {\n"
+            + "        throw firstErr;\n"
+            + "      }\n"
+            + "    }\n"
             + "    meta = meta || {};\n"
             + "    var state = { handler: null, inited: false, initedData: null, updateAlert: null, waiters: [] };\n"
             + "    var localLx = {\n"
@@ -1354,7 +1508,7 @@ public final class LxScriptEngine {
             + "        version: meta.version || ver,\n"
             + "        author: meta.author || '',\n"
             + "        homepage: meta.homepage || '',\n"
-            + "        rawScript: code\n"
+            + "        rawScript: rawCode\n"
             + "      },\n"
             + "      utils: lxUtils,\n"
             + "      request: lxRequest,\n"
@@ -1364,8 +1518,7 @@ public final class LxScriptEngine {
             + "    activeState = state;\n"
             + "    g.lx = window.lx = localLx;\n"
             + "    try {\n"
-            + "      var fn = new Function('lx', code);\n"
-            + "      fn(localLx);\n"
+            + "      compiled(localLx);\n"
             + "    } finally {\n"
             + "      g.lx = window.lx = sharedLx;\n"
             + "    }\n"
@@ -1450,17 +1603,19 @@ public final class LxScriptEngine {
             + "  window.__xzHost = {\n"
             + "    resolve: function(p) {\n"
             + "      var finished = false;\n"
+            + "      var timer = null;\n"
             + "      function reply(obj) {\n"
             + "        if (finished) return;\n"
             + "        finished = true;\n"
-            + "        clearTimeout(timer);\n"
+            + "        if (timer) clearTimeout(timer);\n"
             + "        try { _xzNative.onResolveResult(p.reqKey, JSON.stringify(obj)); } catch (_) {}\n"
             + "      }\n"
-            + "      var timer = setTimeout(function() {\n"
-            + "        reply({ ok: false, msg: 'JS 脚本请求超时' });\n"
-            + "      }, Math.max(1500, (p.timeoutMs || 15000) - 300));\n"
             + "      try {\n"
             + "        var st = getOrLoadScript(p.scriptKey, p.version, p.codeB64, p.meta);\n"
+            + "        // 计时从脚本编译/转译完成后开始，避免旧设备上首次 Babel 转译吃掉请求超时\n"
+            + "        timer = setTimeout(function() {\n"
+            + "          reply({ ok: false, msg: 'JS 脚本请求超时' });\n"
+            + "        }, Math.max(1500, (p.timeoutMs || 15000) - 300));\n"
             + "        waitHandlerReady(st, 3000).then(function() {\n"
             + "          if (!st || typeof st.handler !== 'function') {\n"
             + "            reply({ ok: false, msg: formatScriptErr(st, '该 JS 脚本未通过 lx.on(request) 注册请求处理函数') });\n"
@@ -1500,6 +1655,5 @@ public final class LxScriptEngine {
             + "    }\n"
             + "  };\n"
             + "  try { _xzNative.onHostReady(); } catch (_) {}\n"
-            + "})();\n"
-            + "</script></body></html>";
+            + "})();\n";
 }
