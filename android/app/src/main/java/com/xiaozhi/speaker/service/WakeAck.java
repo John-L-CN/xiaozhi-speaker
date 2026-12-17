@@ -17,8 +17,9 @@ import java.util.concurrent.ThreadFactory;
 /**
  * 唤醒应答音：清晰的苹果风双音上行提示音（不再播报「我在」）。
  *
- * <p>整段 PCM 由代码合成并预加载（约 0.42s，16 kHz 单声道），走媒体流并在任意界面/息屏状态播放。
- * 唤醒后先给采集线程下静默窗口，再播提示音，避免提示音被自己的 VAD/ASR 当成用户说话。
+ * <p>整段 PCM 由代码合成并预加载（约 0.42s，16 kHz 单声道），走通知流（独立于媒体音量）
+ * 并在任意界面/息屏状态播放。唤醒后先给采集线程下静默窗口，再播提示音，
+ * 避免提示音被自己的 VAD/ASR 当成用户说话。
  */
 public final class WakeAck {
 
@@ -93,7 +94,7 @@ public final class WakeAck {
         for (int i = 0; i < total; i++) {
             peak = Math.max(peak, Math.abs(mix[i]));
         }
-        final float gain = 0.62f / peak;
+        final float gain = 0.80f / peak;
         final short[] out = new short[total];
         for (int i = 0; i < total; i++) {
             float x = mix[i] * gain;
@@ -235,7 +236,9 @@ public final class WakeAck {
                 return null;
             }
             int bytes = Math.max(min * 2, 8192);
-            t = new AudioTrack(AudioManager.STREAM_MUSIC, sr, AudioFormat.CHANNEL_OUT_MONO,
+            // 用通知流：媒体流音量被用户调到 1/15 时（实测）提示音几乎听不见；
+            // 通知流有独立音量（实测 12/15），作为唤醒反馈更可靠。
+            t = new AudioTrack(AudioManager.STREAM_NOTIFICATION, sr, AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, bytes, AudioTrack.MODE_STREAM);
             if (t.getState() != AudioTrack.STATE_INITIALIZED) {
                 try {
@@ -328,7 +331,7 @@ public final class WakeAck {
     /** 兜底：比旧提示音更响的 220ms 确认音（ToneGenerator 音量 90）。 */
     private void beep() {
         try {
-            final ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_MUSIC, 90);
+            final ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90);
             tg.startTone(ToneGenerator.TONE_PROP_ACK, 220);
             handler.postDelayed(new Runnable() {
                 @Override
