@@ -921,12 +921,8 @@ public class AlbumView extends FrameLayout {
                             }
                             final int w = player.getVideoWidth();
                             final int h = player.getVideoHeight();
-                            if (resumed) {
-                                try {
-                                    player.start();
-                                } catch (Throwable ignored) {
-                                }
-                            }
+                            // 不在 AWPlayer 的 onPrepared 回调栈内直接 start（部分老固件会报
+                            // MEDIA_ERROR_SYSTEM=-100）；等回调返回后由视频线程再启动。
                             ui.post(new Runnable() {
                                 @Override
                                 public void run() {
