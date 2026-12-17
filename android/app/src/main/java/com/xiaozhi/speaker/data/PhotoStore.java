@@ -152,7 +152,7 @@ public final class PhotoStore {
                 return out;
             }
             File f = new File(new File(c.getFilesDir(), "backgrounds"), name);
-            if (f.isFile()) {
+            if (f.isFile() && f.length() > 0) {
                 int kind = classify(name, null);
                 if (kind != 0) {
                     out.add(new MediaItem(Uri.fromFile(f).toString(), name, kind));
@@ -176,7 +176,7 @@ public final class PhotoStore {
         }
 
         File target = new File(s);
-        if (target.isFile()) {
+        if (target.isFile() && target.length() > 0) {
             int kind = classify(target.getName(), null);
             if (kind != 0) {
                 out.add(new MediaItem(target.getAbsolutePath(), target.getName(), kind));
@@ -207,6 +207,10 @@ public final class PhotoStore {
                 continue;
             }
             if (f.isFile()) {
+                // 0 字节文件（空壳占位图/传输失败）无法解码，直接当作不支持跳过
+                if (f.length() <= 0) {
+                    continue;
+                }
                 int kind = classify(name, null);
                 if (kind != 0) {
                     out.add(new MediaItem(f.getAbsolutePath(), name, kind));
@@ -625,7 +629,8 @@ public final class PhotoStore {
         private static final String[] COLS = {
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
         };
 
         static boolean isTree(Context c, Uri uri) {
@@ -682,6 +687,7 @@ public final class PhotoStore {
                 int idCol = cur.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
                 int nameCol = cur.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
                 int mimeCol = cur.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                int sizeCol = cur.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
                 while (cur.moveToNext() && out.size() < MAX_SCAN_ITEMS) {
                     String docId = idCol >= 0 ? cur.getString(idCol) : null;
                     String name = nameCol >= 0 ? cur.getString(nameCol) : "";
@@ -693,6 +699,10 @@ public final class PhotoStore {
                         if (subDirs != null) {
                             subDirs.add(docId);
                         }
+                        continue;
+                    }
+                    // 0 字节空文件直接跳过，避免列表里混进永远解码失败的条目
+                    if (sizeCol >= 0 && !cur.isNull(sizeCol) && cur.getLong(sizeCol) <= 0) {
                         continue;
                     }
                     int kind = classify(name, mime);
