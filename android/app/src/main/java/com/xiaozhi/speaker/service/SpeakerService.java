@@ -808,6 +808,20 @@ public class SpeakerService extends Service {
             }
             return;
         }
+        if ("barge_in".equals(type)) {
+            // 唤醒词打断：喊唤醒词让正在播报的音箱停下时，也给一声「我在」，
+            // 否则用户只能听到 TTS 突然静音、没有任何「已唤醒」反馈。
+            if ("keyword".equals(json.optString("mode", ""))) {
+                WakeAck ack = WakeAck.get();
+                AudioInput ain = audio;
+                if (ain != null) {
+                    ain.muteFor(ack.durationMs() + 100L);
+                }
+                ack.play(this);
+            }
+            broadcastEvent(type, json.toString(), null);
+            return;
+        }
         if ("wake".equals(type)) {
             pauseMusicIfPlaying();
             // 应答「我在」：先给采集线程下静默窗口（防止应答音被自己的 VAD/ASR 当成人声），
