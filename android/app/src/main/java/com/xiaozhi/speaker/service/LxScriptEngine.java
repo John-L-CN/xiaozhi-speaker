@@ -1,17 +1,10 @@
 package com.xiaozhi.speaker.service;
 
-import android.annotation.SuppressLint;
 import android.content.Context;
-import android.os.Build;
-import android.os.Handler;
-import android.os.Looper;
-import android.webkit.ConsoleMessage;
-import android.webkit.RenderProcessGoneDetail;
-import android.webkit.JavascriptInterface;
-import android.webkit.WebChromeClient;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
+
+import com.whl.quickjs.android.QuickJSLoader;
+import com.whl.quickjs.wrapper.JSObject;
+import com.whl.quickjs.wrapper.QuickJSContext;
 
 import com.xiaozhi.speaker.util.Logs;
 
@@ -22,7 +15,6 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -44,7 +36,12 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -64,9 +61,10 @@ import javax.crypto.spec.SecretKeySpec;
  *
  * <p>许多现代洛雪自定义源（含压缩/混淆/多子源聚合脚本）会在运行时通过
  * {@code globalThis.lx.on(EVENT_NAMES.request, ...)} 注册请求处理器，
- * 并借助 {@code lx.request(...)} / {@code lx.utils.buffer} 动态签名或并发探测子源，
- * 无法仅凭正则静态抽取地址。本类在后台维护一个轻量、隐藏的 {@link WebView}
- * JS 沙箱，注入完整的 {@code globalThis.lx} 运行时与高并发 Java HTTP 桥接。
+ * 并借助 {@code lx.request(...)} / {@code lx.utils.buffer} 动态签名或并发探测子源。
+ * 本类使用内置的 QuickJS 原生引擎（无 WebView/Chromium），注入完整的
+ * {@code globalThis.lx} 运行时与 Java HTTP/加密桥接；Promise job 由 QuickJS wrapper
+ * 在每次 evaluate/call 后执行，所有 JS 调用固定串行在单线程执行器上。
  */
 public final class LxScriptEngine {
 
@@ -111,7 +109,27 @@ public final class LxScriptEngine {
     }
 
     private final Context appCtx;
-    private final Handler main = new Handler(Looper.getMainLooper());
+    /** QuickJS 不是线程安全的：所有 evaluate / callback 都限定在这一条单线程执行器上。 */
+    private final ExecutorService jsExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "xz-quickjs");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+    private final ScheduledExecutorService timerPool = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "xz-quickjs-timer");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+    private final ConcurrentHashMap<Integer, ScheduledFuture<?>> timers = new ConcurrentHashMap<>();
+    private QuickJSContext qjs;
+    private JSObject qjsGlobal;
+    private volatile boolean qjsReady;
     /**
      * 子源并发请求线程池（最多 20 并发、闲置 30s 自动回收）。
      * 现代聚合 JS 音源会一次并发探测 10~25 个子源，过小的线程池会导致慢子源把快速子源饿死在队列里。
@@ -150,9 +168,6 @@ public final class LxScriptEngine {
     }
 
     private final Object initLock = new Object();
-    private volatile WebView webView;
-    private volatile boolean hostReady = false;
-    private volatile CountDownLatch readyLatch = new CountDownLatch(1);
 
     private static final class PendingResolve {
         final CountDownLatch latch = new CountDownLatch(1);
@@ -174,8 +189,8 @@ public final class LxScriptEngine {
             String trackJson,
             String quality,
             int timeoutMs) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            return errorJson("不可在主线程同步调用 JS 音源");
+        if (Thread.currentThread().getName().equals("xz-quickjs")) {
+            return errorJson("不可在 QuickJS 线程同步调用 JS 音源");
         }
         if (!isSafeScriptName(scriptFile)) {
             return errorJson("非法 JS 音源文件名");
@@ -193,9 +208,10 @@ public final class LxScriptEngine {
         } catch (Throwable t) {
             return errorJson("读取 JS 音源脚本失败：" + t.getMessage());
         }
-        // 首次初始化要编译 90KB+ 的脚本并预热 WebView，9s 在低端机上不够 → 放宽到 20s
-        if (!ensureReady(Math.min(clampedTimeout, 20000))) {
-            return errorJson("WebView JS 引擎初始化超时，请重试");
+        try {
+            ensureQuickJs(Math.min(clampedTimeout, 8000));
+        } catch (Throwable t) {
+            return errorJson("QuickJS 引擎初始化失败：" + t.getMessage());
         }
 
         final String reqKey = String.valueOf(resolveSeq.incrementAndGet());
@@ -204,8 +220,7 @@ public final class LxScriptEngine {
 
         try {
             String codeB64 = b64Encode(codeBytes);
-            String version = script.length() + ":" + script.lastModified();
-            String compiledB64 = readCompiledCache(scriptFile.trim(), version);
+            String version = "quickjs:" + script.length() + ":" + script.lastModified();
             String codeStr = new String(codeBytes, StandardCharsets.UTF_8);
             Map<String, String> meta = parseScriptMeta(codeStr);
 
@@ -214,7 +229,6 @@ public final class LxScriptEngine {
             payload.put("scriptKey", scriptFile.trim());
             payload.put("version", version);
             payload.put("codeB64", codeB64);
-            payload.put("compiledB64", compiledB64 == null ? "" : compiledB64);
             payload.put("meta", new JSONObject(meta));
             payload.put("source", source == null ? "" : source.trim().toLowerCase(Locale.ROOT));
             payload.put("trackJson", (trackJson == null || trackJson.isEmpty()) ? "{}" : trackJson);
@@ -224,20 +238,16 @@ public final class LxScriptEngine {
             final String jsCall = "window.__xzHost&&window.__xzHost.resolve(JSON.parse("
                     + JSONObject.quote(payload.toString()) + "));";
 
-            main.post(() -> {
-                WebView wv = webView;
-                if (wv == null) {
+            postJs(() -> {
+                QuickJSContext ctx = qjs;
+                if (ctx == null) {
                     finishResolve(reqKey, errorJson("JS 引擎已释放"));
                     return;
                 }
                 try {
-                    wv.onResume();
-                } catch (Throwable ignored) {
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-                    wv.evaluateJavascript(jsCall, null);
-                } else {
-                    wv.loadUrl("javascript:" + jsCall);
+                    ctx.evaluate(jsCall, "lx-resolve");
+                } catch (Throwable t) {
+                    finishResolve(reqKey, errorJson("调用 JS 音源异常：" + t.getMessage()));
                 }
             });
 
@@ -254,82 +264,6 @@ public final class LxScriptEngine {
         } finally {
             pendingResolves.remove(reqKey);
             cancelHttpForResolve(reqKey);
-        }
-    }
-
-    /** 读取脚本编译缓存（旧设备 Chromium 61 用 Babel 转译 90KB+ 脚本要 20s+，按版本缓存）。 */
-    private String readCompiledCache(String scriptFile, String version) {
-        try {
-            File f = cacheFile(scriptFile);
-            if (f == null || !f.isFile() || f.length() <= 0 || f.length() > MAX_SCRIPT_BYTES * 2) {
-                return "";
-            }
-            byte[] all = readFileBytes(f);
-            int nl = -1;
-            for (int i = 0; i < Math.min(all.length, 128); i++) {
-                if (all[i] == '\n') {
-                    nl = i;
-                    break;
-                }
-            }
-            if (nl <= 0) {
-                return "";
-            }
-            String cachedVer = new String(all, 0, nl, StandardCharsets.UTF_8);
-            if (!version.equals(cachedVer)) {
-                return "";
-            }
-            byte[] code = Arrays.copyOfRange(all, nl + 1, all.length);
-            if (code.length <= 0) {
-                return "";
-            }
-            return b64Encode(code);
-        } catch (Throwable t) {
-            return "";
-        }
-    }
-
-    private File cacheFile(String scriptFile) {
-        if (!isSafeScriptName(scriptFile)) {
-            return null;
-        }
-        File dir = new File(appCtx.getCacheDir(), "lx-js-compiled");
-        return new File(dir, scriptFile.trim() + ".cache");
-    }
-
-    private void saveCompiledCache(String scriptFile, String version, String codeB64) {
-        try {
-            if (!isSafeScriptName(scriptFile) || version == null || version.length() == 0) {
-                return;
-            }
-            byte[] code = b64Decode(codeB64 == null ? "" : codeB64);
-            if (code.length <= 0 || code.length > MAX_SCRIPT_BYTES * 2) {
-                return;
-            }
-            File out = cacheFile(scriptFile);
-            if (out == null) {
-                return;
-            }
-            File dir = out.getParentFile();
-            if (dir == null || (!dir.isDirectory() && !dir.mkdirs())) {
-                return;
-            }
-            File tmp = new File(dir, out.getName() + ".tmp");
-            ByteArrayOutputStream bos = new ByteArrayOutputStream(code.length + version.length() + 1);
-            bos.write(version.getBytes(StandardCharsets.UTF_8));
-            bos.write('\n');
-            bos.write(code);
-            try (FileOutputStream os = new FileOutputStream(tmp)) {
-                os.write(bos.toByteArray());
-                os.flush();
-            }
-            if (out.isFile()) {
-                out.delete();
-            }
-            if (!tmp.renameTo(out)) {
-                tmp.delete();
-            }
-        } catch (Throwable ignored) {
         }
     }
 
@@ -397,138 +331,309 @@ public final class LxScriptEngine {
         }
     }
 
-    private boolean ensureReady(int waitMs) {
-        if (hostReady && webView != null) {
-            return true;
+    /**
+     * QuickJS 运行时初始化（必须在 jsExecutor 线程上执行）。
+     * 只创建原生上下文与 LX 宿主，不再创建 WebView / Chromium。
+     */
+    private void initQuickJsOnThread() {
+        if (qjsReady && qjs != null) {
+            return;
+        }
+        try {
+            QuickJSLoader.init();
+            QuickJSContext ctx = QuickJSContext.create();
+            ctx.setMemoryLimit(64 * 1024 * 1024);
+            ctx.setMaxStackSize(512 * 1024);
+            ctx.setConsole(new QuickJSContext.Console() {
+                @Override
+                public void log(String info) {
+                    Logs.i(TAG, "js log: " + info);
+                }
+
+                @Override
+                public void info(String info) {
+                    Logs.i(TAG, "js info: " + info);
+                }
+
+                @Override
+                public void warn(String info) {
+                    Logs.w(TAG, "js warn: " + info);
+                }
+
+                @Override
+                public void error(String info) {
+                    Logs.w(TAG, "js error: " + info);
+                }
+            });
+            qjs = ctx;
+            qjsGlobal = ctx.getGlobalObject();
+            registerQuickJsBridge();
+            ctx.evaluate(QUICKJS_BOOTSTRAP, "lx-bootstrap");
+            ctx.evaluate(HOST_POLYFILLS, "lx-polyfills");
+            ctx.evaluate(HOST_JS, "lx-host");
+            qjsReady = true;
+            Logs.i(TAG, "QuickJS LX engine ready");
+        } catch (Throwable t) {
+            try {
+                if (qjs != null) {
+                    qjs.destroy();
+                }
+            } catch (Throwable ignored) {
+            }
+            qjs = null;
+            qjsGlobal = null;
+            qjsReady = false;
+            Logs.e(TAG, "init QuickJS failed", t);
+            throw t;
+        }
+    }
+
+    /** 同步等待 QuickJS 初始化（供 Rust JNI 后台线程调用）。 */
+    private void ensureQuickJs(int waitMs) throws Exception {
+        if (qjsReady && qjs != null) {
+            return;
         }
         synchronized (initLock) {
-            if (hostReady && webView != null) {
-                return true;
+            if (qjsReady && qjs != null) {
+                return;
             }
-            if (webView == null) {
-                readyLatch = new CountDownLatch(1);
-                hostReady = false;
-                main.post(this::initWebViewOnMain);
-            }
-            try {
-                boolean ok = readyLatch.await(waitMs, TimeUnit.MILLISECONDS) && hostReady;
-                if (!ok && !hostReady) {
-                    final WebView stale = webView;
-                    webView = null;
-                    readyLatch = new CountDownLatch(1);
-                    if (stale != null) {
-                        main.post(() -> {
-                            try {
-                                stale.destroy();
-                            } catch (Throwable ignored) {
-                            }
-                        });
-                    }
+            Future<?> f = jsExecutor.submit(new Runnable() {
+                @Override
+                public void run() {
+                    initQuickJsOnThread();
                 }
-                return ok;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
+            });
+            try {
+                f.get(waitMs, TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.ExecutionException e) {
+                Throwable c = e.getCause() == null ? e : e.getCause();
+                throw new Exception(c.getMessage() == null ? c.toString() : c.getMessage());
+            } catch (java.util.concurrent.TimeoutException e) {
+                f.cancel(true);
+                throw new Exception("init timeout");
             }
         }
     }
 
-    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
-    private void initWebViewOnMain() {
-        if (webView != null) {
+    /** 空闲时预热：提前创建 QuickJS 上下文与 LX 宿主，首次点歌无需等待初始化。 */
+    public void prewarm() {
+        if (qjsReady && qjs != null) {
             return;
         }
+        postJs(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    initQuickJsOnThread();
+                } catch (Throwable t) {
+                    Logs.w(TAG, "prewarm QuickJS failed", t);
+                }
+            }
+        });
+    }
+
+    private void postJs(final Runnable r) {
+        if (jsExecutor.isShutdown()) {
+            return;
+        }
+        jsExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    r.run();
+                } catch (Throwable t) {
+                    Logs.w(TAG, "quickjs task failed", t);
+                }
+            }
+        });
+    }
+
+    private void registerQuickJsBridge() {
+        JSObject nativeObj = qjs.createNewJSObject();
+        nativeObj.setProperty("onHostReady", args -> null);
+        nativeObj.setProperty("cacheCompiledScript", args -> null);
+        nativeObj.setProperty("logTiming", args -> {
+            String msg = jsArg(args, 0);
+            if (msg.length() > 0) {
+                Logs.i(TAG, msg);
+            }
+            return null;
+        });
+        nativeObj.setProperty("onResolveResult", args -> {
+            finishResolve(jsArg(args, 0), jsArg(args, 1));
+            return null;
+        });
+        nativeObj.setProperty("cancelHttp", args -> {
+            String reqId = jsArg(args, 0);
+            if (reqId.length() > 0) {
+                HttpControl ctrl = activeHttp.get(reqId);
+                if (ctrl != null) {
+                    ctrl.cancel();
+                }
+            }
+            return null;
+        });
+        nativeObj.setProperty("httpRequest", args -> {
+            startHttpRequest(jsArg(args, 0), jsArg(args, 1));
+            return null;
+        });
+        nativeObj.setProperty("cryptoMd5B64", args -> {
+            try {
+                byte[] bytes = b64Decode(jsArg(args, 0));
+                return bytesToHex(MessageDigest.getInstance("MD5").digest(bytes));
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        });
+        nativeObj.setProperty("cryptoRandomBytesB64", args -> {
+            try {
+                return LxScriptEngine.cryptoRandomBytesB64(jsInt(args, 0));
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        });
+        nativeObj.setProperty("cryptoAesEncryptB64", args -> {
+            try {
+                return LxScriptEngine.cryptoAesEncryptB64(
+                        jsArg(args, 0), jsArg(args, 1), jsArg(args, 2), jsArg(args, 3));
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        });
+        nativeObj.setProperty("cryptoRsaEncryptB64", args -> {
+            try {
+                return LxScriptEngine.cryptoRsaEncryptB64(jsArg(args, 0), jsArg(args, 1));
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        });
+        nativeObj.setProperty("zlibInflateB64", args -> {
+            try {
+                return LxScriptEngine.zlibInflateB64(jsArg(args, 0));
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        });
+        nativeObj.setProperty("zlibDeflateB64", args -> {
+            try {
+                return LxScriptEngine.zlibDeflateB64(jsArg(args, 0));
+            } catch (Throwable t) {
+                return "!" + t.getMessage();
+            }
+        });
+        nativeObj.setProperty("setTimer", args -> {
+            scheduleTimer(jsInt(args, 0), jsLong(args, 1));
+            return null;
+        });
+        nativeObj.setProperty("clearTimer", args -> {
+            cancelTimer(jsInt(args, 0));
+            return null;
+        });
+        qjsGlobal.setProperty("_xzNative", nativeObj);
+    }
+
+    private static String jsArg(Object[] args, int idx) {
+        if (args == null || idx < 0 || idx >= args.length || args[idx] == null) {
+            return "";
+        }
+        Object v = args[idx];
+        if (v instanceof Double) {
+            double d = (Double) v;
+            if (d == Math.rint(d) && !Double.isInfinite(d)) {
+                return String.valueOf((long) d);
+            }
+        }
+        return String.valueOf(v);
+    }
+
+    private static int jsInt(Object[] args, int idx) {
         try {
-            if (Looper.myLooper() != Looper.getMainLooper()) {
-                Logs.w(TAG, "initWebView 必须在主线程，已忽略");
-                readyLatch.countDown();
+            return (int) Double.parseDouble(jsArg(args, idx));
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static long jsLong(Object[] args, int idx) {
+        try {
+            return (long) Double.parseDouble(jsArg(args, idx));
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    private void scheduleTimer(final int id, long ms) {
+        cancelTimer(id);
+        long delay = Math.max(0L, Math.min(ms, 60000L));
+        ScheduledFuture<?> future = timerPool.schedule(new Runnable() {
+            @Override
+            public void run() {
+                timers.remove(id);
+                postJs(new Runnable() {
+                    @Override
+                    public void run() {
+                        QuickJSContext ctx = qjs;
+                        if (ctx == null) {
+                            return;
+                        }
+                        try {
+                            ctx.evaluate("window.__xzTimerFire&&window.__xzTimerFire(" + id + ")", "lx-timer");
+                        } catch (Throwable t) {
+                            Logs.w(TAG, "js timer failed", t);
+                        }
+                    }
+                });
+            }
+        }, delay, TimeUnit.MILLISECONDS);
+        ScheduledFuture<?> old = timers.put(id, future);
+        if (old != null) {
+            old.cancel(false);
+        }
+    }
+
+    private void cancelTimer(int id) {
+        ScheduledFuture<?> f = timers.remove(id);
+        if (f != null) {
+            f.cancel(false);
+        }
+    }
+
+    /** 启动一次 JS 发起的 HTTP 请求；完成后 post 回 QuickJS 线程回调 __xzHttpDone。 */
+    private void startHttpRequest(final String reqId, final String reqJson) {
+        String resolveKey = "";
+        try {
+            resolveKey = new JSONObject(reqJson).optString("resolveKey", "");
+        } catch (Throwable ignored) {
+        }
+        final HttpControl ctrl = new HttpControl(resolveKey);
+        activeHttp.put(reqId, ctrl);
+        netPool.execute(() -> {
+            String resp;
+            try {
+                resp = executeHttp(reqId, reqJson, ctrl);
+            } finally {
+                activeHttp.remove(reqId);
+            }
+            if (ctrl.cancelled) {
                 return;
             }
-            if (Build.VERSION.SDK_INT >= 28) {
-                try {
-                    // 同进程内多 WebView 实例需要唯一数据目录（API 28+ 要求）
-                    WebView.setDataDirectorySuffix("lxengine");
-                } catch (Throwable ignored) {
-                }
-            }
-            WebView wv = new WebView(appCtx);
-            WebSettings s = wv.getSettings();
-            s.setJavaScriptEnabled(true);
-            s.setDomStorageEnabled(true);
-            s.setAllowFileAccess(false);
-            s.setAllowContentAccess(false);
-            s.setCacheMode(WebSettings.LOAD_NO_CACHE);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-            }
-            wv.addJavascriptInterface(new JsBridge(), "_xzNative");
-            wv.setWebChromeClient(new WebChromeClient() {
+            final String call = "window.__xzHttpDone&&window.__xzHttpDone(JSON.parse("
+                    + JSONObject.quote(resp) + "));";
+            postJs(new Runnable() {
                 @Override
-                public boolean onConsoleMessage(ConsoleMessage cm) {
-                    if (cm != null && cm.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                        Logs.w(TAG, "js error L" + cm.lineNumber() + ": " + cm.message());
-                    }
-                    return true;
-                }
-            });
-            wv.setWebViewClient(new WebViewClient() {
-                /**
-                 * 渲染进程被系统回收（OOM 等）时会回调这里。
-                 *
-                 * <p><b>不覆写这个方法 = 应用被直接杀死</b>：Chromium 渲染进程死掉后，
-                 * 若 onRenderProcessGone 返回 false（默认会走 super 抛异常），Android
-                 * 会终止整个 App——表现就是「点歌瞬间闪退，日志里一条异常都没有」。
-                 * 这里返回 true 表示已自行处理：销毁旧 WebView，下一次取流时重建。
-                 */
-                @Override
-                public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-                    Logs.w(TAG, "WebView 渲染进程被回收（crash="
-                            + (detail != null && detail.didCrash()) + "），重建引擎");
-                    hostReady = false;
-                    synchronized (initLock) {
-                        if (webView == view) {
-                            webView = null;
-                            readyLatch = new CountDownLatch(1);
-                        }
+                public void run() {
+                    QuickJSContext ctx = qjs;
+                    if (ctx == null) {
+                        return;
                     }
                     try {
-                        view.destroy();
-                    } catch (Throwable ignored) {
-                    }
-                    return true; // 已处理，别把进程带走
-                }
-
-                @Override
-                public void onReceivedError(WebView view, int errorCode,
-                                            String description, String failingUrl) {
-                    Logs.w(TAG, "WebView 加载出错 " + errorCode + " " + description);
-                }
-
-                @Override
-                public void onPageFinished(WebView view, String url) {
-                    if (!hostReady && view != null) {
-                        String ping = "if(window.__xzHost&&window._xzNative){try{_xzNative.onHostReady();}catch(_){}}";
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-                            view.evaluateJavascript(ping, null);
-                        } else {
-                            view.loadUrl("javascript:" + ping);
-                        }
+                        ctx.evaluate(call, "lx-http");
+                    } catch (Throwable t) {
+                        Logs.w(TAG, "js http callback failed", t);
                     }
                 }
             });
-            wv.layout(0, 0, 1, 1);
-            webView = wv;
-            wv.onResume();
-            wv.loadDataWithBaseURL(
-                    "https://lx-local.invalid/",
-                    buildHostHtml(),
-                    "text/html",
-                    "UTF-8",
-                    null);
-        } catch (Throwable t) {
-            Logs.e(TAG, "init WebView failed", t);
-            readyLatch.countDown();
-        }
+        });
     }
 
     private static byte[] readFileBytes(File f) throws Exception {
@@ -546,137 +651,82 @@ public final class LxScriptEngine {
         return out.toByteArray();
     }
 
-    /** JavaScript -> Java 通信桥（保持轻量方法名，配合 ProGuard keep）。 */
-    public final class JsBridge {
-        @JavascriptInterface
-        public void onHostReady() {
-            hostReady = true;
-            readyLatch.countDown();
-        }
-
-        /** 缓存 Babel 转译后的脚本，下次进程重启直接复用，避免再等 20s+。 */
-        @JavascriptInterface
-        public void cacheCompiledScript(String scriptFile, String version, String codeB64) {
-            saveCompiledCache(scriptFile, version, codeB64);
-        }
-
-        @JavascriptInterface
-        public void logTiming(String msg) {
-            if (msg != null && msg.length() > 0) {
-                Logs.i(TAG, msg);
-            }
-        }
-
-        @JavascriptInterface
-        public void onResolveResult(String reqKey, String jsonResult) {
-            finishResolve(reqKey, jsonResult);
-        }
-
-        @JavascriptInterface
-        public void cancelHttp(final String reqId) {
-            if (reqId == null || reqId.isEmpty()) {
-                return;
-            }
-            HttpControl ctrl = activeHttp.get(reqId);
-            if (ctrl != null) {
-                ctrl.cancel();
-            }
-        }
-
-        @JavascriptInterface
-        public String cryptoMd5B64(String dataB64) {
-            try {
-                byte[] bytes = b64Decode(dataB64 == null ? "" : dataB64);
-                return bytesToHex(MessageDigest.getInstance("MD5").digest(bytes));
-            } catch (Throwable t) {
-                return "!" + t.getMessage();
-            }
-        }
-
-        @JavascriptInterface
-        public String cryptoRandomBytesB64(int size) {
-            try {
-                return LxScriptEngine.cryptoRandomBytesB64(size);
-            } catch (Throwable t) {
-                return "!" + t.getMessage();
-            }
-        }
-
-        @JavascriptInterface
-        public String cryptoAesEncryptB64(String dataB64, String mode, String keyB64, String ivB64) {
-            try {
-                return LxScriptEngine.cryptoAesEncryptB64(dataB64, mode, keyB64, ivB64);
-            } catch (Throwable t) {
-                return "!" + t.getMessage();
-            }
-        }
-
-        @JavascriptInterface
-        public String cryptoRsaEncryptB64(String dataB64, String pemKey) {
-            try {
-                return LxScriptEngine.cryptoRsaEncryptB64(dataB64, pemKey);
-            } catch (Throwable t) {
-                return "!" + t.getMessage();
-            }
-        }
-
-        @JavascriptInterface
-        public String zlibInflateB64(String dataB64) {
-            try {
-                return LxScriptEngine.zlibInflateB64(dataB64);
-            } catch (Throwable t) {
-                return "!" + t.getMessage();
-            }
-        }
-
-        @JavascriptInterface
-        public String zlibDeflateB64(String dataB64) {
-            try {
-                return LxScriptEngine.zlibDeflateB64(dataB64);
-            } catch (Throwable t) {
-                return "!" + t.getMessage();
-            }
-        }
-
-        @JavascriptInterface
-        public void httpRequest(final String reqId, final String reqJson) {
-            String resolveKey = "";
-            try {
-                resolveKey = new JSONObject(reqJson).optString("resolveKey", "");
-            } catch (Throwable ignored) {
-            }
-            final HttpControl ctrl = new HttpControl(resolveKey);
-            activeHttp.put(reqId, ctrl);
-            netPool.execute(() -> {
-                String resp;
-                try {
-                    resp = executeHttp(reqId, reqJson, ctrl);
-                } finally {
-                    activeHttp.remove(reqId);
-                }
-                if (ctrl.cancelled) {
-                    return;
-                }
-                final String call = "window.__xzHttpDone&&window.__xzHttpDone(JSON.parse("
-                        + JSONObject.quote(resp) + "));";
-                main.post(() -> {
-                    WebView wv = webView;
-                    if (wv == null) {
-                        return;
-                    }
-                    try {
-                        wv.onResume();
-                    } catch (Throwable ignored) {
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-                        wv.evaluateJavascript(call, null);
-                    } else {
-                        wv.loadUrl("javascript:" + call);
-                    }
-                });
-            });
-        }
-    }
+    /**
+     * QuickJS 没有 WebView 浏览器垫片，这里补齐 LX 脚本常用全局对象。
+     * QuickJS 原生支持 Promise / async / ?. / ??，不再需要 Babel 转译。
+     */
+    private static final String QUICKJS_BOOTSTRAP = "(function(){\n"
+            + "  var g = globalThis;\n"
+            + "  g.window = g; g.self = g; g.global = g;\n"
+            + "  var __b64c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\n"
+            + "  if (typeof g.btoa !== 'function') {\n"
+            + "    g.btoa = function(str) {\n"
+            + "      var s = String(str), out = '';\n"
+            + "      for (var i = 0; i < s.length; i += 3) {\n"
+            + "        var a = s.charCodeAt(i) & 255;\n"
+            + "        var hb = i + 1 < s.length, hc = i + 2 < s.length;\n"
+            + "        var b = hb ? (s.charCodeAt(i + 1) & 255) : 0;\n"
+            + "        var c = hc ? (s.charCodeAt(i + 2) & 255) : 0;\n"
+            + "        var n = (a << 16) | (b << 8) | c;\n"
+            + "        out += __b64c[(n >> 18) & 63] + __b64c[(n >> 12) & 63]\n"
+            + "             + (hb ? __b64c[(n >> 6) & 63] : '=') + (hc ? __b64c[n & 63] : '=');\n"
+            + "      }\n"
+            + "      return out;\n"
+            + "    };\n"
+            + "  }\n"
+            + "  if (typeof g.atob !== 'function') {\n"
+            + "    g.atob = function(str) {\n"
+            + "      var s = String(str).replace(/[^A-Za-z0-9+/=]/g, ''), out = '';\n"
+            + "      for (var i = 0; i < s.length; i += 4) {\n"
+            + "        var a = __b64c.indexOf(s.charAt(i)), b = __b64c.indexOf(s.charAt(i + 1));\n"
+            + "        var cc = s.charAt(i + 2), cd = s.charAt(i + 3);\n"
+            + "        var c = cc === '=' ? -1 : __b64c.indexOf(cc);\n"
+            + "        var d = cd === '=' ? -1 : __b64c.indexOf(cd);\n"
+            + "        var n = (a << 18) | (b << 12) | ((c < 0 ? 0 : c) << 6) | (d < 0 ? 0 : d);\n"
+            + "        out += String.fromCharCode((n >> 16) & 255);\n"
+            + "        if (c >= 0) out += String.fromCharCode((n >> 8) & 255);\n"
+            + "        if (d >= 0) out += String.fromCharCode(n & 255);\n"
+            + "      }\n"
+            + "      return out;\n"
+            + "    };\n"
+            + "  }\n"
+            + "  if (typeof g.TextEncoder === 'undefined') {\n"
+            + "    g.TextEncoder = function() {};\n"
+            + "    g.TextEncoder.prototype.encode = function(str) {\n"
+            + "      var enc = encodeURIComponent(String(str)), out = [];\n"
+            + "      for (var i = 0; i < enc.length; i++) {\n"
+            + "        if (enc.charAt(i) === '%') { out.push(parseInt(enc.substr(i + 1, 2), 16)); i += 2; }\n"
+            + "        else out.push(enc.charCodeAt(i));\n"
+            + "      }\n"
+            + "      return new Uint8Array(out);\n"
+            + "    };\n"
+            + "  }\n"
+            + "  if (typeof g.TextDecoder === 'undefined') {\n"
+            + "    g.TextDecoder = function() {};\n"
+            + "    g.TextDecoder.prototype.decode = function(u) {\n"
+            + "      var s = '';\n"
+            + "      for (var i = 0; i < u.length; i++) {\n"
+            + "        var b = u[i] & 255;\n"
+            + "        s += '%' + (b < 16 ? '0' : '') + b.toString(16);\n"
+            + "      }\n"
+            + "      try { return decodeURIComponent(s); } catch (_) { return ''; }\n"
+            + "    };\n"
+            + "  }\n"
+            + "  var __xzTimers = Object.create(null), __xzTimerSeq = 0;\n"
+            + "  g.setTimeout = function(fn, ms) {\n"
+            + "    var id = ++__xzTimerSeq; __xzTimers[id] = fn;\n"
+            + "    try { _xzNative.setTimer(id, Number(ms) || 0); } catch (_) {}\n"
+            + "    return id;\n"
+            + "  };\n"
+            + "  g.clearTimeout = function(id) {\n"
+            + "    delete __xzTimers[id];\n"
+            + "    try { _xzNative.clearTimer(Number(id) || 0); } catch (_) {}\n"
+            + "  };\n"
+            + "  g.__xzTimerFire = function(id) {\n"
+            + "    var fn = __xzTimers[id]; delete __xzTimers[id];\n"
+            + "    if (typeof fn === 'function') fn();\n"
+            + "  };\n"
+            + "})();\n";
 
     private String executeHttp(String reqId, String reqJson, HttpControl ctrl) {
         try {
@@ -1187,13 +1237,7 @@ public final class LxScriptEngine {
         }
     }
 
-    /** Babel 7 standalone（ES2017 → 任意目标语法降级），供旧版系统 WebView 编译现代 JS 音源脚本。 */
-    static final String BABEL_ASSET = "lx/babel.min.js";
-
-    /**
-     * 旧系统 WebView（例如 Android 8.1 自带 Chromium 61）缺少的 ES2018+ 运行时 API 垫片。
-     * 必须放在 Babel 脚本之前执行；Babel 本身与转换后的脚本都可能用到这些方法。
-     */
+    /** QuickJS 运行时 API 垫片（为缺失的 ES2018+ 方法提供兜底，正常路径下无需 Babel）。 */
     static final String HOST_POLYFILLS = "(function(){\n"
             + "  if (typeof window.globalThis === 'undefined') { window.globalThis = window; }\n"
             + "  if (typeof Object.hasOwn !== 'function') {\n"
@@ -1287,39 +1331,7 @@ public final class LxScriptEngine {
             + "  }\n"
             + "})();\n";
 
-    /** 拼装隐藏 WebView 的页面：垫片 → Babel → 洛雪运行宿主。 */
-    private String buildHostHtml() {
-        String babel = "";
-        InputStream in = null;
-        try {
-            in = appCtx.getAssets().open(BABEL_ASSET);
-            ByteArrayOutputStream bos = new ByteArrayOutputStream(3 * 1024 * 1024);
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                bos.write(buf, 0, n);
-            }
-            babel = new String(bos.toByteArray(), StandardCharsets.UTF_8);
-        } catch (Throwable t) {
-            Logs.w(TAG, "load Babel transpiler failed", t);
-        } finally {
-            if (in != null) {
-                try {
-                    in.close();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        return "<!DOCTYPE html><html><head><meta charset='utf-8'></head><body><script>\n"
-                + HOST_POLYFILLS
-                + "\n</script><script>\n"
-                + babel
-                + "\n</script><script>\n"
-                + HOST_JS
-                + "\n</script></body></html>";
-    }
-
-    /** 注入到隐藏 WebView 中的最小洛雪自定义源运行宿主与 Promise/globalThis/Buffer 兼容层。 */
+    /** 注入到 QuickJS 中的最小洛雪自定义源运行宿主与 Promise/globalThis/Buffer 兼容层。 */
     static final String HOST_JS = "(function(){\n"
             + "  var g = (typeof globalThis !== 'undefined') ? globalThis : window;\n"
             + "  if (typeof globalThis === 'undefined') { window.globalThis = g; }\n"
@@ -1561,42 +1573,13 @@ public final class LxScriptEngine {
             + "  }\n"
             + "  var sharedLx = makeSharedLx();\n"
             + "  g.lx = window.lx = sharedLx;\n"
-            + "  function getOrLoadScript(key, ver, codeB64, meta, compiledB64) {\n"
+            + "  function getOrLoadScript(key, ver, codeB64, meta) {\n"
             + "    var cur = scriptCache[key];\n"
             + "    if (cur && cur.version === ver && cur.state.handler) return cur.state;\n"
             + "    var rawCode = bytesToUtf8(b64ToBytes(codeB64));\n"
-            + "    var code = rawCode;\n"
-            + "    var compiled = null;\n"
             + "    var __t0 = Date.now();\n"
-            + "    var __cacheHit = false;\n"
-            + "    if (compiledB64) {\n"
-            + "      try { compiled = new Function('lx', bytesToUtf8(b64ToBytes(compiledB64))); __cacheHit = true; } catch (_) { compiled = null; }\n"
-            + "    }\n"
-            + "    if (!compiled) {\n"
-            + "      try {\n"
-            + "        compiled = new Function('lx', code);\n"
-            + "      } catch (firstErr) {\n"
-            + "        // Android 8.1 自带 Chromium 61：?. / ?? 等 ES2020 语法会直接报 Unexpected token .，\n"
-            + "        // 用随包内置的 Babel standalone 按 chrome 61 目标降级后重编译。\n"
-            + "        if (window.Babel && typeof window.Babel.transform === 'function') {\n"
-            + "          try {\n"
-            + "            code = window.Babel.transform(code, {\n"
-            + "              presets: [['env', { targets: { chrome: '61' }, modules: false }]],\n"
-            + "              sourceType: 'script',\n"
-            + "              comments: false,\n"
-            + "              compact: false\n"
-            + "            }).code;\n"
-            + "            compiled = new Function('lx', code);\n"
-            + "            try { _xzNative.cacheCompiledScript(key, ver, bytesToB64(utf8ToBytes(code))); } catch (_) {}\n"
-            + "          } catch (babelErr) {\n"
-            + "            throw new Error((babelErr && babelErr.message) ? babelErr.message : String(babelErr || firstErr.message));\n"
-            + "          }\n"
-            + "        } else {\n"
-            + "          throw firstErr;\n"
-            + "        }\n"
-            + "      }\n"
-            + "    }\n"
-            + "    try { _xzNative.logTiming('lx script ' + key + ' ' + (__cacheHit ? 'from-cache' : 'compiled') + ' ' + (Date.now() - __t0) + 'ms'); } catch (_) {}\n"
+            + "    var compiled = new Function('lx', rawCode);\n"
+            + "    try { _xzNative.logTiming('lx script ' + key + ' compiled ' + (Date.now() - __t0) + 'ms (QuickJS)'); } catch (_) {}\n"
             + "    meta = meta || {};\n"
             + "    var state = { handler: null, inited: false, initedData: null, updateAlert: null, waiters: [] };\n"
             + "    var localLx = {\n"
@@ -1713,7 +1696,7 @@ public final class LxScriptEngine {
             + "      }\n"
             + "      var __resolveStart = Date.now();\n"
             + "      try {\n"
-            + "        var st = getOrLoadScript(p.scriptKey, p.version, p.codeB64, p.meta, p.compiledB64);\n"
+            + "        var st = getOrLoadScript(p.scriptKey, p.version, p.codeB64, p.meta);\n"
             + "        // 计时从脚本编译/转译完成后开始，避免旧设备上首次 Babel 转译吃掉请求超时\n"
             + "        timer = setTimeout(function() {\n"
             + "          reply({ ok: false, msg: 'JS 脚本请求超时' });\n"

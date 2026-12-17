@@ -356,14 +356,21 @@ public final class XiaozhiAudio {
                 continue;
             }
             boolean fireFirst = false;
+            AudioTrack t;
             synchronized (lock) {
-                AudioTrack t = track;
+                t = track;
                 if (!playing || t == null) {
                     continue;
                 }
-                try {
-                    // write 是阻塞的，天然按 60 ms 一包节流；stopPlayback 的 pause/flush 会让它立刻返回
-                    int written = t.write(pcmOut, 0, samples);
+            }
+            // 阻塞 write 不持有 lock：主线程 stopPlayback() 只需暂停/清空缓冲就能立刻打断它，
+            // 不能反过来等 write 释放锁（缓冲满时最多卡满一整个 32KB 缓冲，低端机更久）。
+            try {
+                int written = t.write(pcmOut, 0, samples);
+                synchronized (lock) {
+                    if (!playing || t != track) {
+                        continue;
+                    }
                     if (written > 0) {
                         framesWritten += written;
                     }
@@ -371,11 +378,15 @@ public final class XiaozhiAudio {
                         wroteAny = true;
                         fireFirst = true;
                     }
-                } catch (Throwable e) {
-                    Logs.w(TAG, "track.write failed", e);
-                    playing = false;
-                    break;
                 }
+            } catch (Throwable e) {
+                synchronized (lock) {
+                    if (t == track) {
+                        playing = false;
+                    }
+                }
+                Logs.w(TAG, "track.write failed", e);
+                break;
             }
             if (fireFirst) {
                 OnFirstAudio cb = onFirstAudio;

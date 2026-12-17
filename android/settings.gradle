@@ -3,7 +3,7 @@ pluginManagement {
 }
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
-    repositories { google(); mavenCentral() }
+    repositories { google(); mavenCentral(); flatDir { dirs "$rootDir/app/libs" } }
 }
 rootProject.name = 'XiaoZhiSpeaker'
 include ':app'
