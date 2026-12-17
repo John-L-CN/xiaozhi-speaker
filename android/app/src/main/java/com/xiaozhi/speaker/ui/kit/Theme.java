@@ -19,7 +19,7 @@ public final class Theme {
     private Theme() {
     }
 
-    private static volatile boolean dark = true;
+    private static volatile boolean dark = false;
 
     // ---- 颜色令牌（随主题实时切换） ----
     public static int BG = 0xFF000000;
@@ -47,6 +47,11 @@ public final class Theme {
     public static int PURPLE = 0xFFBF5AF2;
     public static int YELLOW = 0xFFFFD60A;
 
+    static {
+        // 默认必须是浅色：即使某些视图在 Theme.apply 之前被构造，也不会先画出深色一帧。
+        applyLight();
+    }
+
     // ---- 尺寸（dp） ----
     public static final float R_CARD = 16f;
     public static final float R_SHEET = 24f;
@@ -72,7 +77,7 @@ public final class Theme {
     private static float scaled = -1f;
 
     public static void apply(Context c) {
-        String theme = c == null ? "dark" : Prefs.getString(c, "ui.theme", "dark");
+        String theme = c == null ? "light" : Prefs.getString(c, "ui.theme", "light");
         if ("light".equals(theme)) {
             applyLight();
         } else {

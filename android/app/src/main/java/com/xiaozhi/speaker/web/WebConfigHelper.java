@@ -168,9 +168,9 @@ public final class WebConfigHelper {
                 ui.put("clockStyle", cs);
             }
             if (ui.has("theme")) {
-                String th = ui.optString("theme", "dark");
+                String th = ui.optString("theme", "light");
                 if (!"dark".equals(th) && !"light".equals(th)) {
-                    th = "dark";
+                    th = "light";
                 }
                 ui.put("theme", th);
             }

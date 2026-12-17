@@ -43,7 +43,7 @@ public final class Prefs {
             + "\"weather\":{\"city\":\"北京\",\"lat\":39.9042,\"lon\":116.4074,\"refreshMin\":30,\"unit\":\"c\"},"
             + "\"ui\":{\"subtitles\":true,\"captionLines\":6,\"clock24h\":true,\"brightness\":0.85,"
             + "\"clockScale\":1.0,\"clockAlign\":\"center\",\"clockOffsetY\":0,\"autoHideMs\":5000,"
-            + "\"nightDim\":true,\"keepScreenOn\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\",\"theme\":\"dark\",\"siriEffects\":true},"
+            + "\"nightDim\":true,\"keepScreenOn\":true,\"screenOffMin\":0,\"clockStyle\":\"hero\",\"theme\":\"light\",\"siriEffects\":true},"
             + "\"album\":{\"enabled\":true,\"mode\":\"video\",\"htmlSource\":\"builtin://starry_night\",\"videoSource\":\"builtin://default_loop\",\"folder\":\"\","
             + "\"scaleMode\":\"cover\",\"transition\":\"fade\",\"motion\":\"ken_burns\",\"intervalSec\":20,\"shuffle\":true,"
             + "\"kenBurns\":true,\"dim\":0.22},"
@@ -195,7 +195,7 @@ public final class Prefs {
                 }
                 JSONObject u = cfg.optJSONObject("ui");
                 if (u != null && u.optString("theme", "").length() == 0) {
-                    u.put("theme", "dark");
+                    u.put("theme", "light");
                 }
             }
             if (mig < 4) {

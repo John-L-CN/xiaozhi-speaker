@@ -157,6 +157,16 @@ public class WebConfigHelperTest {
     }
 
     @Test
+    public void invalidThemeFallsBackToLightAndExplicitDarkIsKept() throws Exception {
+        JSONObject bad = new JSONObject().put("ui", new JSONObject().put("theme", "bogus"));
+        assertEquals("light", WebConfigHelper.sanitizePatch(bad, new JSONObject())
+                .getJSONObject("ui").getString("theme"));
+        JSONObject dark = new JSONObject().put("ui", new JSONObject().put("theme", "dark"));
+        assertEquals("dark", WebConfigHelper.sanitizePatch(dark, new JSONObject())
+                .getJSONObject("ui").getString("theme"));
+    }
+
+    @Test
     public void sanitizesAutoGainKeepScreenOnAndAlbumScaleEffects() throws Exception {
         JSONObject patch = new JSONObject()
                 .put("audio", new JSONObject().put("autoGain", false))
