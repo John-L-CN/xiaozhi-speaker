@@ -1,6 +1,7 @@
 package com.xiaozhi.speaker.ui.settings;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.os.Build;
 import android.os.Bundle;
@@ -9,15 +10,22 @@ import android.os.Looper;
 import android.widget.TextView;
 
 import com.xiaozhi.speaker.core.CoreBridge;
+import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.ui.kit.IconDraw;
+import com.xiaozhi.speaker.ui.kit.IOSSwitch;
 import com.xiaozhi.speaker.ui.kit.SettingsPage;
 import com.xiaozhi.speaker.ui.kit.SettingsRow;
 import com.xiaozhi.speaker.ui.kit.SettingsSection;
 import com.xiaozhi.speaker.ui.kit.Theme;
+import com.xiaozhi.speaker.ui.kit.Toast2;
 import com.xiaozhi.speaker.ui.kit.Ui;
+import com.xiaozhi.speaker.update.UpdateManager;
 
 import org.json.JSONObject;
 
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -32,6 +40,10 @@ public class AboutActivity extends Activity {
 
     private SettingsRow coreRow;
     private SettingsRow templatesRow;
+    private SettingsRow updateStatusRow;
+    private SettingsRow updateActionRow;
+    private UpdateManager.Listener updateListener;
+    private boolean autoInstallRequested;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -42,9 +54,21 @@ public class AboutActivity extends Activity {
         setContentView(page);
 
         buildVersion();
+        buildUpdates();
         buildDevice();
         buildPrivacy();
         buildLicense();
+
+        updateListener = new UpdateManager.Listener() {
+            @Override
+            public void onUpdateChanged(UpdateManager.State state) {
+                renderUpdateState(state);
+            }
+        };
+        UpdateManager.get(this).addListener(updateListener);
+        renderUpdateState(UpdateManager.get(this).getState());
+        autoInstallRequested = getIntent() != null
+                && getIntent().getBooleanExtra("from_update", false);
 
         page.note("本地仅跑轻量 3 组唤醒词检测与 VAD，日常唤醒不上传音频；对话识别与回复由小智 AI 云端负责。");
 
@@ -119,7 +143,37 @@ public class AboutActivity extends Activity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        autoInstallRequested = intent != null
+                && intent.getBooleanExtra("from_update", false);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        String msg = UpdateManager.get(this).resumePendingInstall();
+        if (msg != null) {
+            Toast2.show(this, msg);
+        }
+        if (autoInstallRequested) {
+            autoInstallRequested = false;
+            if (UpdateManager.get(this).getState().downloaded) {
+                msg = UpdateManager.get(this).installDownloaded();
+                if (msg != null) {
+                    Toast2.show(this, msg);
+                }
+            }
+        }
+        renderUpdateState(UpdateManager.get(this).getState());
+    }
+
+    @Override
     protected void onDestroy() {
+        if (updateListener != null) {
+            UpdateManager.get(this).removeListener(updateListener);
+        }
         bg.shutdownNow();
         super.onDestroy();
     }
@@ -131,6 +185,105 @@ public class AboutActivity extends Activity {
         coreRow.value("读取中…");
         templatesRow = sec.row(IconDraw.SPEAKER, "唤醒模板", "已录制的唤醒词数量", false);
         templatesRow.value("读取中…");
+    }
+
+    private void buildUpdates() {
+        SettingsSection sec = page.section("软件更新");
+        sec.switchRow(IconDraw.CLOUD, "自动更新",
+                "启动时通过 GitHub 国内镜像同步 Release，自动下载新版并提示安装",
+                Prefs.getBool(this, "update.enabled", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(AboutActivity.this, "update.enabled", checked);
+                        if (checked) {
+                            UpdateManager.get(AboutActivity.this).autoCheck();
+                        }
+                        Toast2.show(AboutActivity.this,
+                                checked ? "已开启自动更新" : "已关闭自动更新");
+                    }
+                });
+
+        updateStatusRow = sec.row(IconDraw.INFO, "更新状态", "尚未检查更新", false);
+        updateActionRow = sec.row(IconDraw.BOLT, "检查更新",
+                "从 GitHub 最新 Release 同步并下载适配本机的 APK", false);
+        updateActionRow.value("检查");
+        Ui.clickable(updateActionRow, new Runnable() {
+            @Override
+            public void run() {
+                onUpdateAction();
+            }
+        });
+        page.note("更新元数据与安装包优先走 gh-proxy.com，失败时依次回退 ghfast.top、ghproxy.net 与 GitHub 源站。"
+                + "下载完成后会校验 SHA-256、包名、版本号与签名，最终安装仍需在系统弹窗中确认。");
+    }
+
+    private void onUpdateAction() {
+        UpdateManager m = UpdateManager.get(this);
+        UpdateManager.State s = m.getState();
+        if (s.downloaded) {
+            String msg = m.installDownloaded();
+            if (msg != null) {
+                Toast2.show(this, msg);
+            }
+            renderUpdateState(m.getState());
+        } else if (!s.checking && !s.downloading) {
+            m.checkNow();
+        }
+    }
+
+    private void renderUpdateState(UpdateManager.State s) {
+        if (updateStatusRow == null || updateActionRow == null || s == null) {
+            return;
+        }
+        String detail = s.message == null ? "尚未检查更新" : s.message;
+        if (s.downloading && s.totalBytes > 0L) {
+            detail = detail + " · " + bytes(s.downloadedBytes) + " / " + bytes(s.totalBytes);
+        }
+        if (s.error != null) {
+            detail = s.downloaded ? detail + "\n" + s.error : s.error;
+        }
+        updateStatusRow.subtitle(detail);
+        updateStatusRow.value(s.lastChecked > 0L ? formatTime(s.lastChecked) : "");
+
+        if (s.checking) {
+            updateActionRow.title("检查更新");
+            updateActionRow.subtitle(s.mirror == null
+                    ? "正在通过国内镜像同步 GitHub Release…"
+                    : "正在通过 " + s.mirror + " 同步 GitHub Release…");
+            updateActionRow.value("检查中…");
+        } else if (s.downloading) {
+            updateActionRow.title("下载更新");
+            updateActionRow.subtitle(s.info == null ? "正在下载安装包…"
+                    : "v" + s.info.version + " · 来自 " + (s.mirror == null ? "国内镜像" : s.mirror));
+            updateActionRow.value(s.progress > 0 ? s.progress + "%" : "下载中…");
+        } else if (s.downloaded && s.info != null) {
+            updateActionRow.title("安装新版本");
+            updateActionRow.subtitle("v" + s.info.version + " · 点击打开系统安装器");
+            updateActionRow.value("安装");
+        } else if (s.info != null && s.updateAvailable) {
+            updateActionRow.title("重试更新");
+            updateActionRow.subtitle("发现 v" + s.info.version + "，点击重新同步并下载");
+            updateActionRow.value("重试");
+        } else {
+            updateActionRow.title("检查更新");
+            updateActionRow.subtitle("从 GitHub 最新 Release 同步并下载适配本机的 APK");
+            updateActionRow.value("检查");
+        }
+    }
+
+    private static String bytes(long n) {
+        if (n < 1024L) {
+            return n + " B";
+        }
+        double kb = n / 1024.0;
+        if (kb < 1024.0) {
+            return String.format(Locale.US, "%.0f KB", kb);
+        }
+        return String.format(Locale.US, "%.1f MB", kb / 1024.0);
+    }
+
+    private static String formatTime(long ms) {
+        return new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(ms));
     }
 
     private String appVersion() {

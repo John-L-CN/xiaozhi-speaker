@@ -59,6 +59,7 @@
     "asrMode": "cloud",
     "allowPhoto": false
   },
+  "update": { "enabled": true },
   "web": {
     "enabled": true,
     "port": 8080,
@@ -126,6 +127,14 @@
 `enabled` 打开后，识别文本先过本地意图解析（`rust/core/src/skills.rs`），命中就直接执行、
 不走云端，零延迟且断网可用：倒计时/取消倒计时/设闹钟/播放暂停切歌/音量增减与静音/报时/日期/天气/查询 Web 后台地址/停止。
 未命中才交给云端对话。
+
+### 自动更新（`update`）
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 启动时经 GitHub 国内镜像检查最新 Release 并自动下载新版；由 Android `UpdateManager` 消费，Rust 仅保留字段 |
+
+关闭后不再后台检查或自动重试；「设置 → 关于与自检 → 软件更新」里的手动检查仍可用。详见 [`UPDATE.md`](UPDATE.md)。
 
 ### Web 后台管理（`web`）
 

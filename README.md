@@ -25,6 +25,7 @@
 | AI 拍照 | **小智 AI 视觉扩展**：设置页打开「允许 AI 拍照」并授权相机后，模型可调用 `self.camera.take_photo` 拍一张 JPEG 上传到网关下发的视觉地址换回文字描述；默认关闭、不落盘 |
 | Web 后台管理 | **无屏/无触摸设备专用**：内置局域网 HTTP/1.1 管理服务（默认 `8080` 端口、支持 mDNS `xiaozhi-speaker` 与可选 PIN 密码），手机/电脑浏览器可设置全部参数、查看激活码与实时字幕、上传相册、编辑 10 种闹钟规则及导出备份；也可说「后台地址是什么」语音播报 IP |
 | 运行日志 | Web 后台「运行日志」页实时查看/过滤设备日志（内存 3000 条环 + 512 KB 滚动落盘），可一键导出 **TXT 报告**或 **ZIP 诊断包**（设备信息、运行状态、脱敏配置、核心事件流、线程堆栈、logcat 尽力采集）；崩溃堆栈自动落盘，无需插线抓 `adb logcat` |
+| 自动更新 | 启动时经 **GitHub 国内镜像**同步最新 Release（每日最多一次），按设备 ABI 自动挑选并下载 APK，校验 SHA-256 / 包名 / 版本号 / 签名后发出安装提醒；可在「设置 → 关于与自检 → 软件更新」关闭自动更新、手动检查或立即安装 |
 
 ## 界面
 
@@ -41,6 +42,15 @@
 | ![ring](docs/screenshots/10-ring.png) | ![network](docs/screenshots/12-network.png) | ![display](docs/screenshots/13-display.png) |
 
 更多见 [`docs/screenshots/`](docs/screenshots/)，验证过程与实测结论见 [`docs/QA.md`](docs/QA.md)。
+
+## 自动更新
+
+- **同步来源**：`https://api.github.com/repos/John-L-CN/xiaozhi-speaker/releases/latest`，优先走 GitHub 国内加速镜像 `gh-proxy.com`，失败依次回退 `ghfast.top`、`ghproxy.net` 与 GitHub 源站；安装包下载也按同样顺序切换，支持断点续传。
+- **自动流程**：应用进程启动时检查一次，常驻进程每 6 小时唤醒一次节流器；24 小时内最多联网检查一次。发现比当前 `versionName` 更新的正式 Release 后，按 `Build.SUPPORTED_ABIS` 顺序选择对应 APK，找不到专属包时回退 `universal`；下载完成后发通知，点击进入「关于与自检 → 软件更新」安装。
+- **校验**：Release 资产带 `sha256:` 摘要时先核对 SHA-256，再用系统 PackageManager 核对包名、`versionCode` 必须大于当前版本、签名证书必须与当前安装包一致；任何一步失败都会删除坏包并报错。
+- **系统限制**：Android 8.0+ 首次安装需在系统设置里允许本应用「安装未知应用」，之后仍会弹出系统安装确认框；普通应用没有静默安装权限。
+- **关闭与手动检查**：「设置 → 关于与自检 → 软件更新」可关闭自动更新；关闭后不再后台检查/重试，但手动「检查更新」仍可用。调试版（包名带 `.debug`）只手动检查，不会自动覆盖正式版。
+- **安装包留存**：下载到应用私有目录 `files/updates/`，只保留当前待安装的一个版本；装完新版本后旧包自动清理。更新日志/失败原因统一写入 `XZUpdate` TAG，可在运行日志中排查。
 
 ## 排障：导出运行日志
 

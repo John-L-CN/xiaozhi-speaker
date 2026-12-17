@@ -22,7 +22,15 @@ pub struct Config {
     pub book: BookConfig,
     pub skills: SkillsCfg,
     pub xiaozhi: XiaozhiCfg,
+    /// Android 端自动更新开关（由 Java UpdateManager 读取；Rust 只负责保留字段）
+    pub update: UpdateCfg,
     pub web: WebCfg,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdateCfg {
+    pub enabled: bool,
 }
 
 /// 内置局域网 Web 后台管理配置。
@@ -203,6 +211,12 @@ impl Default for SkillsCfg {
     }
 }
 
+impl Default for UpdateCfg {
+    fn default() -> Self {
+        UpdateCfg { enabled: true }
+    }
+}
+
 impl Default for WebCfg {
     fn default() -> Self {
         WebCfg {
@@ -230,6 +244,7 @@ impl Default for Config {
             book: BookConfig::default(),
             skills: SkillsCfg::default(),
             xiaozhi: XiaozhiCfg::default(),
+            update: UpdateCfg::default(),
             web: WebCfg::default(),
         }
     }
@@ -440,6 +455,7 @@ mod tests {
         assert_eq!(c2.web.port, 8080);
         assert!(c2.web.pin.is_empty());
         assert!(c2.web.show_hint);
+        assert!(c2.update.enabled);
     }
 
     #[test]
