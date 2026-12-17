@@ -222,6 +222,14 @@ pub struct AudioPath {
     pub rec: Vec<f32>,
     preroll: VecDeque<f32>,
     pub had_speech: bool,
+    /// 独立于 VAD 内部噪声底的「真实环境底噪」：VAD 在持续高环境声时会把噪声底冻结在
+    /// 旧值（本机增益后底噪约 -30dBFS，冷启动时 VAD 初值却是 -56），于是永久判「说话中」。
+    /// 睡眠与追问保护期用本基线，聆听时用它判断人声开口 / 静音收尾。
+    ambient_db: f32,
+    ambient_ready: bool,
+    listen_ambient_db: f32,
+    /// 本轮聆听中连续低于「人声门槛」的毫秒数（替代 VAD silent_ms 做说完判定）
+    voice_idle_ms: u32,
     listen_deadline: u64,
     pub followup_deadline: u64,
     followup_guard_until_ms: u64,
@@ -287,6 +295,10 @@ impl AudioPath {
             rec: Vec::new(),
             preroll: VecDeque::new(),
             had_speech: false,
+            ambient_db: -60.0,
+            ambient_ready: false,
+            listen_ambient_db: -60.0,
+            voice_idle_ms: 0,
             listen_deadline: 0,
             followup_deadline: 0,
             followup_guard_until_ms: 0,
@@ -411,6 +423,10 @@ impl AudioPath {
 
         match self.state {
             State::Sleep => {
+                // 睡眠期标定环境底噪（独立于 VAD 内部噪声底，后者在环境声持续高于
+                // 初值时会被冻结成旧值，导致 VAD 永久判语音、追问窗口自说自话）。
+                // 向上只给极慢的跟随速度：唤醒词/说话不能把底噪抬上去。
+                self.track_ambient_quiet(vf.rms_db, 0.08);
                 self.preroll.push_back(vf.rms_db);
                 while self.preroll.len() > PRE_ROLL_FRAMES {
                     self.preroll.pop_front();
@@ -449,11 +465,20 @@ impl AudioPath {
                     self.flush_preroll();
                 }
                 self.rec.extend_from_slice(frame);
-                if vf.is_speech {
+                // 用自己标定的环境底噪判断「真人开口」，不再依赖可能被冻结的 VAD 噪声底；
+                // 噪声帧不让 had_speech 置真，否则 8s 无语音超时永远不会触发、噪声录满 12s 上送。
+                let voiced = self.ambient_ready && vf.rms_db > self.listen_ambient_db + 6.0;
+                let frame_ms = (frame.len() * 1000 / SR as usize).max(1) as u32;
+                if voiced {
                     self.had_speech = true;
+                    self.voice_idle_ms = 0;
+                } else {
+                    self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
                 }
                 let elapsed_ms = (self.rec.len() * 1000 / SR as usize) as u32;
-                let end_by_silence = self.had_speech && vf.silent_ms >= END_SILENCE_MS && elapsed_ms > 500;
+                let end_by_silence = self.had_speech
+                    && self.voice_idle_ms >= END_SILENCE_MS
+                    && elapsed_ms > 500;
                 if end_by_silence || elapsed_ms >= MAX_UTTERANCE_MS {
                     self.finalize_utterance(shared, tx, now);
                 } else if !self.had_speech && now > self.listen_deadline {
@@ -472,15 +497,28 @@ impl AudioPath {
                 }
             }
             State::Followup => {
+                // 保护期与没达到开口门槛的帧都用来快速跟踪当前真实环境底噪；
+                // 追问开口判断用自己标定的 ambient_db，不依赖可能被冻结在旧值的 VAD noise_db。
                 if now < self.followup_guard_until_ms {
+                    self.track_ambient(vf.rms_db, 0.25);
                     return;
                 }
-                if vf.is_speech && vf.speech_ms >= 200 {
+                let strong_speech = self.ambient_ready
+                    && vf.is_speech
+                    && vf.speech_ms >= 200
+                    && vf.rms_db > self.ambient_db + 8.0;
+                if strong_speech {
                     self.begin_listen(shared, now, false, 0);
                     self.rec.extend_from_slice(frame);
                     self.had_speech = true;
-                } else if now > self.followup_deadline {
-                    self.set_state(shared, State::Sleep);
+                } else {
+                    self.track_ambient(vf.rms_db, 0.03);
+                    if now > self.followup_deadline {
+                        self.rec.clear();
+                        self.had_speech = false;
+                        self.vad.clear_speech();
+                        self.set_state(shared, State::Sleep);
+                    }
                 }
             }
             State::Speaking => {
@@ -512,6 +550,27 @@ impl AudioPath {
                     self.set_state(shared, State::Sleep);
                 }
             }
+        }
+    }
+
+    fn track_ambient(&mut self, rms_db: f32, alpha: f32) {
+        if !self.ambient_ready {
+            self.ambient_db = rms_db;
+            self.ambient_ready = true;
+        } else {
+            self.ambient_db += alpha * (rms_db - self.ambient_db);
+        }
+    }
+
+    /// 睡眠/待机用：环境变安静时快速跟随，变吵时只极慢上移，避免把唤醒词/偶发声响算进底噪。
+    fn track_ambient_quiet(&mut self, rms_db: f32, alpha_down: f32) {
+        if !self.ambient_ready {
+            self.ambient_db = rms_db;
+            self.ambient_ready = true;
+        } else if rms_db <= self.ambient_db {
+            self.ambient_db += alpha_down * (rms_db - self.ambient_db);
+        } else {
+            self.ambient_db += 0.0005 * (rms_db - self.ambient_db);
         }
     }
 
@@ -695,6 +754,8 @@ impl AudioPath {
     fn begin_listen(&mut self, shared: &Shared, now: u64, from_wake: bool, guard_ms: u64) {
         self.rec.clear();
         self.had_speech = false;
+        self.voice_idle_ms = 0;
+        self.listen_ambient_db = if self.ambient_ready { self.ambient_db } else { self.vad.noise_db() };
         self.server_ended_turn = false;
         self.end_after_playback = false;
         self.vad.clear_speech();

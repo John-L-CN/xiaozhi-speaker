@@ -314,13 +314,14 @@ public class XiaozhiSettingsActivity extends Activity {
     private void buildDialog() {
         SettingsSection sec = page.section("对话");
         final SettingsSection dialogSec = sec;
-        dialogSec.switchRow(IconDraw.INTERRUPT, "连续对话", "回答结束后继续等你追问，不用每次喊唤醒词",
+        dialogSec.switchRow(IconDraw.INTERRUPT, "实时对话",
+                "开启：回答结束进入聆听等你说；关闭：回答结束退出聆听，需再次唤醒",
                 Prefs.getBool(this, "dialog.continuous", true), new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {
                         Prefs.setBool(XiaozhiSettingsActivity.this, "dialog.continuous", checked);
                         Toast2.show(XiaozhiSettingsActivity.this,
-                                checked ? "连续对话已开启" : "连续对话已关闭");
+                                checked ? "实时对话已开启" : "实时对话已关闭");
                     }
                 });
 
