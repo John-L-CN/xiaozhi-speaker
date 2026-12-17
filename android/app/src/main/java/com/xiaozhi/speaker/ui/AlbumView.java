@@ -831,7 +831,10 @@ public class AlbumView extends FrameLayout {
             videoSurface = s;
             mp.setSurface(s);
             mp.setVolume(0f, 0f);
-            mp.setLooping(loop);
+            // 不用 MediaPlayer 自带循环：部分设备的 AWPlayer 在 EOS 后内部 restart 会报
+            // "invalid start() call" 并停在最后一帧（播完一遍就静止）。统一关闭框架循环，
+            // 由下面的 OnCompletionListener 播完后重建 MediaPlayer 继续循环。
+            mp.setLooping(false);
             mp.setOnVideoSizeChangedListener(new MediaPlayer.OnVideoSizeChangedListener() {
                 @Override
                 public void onVideoSizeChanged(MediaPlayer player, int width, int height) {
@@ -863,8 +866,22 @@ public class AlbumView extends FrameLayout {
             });
             mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
                 @Override
-                public void onCompletion(MediaPlayer player) {
-                    if (g != videoGen || loop || released || !resumed) {
+                public void onCompletion(final MediaPlayer player) {
+                    if (g != videoGen || released || !resumed) {
+                        return;
+                    }
+                    if (loop) {
+                        // 单条目循环：本机 AWPlayer 在 complete 状态调 start()/seekTo()+start() 都会报
+                        // invalid start() call 并停在最后一帧（且 Java 侧不抛异常，无法靠 catch 兜底）。
+                        // 唯一可靠的做法是播完后重建 MediaPlayer 从 0 开始播放。
+                        ui.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (g == videoGen && !released && resumed) {
+                                    startVideoPlayback(uri, true);
+                                }
+                            }
+                        });
                         return;
                     }
                     if (playlist.size() > 1) {
