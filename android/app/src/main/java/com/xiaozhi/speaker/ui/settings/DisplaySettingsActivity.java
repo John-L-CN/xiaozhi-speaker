@@ -75,7 +75,7 @@ public class DisplaySettingsActivity extends Activity {
 
     private void buildThemeSection() {
         SettingsSection sec = page.section("外观主题");
-        String cur = Prefs.getString(this, "ui.theme", "dark");
+        String cur = Prefs.getString(this, "ui.theme", "light");
         int idx = "light".equals(cur) ? 1 : 0;
         sec.segmentRow(IconDraw.SUN, "界面风格",
                 new String[]{"深色（护眼）", "浅色（高对比）"}, idx,
@@ -83,7 +83,7 @@ public class DisplaySettingsActivity extends Activity {
                     @Override
                     public void onSelect(int index) {
                         String next = index == 1 ? "light" : "dark";
-                        if (next.equals(Prefs.getString(DisplaySettingsActivity.this, "ui.theme", "dark"))) {
+                        if (next.equals(Prefs.getString(DisplaySettingsActivity.this, "ui.theme", "light"))) {
                             return;
                         }
                         Prefs.setString(DisplaySettingsActivity.this, "ui.theme", next);

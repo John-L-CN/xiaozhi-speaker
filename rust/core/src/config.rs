@@ -357,7 +357,7 @@ impl Default for UiCfg {
             keep_screen_on: true,
             screen_off_min: 0,
             clock_style: "hero".to_string(),
-            theme: "dark".to_string(),
+            theme: "light".to_string(),
             siri_effects: true,
         }
     }
@@ -465,6 +465,7 @@ mod tests {
         assert_eq!(c.dialog.barge_in, "any");
         assert!(c.dialog.continuous);
         assert_eq!(c.weather.city, "北京");
+        assert_eq!(c.ui.theme, "light");
         assert_eq!(c.web.port, 9090);
         assert_eq!(c.web.pin, "1234");
         assert!(c.web.enabled);

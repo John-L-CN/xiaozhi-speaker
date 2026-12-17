@@ -29,6 +29,7 @@ import android.widget.TextView;
 
 import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.service.MusicPlayer;
+import com.xiaozhi.speaker.service.SkillRouter;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.ui.alarm.AlarmListActivity;
 import com.xiaozhi.speaker.ui.kit.SoftCard;
@@ -174,6 +175,7 @@ public class HomeActivity extends Activity {
     private boolean receiverOn;
     private String orbState = StatusOrb.SLEEP;
     private boolean appliedDark;
+    private boolean resumedUi;
     private boolean siriEffectsOn = true;
     private boolean playerPausedHidden;
     private int lastLayoutMode = -1;
@@ -186,7 +188,11 @@ public class HomeActivity extends Activity {
                 public void run() {
                     Theme.apply(HomeActivity.this);
                     if (Theme.isDark() != appliedDark) {
-                        recreate();
+                        // 主页在后台（例如正在设置页里切主题）时先不刷新视图，
+                        // 等 onResume 可见后再原地刷新，避免后台重置坞栏自动隐藏计时。
+                        if (resumedUi) {
+                            applyThemeInPlace();
+                        }
                         return;
                     }
                     applyConfig();
@@ -218,6 +224,12 @@ public class HomeActivity extends Activity {
                 String st = intent.getStringExtra("state");
                 if (st != null) {
                     onState(st);
+                }
+                return;
+            }
+            if (SpeakerService.ACTION_RUNNING.equals(act)) {
+                if (chrome != null) {
+                    syncChrome();
                 }
                 return;
             }
@@ -256,7 +268,10 @@ public class HomeActivity extends Activity {
 
         if (Prefs.serviceOn(this)) {
             SpeakerService.start(this);
-            SpeakerService.command(this, "{\"cmd\":\"weather_refresh\"}");
+            // 只有真正冷启动才主动刷一次天气；主题切换/重建不再触发联网刷新。
+            if (savedInstanceState == null) {
+                SpeakerService.command(this, "{\"cmd\":\"weather_refresh\"}");
+            }
         }
         WebAdminService.sync(this);
         syncWebHint();
@@ -737,7 +752,7 @@ public class HomeActivity extends Activity {
             @Override
             public void run() {
                 Theme.toggle(HomeActivity.this);
-                recreate();
+                applyThemeInPlace();
             }
         });
         chrome.setOnMicToggle(new Runnable() {
@@ -847,7 +862,17 @@ public class HomeActivity extends Activity {
 
         String city = Prefs.getString(this, "weather.city", "北京");
         if (!hasWeather) {
-            weather.showEmpty(city);
+            // Activity 重建（横竖屏/配置变更）时用最近一次天气事件补回画面，避免闪成「--°」。
+            JSONObject cachedWeather = null;
+            try {
+                cachedWeather = SkillRouter.get(this).lastWeather();
+            } catch (Throwable ignored) {
+            }
+            if (cachedWeather != null) {
+                applyWeather(cachedWeather);
+            } else {
+                weather.showEmpty(city);
+            }
         } else {
             weather.setCity(city);
         }
@@ -993,6 +1018,7 @@ public class HomeActivity extends Activity {
         IntentFilter f = new IntentFilter();
         f.addAction(SpeakerService.ACTION_EVENT);
         f.addAction(SpeakerService.ACTION_STATE);
+        f.addAction(SpeakerService.ACTION_RUNNING);
         try {
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(rx, f, Context.RECEIVER_NOT_EXPORTED);
@@ -1058,10 +1084,21 @@ public class HomeActivity extends Activity {
         }
     }
 
+    /**
+     * 刷新底部控制坞。
+     *
+     * <p>麦克风图标的开/关只跟「用户想要的状态」（Prefs.serviceOn）走：stopService
+     * 是异步的，若按钮状态再或上 isRunning()，刚点完关闭时服务还没销毁，按钮会
+     * 一直保持「开」的样子，看起来像点不动。状态圆点另看真实存活状态，由
+     * ACTION_RUNNING 广播在 service onCreate/onDestroy 时刷新。
+     */
     private void syncChrome() {
-        boolean on = Prefs.serviceOn(this) || SpeakerService.isRunning();
-        chrome.setMicOn(on);
-        chrome.setServiceRunning(on);
+        boolean wanted = Prefs.serviceOn(this);
+        boolean running = SpeakerService.isRunning();
+        if (chrome != null) {
+            chrome.setMicOn(wanted);
+            chrome.setServiceRunning(wanted && running);
+        }
     }
 
     private void syncNowPlaying() {
@@ -1161,13 +1198,7 @@ public class HomeActivity extends Activity {
             }
             scheduleCaptionAutoHideIfSleeping();
         } else if ("weather".equals(type)) {
-            if (o != null) {
-                hasWeather = true;
-                weather.setWeather(o.optString("city", ""),
-                        o.optDouble("temp", 0d), o.optInt("code", -1),
-                        o.optDouble("high", 0d), o.optDouble("low", 0d),
-                        o.optString("desc", ""));
-            }
+            applyWeather(o);
         } else if ("error".equals(type)) {
             String msg = o == null ? "" : o.optString("msg", "");
             Toast2.show(this, msg.length() > 0 ? msg : "出错了，稍后再试");
@@ -1181,6 +1212,18 @@ public class HomeActivity extends Activity {
 
     private boolean subtitlesOn() {
         return Prefs.getBool(this, "ui.subtitles", true);
+    }
+
+    /** 把一条 weather 事件（或缓存的最近一次事件）画到右上角天气胶囊。 */
+    private void applyWeather(JSONObject o) {
+        if (o == null || weather == null) {
+            return;
+        }
+        hasWeather = true;
+        weather.setWeather(o.optString("city", ""),
+                o.optDouble("temp", 0d), o.optInt("code", -1),
+                o.optDouble("high", 0d), o.optDouble("low", 0d),
+                o.optString("desc", ""));
     }
 
     private void resetScreenTimer() {
@@ -1213,13 +1256,68 @@ public class HomeActivity extends Activity {
         updateStageLayout(true);
     }
 
+    /**
+     * 原地切换浅/深色主题：不重建 Activity。
+     *
+     * <p>重建会连带重新加载壁纸、重置天气、重启常驻服务并触发一次强制天气刷新，
+     * 之前「点一下深浅色切换才有背景 / 天气被带着刷新」就是这些副作用。这里只
+     * 刷新已有视图的颜色，壁纸、天气与底部坞状态原样保留。
+     */
+    private void applyThemeInPlace() {
+        Theme.apply(this);
+        appliedDark = Theme.isDark();
+        try {
+            getWindow().setBackgroundDrawable(new ColorDrawable(Theme.BG));
+        } catch (Throwable ignored) {
+        }
+        if (root != null) {
+            root.setBackgroundColor(Theme.BG);
+        }
+        if (orb != null) {
+            orb.refreshTheme();
+        }
+        if (weather != null) {
+            weather.refreshTheme();
+        }
+        if (clock != null) {
+            clock.refreshTheme();
+        }
+        if (chrome != null) {
+            chrome.refreshTheme();
+        }
+        if (webHint != null) {
+            webHint.setTextColor(Theme.TEXT_FAINT);
+        }
+        rebuildOverlayForTheme();
+        applyConfig();
+        syncChrome();
+        updateOverlays();
+        Ui.fullscreen(this);
+    }
+
+    /** 引导/权限浮层在构建时缓存了主题色，切主题时整体重建。 */
+    private void rebuildOverlayForTheme() {
+        if (root == null || overlay == null) {
+            return;
+        }
+        root.removeView(overlay);
+        overlay = null;
+        guideCard = null;
+        permCard = null;
+        guideWebHint = null;
+        permWebHint = null;
+        buildOverlay(getResources().getDisplayMetrics().widthPixels);
+        syncWebHint();
+        updateOverlays();
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        resumedUi = true;
         Theme.apply(this);
         if (Theme.isDark() != appliedDark) {
-            recreate();
-            return;
+            applyThemeInPlace();
         }
         Ui.fullscreen(this);
         ui.removeCallbacks(tick);
@@ -1242,6 +1340,7 @@ public class HomeActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        resumedUi = false;
         ui.removeCallbacks(tick);
         ui.removeCallbacks(progressTick);
         ui.removeCallbacks(micDbTick);

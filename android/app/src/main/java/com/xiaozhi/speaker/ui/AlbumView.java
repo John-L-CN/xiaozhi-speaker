@@ -193,6 +193,13 @@ public class AlbumView extends FrameLayout {
             loadPlaylistAsync(true);
         } else {
             applyVisualOptionsInPlace();
+            if (currentKind == 0 && !playlist.isEmpty()) {
+                // 首次进入时若权限弹窗把 Activity 暂停，异步清单会在 paused 状态到达，
+                // advanceNow() 因 !resumed 直接返回；权限授予回来 resume() 时清单已非空、
+                // 来源也标记为已加载，必须在这里补一次展示，否则背景会一直空着。
+                advanceNow();
+                return;
+            }
             if (currentKind == PhotoStore.KIND_HTML && webView != null) {
                 try {
                     webView.onResume();

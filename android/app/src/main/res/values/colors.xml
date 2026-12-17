@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_base">#0B0B0F</color>
+    <color name="bg_base">#F2F2F7</color>
     <color name="bg_elev">#131318</color>
     <color name="card">#1C1C22</color>
     <color name="card_alt">#22222A</color>

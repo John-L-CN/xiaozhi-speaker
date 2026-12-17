@@ -42,6 +42,8 @@ public class SpeakerService extends Service {
     public static final String ACTION_EVENT = "com.xiaozhi.speaker.EVENT";
     /** 状态事件广播：extras "state"（sleep/waked/listening/thinking/speaking/followup）。 */
     public static final String ACTION_STATE = "com.xiaozhi.speaker.STATE";
+    /** 常驻服务存活状态变化（创建/销毁）广播，UI 据此刷新麦克风开关。 */
+    public static final String ACTION_RUNNING = "com.xiaozhi.speaker.RUNNING";
     /** 自检结果广播：extras "json"。 */
     public static final String ACTION_DIAG = "com.xiaozhi.speaker.DIAG";
     /** 内部命令投递：extra "cmd"。 */
@@ -234,6 +236,19 @@ public class SpeakerService extends Service {
         return RUNNING && INSTANCE != null;
     }
 
+    /** 通知界面：常驻服务的存活状态已变化（创建/销毁）。 */
+    private static void broadcastRunning(Context c) {
+        if (c == null) {
+            return;
+        }
+        try {
+            Intent i = new Intent(ACTION_RUNNING).setPackage(c.getPackageName());
+            c.sendBroadcast(i);
+        } catch (Throwable t) {
+            Logs.w(TAG, "broadcast running state failed", t);
+        }
+    }
+
     /** 当前语音状态（sleep / waked / listening / thinking / speaking / followup）。 */
     public static String currentState() {
         SpeakerService s = INSTANCE;
@@ -382,6 +397,7 @@ public class SpeakerService extends Service {
         BootTrace.mark(this, "svc:onCreate");
         INSTANCE = this;
         RUNNING = true;
+        broadcastRunning(this);
         Notifier.createChannel(this);
         BootTrace.mark(this, "svc:notifier");
         // 本地技能执行器（单例）：持有音乐播放器，并顺手缓存最近一次天气事件
@@ -575,6 +591,7 @@ public class SpeakerService extends Service {
             // 未成功进前台时 stopForeground 会抛异常
         }
         INSTANCE = null;
+        broadcastRunning(this);
         super.onDestroy();
     }
 

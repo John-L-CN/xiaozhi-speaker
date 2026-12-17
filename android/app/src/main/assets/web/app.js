@@ -117,7 +117,7 @@
 
   // ─── 主题 & 导航 ───
   function initWebTheme() {
-    const saved = localStorage.getItem("xz_web_theme") || "dark";
+    const saved = localStorage.getItem("xz_web_theme") || "light";
     document.documentElement.setAttribute("data-theme", saved);
     $("#btn-theme-web").addEventListener("click", () => {
       const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
