@@ -44,6 +44,10 @@ public class AboutActivity extends Activity {
     private SettingsRow updateActionRow;
     private UpdateManager.Listener updateListener;
     private boolean autoInstallRequested;
+    /** 本页正在等待下载完成并自动拉起系统安装器。 */
+    private boolean watchingDownload;
+    private boolean autoInstallFired;
+    private boolean resumed;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -62,11 +66,21 @@ public class AboutActivity extends Activity {
         updateListener = new UpdateManager.Listener() {
             @Override
             public void onUpdateChanged(UpdateManager.State state) {
+                if (state != null && state.downloading) {
+                    watchingDownload = true;
+                    autoInstallFired = false;
+                }
                 renderUpdateState(state);
+                maybeAutoInstall(state);
             }
         };
         UpdateManager.get(this).addListener(updateListener);
-        renderUpdateState(UpdateManager.get(this).getState());
+        UpdateManager.State initState = UpdateManager.get(this).getState();
+        if (initState.downloading) {
+            watchingDownload = true;
+            autoInstallFired = false;
+        }
+        renderUpdateState(initState);
         autoInstallRequested = getIntent() != null
                 && getIntent().getBooleanExtra("from_update", false);
 
@@ -153,18 +167,51 @@ public class AboutActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         String msg = UpdateManager.get(this).resumePendingInstall();
         if (msg != null) {
             Toast2.show(this, msg);
         }
+        UpdateManager m = UpdateManager.get(this);
+        UpdateManager.State s = m.getState();
+        if (s.downloading) {
+            watchingDownload = true;
+            autoInstallFired = false;
+        }
         if (autoInstallRequested) {
             autoInstallRequested = false;
-            if (UpdateManager.get(this).getState().downloaded) {
-                msg = UpdateManager.get(this).installDownloaded();
+            autoInstallFired = true;
+            watchingDownload = false;
+            if (s.downloaded) {
+                msg = m.installDownloaded();
                 if (msg != null) {
                     Toast2.show(this, msg);
                 }
             }
+        }
+        renderUpdateState(m.getState());
+        maybeAutoInstall(m.getState());
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
+
+    /** 下载到 100% 且校验通过后，本页在前台时自动拉起一次系统安装器。 */
+    private void maybeAutoInstall(UpdateManager.State s) {
+        if (!resumed || !watchingDownload || autoInstallFired || s == null) {
+            return;
+        }
+        if (s.checking || s.downloading || !s.downloaded) {
+            return;
+        }
+        autoInstallFired = true;
+        watchingDownload = false;
+        String msg = UpdateManager.get(this).installDownloaded();
+        if (msg != null) {
+            Toast2.show(this, msg);
         }
         renderUpdateState(UpdateManager.get(this).getState());
     }
@@ -227,6 +274,8 @@ public class AboutActivity extends Activity {
             }
             renderUpdateState(m.getState());
         } else if (!s.checking && !s.downloading) {
+            watchingDownload = true;
+            autoInstallFired = false;
             m.checkNow();
         }
     }
