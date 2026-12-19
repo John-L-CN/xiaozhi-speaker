@@ -311,22 +311,49 @@ public final class UpdateManager {
                 return "打开安装权限设置失败";
             }
         }
+        Uri uri;
+        if (Build.VERSION.SDK_INT >= 24) {
+            uri = UpdateFileProvider.uriFor(app, file);
+        } else {
+            uri = Uri.fromFile(file);
+        }
+        // 部分 ROM 的包安装器不会继承 Intent 上的临时 URI 授权，显式授予读权限兜底。
+        try {
+            android.content.pm.PackageManager pm = app.getPackageManager();
+            Intent probe = new Intent(Intent.ACTION_INSTALL_PACKAGE);
+            probe.setDataAndType(uri, APK_MIME);
+            List<android.content.pm.ResolveInfo> handlers = pm.queryIntentActivities(probe, 0);
+            for (int k = 0; k < handlers.size(); k++) {
+                try {
+                    String pkg = handlers.get(k).activityInfo.packageName;
+                    app.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             Intent i = new Intent(Intent.ACTION_INSTALL_PACKAGE);
-            Uri uri;
-            if (Build.VERSION.SDK_INT >= 24) {
-                uri = UpdateFileProvider.uriFor(app, file);
-            } else {
-                uri = Uri.fromFile(file);
-            }
             i.setDataAndType(uri, APK_MIME);
             i.setClipData(ClipData.newRawUri("apk", uri));
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             app.startActivity(i);
+            Logs.i(TAG, "已拉起系统安装器: " + file.getName());
             return null;
         } catch (Throwable t) {
-            Logs.w(TAG, "启动系统安装器失败", t);
-            return "启动系统安装器失败";
+            Logs.w(TAG, "ACTION_INSTALL_PACKAGE 失败，尝试 ACTION_VIEW", t);
+            try {
+                Intent v = new Intent(Intent.ACTION_VIEW);
+                v.setDataAndType(uri, APK_MIME);
+                v.setClipData(ClipData.newRawUri("apk", uri));
+                v.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                app.startActivity(v);
+                Logs.i(TAG, "已通过 ACTION_VIEW 拉起系统安装器: " + file.getName());
+                return null;
+            } catch (Throwable t2) {
+                Logs.w(TAG, "启动系统安装器失败", t2);
+                return "启动系统安装器失败";
+            }
         }
     }
 
