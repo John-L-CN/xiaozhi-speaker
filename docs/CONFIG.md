@@ -166,8 +166,10 @@
 - `bargeRatio`：回声门倍数。播报期间用实测回声电平做基线，输入能量必须超过
   `回声基线 * bargeRatio` 才可能触发，`1.2` 很敏感、`2.0` 很保守。
 - `bargeGraceMs`：每次播报开始后的静默期（防 TTS 起播爆音）。
-- `bargeAutoFallback`（默认 `true`）：标定后若回声峰值比环境噪声底高 24dB 以上
-  （基本可断定没有可用的硬件 AEC），`any` 自动降级为 `keyword`，主页提示一次。
+- `bargeAutoFallback`（默认 `true`）：标定后若回声峰值比环境噪声底高 24dB 以上，
+  且 Java 上报的实际采集链路没有启用 AEC（不能用 `AcousticEchoCanceler.isAvailable()`
+  推断，HAL 的 `VOICE_COMMUNICATION` AEC 不通过该接口暴露），`any` 才自动降级为
+  `keyword`，主页提示一次。实际 AEC 链路启用时不再误报“没有硬件 AEC”。
   关掉后强行保留 `any`，但无 AEC 设备仍可能被自己的外放触发。
 - `ui.clockScale`：时钟大小 0.6~1.8（1.0 = 自适应基准字号），主屏与 Web 后台共用。
 - `ui.clockAlign`：时钟水平位置 `left` / `center` / `right`。

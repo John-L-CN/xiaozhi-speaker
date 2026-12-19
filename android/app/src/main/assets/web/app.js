@@ -499,9 +499,11 @@
     $("#wake-engine-sub").textContent = eng.kwsReady
       ? `本地 KWS 就绪：${eng.kwsWords || ""}（门限 ${Math.round((eng.kwsThreshold || 0.25) * 100)}%）`
       : `本地 KWS：${eng.kwsReason || "待常驻服务启动后加载"}`;
-    $("#audio-aec-sub").textContent = svc.aecAvailable
-      ? "通信模式硬件 AEC + 降噪就绪（VOICE_COMMUNICATION）"
-      : "本机无硬件 AEC，自动启用通信模式 + 软件回声门";
+    $("#audio-aec-sub").textContent = svc.aecPathActive
+      ? `当前已启用 AEC：${svc.audioPath || "通话采集链路"}`
+      : (svc.aecEffectApi
+        ? "AEC 可用；播放/对话时自动走系统通话采集链路（HAL AEC/NS）"
+        : "未暴露 AEC 效果接口；播放/对话时仍会启用 HAL 通话链路，实际以采集路径日志为准");
     $("#asr-model-sub").textContent = eng.asrReady
       ? "端侧识别引擎已就绪"
       : `${eng.asrInstalled ? "模型已安装" : "模型未安装"}（${Math.round((eng.asrBytes || 0) / 1048576)} MB）${eng.asrReason ? " · " + eng.asrReason : ""}`;

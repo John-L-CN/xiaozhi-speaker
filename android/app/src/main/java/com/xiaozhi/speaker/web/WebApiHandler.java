@@ -440,12 +440,18 @@ public final class WebApiHandler implements HttpServer.Handler {
         svc.put("imagesPermission", Perms.hasImages(app));
         svc.put("notifPermission", Perms.hasNotif(app));
         svc.put("micDb", SpeakerService.lastMicDb());
-        boolean aecAvail = false;
+        // AcousticEchoCanceler.isAvailable() 只说明效果接口是否暴露；HAL 通话 AEC
+        // 走 VOICE_COMMUNICATION，不会出现在这里，不能据此写“本机无硬件 AEC”。
+        boolean aecEffectApi = false;
         try {
-            aecAvail = AcousticEchoCanceler.isAvailable();
+            aecEffectApi = AcousticEchoCanceler.isAvailable();
         } catch (Throwable ignored) {
         }
-        svc.put("aecAvailable", aecAvail);
+        boolean aecPathActive = SpeakerService.audioAecActive();
+        svc.put("aecAvailable", aecPathActive || aecEffectApi);
+        svc.put("aecEffectApi", aecEffectApi);
+        svc.put("aecPathActive", aecPathActive);
+        svc.put("audioPath", SpeakerService.audioDiagnostics());
         root.put("service", svc);
         try {
             root.put("update", updateJson());

@@ -289,6 +289,9 @@ pub struct AudioPath {
     /// 端侧唤醒词引擎（sherpa-onnx KWS）是否可用：可用时唤醒/唤醒词打断都由 Java 判定，
     /// Rust 这边不再跑 MFCC+DTW 模板匹配（也就不再需要录制唤醒词）。
     pub kws_external: bool,
+    /// Java 实际打开的采集链路是否带 AEC（VOICE_COMMUNICATION 的 HAL 链路或效果接口）。
+    /// 不能用 AcousticEchoCanceler.isAvailable() 推断：HAL 通话 AEC 不通过该接口上报。
+    pub aec_path: bool,
     // 录制
     enrolling: bool,
     enroll_name: String,
@@ -351,6 +354,7 @@ impl AudioPath {
             pending_utterance: None,
             asr_local_ready: false,
             kws_external: false,
+            aec_path: false,
             enrolling: false,
             enroll_name: String::new(),
             enroll_buf: Vec::new(),
@@ -746,10 +750,11 @@ impl AudioPath {
                 if !self.force_keyword_barge
                     && self.cfg.dialog.barge_auto_fallback
                     && self.gate.echo_is_strong()
+                    && !self.aec_path
                 {
                     self.force_keyword_barge = true;
                     let msg = format!(
-                        "本机回声比环境底高 {:.0}dB（没有可用的硬件 AEC），实时打断已自动降级为唤醒词打断",
+                        "检测到强回声（比环境底高 {:.0}dB）且当前采集链路未启用 AEC，实时打断已自动降级为唤醒词打断",
                         self.gate.baseline_db() - self.vad.noise_db()
                     );
                     shared.push_event(Event::Log { level: "warn".into(), msg: msg.clone() });
@@ -852,6 +857,7 @@ impl AudioPath {
         if self.false_barge_count >= 2
             && !self.force_keyword_barge
             && self.cfg.dialog.barge_auto_fallback
+            && !self.aec_path
         {
             self.force_keyword_barge = true;
             let msg = "连续两次打断后没有识别到人声，已自动把实时打断降级为唤醒词打断".to_string();
@@ -2660,6 +2666,27 @@ impl Engine {
                 }
                 json!({ "ok": true, "ready": ready }).to_string()
             }
+            "audio_path" => {
+                // Java 采集链路打开/切换后上报：aec=true 表示实际走 VOICE_COMMUNICATION 的
+                // HAL AEC 或 AcousticEchoCanceler 已成功 enable，不依赖 isAvailable() 猜测。
+                let aec = v.get("aec").and_then(|x| x.as_bool()).unwrap_or(false);
+                let source = v.get("source").and_then(|x| x.as_str()).unwrap_or("");
+                let changed = {
+                    let mut a = self.audio.lock().unwrap();
+                    let old = a.aec_path;
+                    a.aec_path = aec;
+                    old != aec
+                };
+                if changed {
+                    let msg = format!(
+                        "采集链路更新：source={} aec={}",
+                        if source.is_empty() { "unknown" } else { source },
+                        if aec { "可用" } else { "未启用" }
+                    );
+                    self.shared.push_event(Event::Log { level: "info".into(), msg });
+                }
+                json!({ "ok": true, "aec": aec }).to_string()
+            }
             "asr_ready" => {
                 let ready = v.get("ready").and_then(|x| x.as_bool()).unwrap_or(false);
                 self.audio.lock().unwrap().asr_local_ready = ready;
@@ -3032,6 +3059,37 @@ mod barge_tests {
         assert!(!has_barge, "平板强回声不应触发打断: {:?}", ev.iter().map(|e| e.to_json()).collect::<Vec<_>>());
         let has_fallback = ev.iter().any(|e| matches!(e, Event::Notice { .. }));
         assert!(has_fallback, "应提示已自动降级为唤醒词打断");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn actual_aec_path_prevents_false_no_aec_downgrade() {
+        let mut cfg = Config::default();
+        cfg.dialog.barge_in = "any".to_string();
+        cfg.wake.enabled = false;
+        cfg.xiaozhi.enabled = false;
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xz-barge-aec-test-{}", n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = AudioPath::new_for_test(cfg, dir.clone());
+        // Java 上报：实际已走 VOICE_COMMUNICATION 的 HAL AEC（isAvailable() 可能是 false）
+        a.aec_path = true;
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        let mut now = 0u64;
+        for _ in 0..30 {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        a.state = State::Speaking;
+        a.gate.begin(now, a.vad.noise_db());
+        for _ in 0..150 {
+            a.on_frame(&frame(-25.0), now, &shared, &tx);
+            now += 20;
+        }
+        let ev = collect(&shared);
+        let has_fallback = ev.iter().any(|e| matches!(e, Event::Notice { .. }));
+        assert!(!has_fallback, "已有 AEC 链路时不应提示没有硬件 AEC");
         let _ = std::fs::remove_dir_all(dir);
     }
 

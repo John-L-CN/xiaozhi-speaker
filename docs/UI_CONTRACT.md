@@ -118,8 +118,8 @@ public class SpeakerService extends Service {
 ```
 要求：
 - 前台通知（26+ 建 channel），文案「小智音箱 · 正在聆听」，带「停止」action。
-- AudioRecord：`VOICE_RECOGNITION` 优先（自带 AGC/AEC 路径），失败回退 `MIC`；16k/单声道/16bit；buffer 320 采样（20ms）。
-- 采集线程：读 320 采样 → `CoreBridge.pushPcm(buf, n)`；若设备提供 `AcousticEchoCanceler` 且配置 `audio.aec=true` 则 attach。
+- AudioRecord：待机优先 `VOICE_RECOGNITION`（远场增益/降噪），失败回退 `MIC`；播放/对话会话优先 `VOICE_COMMUNICATION`（HAL AEC/NS）并切 `MODE_IN_COMMUNICATION`，16k/单声道/16bit；buffer 320 采样（20ms）。
+- 采集线程：增益 → 先喂 `LocalKws`（聆听态也不静音，保证唤醒词打断流连续）→ `CoreBridge.pushPcm` → 小智上行；非 `VOICE_COMMUNICATION` 链路且 `AcousticEchoCanceler` 成功 `setEnabled(true)` 时 attach。链路打开后向核心上报实际 `aec` 状态。
 - 播放线程：`speak_start(engine=cloud)` 后每 20ms 拉 PCM 写 AudioTrack（STREAM_MUSIC，采样率来自事件）；`speak_end` 或 `stop_speak` 时 flush 并停。
 - 系统 TTS：`TextToSpeech` 初始化一次，`speak_start(engine=system)` 时播报；`QUEUE_FLUSH`。
 - 全部 Rust 事件转发成 `ACTION_EVENT` 广播；`state` 事件额外发 `ACTION_STATE`。

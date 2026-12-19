@@ -7,10 +7,13 @@ import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.os.Process;
+import android.os.SystemClock;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.util.Logs;
+
+import org.json.JSONObject;
 
 /**
  * 麦克风采集线程：16 kHz / 单声道 / 16 bit，一帧 320 采样（20 ms）直接喂 Rust 核心。
@@ -28,6 +31,9 @@ public final class AudioInput {
     private static final int FRAME = 320;
     /** 重连退避上限（次数）。 */
     private static final int MAX_RETRY = 5;
+    /** 本地媒体（音乐/TTS/小智下行）停播后的通话链路保持时间，避免起播/收尾抖动反复重开。 */
+    private static final long MEDIA_HOLD_MS = 900L;
+    private static final long MEDIA_POLL_MS = 150L;
 
     /** 采集彻底失败（重试耗尽）时回调，服务据此广播 error 事件。 */
     public interface Callback {
@@ -38,6 +44,7 @@ public final class AudioInput {
     private final Context app;
     private final Callback cb;
     private final CoreBridge bridge = CoreBridge.get();
+    private final AudioManager audioManager;
     private final short[] frame = new short[FRAME];
 
     private volatile boolean want;          // 目标状态
@@ -48,8 +55,14 @@ public final class AudioInput {
     private final AutoGain autoGain = new AutoGain();
     private volatile boolean aecWanted = true;
     private volatile boolean voiceSession;
-    private volatile boolean kwsMuted;
     private volatile boolean reopenRequested;
+    /** 本地正在播放媒体：同样走通话采集链路，让 HAL AEC 拿到外放参考信号。 */
+    private volatile boolean mediaActive;
+    private volatile boolean speaking;
+    private volatile boolean aecPathAvailable;
+    private long mediaHoldUntilMs;
+    private long lastMediaPollMs;
+    private volatile String pathSummary = "麦克风未启动";
     private int previousAudioMode = AudioManager.MODE_INVALID;
     private boolean audioModeOwned;
     private volatile float levelDb = -120f; // 最近一帧 dBFS，UI 自检用
@@ -65,6 +78,7 @@ public final class AudioInput {
     public AudioInput(Context c, Callback cb) {
         this.app = c.getApplicationContext();
         this.cb = cb;
+        this.audioManager = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
     }
 
     /** 启动采集线程（幂等）。 */
@@ -111,6 +125,8 @@ public final class AudioInput {
             }
         }
         active = false;
+        aecPathAvailable = false;
+        pathSummary = "麦克风未启动";
     }
 
     /** 采集线程是否在运行。 */
@@ -140,7 +156,8 @@ public final class AudioInput {
 
     /** TTS 播报期间冻结 AGC 步进，防止外放回声破坏回声门比例。 */
     public void setSpeaking(boolean speaking) {
-        autoGain.setFrozen(speaking);
+        this.speaking = speaking;
+        autoGain.setFrozen(speaking || mediaActive);
     }
 
     /** 设置是否启用硬件回声消除（正在通话链路时立即重开切换）。 */
@@ -148,8 +165,9 @@ public final class AudioInput {
         if (this.aecWanted == on) {
             return;
         }
+        boolean before = desiredVoiceComm();
         this.aecWanted = on;
-        if (want) {
+        if (want && before != desiredVoiceComm()) {
             reopenRequested = true;
         }
     }
@@ -159,15 +177,25 @@ public final class AudioInput {
         if (this.voiceSession == active) {
             return;
         }
+        boolean before = desiredVoiceComm();
         this.voiceSession = active;
-        if (aecWanted && want) {
+        if (want && before != desiredVoiceComm()) {
             reopenRequested = true;
         }
     }
 
-    /** 聆听上行期间静音本地 KWS，避免不必要的识别。 */
-    public void setKwsMuted(boolean muted) {
-        this.kwsMuted = muted;
+    /** 当前采集链路/回声消除状态（设置页、日志诊断用）。 */
+    public String pathSummary() {
+        return pathSummary;
+    }
+
+    /** 运行中是否已启用 AEC（HAL 通话链路或 AcousticEchoCanceler 效果）。 */
+    public boolean hasAecPath() {
+        return aecPathAvailable;
+    }
+
+    private boolean desiredVoiceComm() {
+        return aecWanted && (voiceSession || mediaActive);
     }
 
     /**
@@ -202,6 +230,38 @@ public final class AudioInput {
         paused = p;
     }
 
+    /**
+     * 每 150ms 查一次媒体播放状态；停播后保持 900ms，避免 TTS/音轨收尾抖动导致反复重开。
+     * 只要本机在放音乐/小智 TTS，就把采集切到 VOICE_COMMUNICATION + IN_COMMUNICATION，
+     * 这样 HAL AEC 才能拿到播放参考信号，待机喊唤醒词/打断时才不会被外放淹没。
+     */
+    private void pollMediaPlayback() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastMediaPollMs < MEDIA_POLL_MS) {
+            return;
+        }
+        lastMediaPollMs = now;
+        boolean playing = false;
+        try {
+            playing = audioManager != null && audioManager.isMusicActive();
+        } catch (Throwable ignored) {
+            // 某些精简 ROM 的 AudioManager 会抛异常，退回只看对话状态
+        }
+        if (playing) {
+            mediaHoldUntilMs = now + MEDIA_HOLD_MS;
+        }
+        boolean active = playing || now < mediaHoldUntilMs;
+        if (active == mediaActive) {
+            return;
+        }
+        boolean before = desiredVoiceComm();
+        mediaActive = active;
+        autoGain.setFrozen(speaking || active);
+        if (want && before != desiredVoiceComm()) {
+            reopenRequested = true;
+        }
+    }
+
     // ---- 线程主体 ----
 
     private void loop() {
@@ -215,7 +275,8 @@ public final class AudioInput {
         try {
             while (want) {
                 reopenRequested = false;
-                boolean useVoiceComm = aecWanted && voiceSession;
+                pollMediaPlayback();
+                boolean useVoiceComm = desiredVoiceComm();
                 if (useVoiceComm) {
                     enterVoiceAudioMode();
                 } else {
@@ -233,16 +294,25 @@ public final class AudioInput {
                         throw new IllegalStateException("openRecord returned null");
                     }
                     rec = r;
-                    aec = attachAec(r, openedSource[0]);
-                    Logs.i(TAG, "AudioRecord opened source=" + sourceName(openedSource[0])
-                            + " voiceComm=" + useVoiceComm + " aecEffect=" + (aec != null));
+                    // 待机只做唤醒，不挂 AEC 效果（部分 ROM 的软件 AEC 会削弱远场语音）；
+                    // 只有播放/对话开始需要压回声时才挂。
+                    aec = attachAec(r, openedSource[0], voiceSession || mediaActive);
+                    boolean halAec = useVoiceComm
+                            && openedSource[0] == MediaRecorder.AudioSource.VOICE_COMMUNICATION;
+                    boolean effectAec = aecEnabled(aec);
+                    aecPathAvailable = halAec || effectAec;
+                    pathSummary = describePath(openedSource[0], halAec, effectAec);
+                    Logs.i(TAG, "AudioRecord opened " + pathSummary
+                            + " voiceComm=" + useVoiceComm + " aecEffect=" + effectAec);
                     // startRecording 在状态不符时抛 IllegalStateException（getRecordingState 是 API 24+，不用）
                     r.startRecording();
                     active = true;
+                    reportAudioPath(aecPathAvailable, openedSource[0]);
                     int streak = 0;
                     // 攒满 320 采样再喂：Rust 的 VAD/KWS 严格按 20 ms 帧切分，半帧会打乱节拍
                     int filled = 0;
                     while (want && !reopenRequested) {
+                        pollMediaPlayback();
                         int n;
                         try {
                             n = r.read(frame, filled, FRAME - filled);
@@ -274,15 +344,17 @@ public final class AudioInput {
                             // 唤醒应答音期间：帧照常读（保持节拍），但不投递
                             continue;
                         }
+                        // 先喂唤醒引擎，避免 Rust/VAD/Opus 处理占用采集线程时把关键词帧挤掉。
+                        // 唤醒引擎全状态常开：聆听中命中虽不重复唤醒，但流不断档，
+                        // 播报/思考时才能立即识别「唤醒词打断」。
+                        if (kwsOn) {
+                            LocalKws.get().feedAndDispatch(frame, FRAME);
+                        }
                         bridge.pushPcm(frame, FRAME);
                         // 小智云端 ASR：同一帧（已应用增益）也走 Opus 上行；未开 uplink 时内部直接返回
                         XiaozhiAudio z = xz;
                         if (z != null) {
                             z.feedMic(frame, FRAME);
-                        }
-                        // 端侧唤醒词：同一帧喂 sherpa KWS；命中后由核心决定唤醒还是唤醒词打断
-                        if (kwsOn && !kwsMuted) {
-                            LocalKws.get().feedAndDispatch(frame, FRAME);
                         }
                         updateLevel(FRAME);
                         // 连续读满 ~1 秒视为链路稳定，清零重试计数
@@ -354,17 +426,21 @@ public final class AudioInput {
         } finally {
             restoreAudioMode();
             active = false;
+            aecPathAvailable = false;
+            pathSummary = "麦克风未启动";
         }
     }
 
-    /** 打开 AudioRecord：通话会话时优先 VOICE_COMMUNICATION（HAL AEC/NS/AGC），待机优先 MIC 避免 VOICE_RECOGNITION 过度衰减远场拾音。 */
+    /** 打开 AudioRecord：播放/对话会话优先 VOICE_COMMUNICATION（HAL AEC/NS），待机优先 VOICE_RECOGNITION 提升远场拾音。 */
     private AudioRecord openRecord(boolean useVoiceComm, int[] outSource) {
         int minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         // 至少容纳两帧，避免 HAL 供给抖动导致 read 结果不足
         int bufBytes = Math.max(minBuf > 0 ? minBuf : FRAME * 2, FRAME * 2 * 2);
+        // 待机优先 VOICE_RECOGNITION：多数机型会加语音前置增益/降噪，远场小音量比裸 MIC 更容易
+        // 触发 KWS（纯 MIC 在部分手机上行电平很低，表现为必须贴近大声喊）。不支持时再逐级回退。
         int[] candidates = useVoiceComm
                 ? new int[]{MediaRecorder.AudioSource.VOICE_COMMUNICATION, MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.DEFAULT, MediaRecorder.AudioSource.VOICE_RECOGNITION}
-                : new int[]{MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.DEFAULT, MediaRecorder.AudioSource.VOICE_RECOGNITION};
+                : new int[]{MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.DEFAULT};
         for (int src : candidates) {
             AudioRecord r = tryOpen(src, bufBytes);
             if (r != null) {
@@ -467,9 +543,54 @@ public final class AudioInput {
         return null;
     }
 
-    /** 非 VOICE_COMMUNICATION 回退链路且硬件支持时挂 AcousticEchoCanceler 兜底。 */
-    private AcousticEchoCanceler attachAec(AudioRecord r, int openedSource) {
-        if (!aecWanted || openedSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
+    private static boolean aecEnabled(AcousticEchoCanceler aec) {
+        if (aec == null) {
+            return false;
+        }
+        try {
+            return aec.getEnabled();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static String describePath(int source, boolean halAec, boolean effectAec) {
+        String aec;
+        if (halAec) {
+            aec = "系统通话链路 AEC/NS（HAL，由 VOICE_COMMUNICATION 启用）";
+        } else if (effectAec) {
+            aec = "AcousticEchoCanceler 效果已启用";
+        } else {
+            aec = "待机只做唤醒；播放/对话时自动切到 AEC 链路";
+        }
+        return "source=" + sourceName(source) + " · " + aec;
+    }
+
+    private void reportAudioPath(boolean aec, int source) {
+        try {
+            JSONObject j = new JSONObject();
+            j.put("cmd", "audio_path");
+            j.put("aec", aec);
+            j.put("source", sourceName(source));
+            CoreBridge.request(j.toString());
+        } catch (Throwable t) {
+            Logs.w(TAG, "audio_path report failed", t);
+        }
+    }
+
+    /** 设置页探测：AcousticEchoCanceler 效果接口是否暴露（HAL 通话 AEC 不通过该接口报告）。 */
+    public static boolean effectAecApiAvailable() {
+        try {
+            return AcousticEchoCanceler.isAvailable();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 播放/对话期间、非 VOICE_COMMUNICATION 回退链路且效果接口可用时挂 AcousticEchoCanceler。 */
+    private AcousticEchoCanceler attachAec(AudioRecord r, int openedSource, boolean needAec) {
+        if (!aecWanted || !needAec
+                || openedSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
             return null;
         }
         try {
@@ -477,8 +598,17 @@ public final class AudioInput {
                 return null;
             }
             AcousticEchoCanceler a = AcousticEchoCanceler.create(r.getAudioSessionId());
-            if (a != null) {
-                a.setEnabled(true);
+            if (a == null) {
+                return null;
+            }
+            a.setEnabled(true);
+            if (!aecEnabled(a)) {
+                // 某些设备 create 成功但 enable 被 HAL 拒绝，不能当作已启用
+                try {
+                    a.release();
+                } catch (Throwable ignored) {
+                }
+                return null;
             }
             return a;
         } catch (Throwable t) {

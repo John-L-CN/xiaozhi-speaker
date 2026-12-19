@@ -8,7 +8,6 @@ import android.content.IntentFilter;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
-import android.media.audiofx.AcousticEchoCanceler;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -21,6 +20,7 @@ import android.widget.LinearLayout;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.service.AudioInput;
 import com.xiaozhi.speaker.service.LocalKws;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.service.WakePinyin;
@@ -62,6 +62,7 @@ public class VoiceSettingsActivity extends Activity {
     private SettingsRow thrRow;
     private SettingsRow boostRow;
     private SettingsRow gainRow;
+    private SettingsRow aecRow;
     private final Throttle sensThrottle = new Throttle();
     private final Throttle kwsThrottle = new Throttle();
     private final Throttle gainThrottle = new Throttle();
@@ -99,6 +100,7 @@ public class VoiceSettingsActivity extends Activity {
         refreshKwsRow();
         syncWordSwitches();
         refreshCustomRow();
+        refreshAecRow();
     }
 
     @Override
@@ -555,9 +557,14 @@ public class VoiceSettingsActivity extends Activity {
         boolean ready = LocalKws.get().isReady();
         kwsRow.value(ready ? "已加载" : "未就绪");
         if (ready) {
-            kwsRow.subtitle("生效：" + LocalKws.get().activeWords()
+            String sub = "生效：" + LocalKws.get().activeWords()
                     + " · 门限 " + Math.round(LocalKws.get().threshold() * 100f) + "%"
-                    + " · 增益 :" + String.format(Locale.US, "%.2f", LocalKws.get().boost()));
+                    + " · 增益 :" + String.format(Locale.US, "%.2f", LocalKws.get().boost());
+            int dropped = LocalKws.get().droppedFrames();
+            if (dropped > 0) {
+                sub += " · 丢帧 " + dropped;
+            }
+            kwsRow.subtitle(sub);
         } else {
             String why = LocalKws.get().reason();
             kwsRow.subtitle(why.length() == 0 ? "正在加载唤醒引擎…" : why);
@@ -596,21 +603,37 @@ public class VoiceSettingsActivity extends Activity {
                 });
         gainRow.subtitle("×" + String.format(Locale.US, "%.2f", gain));
 
-        boolean aecOk;
-        try {
-            aecOk = AcousticEchoCanceler.isAvailable();
-        } catch (Throwable t) {
-            aecOk = false;
-        }
-        mic.switchRow(IconDraw.SPEAKER, "通话降噪与回声消除（HAL AEC/NS）",
-                aecOk ? "对话时自动切换通话音频链路消除外放回声，防止实时打断自激"
-                        : "对话时自动切换通话音频链路，并结合软件回声门防自激",
+        aecRow = mic.switchRow(IconDraw.SPEAKER, "通话降噪与回声消除（AEC / NS）",
+                aecSubtitle(),
                 Prefs.getBool(this, "audio.aec", true), new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {
                         Prefs.setBool(VoiceSettingsActivity.this, "audio.aec", checked);
                     }
                 });
+    }
+
+    /**
+     * AcousticEchoCanceler.isAvailable() 只表示 Android 的“效果接口”是否暴露；
+     * 很多手机把 AEC 做在 VOICE_COMMUNICATION 的 HAL 通话链路里，此接口返回 false
+     * 但硬件回声消除实际可用。这里不能再用它推断“本机没有 AEC”。
+     */
+    private void refreshAecRow() {
+        if (aecRow == null) {
+            return;
+        }
+        aecRow.subtitle(aecSubtitle());
+    }
+
+    private static String aecSubtitle() {
+        String run = SpeakerService.audioDiagnostics();
+        if (run != null && run.length() > 0 && !"麦克风未启动".equals(run)) {
+            return run;
+        }
+        boolean api = AudioInput.effectAecApiAvailable();
+        return "播放/对话时自动走系统通话链路（HAL AEC/NS）"
+                + (api ? " · AcousticEchoCanceler 接口可用"
+                : " · 未暴露效果接口≠没有 AEC，实际以运行链路为准");
     }
 
     // ---------------------------------------------------------------- 自检电平
