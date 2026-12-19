@@ -895,6 +895,26 @@
           </div>
 
           <div class="card">
+            <div class="card-title">软件更新（OTA）</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">自动检查更新</div>
+                <div class="row-sub">启动时与常驻期间经 GitHub 国内镜像检查 Release，24 小时最多检查一次</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="update.enabled"><span class="slider"></span></label>
+            </div>
+            <div class="stat-value" style="font-size:17px;" id="upd-version">当前版本 —</div>
+            <div class="stat-sub" id="upd-status" style="margin-top:4px;">尚未检查更新</div>
+            <div class="btn-row" style="margin-top:10px;">
+              <button class="btn btn-primary" id="btn-update-check">检查更新</button>
+              <button class="btn" id="btn-update-install" disabled>安装已下载版本</button>
+            </div>
+            <div class="stat-sub" style="margin-top:8px;">
+              检查会忽略 24 小时节流，立即通过国内镜像同步最新 Release 并自动下载；下载完成后点「安装」拉起系统安装器（Android 8+ 首次需允许本应用安装未知应用）。
+            </div>
+          </div>
+
+          <div class="card">
             <div class="card-title">设备与核心诊断</div>
             <div id="sys-device-info" class="stat-sub">读取中…</div>
           </div>
