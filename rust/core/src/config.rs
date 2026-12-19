@@ -113,6 +113,8 @@ pub struct AudioCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AsrCfg {
+    /// "openai"（默认，OpenAI 兼容端点）| "doubao"（豆包输入法 ASR，内置免配置）
+    pub provider: String,
     pub endpoint: String,
     pub api_key: String,
     pub model: String,
@@ -320,6 +322,7 @@ impl Default for AudioCfg {
 impl Default for AsrCfg {
     fn default() -> Self {
         AsrCfg {
+            provider: "openai".to_string(),
             endpoint: String::new(),
             api_key: String::new(),
             model: "whisper-1".to_string(),
@@ -436,7 +439,8 @@ impl Config {
 
     /// 是否具备云端语音链路
     pub fn cloud_ready(&self) -> bool {
-        !self.asr.endpoint.is_empty() && !self.llm.endpoint.is_empty()
+        let asr_ready = self.asr.provider.eq_ignore_ascii_case("doubao") || !self.asr.endpoint.is_empty();
+        asr_ready && !self.llm.endpoint.is_empty()
     }
 }
 
@@ -522,6 +526,26 @@ mod tests {
         assert_eq!(x.listen_mode(), "manual");
         x.mode = "realtime".into();
         assert_eq!(x.listen_mode(), "realtime");
+    }
+
+    #[test]
+    fn asr_provider_defaults_and_doubao_needs_no_endpoint() {
+        let mut c = Config::default();
+        assert_eq!(c.asr.provider, "openai");
+        assert!(!c.cloud_ready());
+        c.asr.endpoint = "https://api.x/v1".into();
+        c.llm.endpoint = "https://api.x/v1".into();
+        assert!(c.cloud_ready());
+        // 老配置无 provider 字段 → 默认 openai
+        let c2 = Config::from_json(r#"{"asr":{"endpoint":"https://api.x/v1"}}"#);
+        assert_eq!(c2.asr.provider, "openai");
+        // 部分补丁只改 provider，不丢 endpoint
+        c.apply_json(r#"{"asr":{"provider":"doubao"}}"#);
+        assert_eq!(c.asr.provider, "doubao");
+        assert_eq!(c.asr.endpoint, "https://api.x/v1");
+        // 豆包 provider 不需要 asr.endpoint 也算“就绪”
+        c.asr.endpoint.clear();
+        assert!(c.cloud_ready());
     }
 
     #[test]
