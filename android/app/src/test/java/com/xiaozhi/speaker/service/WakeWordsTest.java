@@ -210,4 +210,44 @@ public class WakeWordsTest {
         assertTrue(s.contains("zh"));
         assertFalse(s.contains("3"));
     }
+
+    @Test
+    public void wakeLevelMappingMatchesRustTable() {
+        // 这张表与 rust/core/src/config.rs 的 wake_level_unifies_dtw_and_kws_thresholds 一一对应
+        assertEquals(0.30f, WakeWords.levelSensitivity(WakeWords.LEVEL_CONSERVATIVE), 1e-6);
+        assertEquals(0.62f, WakeWords.levelSensitivity(WakeWords.LEVEL_STANDARD), 1e-6);
+        assertEquals(0.85f, WakeWords.levelSensitivity(WakeWords.LEVEL_SENSITIVE), 1e-6);
+        assertEquals(0.20f, WakeWords.levelKwsThreshold(WakeWords.LEVEL_CONSERVATIVE), 1e-6);
+        assertEquals(0.15f, WakeWords.levelKwsThreshold(WakeWords.LEVEL_STANDARD), 1e-6);
+        assertEquals(0.12f, WakeWords.levelKwsThreshold(WakeWords.LEVEL_SENSITIVE), 1e-6);
+        assertEquals(0.674f, WakeWords.effectiveDtwThreshold(WakeWords.LEVEL_CONSERVATIVE, 0f), 1e-3);
+        assertEquals(0.604f, WakeWords.effectiveDtwThreshold(WakeWords.LEVEL_STANDARD, 0f), 1e-3);
+        assertEquals(0.553f, WakeWords.effectiveDtwThreshold(WakeWords.LEVEL_SENSITIVE, 0f), 1e-3);
+    }
+
+    @Test
+    public void wakeLevelOverridesLegacyKnobs() {
+        assertEquals(0.12f, WakeWords.effectiveKwsThreshold("sensitive", 0.1f, 0.30f), 1e-6);
+        assertEquals(2.5f, WakeWords.effectiveKwsBoost("sensitive", 3.8f), 1e-6);
+        // 没有档位的旧配置原样沿用旧优先级
+        assertEquals(0.30f, WakeWords.effectiveKwsThreshold("", 0.5f, 0.30f), 1e-6);
+        assertEquals(0.25f, WakeWords.effectiveKwsThreshold("", 0.5f, 0f), 1e-6);
+        assertEquals(3.8f, WakeWords.effectiveKwsBoost("", 3.8f), 1e-6);
+        assertEquals("", WakeWords.normalizeLevel("bogus"));
+        assertEquals("", WakeWords.normalizeLevel(null));
+        assertEquals("standard", WakeWords.normalizeLevel(" STANDARD "));
+    }
+
+    @Test
+    public void wakeLevelPatchWritesDerivedFields() {
+        String p = WakeWords.patchForLevel("sensitive");
+        assertTrue(p, p.contains("\"level\":\"sensitive\""));
+        assertTrue(p, p.contains("\"sensitivity\":0.85"));
+        assertTrue(p, p.contains("\"threshold\":0.553"));
+        assertTrue(p, p.contains("\"kwsThreshold\":0.120"));
+        assertTrue(p, p.contains("\"kwsScore\":2.50"));
+        assertEquals(WakeWords.LEVEL_SENSITIVE, WakeWords.levelOf(0.9f));
+        assertEquals(WakeWords.LEVEL_STANDARD, WakeWords.levelOf(0.62f));
+        assertEquals(WakeWords.LEVEL_CONSERVATIVE, WakeWords.levelOf(0.2f));
+    }
 }

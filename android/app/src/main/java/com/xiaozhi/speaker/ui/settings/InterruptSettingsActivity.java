@@ -5,6 +5,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.View;
+import android.view.ViewGroup;
 
 import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.ui.kit.IOSSlider;
@@ -15,19 +17,21 @@ import com.xiaozhi.speaker.ui.kit.SettingsPage;
 import com.xiaozhi.speaker.ui.kit.SettingsRow;
 import com.xiaozhi.speaker.ui.kit.SettingsSection;
 import com.xiaozhi.speaker.ui.kit.Theme;
-import com.xiaozhi.speaker.ui.kit.Ui;
 
 import java.util.Locale;
 
 /**
- * 打断与对话：连续对话与等待时长、打断模式（关闭 / 关键词 / 任意）、
- * 打断灵敏度（回声门倍数）与打断确认时长。
+ * 打断与对话：实时对话与等待时长，以及一个「允许说话打断」总开关。
+ *
+ * <p>打断模式（关闭 / 唤醒词 / 自动）、无 AEC 自动降级、回声门倍数、确认时长效
+ * 是引擎参数，收进「高级调试」默认折叠。日常只有一个开关：开 = 说话即可打断，
+ * 设备检测到强回声且没有硬件 AEC 时自动改为唤醒词打断；关 = 播报时不响应语音。
  */
 public class InterruptSettingsActivity extends Activity {
 
-    /** 打断模式的配置值，顺序与分段控件一致。 */
-    private static final String[] MODES = {"off", "keyword", "any"};
-    private static final String[] MODE_LABELS = {"关闭", "唤醒词", "实时"};
+    /** 打断模式的配置值；auto 与 any 等价，都会在无 AEC 强回声时自动降级。 */
+    private static final String[] MODES = {"off", "keyword", "auto"};
+    private static final String[] MODE_LABELS = {"关闭", "唤醒词", "自动"};
 
     /** bargeRatio 的可调区间（CONFIG.md：1.2 很敏感、2.0 很保守）。 */
     private static final float RATIO_MIN = 1.15f;
@@ -41,6 +45,8 @@ public class InterruptSettingsActivity extends Activity {
     private SettingsRow followRow;
     private SettingsRow ratioRow;
     private SettingsRow minRow;
+    private SegmentedControl modeSeg;
+    private IOSSwitch bargeSwitch;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -52,14 +58,10 @@ public class InterruptSettingsActivity extends Activity {
 
         buildDialogSection();
         buildBargeSection();
+        buildAdvancedSection();
 
-        page.note("这里的三个档位与「小智 AI」页的「实时打断 / 唤醒词打断」开关是同一份配置："
-                + "实时 = 任意说话都打断，唤醒词 = 喊「小智小智」才打断，关闭 = 播报时不理人声。");
-        page.note("没有可用硬件降噪的音箱，建议用「唤醒词」：播报时需要再喊一次唤醒词才打断，几乎不会误触。");
-        page.note("「任意打断」内置自适应回声门（播报时按实测回声包络抬高门限）。麦克风有硬件 AEC 时，"
-                + "播放/对话会自动走系统通话采集链路，回声残留低、打断更灵敏；"
-                + "只有确认当前采集链路没有 AEC、又检测到强回声时，「无 AEC 自动降级」才会临时改成唤醒词打断。"
-                + "AcousticEchoCanceler 接口不可用并不等于手机没有 AEC，HAL 通话链路不会通过那个接口上报。");
+        page.note("「允许说话打断」打开后，播报中说话即可打断它；设备检测到外放回声很强且当前采集链路"
+                + "没有硬件 AEC 时，会自动改为喊唤醒词才打断，避免被自己的声音反复打断。");
     }
 
     // ---------------------------------------------------------------- 连续对话
@@ -95,27 +97,80 @@ public class InterruptSettingsActivity extends Activity {
         followRow.subtitle(secs(ms) + "内可以接着问");
     }
 
-    // ---------------------------------------------------------------- 打断
+    // ---------------------------------------------------------------- 打断（唯一总开关）
 
     private void buildBargeSection() {
         SettingsSection sec = page.section("打断");
-
-        int modeIdx = 1;
         String mode = Prefs.getString(this, "dialog.bargeIn", "keyword");
-        for (int i = 0; i < MODES.length; i++) {
-            if (MODES[i].equals(mode)) {
-                modeIdx = i;
+        boolean on = !"off".equals(mode);
+        SettingsRow bargeRow = sec.switchRow(IconDraw.BOLT, "允许说话打断",
+                "开：播报中说话可打断（无 AEC 时自动只认唤醒词）；关：播报时不响应语音",
+                on, new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setString(InterruptSettingsActivity.this, "dialog.bargeIn",
+                                checked ? "auto" : "off");
+                        if (modeSeg != null) {
+                            modeSeg.setSelected(checked ? 2 : 0, false);
+                        }
+                    }
+                });
+        bargeSwitch = findSwitch(bargeRow);
+    }
+
+    private IOSSwitch findSwitch(View v) {
+        if (v instanceof IOSSwitch) {
+            return (IOSSwitch) v;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                IOSSwitch found = findSwitch(g.getChildAt(i));
+                if (found != null) {
+                    return found;
+                }
             }
         }
-        sec.segmentRow(IconDraw.BOLT, "打断模式", MODE_LABELS, modeIdx,
+        return null;
+    }
+
+    // ---------------------------------------------------------------- 高级调试（默认折叠）
+
+    private void buildAdvancedSection() {
+        final SettingsSection[] advRef = new SettingsSection[1];
+        SettingsSection toggle = page.section("高级调试");
+        toggle.switchRow(IconDraw.INFO, "显示工程师参数",
+                "打断模式、无 AEC 自动降级、回声门倍数、确认时长；日常无需调整",
+                false, new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        if (advRef[0] != null) {
+                            advRef[0].setVisibility(checked ? View.VISIBLE : View.GONE);
+                        }
+                    }
+                });
+
+        SettingsSection adv = page.section("高级调试 · 打断参数");
+        int modeIdx = 2;
+        String mode = Prefs.getString(this, "dialog.bargeIn", "keyword");
+        if ("off".equals(mode)) {
+            modeIdx = 0;
+        } else if ("keyword".equals(mode)) {
+            modeIdx = 1;
+        }
+        SettingsRow modeRow = adv.segmentRow(IconDraw.BOLT, "打断模式", MODE_LABELS, modeIdx,
                 new SegmentedControl.OnSelect() {
                     @Override
                     public void onSelect(int index) {
                         Prefs.setString(InterruptSettingsActivity.this, "dialog.bargeIn", MODES[index]);
+                        if (bargeSwitch != null) {
+                            bargeSwitch.setChecked(index != 0, false);
+                        }
                     }
                 });
+        modeSeg = findSegmented(modeRow);
 
-        sec.switchRow(IconDraw.INFO, "无 AEC 自动降级",
+        adv.switchRow(IconDraw.INFO, "无 AEC 自动降级",
                 "仅当当前采集链路未启用 AEC 且外放回声很强时，实时打断临时改为唤醒词打断",
                 Prefs.getBool(this, "dialog.bargeAutoFallback", true),
                 new IOSSwitch.OnCheckedChange() {
@@ -129,7 +184,7 @@ public class InterruptSettingsActivity extends Activity {
         ratio = Math.max(RATIO_MIN, Math.min(RATIO_MIN + RATIO_SPAN, ratio));
         // 滑块位置 = 越靠右越保守（ratio 越大越不容易被打断）
         float pos = (ratio - RATIO_MIN) / RATIO_SPAN;
-        ratioRow = sec.sliderRow(IconDraw.WAVE, "打断灵敏度", pos, new IOSSlider.OnValueChange() {
+        ratioRow = adv.sliderRow(IconDraw.WAVE, "打断灵敏度", pos, new IOSSlider.OnValueChange() {
             @Override
             public void onChanged(float value, boolean fromUser) {
                 final float r = RATIO_MIN + RATIO_SPAN * value;
@@ -149,7 +204,7 @@ public class InterruptSettingsActivity extends Activity {
 
         int minMs = Prefs.getInt(this, "dialog.bargeMinMs", 200);
         minMs = Math.max(100, Math.min(800, minMs));
-        minRow = sec.sliderRow(IconDraw.CLOCK, "打断确认时长", (minMs - 100) / 700f,
+        minRow = adv.sliderRow(IconDraw.CLOCK, "打断确认时长", (minMs - 100) / 700f,
                 new IOSSlider.OnValueChange() {
                     @Override
                     public void onChanged(float value, boolean fromUser) {
@@ -164,6 +219,25 @@ public class InterruptSettingsActivity extends Activity {
                     }
                 });
         minRow.subtitle("人声持续 " + minMs + " ms 才打断");
+
+        adv.setVisibility(View.GONE);
+        advRef[0] = adv;
+    }
+
+    private SegmentedControl findSegmented(View v) {
+        if (v instanceof SegmentedControl) {
+            return (SegmentedControl) v;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                SegmentedControl found = findSegmented(g.getChildAt(i));
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
     }
 
     private static String ratioLabel(float ratio) {

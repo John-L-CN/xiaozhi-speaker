@@ -28,6 +28,7 @@ import com.xiaozhi.speaker.service.WakeWords;
 import com.xiaozhi.speaker.ui.kit.IOSSlider;
 import com.xiaozhi.speaker.ui.kit.IOSSwitch;
 import com.xiaozhi.speaker.ui.kit.IconDraw;
+import com.xiaozhi.speaker.ui.kit.SegmentedControl;
 import com.xiaozhi.speaker.ui.kit.SettingsPage;
 import com.xiaozhi.speaker.ui.kit.SettingsRow;
 import com.xiaozhi.speaker.ui.kit.SettingsSection;
@@ -46,9 +47,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 唤醒与语音：唤醒开关、灵敏度、内置 4 组本地关键词开关 + 中文自定义唤醒词、麦克风增益、硬件 AEC、实时电平自检。
+ * 唤醒与语音：唤醒开关、一个灵敏度档位（更灵敏 / 标准 / 更保守）、内置 4 组本地关键词开关
+ * + 中文自定义唤醒词。门限、关键词增益、输入增益、AGC、AEC 等收进「高级调试」，默认折叠；
+ * 引擎参数由档位统一换算（见 {@link WakeWords#patchForLevel}）。
  */
 public class VoiceSettingsActivity extends Activity {
+
+    /** 档位分段控件顺序：更灵敏 / 标准 / 更保守。 */
+    private static final String[] LEVELS = {
+            WakeWords.LEVEL_SENSITIVE, WakeWords.LEVEL_STANDARD, WakeWords.LEVEL_CONSERVATIVE
+    };
 
     private SettingsPage page;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -58,13 +66,9 @@ public class VoiceSettingsActivity extends Activity {
     private SettingsRow customWordsRow;
     private final IOSSwitch[] wordSwitches = new IOSSwitch[WakeWords.BUILTIN_WORDS.length];
     private final boolean[] wordEnabled = new boolean[WakeWords.BUILTIN_WORDS.length];
-    private SettingsRow sensRow;
-    private SettingsRow thrRow;
-    private SettingsRow boostRow;
+    private SettingsRow levelRow;
     private SettingsRow gainRow;
     private SettingsRow aecRow;
-    private final Throttle sensThrottle = new Throttle();
-    private final Throttle kwsThrottle = new Throttle();
     private final Throttle gainThrottle = new Throttle();
 
     private LevelBar meter;
@@ -84,12 +88,11 @@ public class VoiceSettingsActivity extends Activity {
         buildWakeSection();
         buildKwsSection();
         buildCustomWakeSection();
-        buildMicSection();
-        buildMeterSection();
+        buildAdvancedSection();
+        page.note("唤醒只需要一个灵敏度档位：标准适合大多数场景；远场或小声叫不醒选「更灵敏」，"
+                + "电视/聊天误唤醒多选「更保守」。门限、增益等参数由档位自动换算。");
         page.note("端侧仅运行轻量唤醒词识别，内置四组中文唤醒词：小智小智、小智同学、你好小智、小智你好；"
                 + "还支持用中文添加自定义唤醒词，唤醒后再走云端对话。");
-        page.note("「唤醒门限」越小、关键词增益越大 → 越容易被叫醒；远场/正常音量建议门限 0.10~0.18、增益 2.5。"
-                + "叫不太醒就先把门限降到 0.12；误唤醒多再往上调回 0.20 以上。");
 
         registerEvents();
     }
@@ -115,8 +118,6 @@ public class VoiceSettingsActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        sensThrottle.stop();
-        kwsThrottle.stop();
         gainThrottle.stop();
         ui.removeCallbacksAndMessages(null);
         unregisterEvents();
@@ -137,149 +138,81 @@ public class VoiceSettingsActivity extends Activity {
                     }
                 });
 
-        float s = Prefs.getFloat(this, "wake.sensitivity", 0.62f);
-        s = Math.max(0f, Math.min(1f, s));
-        sensRow = wake.sliderRow(IconDraw.WAVE, "唤醒灵敏度", s, new IOSSlider.OnValueChange() {
-            @Override
-            public void onChanged(float value, boolean fromUser) {
-                final float v = value;
-                sensRow.subtitle(sensitivityLabel(v));
-                sensThrottle.submit(new Runnable() {
+        // 唯一的唤醒灵敏度旋钮：三档，门限/加权等由档位统一换算（旧的自定义参数在选档后接管）
+        final String cur = currentLevel();
+        String[] labels = {"更灵敏", "标准", "更保守"};
+        levelRow = wake.segmentRow(IconDraw.WAVE, "唤醒灵敏度", labels, levelIndex(cur),
+                new SegmentedControl.OnSelect() {
                     @Override
-                    public void run() {
-                        commitSensitivity(v);
+                    public void onSelect(int index) {
+                        final String level = LEVELS[index];
+                        Prefs.patch(VoiceSettingsActivity.this, WakeWords.patchForLevel(level));
+                        levelRow.subtitle(levelSubtitle(level));
+                        ui.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                refreshKwsRow();
+                            }
+                        }, 500);
                     }
                 });
-            }
-        });
-        sensRow.subtitle(sensitivityLabel(s));
+        levelRow.subtitle(levelSubtitle(cur));
+    }
 
-        // 端侧门限：0 = 自动（跟随灵敏度），手调后按绝对值写进 keywords.txt 的 # 位
-        float kthr = WakeWords.clampKwsThreshold(
+    private static int levelIndex(String level) {
+        String l = WakeWords.normalizeLevel(level);
+        if (WakeWords.LEVEL_SENSITIVE.equals(l)) {
+            return 0;
+        }
+        if (WakeWords.LEVEL_CONSERVATIVE.equals(l)) {
+            return 2;
+        }
+        return 1;
+    }
+
+    /** 当前回显的档位：显式档位优先；旧配置按灵敏度推断最接近的一档。 */
+    private String currentLevel() {
+        String l = WakeWords.normalizeLevel(Prefs.getString(this, "wake.level", ""));
+        if (l.length() > 0) {
+            return l;
+        }
+        return WakeWords.levelOf(Prefs.getFloat(this, "wake.sensitivity", 0.62f));
+    }
+
+    private String levelSubtitle(String level) {
+        String l = WakeWords.normalizeLevel(level);
+        String text;
+        if (WakeWords.LEVEL_SENSITIVE.equals(l)) {
+            text = "更容易叫醒 · 适合远场或说话轻声";
+        } else if (WakeWords.LEVEL_CONSERVATIVE.equals(l)) {
+            text = "更抗误唤醒 · 适合电视/聊天声较多的环境";
+        } else {
+            text = "推荐 · 兼顾远场拾音与抗误唤醒";
+        }
+        if (hasLegacyCustomTuning()) {
+            text += " · 当前沿用旧的自定义门限/增益，选一次档位后统一接管";
+        }
+        return text;
+    }
+
+    /** 旧配置（没有 level 字段）是否改过门限/增益/灵敏度，用于提示一次「选档归一化」。 */
+    private boolean hasLegacyCustomTuning() {
+        if (WakeWords.isValidLevel(Prefs.getString(this, "wake.level", ""))) {
+            return false;
+        }
+        float sens = Prefs.getFloat(this, "wake.sensitivity", 0.62f);
+        String inferred = WakeWords.levelOf(sens);
+        float kt = WakeWords.clampKwsThreshold(
                 Prefs.getFloat(this, "wake.kwsThreshold", WakeWords.DEFAULT_KWS_THRESHOLD));
-        thrRow = wake.sliderRow(IconDraw.WAVE, "唤醒门限", normThreshold(kthr),
-                new IOSSlider.OnValueChange() {
-                    @Override
-                    public void onChanged(float value, boolean fromUser) {
-                        final float v = denormThreshold(value);
-                        thrRow.subtitle(kwsThresholdLabel(v));
-                        kwsThrottle.submit(new Runnable() {
-                            @Override
-                            public void run() {
-                                commitKwsThreshold(v);
-                            }
-                        });
-                    }
-                });
-        thrRow.subtitle(kwsThresholdLabel(kthr));
-
-        float boost = WakeWords.clampKwsBoost(
+        float ks = WakeWords.clampKwsBoost(
                 Prefs.getFloat(this, "wake.kwsScore", WakeWords.DEFAULT_KWS_BOOST));
-        boostRow = wake.sliderRow(IconDraw.SPEAKER, "关键词增益", normBoost(boost),
-                new IOSSlider.OnValueChange() {
-                    @Override
-                    public void onChanged(float value, boolean fromUser) {
-                        final float v = denormBoost(value);
-                        boostRow.subtitle(kwsBoostLabel(v));
-                        kwsThrottle.submit(new Runnable() {
-                            @Override
-                            public void run() {
-                                commitKwsBoost(v);
-                            }
-                        });
-                    }
-                });
-        boostRow.subtitle(kwsBoostLabel(boost));
-    }
-
-    private static float normThreshold(float t) {
-        if (!(t > 0.001f)) {
-            return 1f; // 0 = 自动，滑块拉到最右
+        if (Math.abs(sens - WakeWords.levelSensitivity(inferred)) > 0.02f) {
+            return true;
         }
-        float v = (t - WakeWords.MIN_KWS_THRESHOLD) / (WakeWords.MAX_KWS_THRESHOLD - WakeWords.MIN_KWS_THRESHOLD);
-        return Math.max(0f, Math.min(1f, v));
-    }
-
-    private static float denormThreshold(float v) {
-        float x = Math.max(0f, Math.min(1f, v));
-        if (x >= 0.999f) {
-            return 0f; // 自动档
+        if (kt > 0.001f && Math.abs(kt - WakeWords.levelKwsThreshold(inferred)) > 0.005f) {
+            return true;
         }
-        return Math.round((WakeWords.MIN_KWS_THRESHOLD
-                + (WakeWords.MAX_KWS_THRESHOLD - WakeWords.MIN_KWS_THRESHOLD) * x) * 1000f) / 1000f;
-    }
-
-    private static float normBoost(float b) {
-        float v = (WakeWords.clampKwsBoost(b) - WakeWords.MIN_KWS_BOOST)
-                / (WakeWords.MAX_KWS_BOOST - WakeWords.MIN_KWS_BOOST);
-        return Math.max(0f, Math.min(1f, v));
-    }
-
-    private static float denormBoost(float v) {
-        float x = Math.max(0f, Math.min(1f, v));
-        return Math.round((WakeWords.MIN_KWS_BOOST
-                + (WakeWords.MAX_KWS_BOOST - WakeWords.MIN_KWS_BOOST) * x) * 100f) / 100f;
-    }
-
-    private String kwsThresholdLabel(float t) {
-        if (!(t > 0.001f)) {
-            return "自动 · 跟随灵敏度换算";
-        }
-        String hint = t <= 0.12f ? " · 很容易叫醒（安静环境）"
-                : (t <= 0.20f ? " · 推荐（远场/正常音量）"
-                : (t <= 0.32f ? " · 抗误唤醒" : " · 只认很近很清楚的发音"));
-        return String.format(Locale.US, "%.3f (%d%%)", t, Math.round(t * 100)) + hint;
-    }
-
-    private String kwsBoostLabel(float b) {
-        String hint = b >= 3.0f ? " · 极灵敏" : (b >= 2.0f ? " · 推荐" : " · 保守");
-        return String.format(Locale.US, ":%.2f", b) + hint;
-    }
-
-    private void commitKwsThreshold(float t) {
-        String tj = String.format(Locale.US, "%.3f", t);
-        // 只落盘：SpeakerService 的 prefsListener 会按新旧配置比对并触发一次 LocalKws.reload()。
-        // 这里不再直接 reload，否则一次滑块改动会并发拉起两次加载。
-        Prefs.patch(this, "{\"wake\":{\"kwsThreshold\":" + tj + "}}");
-        ui.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                refreshKwsRow();
-            }
-        }, 700);
-    }
-
-    private void commitKwsBoost(float b) {
-        String bj = String.format(Locale.US, "%.2f", b);
-        // 同上：reload 交给 prefsListener 统一触发，避免一次修改两次重载。
-        Prefs.patch(this, "{\"wake\":{\"kwsScore\":" + bj + "}}");
-        ui.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                refreshKwsRow();
-            }
-        }, 700);
-    }
-
-    private static float thresholdOf(float s) {
-        return 0.74f - 0.22f * Math.max(0f, Math.min(1f, s));
-    }
-
-    private String sensitivityLabel(float s) {
-        int pct = WakeWords.thresholdPercent(s);
-        String mode = WakeWords.clampKwsThreshold(
-                Prefs.getFloat(this, "wake.kwsThreshold", WakeWords.DEFAULT_KWS_THRESHOLD)) > 0f
-                ? "（当前被手调门限覆盖）" : "";
-        return "映射门限 " + pct + "%"
-                + (s >= 0.7f ? " · 容易叫醒" : (s <= 0.3f ? " · 抗误唤醒" : " · 均衡")) + mode;
-    }
-
-    private void commitSensitivity(float s) {
-        String sj = String.format(Locale.US, "%.4f", s);
-        String tj = String.format(Locale.US, "%.3f", thresholdOf(s));
-        // 动灵敏度 = 回到「自动门限」（0），让灵敏度重新接管；想锁死就用「唤醒门限」滑块。
-        Prefs.patch(this, "{\"wake\":{\"sensitivity\":" + sj + ",\"threshold\":" + tj
-                + ",\"kwsThreshold\":0}}");
+        return Math.abs(ks - WakeWords.DEFAULT_KWS_BOOST) > 0.005f;
     }
 
     // ---------------------------------------------------------------- 内置 4 组本地唤醒词 + 自定义
@@ -573,7 +506,7 @@ public class VoiceSettingsActivity extends Activity {
 
     // ---------------------------------------------------------------- 麦克风
 
-    private void buildMicSection() {
+    private SettingsSection buildMicSection() {
         SettingsSection mic = page.section("麦克风");
 
         mic.switchRow(IconDraw.WAVE, "自动增益（远场 AGC）",
@@ -611,6 +544,31 @@ public class VoiceSettingsActivity extends Activity {
                         Prefs.setBool(VoiceSettingsActivity.this, "audio.aec", checked);
                     }
                 });
+        return mic;
+    }
+
+    /** 高级调试默认折叠：麦克风参数与电平自检只给排查问题用，日常无需调整。 */
+    private void buildAdvancedSection() {
+        final SettingsSection[] hidden = new SettingsSection[2];
+        SettingsSection sec = page.section("高级调试");
+        sec.switchRow(IconDraw.INFO, "显示工程师参数",
+                "唤醒门限、关键词增益、输入增益、AEC、电平自检；日常无需调整",
+                false, new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        for (SettingsSection s : hidden) {
+                            if (s != null) {
+                                s.setVisibility(checked ? View.VISIBLE : View.GONE);
+                            }
+                        }
+                    }
+                });
+        SettingsSection mic = buildMicSection();
+        SettingsSection meter = buildMeterSection();
+        mic.setVisibility(View.GONE);
+        meter.setVisibility(View.GONE);
+        hidden[0] = mic;
+        hidden[1] = meter;
     }
 
     /**
@@ -638,21 +596,22 @@ public class VoiceSettingsActivity extends Activity {
 
     // ---------------------------------------------------------------- 自检电平
 
-    private void buildMeterSection() {
+    private SettingsSection buildMeterSection() {
         SettingsSection sec = page.section("麦克风自检");
         meter = new LevelBar(this);
         LinearLayout box = Ui.column(this);
         box.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(6));
         box.addView(meter, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(58)));
         sec.addFull(box);
-        meterRow = sec.switchRow(IconDraw.WAVE, "实时输入电平", "每 0.5 秒刷新一次", false,
+        meterRow = sec.switchRow(IconDraw.WAVE, "实时输入电平",
+                "每 0.5 秒刷新；说话时应在 -30 以上，低于 -50 多为静音或权限未给", false,
                 new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {
                         setMeter(checked);
                     }
                 });
-        page.note("说话时电平应在 -30 以上；一直低于 -50 说明麦克风被静音或权限没给。");
+        return sec;
     }
 
     private IOSSwitch findSwitch(View v) {

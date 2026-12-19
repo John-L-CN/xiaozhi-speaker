@@ -1,5 +1,7 @@
 package com.xiaozhi.speaker.web;
 
+import com.xiaozhi.speaker.service.WakeWords;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -40,6 +42,20 @@ public final class WebConfigHelper {
             if (wake.has("cooldownMs")) {
                 wake.put("cooldownMs", clampInt(wake.optInt("cooldownMs", 1200), 200, 10000));
             }
+            // 统一档位：服务端展开成派生字段（灵敏度 / 两套引擎阈值 / 固定加权），
+            // 客户端只写 {"wake":{"level":"sensitive"}} 也不会留下互相打架的旧参数。
+            if (wake.has("level")) {
+                String lv = WakeWords.normalizeLevel(wake.optString("level", ""));
+                if (lv.length() == 0) {
+                    wake.remove("level");
+                } else {
+                    wake.put("level", lv);
+                    wake.put("sensitivity", round(WakeWords.levelSensitivity(lv), 4));
+                    wake.put("threshold", round(WakeWords.effectiveDtwThreshold(lv, 0f), 3));
+                    wake.put("kwsThreshold", round(WakeWords.levelKwsThreshold(lv), 3));
+                    wake.put("kwsScore", round(WakeWords.DEFAULT_KWS_BOOST, 2));
+                }
+            }
             JSONArray words = wake.optJSONArray("words");
             if (words != null) {
                 JSONArray clean = new JSONArray();
@@ -67,7 +83,7 @@ public final class WebConfigHelper {
             }
             if (dialog.has("bargeIn")) {
                 String b = dialog.optString("bargeIn", "keyword");
-                if (!"off".equals(b) && !"keyword".equals(b) && !"any".equals(b)) {
+                if (!"off".equals(b) && !"keyword".equals(b) && !"any".equals(b) && !"auto".equals(b)) {
                     b = "keyword";
                 }
                 dialog.put("bargeIn", b);

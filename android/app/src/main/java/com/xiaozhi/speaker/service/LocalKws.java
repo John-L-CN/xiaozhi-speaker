@@ -96,6 +96,7 @@ public final class LocalKws {
     private volatile float loadedManualThr = -1f;
     private volatile float loadedBoost = -1f;
     private volatile float loadedSensitivity = -1f;
+    private volatile String loadedLevel = "";
     private volatile long lastHitAtMs;
     private volatile int reported = -1;
 
@@ -155,6 +156,11 @@ public final class LocalKws {
     /** 当前待解码帧数（诊断用）。 */
     public int queuedFrames() {
         return decodeQueue.size();
+    }
+
+    /** 已加载的统一灵敏度档位（空串 = 旧配置，沿用灵敏度/手调门限）。 */
+    public String inputLevel() {
+        return loadedLevel == null ? "" : loadedLevel;
     }
 
     /** 已加载的唤醒灵敏度（配置变化比对用）。 */
@@ -470,6 +476,7 @@ public final class LocalKws {
         float manualThr = 0f;
         float thr = 0f;
         float boost = 0f;
+        String level = "";
         String wordsInput = "";
         WakeWords.Built built = null;
         KeywordSpotter builtK = null;
@@ -489,15 +496,20 @@ public final class LocalKws {
             Set<String> tokens = WakeWords.parseTokenSet(tokensTxt);
 
             sens = Prefs.getFloat(c, "wake.sensitivity", 0.62f);
-            // 门限优先级：用户手调 wake.kwsThreshold（>0）直接用；为 0 时才按灵敏度自动换算。
+            // 统一档位优先：有档位 → 门限/加权都由档位换算（用户不再面对门限、增益旋钮）。
+            // 没有档位的旧配置：手调 wake.kwsThreshold（>0）直接用；为 0 时按灵敏度自动换算。
+            level = WakeWords.normalizeLevel(Prefs.getString(c, "wake.level", ""));
             manualThr = WakeWords.clampKwsThreshold(
                     Prefs.getFloat(c, "wake.kwsThreshold", WakeWords.DEFAULT_KWS_THRESHOLD));
-            thr = manualThr > 0f ? manualThr : WakeWords.thresholdFloat(sens);
-            boost = WakeWords.clampKwsBoost(
+            thr = WakeWords.effectiveKwsThreshold(level, sens, manualThr);
+            boost = WakeWords.effectiveKwsBoost(level,
                     Prefs.getFloat(c, "wake.kwsScore", WakeWords.DEFAULT_KWS_BOOST));
-            thrNote = manualThr > 0f ? "(手调)" : "(灵敏度 " + sens + ")";
+            // 建 keywords.txt 时：档位模式把换算后的门限写进 #；旧模式保持「手调>0 才写 #，否则回落全局」
+            float lineThr = WakeWords.isValidLevel(level) ? thr : manualThr;
+            thrNote = WakeWords.isValidLevel(level) ? "(档位 " + level + ")"
+                    : (manualThr > 0f ? "(手调)" : "(灵敏度 " + sens + ")");
             wordsInput = wordsInput(c);
-            built = WakeWords.build(wordsInput, tokens, manualThr, boost);
+            built = WakeWords.build(wordsInput, tokens, lineThr, boost);
             for (String w : built.warnings) {
                 Logs.i(TAG, w);
             }
@@ -562,6 +574,7 @@ public final class LocalKws {
                 loadedManualThr = manualThr;
                 loadedBoost = boost;
                 loadedSensitivity = sens;
+                loadedLevel = level;
                 threshold = thr;
                 this.boost = boost;
                 activeWords = join(built.labels);

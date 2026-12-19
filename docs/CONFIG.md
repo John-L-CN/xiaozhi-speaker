@@ -92,7 +92,24 @@
 
 未配置 `provider` 时缺省 `openai`，行为与旧版一致。
 
-### 唤醒词与门限（`wake.words` / `wake.kwsThreshold` / `wake.kwsScore` / `wake.sensitivity`）
+### 唤醒灵敏度档位（`wake.level`）
+
+用户侧只有一个唤醒灵敏度旋钮：三档单选。一个档位同时决定灵敏度、端侧 KWS 门限与 DTW 兜底阈值，
+两套引擎对同一档位的含义完全一致（表定义见 `rust/core/src/config.rs` 与 `WakeWords.java`）：
+
+| `wake.level` | 界面 | 灵敏度 | KWS 门限 `#` | DTW 兜底阈值 | KWS 加权 `:` |
+|---|---|---|---|---|---|
+| `sensitive` | 更灵敏 | 0.85 | 0.12 | 0.553 | 2.5（固定） |
+| `standard` | 标准 | 0.62 | 0.15 | 0.604 | 2.5（固定） |
+| `conservative` | 更保守 | 0.30 | 0.20 | 0.674 | 2.5（固定） |
+
+- 写入 `wake.level` 时同时把 `sensitivity` / `threshold` / `kwsThreshold` / `kwsScore` 派生落盘，
+  不会再出现「灵敏度一动就把手调门限清零」这类互相覆盖。
+- **旧配置兼容**：`wake.level` 为空串（默认）时完全沿用旧行为——手调 `kwsThreshold`（>0）优先，
+  否则按旧灵敏度公式 `50-50*s`；`kwsScore` 原样生效；DTW 仍用 `0.74-0.22*s`。
+  旧用户改过一次档位后，旧门限/加权由档位统一接管。
+- `wake.kwsThreshold` / `wake.kwsScore` / `wake.sensitivity` 保留为兼容字段，界面不再暴露；
+  设置页原本的三个滑块（唤醒灵敏度、唤醒门限、关键词增益）合并为这一个档位分段控件。
 
 `wake.words` 是唤醒词数组，每项可以是内置名或一行拼音音素：
 
@@ -103,29 +120,27 @@
 | 自定义音素 | `x iǎo zh ì @小智` | 空格分隔声母/带调韵母，`@` 后是显示名；未知音素会被跳过并回退默认 |
 | 自定义带调参 | `x iǎo zh ì :3.0 #0.12 @小智` | 自带 `:` 加权 / `#` 门限，此时不再被全局配置覆盖 |
 
-端侧唤醒跑的是 sherpa-onnx KWS（keywords.txt）。每一行会按全局配置补上两个字段：
+端侧唤醒跑的是 sherpa-onnx KWS（keywords.txt）。
 
-| 字段 | 含义 | 调法 |
-|---|---|---|
-| `wake.kwsThreshold`（`#`） | 触发门限，0~1，**越小越容易被叫醒** | 默认 **0.15**；远场/正常音量建议 0.10~0.18；叫不醒先降到 0.12；误唤醒多再升到 0.22+；`0` = 自动跟随 `sensitivity` |
-| `wake.kwsScore`（`:`） | 关键词加权（boosting），**越大越容易被叫醒** | 默认 **2.5**；范围 1.0~4.0；3.0 以上很灵敏 |
-
-`sensitivity`（0~1）是旧的粗调旋钮，映射 `percent = clamp(round(50 - 50*s), 5, 60)`：
-默认 0.62 → 19%。**界面上一动灵敏度就会把 `kwsThreshold` 写回 0（自动）**，让灵敏度重新接管；
-想要固定值就用「唤醒门限」滑块（写入非 0 的 `kwsThreshold`）。
-
-录音模板（MFCC+DTW）只在 KWS 不可用时兜底，仍用 `wake.threshold`（0.35~0.95，越大越严）。
+- 每一行的 `:` 加权与 `#` 门限由 `wake.level` 统一换算（见上表）：加权固定 2.5，门限取档位值；
+  旧配置（`level` 为空）沿用旧规则——手调 `kwsThreshold` 优先、`kwsScore` 原样生效。
+- 用户自己在唤醒词行里写死的 `:` / `#` 仍然优先，不被全局配置覆盖。
+- 旧字段含义：`wake.kwsThreshold` 默认 0.15（0 = 跟随灵敏度，范围 0.05~0.60），
+  `wake.kwsScore` 默认 2.5（范围 1.0~4.0）；两者界面已不再暴露，仅用于旧配置兼容。
+- 录音模板（MFCC+DTW）只在 KWS 不可用时兜底，阈值由同一档位换算（`0.74 - 0.22 * 灵敏度`，
+  0.35~0.95，越大越严）。
 
 ### 打断（`dialog.bargeIn`）
 
 | 值 | 界面 | 行为 |
 |---|---|---|
-| `any` | 实时打断 = 开 | 播报中任何说话都打断（回声门防自激） |
-| `keyword` | 实时打断 = 关、唤醒词打断 = 开 | 播报中喊唤醒词才打断 |
-| `off` | 两个都关 | 播报时不理人声 |
+| `auto` / `any` | 允许说话打断 = 开（自动） | 播报中任何说话都打断；检测到强回声且采集链路未启用 AEC 时自动降级为「唤醒词」打断 |
+| `keyword` | 高级调试：唤醒词 | 播报中喊唤醒词才打断 |
+| `off` | 允许说话打断 = 关 | 播报时不理人声 |
 
-界面上「实时打断 / 唤醒词打断」两个开关就是这三个值的快捷映射（`小智 AI` 页与
-`打断与对话` 页共用同一份配置）。
+`auto` 与 `any` 在引擎里等价；`auto` 是界面写入的新值（语义更清晰），旧配置里的 `any` 继续有效。
+界面主入口只有一个「允许说话打断」开关：开 → `auto`，关 → `off`；模式选择、自动降级开关、
+`bargeRatio`、`bargeMinMs`、`bargeGraceMs` 收进「高级调试」默认折叠。
 
 ### 音乐源（`music`）
 
@@ -159,18 +174,22 @@
 
 字段语义要点：
 
-- `dialog.bargeIn`: `"off" | "keyword" | "any"`
+- `dialog.bargeIn`: `"off" | "keyword" | "auto" | "any"`
   - `off`：播报时完全不响应打断，只能点屏幕上的「停止」。
   - `keyword`：播报时必须再次命中唤醒词才打断（抗噪最强，适合无 AEC 设备）。
-  - `any`：播报时任何人声（超过自适应回声门）持续 `bargeMinMs` 即打断。
-- `bargeRatio`：回声门倍数。播报期间用实测回声电平做基线，输入能量必须超过
-  `回声基线 * bargeRatio` 才可能触发，`1.2` 很敏感、`2.0` 很保守。
-- `bargeGraceMs`：每次播报开始后的静默期（防 TTS 起播爆音）。
+  - `auto` / `any`：播报时任何人声（超过自适应回声门）持续 `bargeMinMs` 即打断；
+    强回声且无 AEC 时自动降级为 `keyword`。
+- `bargeRatio`：回声门倍数。实际门限为 `回声峰值 + max(20·log10(ratio), 9dB)`；
+  可调区间 1.15~2.60 对应的 `20·log10(ratio)` 恒小于 9dB，因此该滑块在当前实现里不改变门限
+  （有效余量恒为 9dB；强回声设备恒为 12dB）。保留字段仅作兼容，界面已移入高级调试。
+- `bargeMinMs`：确认时长，实际生效值还要过自适应下限：普通链路 `max(minMs, 300ms)`、
+  强回声链路 `max(minMs, 450ms)`；界面默认 200ms 等价于下限 300ms。已移入高级调试。
+- `bargeGraceMs`：每次播报开始后的静默期（防 TTS 起播爆音）。已移入高级调试。
 - `bargeAutoFallback`（默认 `true`）：标定后若回声峰值比环境噪声底高 24dB 以上，
   且 Java 上报的实际采集链路没有启用 AEC（不能用 `AcousticEchoCanceler.isAvailable()`
-  推断，HAL 的 `VOICE_COMMUNICATION` AEC 不通过该接口暴露），`any` 才自动降级为
+  推断，HAL 的 `VOICE_COMMUNICATION` AEC 不通过该接口暴露），`any`/`auto` 才自动降级为
   `keyword`，主页提示一次。实际 AEC 链路启用时不再误报“没有硬件 AEC”。
-  关掉后强行保留 `any`，但无 AEC 设备仍可能被自己的外放触发。
+  关掉后强行保留 `any`/`auto`，但无 AEC 设备仍可能被自己的外放触发。已移入高级调试。
 - `ui.clockScale`：时钟大小 0.6~1.8（1.0 = 自适应基准字号），主屏与 Web 后台共用。
 - `ui.clockAlign`：时钟水平位置 `left` / `center` / `right`。
 - `ui.clockOffsetY`：时钟上下偏移 -60~60（dp，正数向下）。
@@ -182,9 +201,10 @@
 - `ui.lyricPosition`：歌词条位置，`bottom`（默认，播放坞栏上方）/ `top`（顶栏下方）。
 - `ui.lyricAlign`：歌词对齐，`left` / `center`（默认）/ `right`。应用「外观与显示 → 音乐歌词」与
   Web 后台「外观与相册」共用这三项配置。
-- `wake.sensitivity` 0..1：UI 滑块，映射为 DTW 兜底用的 `threshold = 0.74 - 0.22 * sensitivity`
-  （同时把 `wake.kwsThreshold` 置 0，让端侧 KWS 重新按灵敏度自动换算）。
-- `wake.kwsThreshold` / `wake.kwsScore`：端侧 sherpa KWS 的 `#门限` / `:加权`，见上文唤醒词小节。
+- `wake.level`：统一唤醒灵敏度档位（`conservative` / `standard` / `sensitive`），见上文唤醒词小节；
+  界面与 Web 后台的唯一唤醒灵敏度控件。为空串表示旧配置，沿用旧字段。
+- `wake.sensitivity` 0..1：旧字段（映射 `threshold = 0.74 - 0.22 * sensitivity`）；设置了 `level` 时被档位覆盖。
+- `wake.kwsThreshold` / `wake.kwsScore`：旧字段（端侧 sherpa KWS 的 `#门限` / `:加权`）；设置了 `level` 时由档位派生，原值不再生效。
 - `wake.words`：模板名。模板本体存 `files/wake/<hash>.json`（Rust 管理），
   词表为空时唤醒功能不可用（UI 引导录制）。
 - `tts.engine`: `"system"`（安卓自带 TTS，离线可用）或 `"cloud"`（OpenAI 兼容 `/audio/speech`）。

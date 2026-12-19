@@ -212,7 +212,17 @@
     });
 
     $$("[data-seg]").forEach((seg) => {
-      const val = String(getPath(cfg, seg.dataset.seg, ""));
+      const path = seg.dataset.seg;
+      let val = String(getPath(cfg, path, ""));
+      // 旧配置没有档位：按灵敏度回显最接近的档位（只显示，不改配置）
+      if (path === "wake.level" && !val) {
+        const sens = parseFloat(getPath(cfg, "wake.sensitivity", 0.62));
+        val = sens >= 0.735 ? "sensitive" : (sens <= 0.46 ? "conservative" : "standard");
+      }
+      // any 与 auto 等价（无 AEC 强回声时都会自动降级）
+      if (path === "dialog.bargeIn" && val === "any") {
+        val = "auto";
+      }
       $$("button", seg).forEach((b) => b.classList.toggle("active", b.dataset.val === val));
     });
 
@@ -346,8 +356,17 @@
   }
 
   function updateSliderLabels() {
-    const sens = parseFloat($('[data-cfg="wake.sensitivity"]').value || "0.62");
-    $("#wake-sens-label").textContent = "灵敏度 " + sens.toFixed(2) + " · 阈值 " + (0.74 - 0.22 * sens).toFixed(3);
+    const lvlRaw = String(getPath(state.cfg, "wake.level", "") || "");
+    let lvl = lvlRaw;
+    if (lvl !== "sensitive" && lvl !== "standard" && lvl !== "conservative") {
+      const sens = parseFloat(getPath(state.cfg, "wake.sensitivity", 0.62));
+      lvl = sens >= 0.735 ? "sensitive" : (sens <= 0.46 ? "conservative" : "standard");
+    }
+    const levelLabel = $("#wake-level-label");
+    if (levelLabel) {
+      levelLabel.textContent = lvl === "sensitive" ? "更灵敏 · 适合远场或说话轻声"
+        : (lvl === "conservative" ? "更保守 · 减少电视/聊天误唤醒" : "标准 · 推荐");
+    }
     const gain = parseFloat($('[data-cfg="audio.inputGain"]').value || "2.2");
     $("#audio-gain-label").textContent = "×" + gain.toFixed(2);
     const follow = parseInt($('[data-cfg="dialog.followupMs"]').value || "6000", 10);

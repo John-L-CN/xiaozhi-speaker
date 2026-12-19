@@ -179,6 +179,26 @@ public class WebServerTest {
         assertEquals("家庭合影.png", WebConfigHelper.safeUploadFileName("/tmp/家庭合影.png"));
     }
 
+    @Test
+    public void wakeLevelPatchDerivesAllEngineFields() throws Exception {
+        JSONObject cur = new JSONObject("{}");
+        JSONObject patch = new JSONObject("{\"wake\":{\"level\":\"sensitive\",\"kwsThreshold\":0.5},"
+                + "\"dialog\":{\"bargeIn\":\"auto\"}}");
+        JSONObject clean = WebConfigHelper.sanitizePatch(patch, cur);
+        JSONObject wake = clean.getJSONObject("wake");
+        assertEquals("sensitive", wake.getString("level"));
+        assertEquals(0.85, wake.getDouble("sensitivity"), 1e-6);
+        assertEquals(0.553, wake.getDouble("threshold"), 1e-3);
+        assertEquals(0.12, wake.getDouble("kwsThreshold"), 1e-3);
+        assertEquals(2.5, wake.getDouble("kwsScore"), 1e-6);
+        assertEquals("auto", clean.getJSONObject("dialog").getString("bargeIn"));
+
+        // 未知档位被丢弃，不留下非法值
+        JSONObject bad = new JSONObject("{\"wake\":{\"level\":\"loudest\"}}");
+        JSONObject c2 = WebConfigHelper.sanitizePatch(bad, cur);
+        assertFalse(c2.getJSONObject("wake").has("level"));
+    }
+
     private static final class Resp {
         final int code;
         final String body;
