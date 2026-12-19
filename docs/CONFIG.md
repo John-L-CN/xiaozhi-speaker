@@ -28,7 +28,7 @@
     "aec": true,
     "sampleRate": 16000
   },
-  "asr": { "provider": "openai", "doubaoOrganize": true, "endpoint": "", "apiKey": "", "model": "whisper-1", "language": "zh" },
+  "asr": { "endpoint": "", "apiKey": "", "model": "whisper-1", "language": "zh" },
   "llm": {
     "endpoint": "", "apiKey": "", "model": "gpt-4o-mini",
     "systemPrompt": "你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。",
@@ -81,16 +81,6 @@
 | `allowPhoto` | `false`（默认）/ `true` | 允许小智在对话中调用 `self.camera.take_photo` 拍照；需同时授予系统相机权限，关闭时工具不会出现在 `tools/list` 中 |
 
 **迁移**：`mig_version < 2` 的老配置会被一次性把 `asrMode` 纠成 `local`（1.4.0 起默认端侧）。
-
-### 语音识别（`asr`）
-
-| 字段 | 取值 | 说明 |
-|---|---|---|
-| `provider` | `openai`（默认）/ `doubao` | `doubao` = 豆包输入法 ASR：匿名注册设备（凭据存 `files/doubao_asr_credentials.json`，不入库），16 kHz 单声道 i16 PCM 直传，不需要 Opus。小智开启时录音先用豆包转文字，再 `detect` 给云端跑 LLM/TTS，不再走小智云端 stt / 端侧 sherpa；小智关闭时转出的文字走自定义 LLM/TTS 或本地技能。 |
-| `doubaoOrganize` | `true`（默认）/ `false` | 仅 `provider=doubao`：ASR 定稿后再调豆包「智能文字整理 / 智能纠错」（`/api/v2/ai/text_organization`，scene=6），纠错、补标点、去口头语。失败或不改写时沿用原始识别文本。 |
-| `endpoint` / `apiKey` / `model` / `language` | — | 仅 `provider=openai` 使用：OpenAI 兼容 `POST {endpoint}/audio/transcriptions`（multipart WAV）。`provider=doubao` 时可留空。 |
-
-未配置 `provider` 时缺省 `openai`，行为与旧版一致。
 
 ### 唤醒词与门限（`wake.words` / `wake.kwsThreshold` / `wake.kwsScore` / `wake.sensitivity`）
 

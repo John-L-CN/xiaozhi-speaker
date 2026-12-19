@@ -1,7 +1,6 @@
 //! 网络与协议：HTTP、SSE、WAV、ASR、LLM、TTS、天气。
 
 pub mod asr;
-pub mod doubao;
 pub mod http;
 pub mod llm;
 pub mod sse;
