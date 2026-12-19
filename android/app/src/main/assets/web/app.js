@@ -536,6 +536,30 @@
     $("#web-urls-list").innerHTML = "当前可访问地址：<br>" + (web.urls || []).map(esc).join("<br>")
       + `<br>mDNS：${esc(web.mdns || "")}`;
     $("#sys-device-info").innerHTML = `应用版本：${esc(dev.appVersion || "")}<br>型号：${esc(dev.model || "")}（${esc(dev.device || "")}）<br>系统：${esc(dev.android || "")} · ABI：${esc(dev.abi || "")}`;
+
+    // 软件更新状态
+    const upd = st.update || {};
+    const curVer = upd.installedVersion || dev.appVersion || "";
+    if ($("#upd-version")) {
+      $("#upd-version").textContent = "当前版本 " + (curVer ? "v" + curVer : "—")
+        + (upd.version && upd.updateAvailable ? " → 可更新 v" + upd.version : "");
+      let updLine = upd.message || "尚未检查更新";
+      if (upd.downloading && upd.progress > 0) updLine += "（" + upd.progress + "%）";
+      if (upd.error) updLine += " · " + upd.error;
+      $("#upd-status").textContent = updLine;
+      const checkBtn = $("#btn-update-check");
+      if (checkBtn) {
+        checkBtn.disabled = !!(upd.checking || upd.downloading);
+        checkBtn.textContent = upd.checking ? "检查中…" : (upd.downloading ? "下载中…" : "检查更新");
+      }
+      const instBtn = $("#btn-update-install");
+      if (instBtn) {
+        instBtn.disabled = !upd.downloaded;
+        instBtn.textContent = upd.downloaded
+          ? ("安装已下载版本" + (upd.version ? " v" + upd.version : ""))
+          : "安装已下载版本";
+      }
+    }
   }
 
   // ─── 各页动作绑定 ───
@@ -1052,6 +1076,26 @@
         toast(err.message);
       }
     });
+    if ($("#btn-update-check")) {
+      $("#btn-update-check").addEventListener("click", async () => {
+        try {
+          await api("/api/update/check", { method: "POST" });
+          toast("已开始检查更新…");
+        } catch (e) {
+          toast(e.message);
+        }
+      });
+    }
+    if ($("#btn-update-install")) {
+      $("#btn-update-install").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/update/install", { method: "POST" });
+          toast(r.msg || "已拉起系统安装器");
+        } catch (e) {
+          toast(e.message);
+        }
+      });
+    }
     $("#btn-web-save").addEventListener("click", async () => {
       const port = parseInt($("#web-port-input").value || "8080", 10);
       const showHint = $("#web-show-hint").checked;

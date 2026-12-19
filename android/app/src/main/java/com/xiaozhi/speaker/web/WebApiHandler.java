@@ -25,6 +25,7 @@ import com.xiaozhi.speaker.service.SkillRouter;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.service.WakeWords;
 import com.xiaozhi.speaker.service.XiaozhiAudio;
+import com.xiaozhi.speaker.update.UpdateManager;
 import com.xiaozhi.speaker.util.BootTrace;
 import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.util.PerfDiag;
@@ -129,6 +130,20 @@ public final class WebApiHandler implements HttpServer.Handler {
             }
             if ("/api/diag".equals(path) && isGet(req)) {
                 return handleDiag();
+            }
+            if ("/api/update".equals(path) && isGet(req)) {
+                return ok(new JSONObject().put("update", updateJson()));
+            }
+            if ("/api/update/check".equals(path) && isPost(req)) {
+                UpdateManager.get(app).checkNow();
+                return ok(new JSONObject().put("update", updateJson()));
+            }
+            if ("/api/update/install".equals(path) && isPost(req)) {
+                String msg = UpdateManager.get(app).installDownloaded();
+                if (msg != null) {
+                    return error(400, msg);
+                }
+                return ok(new JSONObject().put("msg", "已拉起系统安装器").put("update", updateJson()));
             }
             if ("/api/logs".equals(path) && isGet(req)) {
                 return handleLogs(req);
@@ -432,6 +447,10 @@ public final class WebApiHandler implements HttpServer.Handler {
         }
         svc.put("aecAvailable", aecAvail);
         root.put("service", svc);
+        try {
+            root.put("update", updateJson());
+        } catch (Throwable ignored) {
+        }
 
         // 端侧 KWS / ASR 引擎状态
         JSONObject engines = new JSONObject();
@@ -785,6 +804,34 @@ public final class WebApiHandler implements HttpServer.Handler {
             return Logs.E;
         }
         return def;
+    }
+
+    /** 自动更新状态：供 Web 后台轮询与 /api/update 使用。 */
+    private JSONObject updateJson() throws JSONException {
+        UpdateManager.State s = UpdateManager.get(app).getState();
+        JSONObject u = new JSONObject();
+        u.put("installedVersion", s.installedVersion == null ? "" : s.installedVersion);
+        u.put("checking", s.checking);
+        u.put("downloading", s.downloading);
+        u.put("updateAvailable", s.updateAvailable);
+        u.put("downloaded", s.downloaded);
+        u.put("progress", s.progress);
+        u.put("downloadedBytes", s.downloadedBytes);
+        u.put("totalBytes", s.totalBytes);
+        u.put("lastChecked", s.lastChecked);
+        u.put("message", s.message == null ? "" : s.message);
+        u.put("error", s.error == null ? "" : s.error);
+        u.put("mirror", s.mirror == null ? "" : s.mirror);
+        if (s.info != null) {
+            u.put("version", s.info.version);
+            u.put("tag", s.info.tag);
+            u.put("title", s.info.title);
+            u.put("htmlUrl", s.info.htmlUrl);
+            u.put("assetName", s.info.assetName);
+            u.put("size", s.info.size);
+            u.put("digest", s.info.digest);
+        }
+        return u;
     }
 
     private HttpServer.Response handleDiag() throws JSONException {
