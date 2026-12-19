@@ -35,7 +35,7 @@ pub fn hello() -> String {
 }
 
 pub fn listen_start(mode: &str) -> String {
-    let mode = if mode.is_empty() { "auto" } else { mode };
+    let mode = if mode.is_empty() { "manual" } else { mode };
     format!(
         "{{\"session_id\":\"\",\"type\":\"listen\",\"state\":\"start\",\"mode\":{}}}",
         quote(mode)
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(v["state"], "start");
         assert_eq!(v["mode"], "auto");
         let v2: Value = serde_json::from_str(&listen_start("")).unwrap();
-        assert_eq!(v2["mode"], "auto");
+        assert_eq!(v2["mode"], "manual");
         let v3: Value = serde_json::from_str(&listen_stop()).unwrap();
         assert_eq!(v3["state"], "stop");
         let v4: Value = serde_json::from_str(&abort("")).unwrap();

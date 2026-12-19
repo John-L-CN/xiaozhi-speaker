@@ -56,7 +56,7 @@
     "otaUrl": "https://api.tenclass.net/xiaozhi/ota/",
     "wsUrl": "", "token": "",
     "deviceMac": "02:xx:xx:xx:xx:xx", "clientId": "<uuid>",
-    "mode": "auto",
+    "mode": "manual",
     "asrMode": "cloud",
     "allowPhoto": false
   },
@@ -75,7 +75,7 @@
 | 字段 | 取值 | 说明 |
 |---|---|---|
 | `asrMode` | `local`（默认）/ `cloud` | `local` = 端侧离线识别整句，只把文字发给云端；`cloud` = 麦克风 Opus 上行由小智转写 |
-| `mode` | `auto` / `manual` / `realtime` | 预留：`realtime` 全双工，当前由 `dialog.bargeIn` 决定行为 |
+| `mode` | `manual`（默认）/ `auto` / `realtime` | 实际下发：`auto`、空值统一按 `manual` 发送，句尾由设备本地 VAD 判定并在静音 1.6s 后发 `listen stop`，服务端不会在用户停顿处提前断句；`realtime` 原样透传（需服务端 AEC） |
 | `deviceMac` / `clientId` | MAC / UUID | OTA 认设备用；`clientId` 必须是 UUID，否则 400 `Invalid client ID` |
 | `wsUrl` / `token` | 空 = 走 OTA | 手填可跳过 OTA（调试/自建服务） |
 | `allowPhoto` | `false`（默认）/ `true` | 允许小智在对话中调用 `self.camera.take_photo` 拍照；需同时授予系统相机权限，关闭时工具不会出现在 `tools/list` 中 |

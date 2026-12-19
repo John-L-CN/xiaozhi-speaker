@@ -90,9 +90,16 @@ Client-Id: <uuid>
 客户端 → 服务端：
 
 ```json
-{"session_id":"","type":"listen","state":"start","mode":"auto"}
+{"session_id":"","type":"listen","state":"start","mode":"manual"}
 {"session_id":"","type":"listen","state":"stop"}
 {"session_id":"","type":"listen","state":"detect","text":"小智小智"}   // 本地唤醒/本地 ASR 的结果
+```
+
+> 监听模式：设备端始终自己跑 VAD 并在静音 1.6s 后发 `listen stop`，因此统一以
+> `manual` 发起监听；`auto` 会让服务端按自己的 VAD 在用户句间停顿时提前出 `stt`
+> （表现为「还没说完、稍微一停顿助手就抢答」）。老配置里的 `auto` 也会在发送时映射为 `manual`。
+
+```json
 {"type":"abort","reason":"wake_word_detected"}
 {"type":"mcp","payload":{"jsonrpc":"2.0","id":1,"method":"tools/list"}}
 ```

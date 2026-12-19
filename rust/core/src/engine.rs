@@ -39,8 +39,13 @@ const SR: u32 = 16000;
 const PRE_ROLL_FRAMES: usize = 15; // 300ms
 /// 播报排空后进入追问窗口的额外静音保护（Java 侧 OnDrained 已等过硬件缓冲，80ms 足够）。
 const FOLLOWUP_GUARD_MS: u64 = 80;
-const MAX_UTTERANCE_MS: u32 = 12_000;
-const END_SILENCE_MS: u32 = 1100;
+/// 单轮录音的硬上限（防录音失控）：按本轮总录音长度计，超过才强制收尾。
+/// 12s 太短——用户说长句或中间有停顿时会被从句子中间截断，助手抢答。
+const MAX_UTTERANCE_MS: u32 = 30_000;
+/// 说完判定：连续静音超过 1.6s 才收尾。
+/// 1.1s 会把正常思考停顿（尤其说长句时的换气/想词）当成说完；
+/// 服务端监听统一走 manual（见 `XiaozhiCfg::listen_mode`），句尾只由这里的本地 VAD 决定。
+const END_SILENCE_MS: u32 = 1600;
 const LISTEN_TIMEOUT_MS: u64 = 8000;
 /// 打断后等播放器真正停下来的缓冲：这段时间的麦克风帧一律丢弃，
 /// 否则 AudioTrack 尾音会被 VAD 当成「用户说话」，上行一段噪声后卡在思考中。
@@ -249,6 +254,9 @@ pub struct AudioPath {
     listen_guard_until_ms: u64,
     /// 本次打断发生在播报中：等 Java 回调 notify_playback(false) 后再延长屏蔽
     pending_barge_listen: bool,
+    /// 已向云端发 listen stop、正在等本轮 STT：Thinking 态下只有该标志为真才接收 stt，
+    /// 既支持 manual 模式收尾后才出识别结果，也避免迟到的上一轮 stt 污染新一轮。
+    awaiting_cloud_stt: bool,
     /// 打断后 listen_start 推迟到屏蔽窗口结束才发（否则 Java 会把 TTS 尾音编码上行）
     listen_start_pending: bool,
     /// 本次会话已因「无硬件 AEC」把实时打断降级为唤醒词打断
@@ -319,6 +327,7 @@ impl AudioPath {
             thinking_since_ms: 0,
             listen_guard_until_ms: 0,
             pending_barge_listen: false,
+            awaiting_cloud_stt: false,
             listen_start_pending: false,
             force_keyword_barge: false,
             barge_suspect_until_ms: 0,
@@ -594,6 +603,7 @@ impl AudioPath {
                 {
                     // 云端或弱网长时间无响应：兜底恢复到待机，防止 UI/状态机卡死在思考中
                     self.thinking_since_ms = 0;
+                    self.awaiting_cloud_stt = false;
                     if let Some(xz) = &self.xz {
                         xz.send(XzCmd::Abort);
                     }
@@ -815,6 +825,7 @@ impl AudioPath {
 
     fn begin_listen(&mut self, shared: &Shared, now: u64, from_wake: bool, guard_ms: u64) {
         self.followup_uplink_started = false;
+        self.awaiting_cloud_stt = false;
         self.rec.clear();
         self.had_speech = false;
         self.voice_idle_ms = 0;
@@ -891,6 +902,8 @@ impl AudioPath {
                 });
             }
             if let Some(xz) = &self.xz {
+                // 监听模式是 manual：发完 listen stop 服务端才会给出本轮 stt。
+                self.awaiting_cloud_stt = true;
                 xz.send(XzCmd::ListenStop);
                 self.set_state(shared, State::Thinking);
                 shared.push_event(Event::Log {
@@ -906,6 +919,23 @@ impl AudioPath {
             msg: format!("录音 {} ms，送去识别", ms),
         });
         let _ = tx.send(Job::Utterance(pcm));
+    }
+
+    /// 当前收到的云端 stt 是否属于本轮：聆听/追问中（兼容服务端自行断句），
+    /// 或本地已发 listen stop 进入 Thinking 等待本轮结果。
+    /// 接受后清掉等待标志；打断/重开聆听/超时/退出对话都会复位它。
+    pub(crate) fn accept_cloud_stt(&mut self) -> bool {
+        let accepted = matches!(self.state, State::Listening | State::Followup)
+            || (self.state == State::Thinking && self.awaiting_cloud_stt);
+        if accepted {
+            self.awaiting_cloud_stt = false;
+        }
+        accepted
+    }
+
+    /// 清掉「等待云端 STT」状态（重连/异常收尾用）。
+    pub(crate) fn clear_cloud_stt_wait(&mut self) {
+        self.awaiting_cloud_stt = false;
     }
 
     /// 本地媒体（音乐/绘本）开始播放：立即退出实时对话，回到待机。
@@ -949,6 +979,7 @@ impl AudioPath {
         self.listen_deadline = 0;
         self.followup_deadline = 0;
         self.followup_uplink_started = false;
+        self.awaiting_cloud_stt = false;
         shared.push_event(Event::XiaozhiUplink { on: false });
         self.set_state(shared, State::Sleep);
     }
@@ -962,6 +993,7 @@ impl AudioPath {
             self.rec.clear();
             self.had_speech = false;
             self.vad.clear_speech();
+            self.awaiting_cloud_stt = false;
             shared.push_event(Event::XiaozhiUplink { on: false });
             self.set_state(shared, State::Sleep);
         }
@@ -2963,6 +2995,108 @@ mod barge_tests {
             a.rec.len()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn endpoint_audio_path(name: &str) -> AudioPath {
+        let mut cfg = Config::default();
+        cfg.wake.enabled = false;
+        cfg.xiaozhi.enabled = false;
+        cfg.dialog.continuous = true;
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xz-{}-{}", name, n));
+        std::fs::create_dir_all(&dir).unwrap();
+        AudioPath::new_for_test(cfg, dir)
+    }
+
+    #[test]
+    fn short_pause_does_not_end_utterance() {
+        let mut a = endpoint_audio_path("endpoint-pause");
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        let mut now = 1000u64;
+        // 待机标定环境底噪
+        for _ in 0..40 {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        a.begin_listen(&shared, now, true, 0);
+        now += 20;
+        // 说 400ms
+        for _ in 0..20 {
+            a.on_frame(&frame(-20.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert!(a.had_speech, "应确认开口");
+        assert_eq!(a.state, State::Listening);
+        // 句中停顿 1.2s（旧的 1.1s 阈值会在这里提前收尾）
+        for _ in 0..60 {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert_eq!(a.state, State::Listening, "1.2s 停顿不应判为说完");
+        // 用户接着说 300ms，再停顿 1.2s 仍不应收尾
+        for _ in 0..15 {
+            a.on_frame(&frame(-20.0), now, &shared, &tx);
+            now += 20;
+        }
+        for _ in 0..60 {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert_eq!(a.state, State::Listening, "恢复说话后应重新计静音");
+        // 真正说完：静音超过 END_SILENCE_MS 才收尾
+        for _ in 0..(END_SILENCE_MS / 20 + 2) {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert_eq!(a.state, State::Thinking, "静音超过阈值应进入识别/思考");
+    }
+
+    #[test]
+    fn long_utterance_not_cut_mid_sentence() {
+        let mut a = endpoint_audio_path("endpoint-long");
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        let mut now = 1000u64;
+        for _ in 0..40 {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        a.begin_listen(&shared, now, true, 0);
+        now += 20;
+        // 连续说 15s（旧的 12s 硬上限会从句子中间截断）
+        for _ in 0..750 {
+            a.on_frame(&frame(-20.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert_eq!(a.state, State::Listening, "15s 长句不应被截断");
+        for _ in 0..(END_SILENCE_MS / 20 + 2) {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert_eq!(a.state, State::Thinking, "正常说完后再收尾");
+    }
+
+    #[test]
+    fn cloud_stt_accepted_only_for_current_turn() {
+        let mut a = endpoint_audio_path("endpoint-stt");
+        let shared = Shared::new();
+        // Thinking 但没在等本轮结果：忽略（打断后迟到的上一轮 stt）
+        a.state = State::Thinking;
+        assert!(!a.accept_cloud_stt());
+        // 本地发完 listen stop 后在等本轮 stt：接受且只接受一次
+        a.awaiting_cloud_stt = true;
+        assert!(a.accept_cloud_stt());
+        assert!(!a.accept_cloud_stt());
+        // 聆听中仍兼容服务端自行断句
+        a.state = State::Listening;
+        assert!(a.accept_cloud_stt());
+        // 重新开始聆听会清掉等待标志
+        a.awaiting_cloud_stt = true;
+        a.begin_listen(&shared, 1000, true, 0);
+        assert!(!a.awaiting_cloud_stt);
+        a.clear_cloud_stt_wait();
+        assert!(!a.awaiting_cloud_stt);
     }
 
     #[test]

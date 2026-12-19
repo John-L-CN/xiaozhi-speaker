@@ -259,6 +259,7 @@ fn reset_unfinished_state(ctx: &Ctx) {
     if matches!(a.state, State::Listening | State::Thinking | State::Waked) {
         a.rec.clear();
         a.had_speech = false;
+        a.clear_cloud_stt_wait();
         a.set_state(&ctx.shared, State::Sleep);
     }
 }
@@ -545,8 +546,8 @@ fn handle_cmd(ctx: &Ctx, conn: &mut WsConn, c: Cmd) -> Result<(), String> {
             ctx.shared.push_event(Event::XiaozhiUplink { on: false });
         }
         Cmd::ListenStart => {
-            let mode = cfg_of(&ctx.audio).xiaozhi.mode;
-            conn.send_text(&proto::listen_start(&mode))?;
+            let mode = cfg_of(&ctx.audio).xiaozhi.listen_mode();
+            conn.send_text(&proto::listen_start(mode))?;
             ctx.shared.push_event(Event::XiaozhiUplink { on: true });
         }
         Cmd::ListenStop => {
@@ -571,16 +572,14 @@ fn handle_cmd(ctx: &Ctx, conn: &mut WsConn, c: Cmd) -> Result<(), String> {
 fn handle_text(ctx: &Ctx, raw: &str) -> bool {
     match proto::parse(raw) {
         ServerEvent::Stt(text) => {
-            // 只有正在聆听/追问预听时才接受 stt。打断后服务端可能把上一轮迟到的 stt 发过来，
-            // 若照单全收就会把状态又拽回「思考中」，用户看到的就是打断后一直转圈。
-            let listening = {
-                let st = ctx.audio.lock().unwrap().state;
-                st == State::Listening || st == State::Followup
-            };
-            if !listening {
+            // 只在聆听/追问中（兼容服务端自行断句），或本地发完 listen stop 后的
+            // Thinking 等待本轮结果时接受 stt；打断后迟到的上一轮 stt 仍会被忽略，
+            // 不会把状态又拽回思考中或污染新一轮。
+            let accepted = ctx.audio.lock().unwrap().accept_cloud_stt();
+            if !accepted {
                 ctx.shared.push_event(Event::Log {
                     level: "debug".into(),
-                    msg: "忽略迟到的 stt（当前不在聆听）".into(),
+                    msg: "忽略迟到的 stt（当前不在本轮聆听/等待结果）".into(),
                 });
                 return true;
             }

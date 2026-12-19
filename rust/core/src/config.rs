@@ -53,7 +53,7 @@ pub struct XiaozhiCfg {
     pub token: String,
     pub device_mac: String,
     pub client_id: String,
-    /// auto / manual / realtime
+    /// auto / manual / realtime（`listen_mode()` 决定实际下发行的值）
     pub mode: String,
     /// "local"（端侧 ASR 出文本后 detect）| "cloud"（上行 Opus 由云端识别）
     pub asr_mode: String,
@@ -191,6 +191,21 @@ pub struct AlbumCfg {
     pub dim: f32,
 }
 
+impl XiaozhiCfg {
+    /// 实际发给服务端的 `listen` mode。
+    ///
+    /// 设备端始终自己跑 VAD 并在收尾时发 `listen stop`：`auto` 会让服务端用它的 VAD
+    /// 在用户句间停顿时提前出 STT（表现为「话还没说完、稍微一停顿助手就抢答」），
+    /// 所以 `auto`/空值统一按 `manual` 下发；显式 `realtime` 原样透传（需服务端支持）。
+    pub fn listen_mode(&self) -> &'static str {
+        if self.mode.trim() == "realtime" {
+            "realtime"
+        } else {
+            "manual"
+        }
+    }
+}
+
 impl Default for XiaozhiCfg {
     fn default() -> Self {
         XiaozhiCfg {
@@ -200,7 +215,8 @@ impl Default for XiaozhiCfg {
             token: String::new(),
             device_mac: String::new(),
             client_id: String::new(),
-            mode: "auto".into(),
+            // 默认 manual：本地 VAD 决定句尾，服务端不在停顿处抢先断句
+            mode: "manual".into(),
             // 默认小智云端识别（上行 Opus）；端侧引擎仅负责三组唤醒词
             asr_mode: "cloud".into(),
             allow_photo: false,
@@ -491,6 +507,20 @@ mod tests {
         // 老配置没有这两个字段时不能被清成 0
         c.apply_json(r#"{"wake":{"enabled":false}}"#);
         assert!((c.wake.kws_threshold - 0.12).abs() < 1e-6);
+    }
+
+    #[test]
+    fn xiaozhi_listen_mode_is_manual() {
+        let mut x = XiaozhiCfg::default();
+        assert_eq!(x.mode, "manual");
+        assert_eq!(x.listen_mode(), "manual");
+        // 老配置里仍是 auto：实际下发强制 manual，避免服务端 VAD 抢答
+        x.mode = "auto".into();
+        assert_eq!(x.listen_mode(), "manual");
+        x.mode = String::new();
+        assert_eq!(x.listen_mode(), "manual");
+        x.mode = "realtime".into();
+        assert_eq!(x.listen_mode(), "realtime");
     }
 
     #[test]
