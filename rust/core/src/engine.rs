@@ -47,6 +47,12 @@ const MAX_UTTERANCE_MS: u32 = 60_000;
 /// 服务端监听统一走 manual（见 `XiaozhiCfg::listen_mode`），句尾只由这里的本地 VAD 决定。
 const END_SILENCE_MS: u32 = 1600;
 const LISTEN_TIMEOUT_MS: u64 = 8000;
+/// 聆听中稳态噪声识别：观察窗口 1s（50 帧），满 0.8s 后若整段都高于原人声门槛
+/// 且波动幅度 < 4.5dB，判定为环境底噪（如切到 VOICE_COMMUNICATION 后电平整体抬高），
+/// 重新标定底噪并丢弃这段噪声，避免它被当成「用户一直在说话」拖到 60s 硬上限才收尾。
+const LISTEN_RMS_WINDOW: usize = 50;
+const STEADY_NOISE_MIN_FRAMES: usize = 40;
+const STEADY_NOISE_RANGE_DB: f32 = 4.5;
 /// 打断后等播放器真正停下来的缓冲：这段时间的麦克风帧一律丢弃，
 /// 否则 AudioTrack 尾音会被 VAD 当成「用户说话」，上行一段噪声后卡在思考中。
 const BARGE_RESUME_GUARD_MS: u64 = 250;
@@ -241,6 +247,8 @@ pub struct AudioPath {
     voice_idle_ms: u32,
     /// 本轮聆听中连续高于人声门槛的毫秒数（需持续够久才置 had_speech，滤掉切音源瞬间的爆音）
     voice_run_ms: u32,
+    /// 聆听/追问中的近期帧 RMS（dBFS），用于识别并重新标定稳态环境噪声
+    listen_rms: VecDeque<f32>,
     listen_deadline: u64,
     pub followup_deadline: u64,
     followup_guard_until_ms: u64,
@@ -317,6 +325,7 @@ impl AudioPath {
             listen_ambient_db: -60.0,
             voice_idle_ms: 0,
             voice_run_ms: 0,
+            listen_rms: VecDeque::new(),
             listen_deadline: 0,
             followup_deadline: 0,
             followup_guard_until_ms: 0,
@@ -481,6 +490,9 @@ impl AudioPath {
                         xz.send(XzCmd::ListenStart);
                     }
                 }
+                if self.absorb_steady_noise(vf.rms_db, shared) {
+                    return;
+                }
                 if self.rec.is_empty() {
                     self.flush_preroll();
                 }
@@ -541,11 +553,15 @@ impl AudioPath {
                     } else {
                         self.vad.noise_db()
                     };
+                    self.listen_rms.clear();
                     if self.use_cloud_asr() {
                         if let Some(xz) = &self.xz {
                             xz.send(XzCmd::ListenStart);
                         }
                     }
+                }
+                if self.absorb_steady_noise(vf.rms_db, shared) {
+                    return;
                 }
                 self.rec.extend_from_slice(frame);
                 let voiced = self.ambient_ready && vf.rms_db > self.listen_ambient_db + 6.0;
@@ -616,6 +632,54 @@ impl AudioPath {
                 }
             }
         }
+    }
+
+    /// 聆听/追问时识别「稳态抬高的环境噪声」并重新标定底噪。
+    ///
+    /// AudioRecord 从 MIC 切到 VOICE_COMMUNICATION、HAL AGC 抬升或房间噪声变响时，
+    /// 环境电平可能整体高出旧 listen_ambient_db 6dB 以上；这种信号几乎没有语音的
+    /// 音节起伏（1s 窗口内波动 < 4.5dB）。若照旧按人声处理，voice_idle_ms 永远归零，
+    /// 只能等 MAX_UTTERANCE_MS(60s) 强制收尾，把一整段噪声送给云端。
+    /// 返回 true 表示本帧已判为噪声，调用方应跳过本帧的录音/开口判定。
+    fn absorb_steady_noise(&mut self, rms_db: f32, shared: &Shared) -> bool {
+        if self.listen_rms.len() >= LISTEN_RMS_WINDOW {
+            self.listen_rms.pop_front();
+        }
+        self.listen_rms.push_back(rms_db);
+        if self.listen_rms.len() < STEADY_NOISE_MIN_FRAMES {
+            return false;
+        }
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        let mut sum = 0.0f32;
+        for &v in &self.listen_rms {
+            if v < min {
+                min = v;
+            }
+            if v > max {
+                max = v;
+            }
+            sum += v;
+        }
+        let mean = sum / self.listen_rms.len() as f32;
+        if min <= self.listen_ambient_db + 6.0 || max - min >= STEADY_NOISE_RANGE_DB {
+            return false;
+        }
+        // 整段窗口都高于旧人声门槛且几乎没有起伏 → 环境底噪整体抬高
+        self.listen_ambient_db = mean;
+        self.ambient_db = mean;
+        self.ambient_ready = true;
+        self.ambient_loud_ms = 0;
+        self.voice_run_ms = 0;
+        self.voice_idle_ms = 0;
+        self.had_speech = false;
+        self.rec.clear();
+        self.listen_rms.clear();
+        shared.push_event(Event::Log {
+            level: "debug".into(),
+            msg: format!("聆听中检测到稳态环境噪声（{:.1} dBFS），已重新标定底噪", mean),
+        });
+        true
     }
 
     fn track_ambient(&mut self, rms_db: f32, alpha: f32) {
@@ -830,6 +894,7 @@ impl AudioPath {
         self.had_speech = false;
         self.voice_idle_ms = 0;
         self.voice_run_ms = 0;
+        self.listen_rms.clear();
         self.listen_ambient_db = if self.ambient_ready { self.ambient_db } else { self.vad.noise_db() };
         self.server_ended_turn = false;
         self.end_after_playback = false;
@@ -3008,6 +3073,12 @@ mod barge_tests {
         AudioPath::new_for_test(cfg, dir)
     }
 
+    fn speech_frame(i: usize) -> Vec<f32> {
+        // 带音节起伏的模拟语音（6dB 动态范围），避免被稳态噪声检测当成环境噪声
+        let db = if i % 4 == 0 || i % 4 == 3 { -20.0 } else { -26.0 };
+        frame(db)
+    }
+
     #[test]
     fn short_pause_does_not_end_utterance() {
         let mut a = endpoint_audio_path("endpoint-pause");
@@ -3065,8 +3136,8 @@ mod barge_tests {
         a.begin_listen(&shared, now, true, 0);
         now += 20;
         // 连续说 59s（旧的 12s/30s 上限都会从句子中间截断）
-        for _ in 0..2950 {
-            a.on_frame(&frame(-20.0), now, &shared, &tx);
+        for i in 0..2950 {
+            a.on_frame(&speech_frame(i), now, &shared, &tx);
             now += 20;
         }
         assert_eq!(a.state, State::Listening, "59s 长句不应被截断");
@@ -3075,6 +3146,35 @@ mod barge_tests {
             now += 20;
         }
         assert_eq!(a.state, State::Thinking, "正常说完后再收尾");
+    }
+
+    #[test]
+    fn steady_noise_does_not_hold_listening_until_max() {
+        let mut a = endpoint_audio_path("endpoint-noise");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        let mut now = 1000u64;
+        // 待机环境：-55dBFS
+        for _ in 0..40 {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        a.begin_listen(&shared, now, true, 0);
+        now += 20;
+        // 唤醒后切到 VOICE_COMMUNICATION，环境底噪整体抬高到 -45dBFS（稳态 +10dB）
+        for _ in 0..450 {
+            a.on_frame(&frame(-45.0), now, &shared, &tx);
+            now += 20;
+            if now > 1000 + 9000 {
+                break;
+            }
+        }
+        assert_eq!(a.state, State::Sleep, "稳态噪声不应一直被当成用户说话拖到 60s");
+        assert!(!a.had_speech, "稳态噪声不应确认为人声");
+        assert!(
+            rx.try_recv().is_err(),
+            "稳态噪声不应被送去识别"
+        );
     }
 
     #[test]
