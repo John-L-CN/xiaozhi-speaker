@@ -715,6 +715,11 @@ impl AudioPath {
         if !self.cfg.xiaozhi.enabled {
             return false;
         }
+        // 豆包输入法 ASR 接管识别：录音先由豆包转成文字，再 detect 给小智跑 LLM/TTS。
+        // 因此不能再走小智云端 stt（既不跑 sherpa，也不上行 Opus）。
+        if self.cfg.asr.provider.eq_ignore_ascii_case("doubao") {
+            return false;
+        }
         self.cfg.xiaozhi.asr_mode == "cloud" || !self.asr_local_ready
     }
 
@@ -943,7 +948,11 @@ impl AudioPath {
         }
         shared.interrupt.store(false, Ordering::SeqCst);
         // 端侧识别：把录音留给 Java 取走，等 asr_result 回来
-        if self.cfg.xiaozhi.asr_mode == "local" && self.asr_local_ready {
+        // （豆包 ASR 在 Rust 工作线程里同步识别，不走这条 sherpa 路径）
+        if !self.cfg.asr.provider.eq_ignore_ascii_case("doubao")
+            && self.cfg.xiaozhi.asr_mode == "local"
+            && self.asr_local_ready
+        {
             let id = _now;
             self.pending_utterance = Some((id, pcm));
             self.set_state(shared, State::Thinking);
@@ -1297,6 +1306,8 @@ struct Brain {
     shared: Arc<Shared>,
     audio: Arc<Mutex<AudioPath>>,
     xz: Arc<XzSession>,
+    /// 应用私有目录：豆包 ASR 的匿名设备凭据写在这里
+    files_dir: PathBuf,
 }
 
 impl Brain {
@@ -1317,7 +1328,8 @@ impl Brain {
         let cfg = self.cfg();
         self.shared.interrupt.store(false, Ordering::SeqCst);
 
-        if cfg.asr.endpoint.is_empty() {
+        let doubao = cfg.asr.provider.eq_ignore_ascii_case("doubao");
+        if !doubao && cfg.asr.endpoint.is_empty() {
             self.shared.push_event(Event::error(
                 "config",
                 "未配置语音识别服务，请到「语音服务」里填写 ASR 地址",
@@ -1327,19 +1339,45 @@ impl Brain {
         }
 
         let pcm16 = resample::to_i16(&pcm);
-        let text = match asr::transcribe(&asr::AsrConfig {
-            endpoint: cfg.asr.endpoint.clone(),
-            api_key: cfg.asr.api_key.clone(),
-            model: cfg.asr.model.clone(),
-            language: cfg.asr.language.clone(),
-            timeout_ms: 60_000,
-        }, &pcm16, SR) {
+        let result = if doubao {
+            crate::net::doubao::transcribe(&self.files_dir, &pcm16)
+        } else {
+            asr::transcribe(
+                &asr::AsrConfig {
+                    endpoint: cfg.asr.endpoint.clone(),
+                    api_key: cfg.asr.api_key.clone(),
+                    model: cfg.asr.model.clone(),
+                    language: cfg.asr.language.clone(),
+                    timeout_ms: 60_000,
+                },
+                &pcm16,
+                SR,
+            )
+        };
+        let text = match result {
             Ok(t) => t.trim().to_string(),
             Err(e) => {
                 self.shared.push_event(Event::error("asr", e));
                 self.to_sleep();
                 return;
             }
+        };
+        // 豆包输入法的「智能文字整理 / 智能纠错」：ASR 定稿后的二次处理。
+        // 失败不影响识别结果，沿用原始文本继续对话。
+        let text = if doubao && cfg.asr.doubao_organize && !text.is_empty() {
+            match crate::net::doubao::organize_text(&self.files_dir, &text) {
+                Ok(t2) if !t2.trim().is_empty() => t2,
+                Ok(_) => text,
+                Err(e) => {
+                    self.shared.push_event(Event::Log {
+                        level: "warn".into(),
+                        msg: format!("豆包智能整理失败，沿用原始识别：{}", e),
+                    });
+                    text
+                }
+            }
+        } else {
+            text
         };
 
         if text.is_empty() {
@@ -2367,7 +2405,12 @@ impl Engine {
         let xz = Arc::new(XzSession::spawn(shared.clone(), audio.clone()));
         audio.lock().unwrap().xz = Some(xz.clone());
         let (tx, rx) = channel();
-        let brain = Brain { shared: shared.clone(), audio: audio.clone(), xz: xz.clone() };
+        let brain = Brain {
+            shared: shared.clone(),
+            audio: audio.clone(),
+            xz: xz.clone(),
+            files_dir: files_dir.clone(),
+        };
         let worker = thread::Builder::new()
             .name("xz-brain".into())
             .spawn(move || worker_loop(rx, brain))
@@ -3218,6 +3261,33 @@ mod barge_tests {
         assert!(r.contains("\"ok\":true") && r.contains("\"state\":\"sleep\""), "reply: {}", r);
         assert_eq!(e.audio.lock().unwrap().state, State::Sleep);
         e.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn doubao_provider_bypasses_xiaozhi_cloud_asr() {
+        let mut cfg = Config::default();
+        cfg.wake.enabled = false;
+        cfg.xiaozhi.enabled = true;
+        cfg.xiaozhi.asr_mode = "cloud".to_string();
+        cfg.asr.provider = "doubao".to_string();
+
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xz-doubao-route-test-{}", n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = AudioPath::new_for_test(cfg, dir.clone());
+        assert!(!a.use_cloud_asr(), "豆包识别时不应走小智云端 stt");
+
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.rec = vec![0.0f32; 16_000 * 2]; // 2 s 录音
+        a.had_speech = true;
+        a.finalize_utterance(&shared, &tx, 5000);
+        assert!(
+            matches!(rx.try_recv(), Ok(Job::Utterance(_))),
+            "应交给 Rust 识别线程走豆包 ASR"
+        );
+        assert!(a.pending_utterance.is_none(), "不应走 sherpa 端侧回调路径");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

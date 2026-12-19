@@ -96,6 +96,20 @@ public final class WebConfigHelper {
             }
         }
 
+        JSONObject asr = p.optJSONObject("asr");
+        if (asr != null) {
+            if (asr.has("provider")) {
+                String prov = asr.optString("provider", "openai").trim().toLowerCase(Locale.ROOT);
+                if (!"doubao".equals(prov)) {
+                    prov = "openai";
+                }
+                asr.put("provider", prov);
+            }
+            if (asr.has("doubaoOrganize")) {
+                asr.put("doubaoOrganize", asr.optBoolean("doubaoOrganize", true));
+            }
+        }
+
         JSONObject llm = p.optJSONObject("llm");
         if (llm != null) {
             if (llm.has("maxTokens")) {

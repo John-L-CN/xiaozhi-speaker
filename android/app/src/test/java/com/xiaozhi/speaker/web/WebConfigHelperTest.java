@@ -215,4 +215,19 @@ public class WebConfigHelperTest {
         assertEquals("fade", norm.getJSONObject("album").getString("transition"));
         assertEquals("ken_burns", norm.getJSONObject("album").getString("motion"));
     }
+
+    @Test
+    public void sanitizesAsrProvider() throws Exception {
+        JSONObject ok = WebConfigHelper.sanitizePatch(new JSONObject()
+                .put("asr", new JSONObject().put("provider", " DouBao ")), new JSONObject());
+        assertEquals("doubao", ok.getJSONObject("asr").getString("provider"));
+
+        JSONObject bad = WebConfigHelper.sanitizePatch(new JSONObject()
+                .put("asr", new JSONObject().put("provider", "whisper")), new JSONObject());
+        assertEquals("openai", bad.getJSONObject("asr").getString("provider"));
+
+        JSONObject org = WebConfigHelper.sanitizePatch(new JSONObject()
+                .put("asr", new JSONObject().put("doubaoOrganize", false)), new JSONObject());
+        assertEquals(false, org.getJSONObject("asr").getBoolean("doubaoOrganize"));
+    }
 }
