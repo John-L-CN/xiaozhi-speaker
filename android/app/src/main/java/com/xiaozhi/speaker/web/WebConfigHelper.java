@@ -97,17 +97,12 @@ public final class WebConfigHelper {
         }
 
         JSONObject asr = p.optJSONObject("asr");
-        if (asr != null) {
-            if (asr.has("provider")) {
-                String prov = asr.optString("provider", "openai").trim().toLowerCase(Locale.ROOT);
-                if (!"doubao".equals(prov)) {
-                    prov = "openai";
-                }
-                asr.put("provider", prov);
+        if (asr != null && asr.has("provider")) {
+            String prov = asr.optString("provider", "openai").trim().toLowerCase(Locale.ROOT);
+            if (!"doubao".equals(prov)) {
+                prov = "openai";
             }
-            if (asr.has("doubaoOrganize")) {
-                asr.put("doubaoOrganize", asr.optBoolean("doubaoOrganize", true));
-            }
+            asr.put("provider", prov);
         }
 
         JSONObject llm = p.optJSONObject("llm");

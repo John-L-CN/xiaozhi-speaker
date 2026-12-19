@@ -24,10 +24,6 @@ use crate::xiaozhi::ws::{WsConn, WsEvent};
 const REGISTER_URL: &str = "https://log.snssdk.com/service/2/device_register/";
 const SETTINGS_URL: &str = "https://is.snssdk.com/service/settings/v3/";
 const WS_BASE: &str = "wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws";
-/// 豆包输入法「智能文字整理 / 语音输入智能纠错」二次处理接口（scene=6，实测唯一可用值）。
-const ORGANIZE_URL: &str = "https://ime.doubao.com/api/v2/ai/text_organization";
-const ORGANIZE_SCENE: i64 = 6;
-const ORGANIZE_TIMEOUT_MS: u64 = 20_000;
 
 const AID: &str = "401734";
 const APP_NAME: &str = "oime";
@@ -332,84 +328,6 @@ fn fetch_token(device_id: &str, cdid: &str) -> Result<String, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "豆包 ASR token 获取失败：响应里没有 app_key".to_string())
-}
-
-// ───────────────────────── 二次整理（智能纠错） ─────────────────────────
-
-/// 解析 `text_organization` 的 JSON 响应。
-/// 约定：`code != 0` 报错；`no_rewrite=true` 或 `content` 为空时沿用原文；否则返回整理后的文本。
-fn parse_organize_response(v: &Value, original: &str) -> Result<String, String> {
-    let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
-    if code != 0 {
-        let msg = v.get("msg").and_then(|m| m.as_str()).unwrap_or("");
-        return Err(format!("豆包智能整理失败：{}（code {}）", msg, code));
-    }
-    let data = v.get("data");
-    let no_rewrite = data
-        .and_then(|d| d.get("no_rewrite"))
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let content = data
-        .and_then(|d| d.get("content"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if no_rewrite || content.is_empty() {
-        return Ok(original.to_string());
-    }
-    Ok(content)
-}
-
-fn organize_request(text: &str, device_id: &str) -> Result<String, String> {
-    let url = format!(
-        "{}?aid={}&device_id={}",
-        ORGANIZE_URL,
-        AID,
-        url_encode(device_id)
-    );
-    let headers = vec![
-        ("User-Agent", USER_AGENT.to_string()),
-        ("Content-Type", "application/json".to_string()),
-        ("x-tt-e-k", format!("{}+W", device_id)),
-        ("x-tt-e-b", "1".to_string()),
-        ("x-metasec-bp-body-compress", "1".to_string()),
-    ];
-    let body = json!({
-        "scene": ORGANIZE_SCENE,
-        "query": text,
-        "space_at_cn_en_nb": 0,
-        "space_at_newline": 0,
-        "stream": false
-    });
-    let resp = http::post_json(
-        &url,
-        &headers,
-        body.to_string().as_bytes(),
-        ORGANIZE_TIMEOUT_MS,
-    )?;
-    if resp.status >= 400 {
-        return Err(format!("豆包智能整理失败：HTTP {}", resp.status));
-    }
-    let v = resp
-        .json()
-        .map_err(|e| format!("豆包智能整理响应异常：{}", e))?;
-    parse_organize_response(&v, text.trim())
-}
-
-/// 豆包输入法的「智能文字整理 / 智能纠错」：把 ASR 文本再交给豆包大模型做二次纠错与整理。
-///
-/// 这是与 ASR 流内的 `enable_asr_twopass/threepass` 不同的**后处理**步骤：
-/// 输入法在语音识别定稿后调用 `/api/v2/ai/text_organization`（scene=6）。
-/// `no_rewrite=true` 或返回空内容时原样返回输入文本；调用失败时返回 `Err`，由上层决定沿用原文。
-pub fn organize_text(files_dir: &Path, text: &str) -> Result<String, String> {
-    let original = text.trim();
-    if original.is_empty() {
-        return Ok(String::new());
-    }
-    let creds = load_creds(&creds_path(files_dir))
-        .ok_or_else(|| "豆包设备凭据未就绪，无法做二次整理".to_string())?;
-    organize_request(original, &creds.device_id)
 }
 
 // ───────────────────────── Protobuf（最小手写） ─────────────────────────
@@ -742,7 +660,6 @@ fn transcribe_once(creds: &Creds, pcm: &[i16]) -> Result<String, String> {
             "did": creds.device_id,
             "enable_asr_twopass": true,
             "enable_asr_threepass": true,
-            "use_twopass_retry": true,
             "input_mode": "tool"
         }
     });
@@ -976,27 +893,5 @@ mod tests {
         assert_eq!(a.as_bytes()[14], b'4');
         let v = a.as_bytes()[19];
         assert!(v == b'8' || v == b'9' || v == b'a' || v == b'b');
-    }
-
-    #[test]
-    fn organize_response_parses_rewrite_no_rewrite_and_error() {
-        let v = json!({"code": 0, "data": {"content": "明天早上八点开会，别忘了带图纸。", "no_rewrite": false}});
-        assert_eq!(
-            parse_organize_response(&v, "嗯那个...").unwrap(),
-            "明天早上八点开会，别忘了带图纸。"
-        );
-        // no_rewrite → 沿用原文
-        let v = json!({"code": 0, "data": {"content": "改过的文本", "no_rewrite": true}});
-        assert_eq!(parse_organize_response(&v, "原文").unwrap(), "原文");
-        // 空内容（短文本不改写）→ 沿用原文
-        let v = json!({"code": 0, "data": {"content": "", "no_rewrite": false}});
-        assert_eq!(parse_organize_response(&v, "你好").unwrap(), "你好");
-        // 服务端错误
-        let v = json!({"code": 400, "msg": "scene仅支持文字整理"});
-        let e = parse_organize_response(&v, "原文").unwrap_err();
-        assert!(e.contains("400") && e.contains("scene仅支持文字整理"));
-        // 缺字段按失败处理
-        let v = json!({});
-        assert!(parse_organize_response(&v, "原文").is_err());
     }
 }

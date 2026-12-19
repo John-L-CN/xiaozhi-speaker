@@ -28,13 +28,5 @@ fn live_doubao_transcribe() {
         pcm.len()
     );
     assert!(!text.trim().is_empty());
-
-    // 二次整理（智能纠错）：带口头语/语病的文本应被改写
-    let organized = doubao::organize_text(&dir, "嗯那个就是明天早上八点开会议别忘了带那个图纸")
-        .expect("doubao organize_text");
-    println!("doubao organized = {}", organized);
-    assert!(organized.contains("图纸"), "整理结果异常: {}", organized);
-    assert!(!organized.contains("嗯那个就是"), "二次整理未生效: {}", organized);
-
     let _ = std::fs::remove_dir_all(&dir);
 }

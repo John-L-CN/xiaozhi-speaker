@@ -225,9 +225,5 @@ public class WebConfigHelperTest {
         JSONObject bad = WebConfigHelper.sanitizePatch(new JSONObject()
                 .put("asr", new JSONObject().put("provider", "whisper")), new JSONObject());
         assertEquals("openai", bad.getJSONObject("asr").getString("provider"));
-
-        JSONObject org = WebConfigHelper.sanitizePatch(new JSONObject()
-                .put("asr", new JSONObject().put("doubaoOrganize", false)), new JSONObject());
-        assertEquals(false, org.getJSONObject("asr").getBoolean("doubaoOrganize"));
     }
 }
