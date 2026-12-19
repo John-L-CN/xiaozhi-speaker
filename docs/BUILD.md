@@ -40,7 +40,7 @@ cargo ndk -t armeabi-v7a -t arm64-v8a -t x86 -t x86_64 \
 bash scripts/fetch-models.sh          # 幂等；--force 重下
 ```
 
-- `assets/models/kws/`：KWS 唤醒词模型（encoder int8 4.8 MB + decoder 0.7 MB + joiner 65 KB + tokens）
+- `assets/models/kws/`：KWS 唤醒词模型（zh-en 3M 2025-12-20：fp32 encoder 约 12 MB + decoder 0.74 MB + joiner 0.33 MB + tokens，共约 13 MB）
 - `assets/models/asr/`：离线识别模型（int8 zipformer，40 MB，4 文件，HF + hf-mirror 双源）
 
 Gradle 的 `preBuild` 挂了 `fetchXiaozhiModels`：缺模型时自动跑脚本，已有则跳过。
