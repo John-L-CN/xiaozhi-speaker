@@ -55,7 +55,8 @@ impl BargeMode {
     pub fn parse(s: &str) -> BargeMode {
         match s {
             "off" => BargeMode::Off,
-            "any" => BargeMode::Any,
+            // "auto"：说话就打断，检测到强回声且链路没有 AEC 时由上层自动降级
+            "any" | "auto" => BargeMode::Any,
             _ => BargeMode::Keyword,
         }
     }
@@ -551,6 +552,7 @@ mod tests {
     #[test]
     fn barge_mode_parse() {
         assert_eq!(BargeMode::parse("any"), BargeMode::Any);
+        assert_eq!(BargeMode::parse("auto"), BargeMode::Any);
         assert_eq!(BargeMode::parse("off"), BargeMode::Off);
         assert_eq!(BargeMode::parse("whatever"), BargeMode::Keyword);
     }

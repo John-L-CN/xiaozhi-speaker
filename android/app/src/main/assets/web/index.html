@@ -297,17 +297,24 @@
             <div class="row">
               <div class="row-info">
                 <div class="row-title">唤醒灵敏度</div>
-                <div class="row-sub" id="wake-sens-label">0.50</div>
+                <div class="row-sub" id="wake-level-label">标准 · 推荐</div>
               </div>
-              <input type="range" min="0" max="1" step="0.02" data-cfg="wake.sensitivity">
-            </div>
-            <div class="row">
-              <div class="row-info">
-                <div class="row-title">唤醒冷却时间（ms）</div>
-                <div class="row-sub">防止同一句话连续重复触发（200–10000）</div>
+              <div class="seg" data-seg="wake.level">
+                <button data-val="sensitive">更灵敏</button>
+                <button data-val="standard">标准</button>
+                <button data-val="conservative">更保守</button>
               </div>
-              <input type="number" min="200" max="10000" step="100" data-cfg="wake.cooldownMs" style="width:120px;">
             </div>
+            <details class="adv">
+              <summary>高级参数（调试，一般不用改）</summary>
+              <div class="row">
+                <div class="row-info">
+                  <div class="row-title">唤醒冷却时间（ms）</div>
+                  <div class="row-sub">防止同一句话连续重复触发（200–10000）</div>
+                </div>
+                <input type="number" min="200" max="10000" step="100" data-cfg="wake.cooldownMs" style="width:120px;">
+              </div>
+            </details>
           </div>
 
           <div class="card">
@@ -331,35 +338,38 @@
 
           <div class="card">
             <div class="card-title">麦克风与音频采集</div>
-            <div class="row">
-              <div class="row-info">
-                <div class="row-title">自动增益（远场 AGC）</div>
-                <div class="row-sub">自动抬升远距离/轻声语音至清晰电平（最高 +30 dB 柔和限幅）</div>
+            <details class="adv">
+              <summary>高级参数（调试：增益 / AEC / 电平自检）</summary>
+              <div class="row">
+                <div class="row-info">
+                  <div class="row-title">自动增益（远场 AGC）</div>
+                  <div class="row-sub">自动抬升远距离/轻声语音至清晰电平（最高 +30 dB 柔和限幅）</div>
+                </div>
+                <label class="switch"><input type="checkbox" data-cfg="audio.autoGain"><span class="slider"></span></label>
               </div>
-              <label class="switch"><input type="checkbox" data-cfg="audio.autoGain"><span class="slider"></span></label>
-            </div>
-            <div class="row">
-              <div class="row-info">
-                <div class="row-title">输入增益</div>
-                <div class="row-sub" id="audio-gain-label">×2.20</div>
+              <div class="row">
+                <div class="row-info">
+                  <div class="row-title">输入增益</div>
+                  <div class="row-sub" id="audio-gain-label">×2.20</div>
+                </div>
+                <input type="range" min="0.5" max="4" step="0.05" data-cfg="audio.inputGain">
               </div>
-              <input type="range" min="0.5" max="4" step="0.05" data-cfg="audio.inputGain">
-            </div>
-            <div class="row">
-              <div class="row-info">
-                <div class="row-title">通信模式硬件回声消除与降噪（HAL AEC）</div>
-                <div class="row-sub" id="audio-aec-sub">检测设备支持中…</div>
+              <div class="row">
+                <div class="row-info">
+                  <div class="row-title">通信模式硬件回声消除与降噪（HAL AEC）</div>
+                  <div class="row-sub" id="audio-aec-sub">检测设备支持中…</div>
+                </div>
+                <label class="switch"><input type="checkbox" data-cfg="audio.aec"><span class="slider"></span></label>
               </div>
-              <label class="switch"><input type="checkbox" data-cfg="audio.aec"><span class="slider"></span></label>
-            </div>
-            <div class="row">
-              <div class="row-info">
-                <div class="row-title">实时输入电平自检</div>
-                <div class="row-sub" id="mic-db-label">-120.0 dBFS</div>
+              <div class="row">
+                <div class="row-info">
+                  <div class="row-title">实时输入电平自检</div>
+                  <div class="row-sub" id="mic-db-label">-120.0 dBFS</div>
+                </div>
+                <button class="btn btn-sm" id="btn-meter-toggle">开启电平监测</button>
               </div>
-              <button class="btn btn-sm" id="btn-meter-toggle">开启电平监测</button>
-            </div>
-            <div class="meter-track"><div class="meter-fill" id="mic-meter-fill"></div></div>
+              <div class="meter-track"><div class="meter-fill" id="mic-meter-fill"></div></div>
+            </details>
           </div>
 
           <div class="card">
@@ -406,46 +416,49 @@
           </div>
 
           <div class="card">
-            <div class="card-title">播报打断与回声门</div>
+            <div class="card-title">播报打断与回声</div>
             <div class="row">
               <div class="row-info">
-                <div class="row-title">打断模式</div>
-                <div class="row-sub">无硬件降噪设备建议选「唤醒词」</div>
+                <div class="row-title">说话打断</div>
+                <div class="row-sub">自动：说话即可打断，检测到无 AEC 强回声时自动改为唤醒词打断（推荐）</div>
               </div>
               <div class="seg" data-seg="dialog.bargeIn">
                 <button data-val="off">关闭</button>
                 <button data-val="keyword">唤醒词</button>
-                <button data-val="any">实时打断</button>
+                <button data-val="auto">自动</button>
               </div>
             </div>
-            <div class="row">
-              <div class="row-info">
-                <div class="row-title">无 AEC 自动降级</div>
-                <div class="row-sub">检测到外放回声远高于环境底（平板/廉价音箱没有硬件 AEC）时，实时打断临时改为唤醒词打断</div>
+            <details class="adv">
+              <summary>高级参数（调试，一般不用改）</summary>
+              <div class="row">
+                <div class="row-info">
+                  <div class="row-title">无 AEC 自动降级</div>
+                  <div class="row-sub">检测到外放回声远高于环境底（平板/廉价音箱没有硬件 AEC）时，实时打断临时改为唤醒词打断</div>
+                </div>
+                <label class="switch"><input type="checkbox" data-cfg="dialog.bargeAutoFallback"><span class="slider"></span></label>
               </div>
-              <label class="switch"><input type="checkbox" data-cfg="dialog.bargeAutoFallback"><span class="slider"></span></label>
-            </div>
-            <div class="row">
-              <div class="row-info">
-                <div class="row-title">回声门倍数（bargeRatio）</div>
-                <div class="row-sub" id="dlg-ratio-label">×1.55（平衡）</div>
+              <div class="row">
+                <div class="row-info">
+                  <div class="row-title">回声门倍数（bargeRatio）</div>
+                  <div class="row-sub" id="dlg-ratio-label">×1.55（平衡）</div>
+                </div>
+                <input type="range" min="1.15" max="2.60" step="0.05" data-cfg="dialog.bargeRatio">
               </div>
-              <input type="range" min="1.15" max="2.60" step="0.05" data-cfg="dialog.bargeRatio">
-            </div>
-            <div class="row">
-              <div class="row-info">
-                <div class="row-title">打断确认时长（ms）</div>
-                <div class="row-sub" id="dlg-min-label">200 ms</div>
+              <div class="row">
+                <div class="row-info">
+                  <div class="row-title">打断确认时长（ms）</div>
+                  <div class="row-sub" id="dlg-min-label">200 ms</div>
+                </div>
+                <input type="range" min="100" max="800" step="20" data-cfg="dialog.bargeMinMs">
               </div>
-              <input type="range" min="100" max="800" step="20" data-cfg="dialog.bargeMinMs">
-            </div>
-            <div class="row">
-              <div class="row-info">
-                <div class="row-title">起播静默期（bargeGraceMs）</div>
-                <div class="row-sub">防止开播瞬间爆音误触发打断（0–2000 ms）</div>
+              <div class="row">
+                <div class="row-info">
+                  <div class="row-title">起播静默期（bargeGraceMs）</div>
+                  <div class="row-sub">防止开播瞬间爆音误触发打断（0–2000 ms）</div>
+                </div>
+                <input type="number" min="0" max="2000" step="20" data-cfg="dialog.bargeGraceMs" style="width:110px;">
               </div>
-              <input type="number" min="0" max="2000" step="20" data-cfg="dialog.bargeGraceMs" style="width:110px;">
-            </div>
+            </details>
           </div>
         </section>
 

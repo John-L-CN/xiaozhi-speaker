@@ -145,19 +145,22 @@ public class SpeakerService extends Service {
                 boolean wakeOn = Prefs.getBool(SpeakerService.this, "wake.enabled", true);
                 a.setKws(wakeOn);
                 String words = LocalKws.wordsInput(SpeakerService.this);
+                String level = WakeWords.normalizeLevel(
+                        Prefs.getString(SpeakerService.this, "wake.level", ""));
                 float sens = Prefs.getFloat(SpeakerService.this, "wake.sensitivity", 0.62f);
                 float kwsThr = Prefs.getFloat(SpeakerService.this, "wake.kwsThreshold",
                         WakeWords.DEFAULT_KWS_THRESHOLD);
                 float kwsBoost = Prefs.getFloat(SpeakerService.this, "wake.kwsScore",
                         WakeWords.DEFAULT_KWS_BOOST);
-                boolean thrChanged = Math.abs(WakeWords.clampKwsThreshold(kwsThr)
-                        - LocalKws.get().inputManualThreshold()) > 1e-4f;
-                boolean boostChanged = Math.abs(WakeWords.clampKwsBoost(kwsBoost)
-                        - LocalKws.get().inputBoost()) > 1e-4f;
+                // 比较「实际生效值」而不是原始字段：档位模式下改门限/加权不再触发重载。
+                float wantThr = WakeWords.effectiveKwsThreshold(level, sens, kwsThr);
+                float wantBoost = WakeWords.effectiveKwsBoost(level, kwsBoost);
+                boolean thrChanged = Math.abs(wantThr - LocalKws.get().inputThreshold()) > 1e-4f;
+                boolean boostChanged = Math.abs(wantBoost - LocalKws.get().inputBoost()) > 1e-4f;
+                boolean levelChanged = !level.equals(LocalKws.get().inputLevel());
                 if (!words.equals(LocalKws.get().inputWords())
-                        || Math.abs(sens - LocalKws.get().inputSensitivity()) > 1e-4f
-                        || thrChanged || boostChanged) {
-                    // 唤醒词/灵敏度/门限/加权改过：重载关键词（模型不重下），不用重启服务
+                        || levelChanged || thrChanged || boostChanged) {
+                    // 唤醒词/灵敏度档位/门限/加权改过：重载关键词（模型不重下），不用重启服务
                     LocalKws.get().reload(SpeakerService.this);
                 }
             }

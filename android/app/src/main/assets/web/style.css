@@ -640,3 +640,7 @@ input[type="range"] {
   .log-tag { display: inline; margin-right: 8px; }
   .log-msg { display: block; margin-top: 2px; }
 }
+
+/* 语音高级参数折叠：主界面只留意图级控件（灵敏度档位 / 说话打断） */
+details.adv { margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--hairline); }
+details.adv > summary { cursor: pointer; font-size: 13px; color: var(--text-dim); padding: 6px 0; user-select: none; }

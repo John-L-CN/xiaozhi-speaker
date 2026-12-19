@@ -198,20 +198,19 @@ public final class Perms {
 顶部再加一张「运行状态」卡片：服务开关、唤醒词就绪数、麦克风权限、云端配置状态。
 
 ### VoiceSettingsActivity（E）
-- 唤醒开关；灵敏度滑块（写 `wake.sensitivity`，并同步 `wake.threshold = 0.74-0.22*s`）；
-- 唤醒词列表：已录制模板（`request({"cmd":"templates"})` 读取），每个可删除；
-- 「录制唤醒词」流程：输入/选择词 → `enroll_start` → 显示实时提示（`enroll` 事件）→ 3 次采样 → `enroll_stop`；
-- 麦克风增益滑块（`audio.inputGain` 0.5..2.0）；
-- 硬件回声消除开关（`audio.aec`，显示设备是否支持 `AcousticEchoCanceler.isAvailable()`）；
-- 「麦克风自检」按钮：显示实时输入电平（`diag.vad_db`，每 500ms 刷新）。
+- 唤醒开关；**唤醒灵敏度三档分段控件**（更灵敏 / 标准 / 更保守 → 写 `wake.level`，
+  并同步派生 `wake.sensitivity` / `wake.threshold` / `wake.kwsThreshold` / `wake.kwsScore`）；
+- 唤醒词列表：内置四组开关 + 自定义中文唤醒词（逗号/换行分隔，自动转拼音音素）；
+- 「高级调试」开关（默认折叠）：展开后才有麦克风 AGC 开关、输入增益滑块（`audio.inputGain` 0.5..4.0）、
+  AEC 开关（`audio.aec`）与「实时输入电平」自检（`diag.vad_db`，每 500ms 刷新）。
+- 日常主界面不再出现唤醒门限、关键词增益、输入增益、AEC 等引擎参数（仍保留在配置里兼容旧值）。
 
 ### InterruptSettingsActivity（E）
 - 连续对话开关（`dialog.continuous`）+ 等待时长滑块（`dialog.followupMs` 2000..12000）；
-- 打断模式分段控件：关闭 / 关键词打断 / 任意打断（`dialog.bargeIn`）；
-- 打断灵敏度滑块（`dialog.bargeRatio` 1.15..2.6，反向显示：越靠右越不容易被打断）；
-- 打断确认时长滑块（`dialog.bargeMinMs` 160..800）；
-- 「无 AEC 自动降级」开关（`dialog.bargeAutoFallback`，默认开）；
-- 说明脚注：无硬件降噪时建议「关键词打断」；「任意打断」已内置自适应回声门，仍可能被外放误触发。
+- **「允许说话打断」总开关**：开 → `dialog.bargeIn = auto`，关 → `off`；
+- 「高级调试」开关（默认折叠）：展开后才有打断模式分段控件（关闭 / 唤醒词 / 自动）、
+  「无 AEC 自动降级」开关、`bargeRatio` 滑块、`bargeMinMs` 滑块。自动模式在检测到强回声且无 AEC 时
+  自动降级为唤醒词打断，无需用户手动选择模式。
 
 ### DisplaySettingsActivity（E）
 字幕开关、字幕行数、24 小时制、亮度、夜间自动变暗、息屏时间、时钟样式（hero/minimal）。

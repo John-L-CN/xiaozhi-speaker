@@ -70,19 +70,70 @@ pub struct SkillsCfg {
     pub announce_track: bool,
 }
 
+/// 唤醒灵敏度档位（用户唯一可见的唤醒灵敏度旋钮）。
+///
+/// 一个档位同时决定灵敏度 → DTW 兜底阈值，Android 侧的 sherpa KWS 门限也从这张
+/// 表换算；两套引擎因此对「标准 / 更灵敏 / 更保守」有完全一致的含义。
+/// 表必须与 `android/.../service/WakeWords.java` 的 `LEVEL_*` 保持一致。
+pub const WAKE_LEVEL_CONSERVATIVE: &str = "conservative";
+pub const WAKE_LEVEL_STANDARD: &str = "standard";
+pub const WAKE_LEVEL_SENSITIVE: &str = "sensitive";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WakeCfg {
     pub enabled: bool,
     pub threshold: f32,
     pub sensitivity: f32,
+    /// 统一灵敏度档位：`conservative` / `standard` / `sensitive`。
+    /// 空串 = 旧配置（沿用 sensitivity / kwsThreshold / kwsScore 原始映射）。
+    pub level: String,
     pub cooldown_ms: u32,
     /// 端侧 sherpa KWS 触发门限（keywords.txt 的 `#`，0 = 按灵敏度自动换算）。
-    /// 只给端侧 KWS 用；下面的 DTW 兜底仍走 `threshold`。
+    /// 仅在没有设置 `level` 的旧配置里生效；设置了档位时由 `level` 统一换算。
     pub kws_threshold: f32,
     /// 端侧 sherpa KWS 关键词加权（keywords.txt 的 `:`，越大越容易叫醒）。
+    /// 仅在没有设置 `level` 的旧配置里生效；设置了档位时固定为 2.5。
     pub kws_score: f32,
     pub words: Vec<String>,
+}
+
+impl WakeCfg {
+    /// 档位字符串归一化（大小写不敏感）；未知值返回 None，等价于旧配置。
+    pub fn normalize_level(level: &str) -> Option<&'static str> {
+        match level.trim().to_ascii_lowercase().as_str() {
+            WAKE_LEVEL_CONSERVATIVE => Some(WAKE_LEVEL_CONSERVATIVE),
+            WAKE_LEVEL_STANDARD => Some(WAKE_LEVEL_STANDARD),
+            WAKE_LEVEL_SENSITIVE => Some(WAKE_LEVEL_SENSITIVE),
+            _ => None,
+        }
+    }
+
+    /// 档位 → 灵敏度 0..1（与 Android `WakeWords.levelSensitivity` 一致）。
+    pub fn level_sensitivity(level: &str) -> Option<f32> {
+        match Self::normalize_level(level) {
+            Some(WAKE_LEVEL_CONSERVATIVE) => Some(0.30),
+            Some(WAKE_LEVEL_STANDARD) => Some(0.62),
+            Some(WAKE_LEVEL_SENSITIVE) => Some(0.85),
+            _ => None,
+        }
+    }
+
+    /// 实际生效的灵敏度：设置了合法档位时以档位为准，否则沿用旧字段。
+    pub fn effective_sensitivity(&self) -> f32 {
+        Self::level_sensitivity(&self.level).unwrap_or_else(|| self.sensitivity.clamp(0.0, 1.0))
+    }
+
+    /// 端侧 KWS 实际生效的门限（与 Android WakeWords.kwsThresholdForLevel 一致）。
+    /// 旧配置返回 `kws_threshold`（0 = 跟随灵敏度）。
+    pub fn effective_kws_threshold(&self) -> f32 {
+        match Self::normalize_level(&self.level) {
+            Some(WAKE_LEVEL_CONSERVATIVE) => 0.20,
+            Some(WAKE_LEVEL_STANDARD) => 0.15,
+            Some(WAKE_LEVEL_SENSITIVE) => 0.12,
+            _ => self.kws_threshold,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -282,6 +333,7 @@ impl Default for WakeCfg {
             enabled: true,
             threshold: 0.604,
             sensitivity: 0.62,
+            level: String::new(),
             cooldown_ms: 1200,
             kws_threshold: 0.15,
             kws_score: 2.5,
@@ -435,9 +487,9 @@ impl Config {
         }
     }
 
-    /// 唤醒灵敏度 0..1 → 阈值
+    /// 唤醒灵敏度 → 阈值：设置了统一档位时由档位换算，否则沿用旧 sensitivity。
     pub fn wake_threshold(&self) -> f32 {
-        (0.74 - 0.22 * self.wake.sensitivity.clamp(0.0, 1.0)).clamp(0.35, 0.95)
+        (0.74 - 0.22 * self.wake.effective_sensitivity()).clamp(0.35, 0.95)
     }
 
     /// 是否具备云端语音链路
@@ -560,5 +612,43 @@ mod tests {
         c.wake.sensitivity = 1.0;
         let lo = c.wake_threshold();
         assert!(hi > lo, "sensitivity 越大阈值越低: {} {}", hi, lo);
+    }
+
+    #[test]
+    fn wake_level_unifies_dtw_and_kws_thresholds() {
+        let mut c = Config::default();
+        c.wake.level = "sensitive".into();
+        assert!((c.wake.effective_sensitivity() - 0.85).abs() < 1e-6);
+        assert!((c.wake_threshold() - 0.553).abs() < 1e-3);
+        assert!((c.wake.effective_kws_threshold() - 0.12).abs() < 1e-6);
+
+        c.wake.level = "standard".into();
+        assert!((c.wake.effective_sensitivity() - 0.62).abs() < 1e-6);
+        assert!((c.wake_threshold() - 0.604).abs() < 1e-3);
+        assert!((c.wake.effective_kws_threshold() - 0.15).abs() < 1e-6);
+
+        c.wake.level = "CONSERVATIVE".into();
+        assert!((c.wake.effective_sensitivity() - 0.30).abs() < 1e-6);
+        assert!((c.wake_threshold() - 0.674).abs() < 1e-3);
+        assert!((c.wake.effective_kws_threshold() - 0.20).abs() < 1e-6);
+
+        // 未知档位等价于旧配置：沿用 sensitivity / kwsThreshold
+        c.wake.level = "bogus".into();
+        c.wake.sensitivity = 0.5;
+        c.wake.kws_threshold = 0.11;
+        assert!((c.wake.effective_sensitivity() - 0.5).abs() < 1e-6);
+        assert!((c.wake.effective_kws_threshold() - 0.11).abs() < 1e-6);
+    }
+
+    #[test]
+    fn legacy_config_without_level_keeps_old_mapping() {
+        let c = Config::from_json(
+            r#"{"wake":{"sensitivity":0.85,"kwsThreshold":0.10,"kwsScore":3.0}}"#,
+        );
+        assert!(c.wake.level.is_empty());
+        assert!((c.wake_threshold() - 0.553).abs() < 1e-3);
+        assert!((c.wake.effective_kws_threshold() - 0.10).abs() < 1e-6);
+        // 旧的手调加权同样保留（档位为空时由 Android 侧沿用 kwsScore）
+        assert!((c.wake.kws_score - 3.0).abs() < 1e-6);
     }
 }

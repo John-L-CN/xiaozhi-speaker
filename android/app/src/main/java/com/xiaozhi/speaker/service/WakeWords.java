@@ -43,6 +43,23 @@ public final class WakeWords {
     public static final float MIN_KWS_BOOST = 1.0f;
     public static final float MAX_KWS_BOOST = 4.0f;
 
+    /**
+     * 统一唤醒灵敏度档位：用户唯一可见的唤醒灵敏度旋钮。
+     *
+     * <p>一个档位同时决定灵敏度与 sherpa 门限，档位表必须与 Rust
+     * {@code config.rs} 的 {@code WAKE_LEVEL_*} 常量保持一致：
+     * <ul>
+     *   <li>conservative：灵敏度 0.30，KWS 门限 0.20（DTW 阈值 0.674）</li>
+     *   <li>standard：灵敏度 0.62，KWS 门限 0.15（DTW 阈值 0.604）</li>
+     *   <li>sensitive：灵敏度 0.85，KWS 门限 0.12（DTW 阈值 0.553）</li>
+     * </ul>
+     */
+    public static final String LEVEL_CONSERVATIVE = "conservative";
+    public static final String LEVEL_STANDARD = "standard";
+    public static final String LEVEL_SENSITIVE = "sensitive";
+    /** 旧配置没有档位字段时，按灵敏度回显最接近的档位。 */
+    public static final float STANDARD_SENSITIVITY = 0.62f;
+
     private WakeWords() {
     }
 
@@ -146,6 +163,97 @@ public final class WakeWords {
     public static int thresholdPercent(float sensitivity) {
         float s = Math.max(0f, Math.min(1f, sensitivity));
         return clampThreshold(Math.round(50f - 50f * s));
+    }
+
+    // ---------------------------------------------------------------- 统一桥：档位 ↔ 引擎参数
+
+    /** 档位归一化；未知值 / 空串返回 ""（= 旧配置，沿用旧参数映射）。 */
+    public static String normalizeLevel(String level) {
+        String l = level == null ? "" : level.trim().toLowerCase(Locale.ROOT);
+        if (LEVEL_CONSERVATIVE.equals(l) || LEVEL_STANDARD.equals(l) || LEVEL_SENSITIVE.equals(l)) {
+            return l;
+        }
+        return "";
+    }
+
+    public static boolean isValidLevel(String level) {
+        return normalizeLevel(level).length() > 0;
+    }
+
+    /** 档位 → 灵敏度（与 Rust WakeCfg::level_sensitivity 一致）。未知档位回落到标准。 */
+    public static float levelSensitivity(String level) {
+        String l = normalizeLevel(level);
+        if (LEVEL_CONSERVATIVE.equals(l)) {
+            return 0.30f;
+        }
+        if (LEVEL_SENSITIVE.equals(l)) {
+            return 0.85f;
+        }
+        return STANDARD_SENSITIVITY;
+    }
+
+    /** 档位 → 端侧 KWS 门限（与 Rust WakeCfg::effective_kws_threshold 一致）。 */
+    public static float levelKwsThreshold(String level) {
+        String l = normalizeLevel(level);
+        if (LEVEL_CONSERVATIVE.equals(l)) {
+            return 0.20f;
+        }
+        if (LEVEL_SENSITIVE.equals(l)) {
+            return 0.12f;
+        }
+        return DEFAULT_KWS_THRESHOLD;
+    }
+
+    /**
+     * 端侧 KWS 实际生效门限。
+     *
+     * <p>有档位：只按档位换算；没有档位（旧配置）：沿用旧优先级
+     * （手调 {@code wake.kwsThreshold} &gt; 0 直接用，否则按灵敏度换算）。
+     */
+    public static float effectiveKwsThreshold(String level, float sensitivity, float legacyKwsThreshold) {
+        if (isValidLevel(level)) {
+            return levelKwsThreshold(level);
+        }
+        float manual = clampKwsThreshold(legacyKwsThreshold);
+        return manual > 0f ? manual : thresholdFloat(sensitivity);
+    }
+
+    /** 端侧 KWS 实际生效加权：有档位固定 2.5，旧配置沿用 kwsScore。 */
+    public static float effectiveKwsBoost(String level, float legacyBoost) {
+        return isValidLevel(level) ? DEFAULT_KWS_BOOST : clampKwsBoost(legacyBoost);
+    }
+
+    /** 统一 DTW 兜底阈值（与 Rust Config::wake_threshold 一致）。 */
+    public static float effectiveDtwThreshold(String level, float sensitivity) {
+        float s = isValidLevel(level) ? levelSensitivity(level)
+                : Math.max(0f, Math.min(1f, sensitivity));
+        return Math.max(0.35f, Math.min(0.95f, 0.74f - 0.22f * s));
+    }
+
+    /** 由旧灵敏度推断最接近的档位（仅用于设置页回显，不改写配置）。 */
+    public static String levelOf(float sensitivity) {
+        if (sensitivity >= 0.735f) {
+            return LEVEL_SENSITIVE;
+        }
+        if (sensitivity <= 0.46f) {
+            return LEVEL_CONSERVATIVE;
+        }
+        return LEVEL_STANDARD;
+    }
+
+    /** 档位 → 一次性写入的 config 补丁（档位 + 派生字段同步落盘，避免旧字段拖后腿）。 */
+    public static String patchForLevel(String level) {
+        String l = normalizeLevel(level);
+        if (l.length() == 0) {
+            l = LEVEL_STANDARD;
+        }
+        float s = levelSensitivity(l);
+        float dtw = effectiveDtwThreshold(l, s);
+        float kws = levelKwsThreshold(l);
+        return String.format(Locale.US,
+                "{\"wake\":{\"level\":\"%s\",\"sensitivity\":%.2f,\"threshold\":%.3f,"
+                        + "\"kwsThreshold\":%.3f,\"kwsScore\":%.2f}}",
+                l, s, dtw, kws, DEFAULT_KWS_BOOST);
     }
 
     public static float thresholdFloat(float sensitivity) {
