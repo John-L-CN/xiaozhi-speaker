@@ -115,6 +115,8 @@ pub struct AudioCfg {
 pub struct AsrCfg {
     /// "openai"（默认，OpenAI 兼容端点）| "doubao"（豆包输入法 ASR，内置免配置）
     pub provider: String,
+    /// 豆包 ASR 定稿后再调「智能文字整理 / 智能纠错」做二次处理（失败沿用原始识别文本）
+    pub doubao_organize: bool,
     pub endpoint: String,
     pub api_key: String,
     pub model: String,
@@ -323,6 +325,7 @@ impl Default for AsrCfg {
     fn default() -> Self {
         AsrCfg {
             provider: "openai".to_string(),
+            doubao_organize: true,
             endpoint: String::new(),
             api_key: String::new(),
             model: "whisper-1".to_string(),
@@ -532,6 +535,7 @@ mod tests {
     fn asr_provider_defaults_and_doubao_needs_no_endpoint() {
         let mut c = Config::default();
         assert_eq!(c.asr.provider, "openai");
+        assert!(c.asr.doubao_organize);
         assert!(!c.cloud_ready());
         c.asr.endpoint = "https://api.x/v1".into();
         c.llm.endpoint = "https://api.x/v1".into();
