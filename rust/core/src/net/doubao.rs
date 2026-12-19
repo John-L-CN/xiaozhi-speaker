@@ -878,7 +878,7 @@ mod tests {
 
     #[test]
     fn id_string_handles_number_and_string() {
-        assert_eq!(id_string(&json!(929509958776442_i64)).as_deref(), Some("929509958776442"));
+        assert_eq!(id_string(&json!(123456789012345_i64)).as_deref(), Some("123456789012345"));
         assert_eq!(id_string(&json!("123")).as_deref(), Some("123"));
         assert_eq!(id_string(&json!(0_i64)).as_deref(), Some("0"));
         assert_eq!(id_string(&json!("")), None);
