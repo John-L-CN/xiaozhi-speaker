@@ -225,15 +225,8 @@
           </div>
 
           <div class="card">
-            <div class="card-title">语音服务（ASR / LLM / TTS）</div>
-            <div class="row-sub">ASR 供应商选「豆包输入法」时，小智开着时也先用豆包把录音转成文字（只把文字发给云端跑 LLM/TTS）。OpenAI 兼容 ASR 仅在小智关闭时使用。</div>
+            <div class="card-title">自定义 ASR / LLM / TTS（小智关闭时回退使用）</div>
             <div class="grid-2">
-              <div class="field"><div class="field-label">ASR 供应商</div>
-                <select data-cfg="asr.provider">
-                  <option value="openai">OpenAI 兼容（自定义端点）</option>
-                  <option value="doubao">豆包输入法（内置，免配置）</option>
-                </select>
-              </div>
               <div class="field"><div class="field-label">ASR 接口地址</div><input type="url" data-cfg="asr.endpoint" placeholder="https://.../v1"></div>
               <div class="field"><div class="field-label">ASR API Key</div><input type="password" data-cfg="asr.apiKey" autocomplete="new-password"></div>
               <div class="field"><div class="field-label">ASR 模型</div><input type="text" data-cfg="asr.model"></div>
