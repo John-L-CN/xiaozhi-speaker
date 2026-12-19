@@ -56,7 +56,7 @@ public final class Prefs {
             + "\"skills\":{\"enabled\":true,\"announceTrack\":true},"
             + "\"xiaozhi\":{\"enabled\":true,\"otaUrl\":\"https://api.tenclass.net/xiaozhi/ota/\","
             + "\"wsUrl\":\"\",\"token\":\"\",\"deviceMac\":\"\",\"clientId\":\"\","
-            + "\"mode\":\"auto\",\"asrMode\":\"cloud\",\"allowPhoto\":false},"
+            + "\"mode\":\"manual\",\"asrMode\":\"cloud\",\"allowPhoto\":false},"
             + "\"update\":{\"enabled\":true},"
             + "\"web\":{\"enabled\":true,\"port\":8080,\"pin\":\"\",\"showHint\":true}"
             + "}";

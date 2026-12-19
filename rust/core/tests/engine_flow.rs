@@ -124,7 +124,7 @@ fn enroll_wake_and_finish_utterance() {
 
     // 4) 说一句话再静音 → 应进入 thinking 并因未配置 ASR 报错
     push(&mut engine, &synth_word(3));
-    push(&mut engine, &silence(1300));
+    push(&mut engine, &silence(1800));
     sleep(Duration::from_millis(300));
     let ev = drain(&mut engine);
     let texts: Vec<String> = ev.iter().map(|e| e.to_json()).collect();
