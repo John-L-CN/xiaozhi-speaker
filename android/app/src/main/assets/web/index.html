@@ -227,6 +227,13 @@
           <div class="card">
             <div class="card-title">语音服务（ASR / LLM / TTS）</div>
             <div class="row-sub">ASR 供应商选「豆包输入法」时，小智开着时也先用豆包把录音转成文字（只把文字发给云端跑 LLM/TTS）。OpenAI 兼容 ASR 仅在小智关闭时使用。</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">豆包二次整理（智能纠错）</div>
+                <div class="row-sub">识别定稿后再让豆包大模型纠错、补标点、去口头语；失败自动沿用原始识别文本。仅豆包 ASR 生效。</div>
+              </div>
+              <label class="switch"><input type="checkbox" data-cfg="asr.doubaoOrganize"><span class="slider"></span></label>
+            </div>
             <div class="grid-2">
               <div class="field"><div class="field-label">ASR 供应商</div>
                 <select data-cfg="asr.provider">
