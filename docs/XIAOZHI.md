@@ -125,8 +125,8 @@ Client-Id: <uuid>
 
 ## 6. 端侧唤醒词（KWS，不用录音）
 
-- 模型：`sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01`（encoder int8 4.8 MB +
-  decoder 0.7 MB + joiner int8 65 KB + tokens.txt），随 APK 内置（`assets/models/kws/`）。
+- 模型：`sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20`（chunk-16，fp32 encoder 约 12 MB +
+  decoder 0.74 MB + joiner 0.33 MB + tokens.txt，合计约 13 MB），随 APK 内置（`assets/models/kws/`）。
 - 引擎：`KeywordSpotter`（v2.0.4 JNI）+ `WakeWords` 生成 `keywords.txt`。
   关键词是**音素序列**而不是人声模板：`x iǎo zh ì @小智小智`，
   所以「换唤醒词」只需要改一行配置，**不需要录三遍**。

@@ -28,7 +28,7 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 
 /**
- * 端侧唤醒词引擎（sherpa-onnx KWS，zipformer wenetspeech 3.3M）。
+ * 端侧唤醒词引擎（sherpa-onnx KWS，zipformer zh-en 3M，2025-12-20，fp32 权重约 13 MB）。
  *
  * <p>定位：<b>不需要录制</b>的唤醒词。模型只吃关键词的音素序列，
  * 内置「小智小智 / 小智同学 / 你好小智 / 小智你好」，并支持中文自定义词，
@@ -50,13 +50,13 @@ public final class LocalKws {
 
     /** assets 下的目录（与 ASR 模型的 models/asr 并列）。 */
     public static final String ASSET_DIR = "models/kws";
-    public static final String FILE_ENCODER = "encoder.int8.onnx";
+    public static final String FILE_ENCODER = "encoder.onnx";
     public static final String FILE_DECODER = "decoder.onnx";
-    public static final String FILE_JOINER = "joiner.int8.onnx";
+    public static final String FILE_JOINER = "joiner.onnx";
     public static final String FILE_TOKENS = "tokens.txt";
     private static final String FILE_KEYWORDS = "keywords.txt";
     private static final String MARKER = ".model_version";
-    private static final String MARKER_VALUE = "kws-wenetspeech-3.3M-2024-01-01-v2";
+    private static final String MARKER_VALUE = "kws-zipformer-zh-en-3M-2025-12-20-fp32-v1";
 
     /** 命中后的冷却（与核心的 wake.cooldownMs 叠加，避免一连串重复命中）。 */
     private static final long HIT_COOLDOWN_MS = 1200;
