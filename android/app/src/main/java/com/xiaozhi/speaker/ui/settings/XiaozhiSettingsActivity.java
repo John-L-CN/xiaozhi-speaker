@@ -125,7 +125,7 @@ public class XiaozhiSettingsActivity extends Activity {
         buildDevice();
         buildTest();
 
-        page.note("隐私：只有在你唤醒「小智小智 / 小智同学 / 你好小智」或手动开始聆听后，语音才会上行到小智云端；平时麦克风只在本机做唤醒词匹配。");
+        page.note("隐私：只有在你唤醒「小智小智 / 小智同学 / 你好小智 / 小智你好」或手动开始聆听后，语音才会上行到小智云端；平时麦克风只在本机做唤醒词匹配。");
         page.note("激活：第一次连接会拿到 6 位激活码，登录 xiaozhi.me 输入即可绑定这台设备；"
                 + "绑定成功后 OTA 会下发 WebSocket 地址与 Token，不再需要激活码。");
         page.note("连不上时先看「连接状态」里的错误文案：显示「小智未启用」说明上面开关没开；"

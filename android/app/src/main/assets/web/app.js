@@ -683,7 +683,7 @@
     // 唤醒词与音频
     $$(".wake-preset").forEach((cb) => cb.addEventListener("change", () => {
       const cur = $("#wake-words-text").value.split(/[,，\n;；]/).map((s) => s.trim()).filter(Boolean);
-      const custom = cur.filter((w) => !["小智小智", "小智同学", "你好小智"].includes(w));
+      const custom = cur.filter((w) => !["小智小智", "小智同学", "你好小智", "小智你好"].includes(w));
       const presets = $$(".wake-preset").filter((x) => x.checked).map((x) => x.value);
       $("#wake-words-text").value = presets.concat(custom).join(",");
     }));

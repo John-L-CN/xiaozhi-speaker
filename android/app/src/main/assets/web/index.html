@@ -297,15 +297,16 @@
           </div>
 
           <div class="card">
-            <div class="card-title">唤醒词配置（内置免录音 + 自定义拼音音素）</div>
+            <div class="card-title">唤醒词配置（内置免录音 + 中文自定义 / 拼音音素）</div>
             <div class="btn-row" style="margin-bottom:10px;">
               <label class="chip"><input type="checkbox" class="wake-preset" value="小智小智"> 小智小智</label>
               <label class="chip"><input type="checkbox" class="wake-preset" value="小智同学"> 小智同学</label>
               <label class="chip"><input type="checkbox" class="wake-preset" value="你好小智"> 你好小智</label>
+              <label class="chip"><input type="checkbox" class="wake-preset" value="小智你好"> 小智你好</label>
             </div>
             <div class="field">
-              <div class="field-label"><span>完整唤醒词列表（逗号或换行分隔，支持自定义 `x iǎo zh ì @小智`）</span></div>
-              <textarea id="wake-words-text" placeholder="小智小智,小智同学,你好小智"></textarea>
+              <div class="field-label"><span>完整唤醒词列表（逗号或换行分隔，自定义可填中文如「小爱同学」，或音素行 `x iǎo zh ì @小智`）</span></div>
+              <textarea id="wake-words-text" placeholder="小智小智,小智同学,你好小智,小智你好"></textarea>
             </div>
             <div class="btn-row">
               <button class="btn" id="btn-wake-validate">校验音素语法</button>
@@ -724,7 +725,7 @@
                 <div class="row-title">屏幕亮度</div>
                 <div class="row-sub" id="ui-bright-label">85%</div>
               </div>
-              <input type="range" min="0.3" max="1" step="0.05" data-cfg="ui.brightness">
+              <input type="range" min="0.05" max="1" step="0.05" data-cfg="ui.brightness">
             </div>
             <div class="row">
               <div class="row-info">

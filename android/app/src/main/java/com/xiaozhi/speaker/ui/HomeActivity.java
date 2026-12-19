@@ -28,6 +28,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.service.DeviceControl;
 import com.xiaozhi.speaker.service.MusicPlayer;
 import com.xiaozhi.speaker.service.SkillRouter;
 import com.xiaozhi.speaker.service.SpeakerService;
@@ -256,6 +257,14 @@ public class HomeActivity extends Activity {
         appliedDark = Theme.isDark();
         getWindow().setBackgroundDrawable(new ColorDrawable(Theme.BG));
         buildUi();
+        // 语音「打开屏幕」唤醒后可越过系统锁屏直接显示首页
+        if (Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(true);
+        } else {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
+        }
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                | WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD);
         BootTrace.mark(this, "home:buildUi");
         Ui.fullscreen(this);
         bindListeners();
@@ -613,7 +622,7 @@ public class HomeActivity extends Activity {
 
         LinearLayout col = Ui.column(this);
         TextView title = Ui.text(this, "先启用小智 AI", Theme.T_HEAD, Theme.TEXT, Theme.medium());
-        TextView sub = Ui.text(this, "开启后即可用「小智小智 / 小智同学 / 你好小智」语音对话或点歌。",
+        TextView sub = Ui.text(this, "开启后即可用「小智小智 / 小智同学 / 你好小智 / 小智你好」语音对话或点歌。",
                 Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         LinearLayout.LayoutParams subLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -649,7 +658,7 @@ public class HomeActivity extends Activity {
 
         LinearLayout col = Ui.column(this);
         TextView title = Ui.text(this, "需要麦克风权限", Theme.T_HEAD, Theme.TEXT, Theme.medium());
-        TextView sub = Ui.text(this, "授权后可用「小智小智 / 小智同学 / 你好小智」随时唤醒对话。",
+        TextView sub = Ui.text(this, "授权后可用「小智小智 / 小智同学 / 你好小智 / 小智你好」随时唤醒对话。",
                 Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         LinearLayout.LayoutParams subLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -898,6 +907,7 @@ public class HomeActivity extends Activity {
         }
         syncWebHint();
         updateStageLayout(true);
+        applyWindowBrightness();
         resetScreenTimer();
         scheduleChromeAutoHide();
     }
@@ -1337,6 +1347,17 @@ public class HomeActivity extends Activity {
                 o.optString("desc", ""));
     }
 
+    /** 把 ui.brightness 应用到当前窗口。 */
+    private void applyWindowBrightness() {
+        float b = DeviceControl.configuredBrightness(this);
+        try {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.screenBrightness = Math.max(0.01f, Math.min(1f, b));
+            getWindow().setAttributes(lp);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void resetScreenTimer() {
         ui.removeCallbacks(screenOff);
         boolean keepOn = Prefs.getBool(this, "ui.keepScreenOn", true);
@@ -1431,6 +1452,7 @@ public class HomeActivity extends Activity {
             applyThemeInPlace();
         }
         Ui.fullscreen(this);
+        applyWindowBrightness();
         ui.removeCallbacks(tick);
         ui.post(tick);
         album.resume();

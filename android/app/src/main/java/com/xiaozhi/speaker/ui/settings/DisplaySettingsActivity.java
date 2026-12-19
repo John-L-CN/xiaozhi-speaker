@@ -8,6 +8,7 @@ import android.os.SystemClock;
 import android.view.WindowManager;
 
 import com.xiaozhi.speaker.data.Prefs;
+import com.xiaozhi.speaker.service.DeviceControl;
 import com.xiaozhi.speaker.ui.kit.IOSSlider;
 import com.xiaozhi.speaker.ui.kit.IOSSwitch;
 import com.xiaozhi.speaker.ui.kit.IconDraw;
@@ -43,6 +44,7 @@ public class DisplaySettingsActivity extends Activity {
     private SettingsRow lineRow;
     private SettingsRow brightRow;
     private SettingsRow offRow;
+    private SettingsRow adminRow;
     private IOSSwitch keepOnSwitch;
     private IOSSwitch launcherSwitch;
     private SettingsRow homeChooserRow;
@@ -71,6 +73,7 @@ public class DisplaySettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshLauncherRows();
+        refreshAdminRow();
     }
 
     // ---------------------------------------------------------------- 外观主题
@@ -187,13 +190,13 @@ public class DisplaySettingsActivity extends Activity {
         SettingsSection sec = page.section("屏幕");
 
         float b = Prefs.getFloat(this, "ui.brightness", 0.85f);
-        b = Math.max(0.3f, Math.min(1f, b));
+        b = Math.max(0.05f, Math.min(1f, b));
         applyBrightness(b);
-        brightRow = sec.sliderRow(IconDraw.SUN, "亮度", (b - 0.3f) / 0.7f,
+        brightRow = sec.sliderRow(IconDraw.SUN, "亮度", (b - 0.05f) / 0.95f,
                 new IOSSlider.OnValueChange() {
                     @Override
                     public void onChanged(float value, boolean fromUser) {
-                        final float v = 0.3f + 0.7f * value;
+                        final float v = 0.05f + 0.95f * value;
                         applyBrightness(v);
                         brightRow.subtitle(Math.round(v * 100) + "%");
                         brightThrottle.submit(new Runnable() {
@@ -245,6 +248,53 @@ public class DisplaySettingsActivity extends Activity {
                 offRow.value(offLabel(next));
             }
         });
+
+        // 真正熄屏：设备管理员仅申请 force-lock，语音「关闭屏幕」调用 lockNow()
+        adminRow = sec.row(IconDraw.MOON, "允许真正熄屏（设备管理员）", "", true);
+        refreshAdminRow();
+        Ui.clickable(adminRow, new Runnable() {
+            @Override
+            public void run() {
+                if (DeviceControl.isAdminActive(DisplaySettingsActivity.this)) {
+                    new android.app.AlertDialog.Builder(DisplaySettingsActivity.this)
+                            .setTitle("设备管理员权限")
+                            .setMessage("已开启，可以对小智说「关闭屏幕」立即真实熄屏。要关闭该权限吗？")
+                            .setNegativeButton("关闭权限", new android.content.DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(android.content.DialogInterface d, int w) {
+                                    try {
+                                        android.app.admin.DevicePolicyManager dpm =
+                                                (android.app.admin.DevicePolicyManager) getSystemService(
+                                                        DEVICE_POLICY_SERVICE);
+                                        if (dpm != null) {
+                                            dpm.removeActiveAdmin(DeviceControl.adminComponent(
+                                                    DisplaySettingsActivity.this));
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                    refreshAdminRow();
+                                }
+                            })
+                            .setPositiveButton("保留", null)
+                            .show();
+                } else {
+                    if (!DeviceControl.requestAdmin(DisplaySettingsActivity.this)) {
+                        Toast2.show(DisplaySettingsActivity.this, "无法打开设备管理员授权页");
+                    }
+                }
+            }
+        });
+    }
+
+    private void refreshAdminRow() {
+        if (adminRow == null) {
+            return;
+        }
+        boolean active = DeviceControl.isAdminActive(this);
+        adminRow.value(active ? "已开启" : "未开启");
+        adminRow.subtitle(active
+                ? "语音「关闭屏幕」可立即真实熄屏；点此可关闭权限"
+                : "点此开启设备管理员（仅锁屏权限），之后语音关闭屏幕会真正熄屏");
     }
 
     private static String offLabel(int min) {

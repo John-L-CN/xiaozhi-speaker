@@ -70,7 +70,7 @@ public class AboutActivity extends Activity {
         autoInstallRequested = getIntent() != null
                 && getIntent().getBooleanExtra("from_update", false);
 
-        page.note("本地仅跑轻量 3 组唤醒词检测与 VAD，日常唤醒不上传音频；对话识别与回复由小智 AI 云端负责。");
+        page.note("本地仅跑轻量内置 4 组唤醒词与自定义词检测、以及 VAD，日常唤醒不上传音频；对话识别与回复由小智 AI 云端负责。");
 
         loadCore();
     }

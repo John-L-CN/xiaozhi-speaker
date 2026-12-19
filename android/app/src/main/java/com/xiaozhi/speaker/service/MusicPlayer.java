@@ -79,6 +79,16 @@ public final class MusicPlayer {
     public static final String MODE_SINGLE = "single";
     public static final String MODE_SHUFFLE = "shuffle";
 
+    /** 队列类型：单曲/搜索结果、歌单、绘本专辑。自动播完后的行为不同。 */
+    static final int KIND_SINGLE = 0;
+    static final int KIND_PLAYLIST = 1;
+    static final int KIND_BOOK = 2;
+
+    /** 自动播完当前曲目后的动作。 */
+    static final int COMPLETE_STOP = 0;
+    static final int COMPLETE_NEXT = 1;
+    static final int COMPLETE_REPLAY = 2;
+
     private static volatile MusicPlayer INSTANCE;
 
     /** 进程内单例：服务与 UI（设置页「播放」按钮）拿到的是同一个实例。 */
@@ -147,6 +157,8 @@ public final class MusicPlayer {
     private volatile int bufferedPercent;
     private volatile String playMode = MODE_ORDER;
     private volatile String playlistName = "";
+    /** 当前队列类型：见 KIND_*。 */
+    private volatile int queueKind = KIND_SINGLE;
     private String keyword = "";
     private String trackName = "";
     private String trackArtist = "";
@@ -254,6 +266,36 @@ public final class MusicPlayer {
         return MODE_ORDER;
     }
 
+    /** 根据事件字段判断队列类型：绘本优先，其次有歌单名的是歌单，其余按单曲处理。 */
+    static int queueKindFor(String playlistName, String trackSource) {
+        if ("listenbook".equalsIgnoreCase(trackSource)) {
+            return KIND_BOOK;
+        }
+        if (playlistName != null && playlistName.trim().length() > 0) {
+            return KIND_PLAYLIST;
+        }
+        return KIND_SINGLE;
+    }
+
+    /**
+     * 自动播完当前曲目后的动作：
+     * - 绘本：按章节顺序播完整个专辑后停止，绝不循环；
+     * - 歌单：保持原有行为，单曲循环/顺序/随机按用户要求循环；
+     * - 单曲/搜索结果：只有显式单曲循环才重播，否则播放一遍后停止。
+     */
+    static int completionAction(int kind, String mode, int index, int queueSize) {
+        if (kind == KIND_BOOK) {
+            return index + 1 < queueSize ? COMPLETE_NEXT : COMPLETE_STOP;
+        }
+        if (MODE_SINGLE.equals(mode)) {
+            return COMPLETE_REPLAY;
+        }
+        if (kind == KIND_PLAYLIST && queueSize > 1) {
+            return COMPLETE_NEXT;
+        }
+        return COMPLETE_STOP;
+    }
+
     public synchronized String setPlayMode(String raw) {
         String nextMode = normalizePlayMode(raw);
         playMode = nextMode;
@@ -346,7 +388,11 @@ public final class MusicPlayer {
         String reqMode = requestedPlayMode == null ? "" : requestedPlayMode.trim();
         if (reqMode.length() > 0) {
             playMode = normalizePlayMode(reqMode);
+        } else {
+            // 单曲点播默认只播一遍，不继承上一次的单曲循环/随机状态
+            playMode = MODE_ORDER;
         }
+        queueKind = KIND_SINGLE;
         playlistName = "";
         shuffleBag.clear();
         shuffleHistory.clear();
@@ -416,9 +462,14 @@ public final class MusicPlayer {
         String plName = json.optString("playlist_name", json.optString("playlistName", "")).trim();
         String reqMode = json.optString("play_mode", json.optString("playMode", "")).trim();
 
+        String kindSrc = track != null ? track.optString("source", "") : src;
+        queueKind = queueKindFor(plName, kindSrc);
         playlistName = plName;
         if (reqMode.length() > 0) {
             playMode = normalizePlayMode(reqMode);
+        } else if (queueKind != KIND_PLAYLIST) {
+            // 单曲/绘本默认顺序播放一遍；不被上一首遗留的单曲循环模式污染
+            playMode = MODE_ORDER;
         } else if (plName.length() > 0 && MODE_SINGLE.equals(playMode)) {
             // 切换到新歌单若未指定模式，不要沿用上一首的单曲循环
             playMode = MODE_ORDER;
@@ -464,7 +515,18 @@ public final class MusicPlayer {
         if (matchedIdx >= 0) {
             index = matchedIdx;
         }
-        if (queue.isEmpty() && track != null) {
+        if (queueKind == KIND_SINGLE) {
+            // 单曲点播：只保留目标这一首，不把搜索候选塞进自动连播队列
+            JSONObject chosen = track;
+            if (chosen == null && !queue.isEmpty()) {
+                chosen = queue.get(Math.max(0, Math.min(index, queue.size() - 1)));
+            }
+            queue.clear();
+            index = 0;
+            if (chosen != null) {
+                queue.add(chosen);
+            }
+        } else if (queue.isEmpty() && track != null) {
             queue.add(track);
             index = 0;
         }
@@ -489,6 +551,8 @@ public final class MusicPlayer {
             return;
         }
         playlistName = "";
+        queueKind = KIND_SINGLE;
+        playMode = MODE_ORDER;
         queue.clear();
         shuffleBag.clear();
         shuffleHistory.clear();
@@ -510,6 +574,11 @@ public final class MusicPlayer {
             } else {
                 stop();
             }
+            return;
+        }
+        if (queueKind == KIND_BOOK && index + 1 >= queue.size()) {
+            // 绘本最后一集播完/点下一集：结束，不回绕到第一集
+            stop();
             return;
         }
         if (MODE_SHUFFLE.equals(playMode) && queue.size() > 1) {
@@ -670,6 +739,7 @@ public final class MusicPlayer {
         shuffleBag.clear();
         shuffleHistory.clear();
         index = 0;
+        queueKind = KIND_SINGLE;
         playlistName = "";
         keyword = "";
         trackName = "";
@@ -696,6 +766,7 @@ public final class MusicPlayer {
             fail("没有搜到「" + keyword + "」，换个说法试试");
             return;
         }
+        queueKind = KIND_SINGLE;
         queue.clear();
         shuffleBag.clear();
         shuffleHistory.clear();
@@ -801,7 +872,7 @@ public final class MusicPlayer {
     }
 
     private void applyLooping() {
-        final boolean loop = MODE_SINGLE.equals(playMode);
+        final boolean loop = queueKind != KIND_BOOK && MODE_SINGLE.equals(playMode);
         final int g = gen;
         postPlayer(new Runnable() {
             @Override
@@ -1006,7 +1077,7 @@ public final class MusicPlayer {
                     Throwable startErr = null;
                     try {
                         try {
-                            mp.setLooping(MODE_SINGLE.equals(playMode));
+                            mp.setLooping(queueKind != KIND_BOOK && MODE_SINGLE.equals(playMode));
                         } catch (Throwable ignored) {
                         }
                         mp.start();
@@ -1059,11 +1130,10 @@ public final class MusicPlayer {
                             if (g != gen) {
                                 return;
                             }
-                            if (MODE_SINGLE.equals(playMode)) {
+                            int action = completionAction(queueKind, playMode, index, queue.size());
+                            if (action == COMPLETE_REPLAY) {
                                 replaySingleTrack();
-                                return;
-                            }
-                            if (queue.size() > 1) {
+                            } else if (action == COMPLETE_NEXT) {
                                 next();
                             } else {
                                 stop();

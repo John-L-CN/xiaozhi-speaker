@@ -30,7 +30,7 @@ public final class Prefs {
     private static final String DEFAULTS = "{"
             + "\"wake\":{\"enabled\":true,\"threshold\":0.604,\"sensitivity\":0.62,\"cooldownMs\":1200,"
             + "\"kwsThreshold\":0.15,\"kwsScore\":2.5,"
-            + "\"words\":[\"小智小智\",\"小智同学\",\"你好小智\"]},"
+            + "\"words\":[\"小智小智\",\"小智同学\",\"你好小智\",\"小智你好\"]},"
             + "\"dialog\":{\"continuous\":true,\"followupMs\":6000,\"maxTurns\":12,\"bargeIn\":\"keyword\","
             + "\"bargeRatio\":1.55,\"bargeMinMs\":200,\"bargeGraceMs\":350,\"bargeAutoFallback\":true},"
             + "\"audio\":{\"inputGain\":2.2,\"autoGain\":true,\"aec\":true,\"sampleRate\":16000},"
@@ -73,8 +73,9 @@ public final class Prefs {
      * 6 = 开启远场自适应 AGC、默认屏幕常亮、壁纸缩放/切换/画面特效字段、提高默认唤醒灵敏度至 0.62
      * 9 = 默认开启洛雪风格全平台聚合搜索（music.source: kw -> all）
      * 10 = 默认背景由内置《星月夜》HTML 换成内置 10 秒静音循环视频（只迁移仍在使用旧默认的用户）
+     * 11 = 新增内置唤醒词「小智你好」（旧默认三词组自动补上，自定义过的不动）
      */
-    private static final int MIG_VERSION = 10;
+    private static final int MIG_VERSION = 11;
 
     private Prefs() {
     }
@@ -385,6 +386,27 @@ public final class Prefs {
                     if (oldDefault) {
                         alb10.put("mode", "video");
                         alb10.put("videoSource", "builtin://default_loop");
+                    }
+                }
+            }
+            if (mig < 11) {
+                // 新增内置唤醒词「小智你好」：只给仍在使用旧默认三词组的用户补上，
+                // 用户改过唤醒词/加过自定义词时完全尊重原选择。
+                JSONObject wk11 = cfg.optJSONObject("wake");
+                if (wk11 != null) {
+                    JSONArray words11 = wk11.optJSONArray("words");
+                    if (words11 != null && words11.length() == 3) {
+                        boolean hasA = false, hasB = false, hasC = false;
+                        for (int i = 0; i < words11.length(); i++) {
+                            String w = words11.optString(i, "").trim();
+                            if ("小智小智".equals(w)) hasA = true;
+                            else if ("小智同学".equals(w)) hasB = true;
+                            else if ("你好小智".equals(w)) hasC = true;
+                        }
+                        if (hasA && hasB && hasC) {
+                            words11.put("小智你好");
+                            wk11.put("words", words11);
+                        }
                     }
                 }
             }

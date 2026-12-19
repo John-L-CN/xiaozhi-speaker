@@ -48,13 +48,15 @@ public class WakeWordsTest {
     @Test
     public void defaultWordsBuildPresetLines() {
         WakeWords.Built b = WakeWords.build(null, null);
-        assertEquals(3, b.labels.size());
+        assertEquals(4, b.labels.size());
         assertTrue(b.labels.contains("小智小智"));
         assertTrue(b.labels.contains("小智同学"));
         assertTrue(b.labels.contains("你好小智"));
+        assertTrue(b.labels.contains("小智你好"));
         assertTrue(b.keywordsText.contains("@小智小智"));
         assertTrue(b.keywordsText.contains("@小智同学"));
         assertTrue(b.keywordsText.contains("@你好小智"));
+        assertTrue(b.keywordsText.contains("@小智你好"));
         // 默认就应该带上加权与门限（默认更灵敏：:2.50 / #0.150）
         assertTrue(b.keywordsText.contains(":2.50"));
         assertTrue(b.keywordsText.contains("#0.150"));
@@ -69,8 +71,8 @@ public class WakeWordsTest {
         }
         Set<String> set = WakeWords.parseTokenSet(tokens);
         assertTrue("tokens.txt 应解析出上百个 token", set.size() > 100);
-        WakeWords.Built b = WakeWords.build("小智小智,小智同学,你好小智", set);
-        assertEquals(3, b.labels.size());
+        WakeWords.Built b = WakeWords.build("小智小智,小智同学,你好小智,小智你好", set);
+        assertEquals(4, b.labels.size());
         for (String line : b.keywordsText.split("\n")) {
             if (line.trim().length() == 0) {
                 continue;
@@ -96,7 +98,7 @@ public class WakeWordsTest {
         fake.add("n");
         WakeWords.Built b = WakeWords.build("q q q @瞎写", fake);
         assertTrue(b.labels.contains("小智小智") && b.labels.contains("小智同学")
-                && b.labels.contains("你好小智"));
+                && b.labels.contains("你好小智") && b.labels.contains("小智你好"));
         for (String line : b.keywordsText.split("\n")) {
             assertFalse(line.startsWith("q "));
         }
@@ -104,11 +106,12 @@ public class WakeWordsTest {
     }
 
     @Test
-    public void onlyBuiltInKeywordsArePresets() {
-        WakeWords.Built b = WakeWords.build("你好小咩,嗨小智", null);
-        assertEquals(3, b.labels.size());
-        assertFalse(b.labels.contains("你好小咩"));
-        assertFalse(b.labels.contains("嗨小智"));
+    public void invalidNonChineseWordsAreRejectedAndFallBack() {
+        WakeWords.Built b = WakeWords.build("hello,小", null);
+        assertEquals(4, b.labels.size());
+        assertFalse(b.labels.contains("hello"));
+        assertFalse(b.labels.contains("小"));
+        assertTrue(b.labels.contains("小智你好"));
         assertFalse(b.warnings.isEmpty());
     }
 
@@ -117,6 +120,37 @@ public class WakeWordsTest {
         WakeWords.Built b = WakeWords.build("小智小智", null);
         assertEquals(1, b.labels.size());
         assertTrue(b.labels.contains("小智小智"));
+    }
+
+    @Test
+    public void chineseCustomWordsConvertToPhonemeLines() {
+        String tokens = readTokens();
+        Set<String> set = tokens == null ? null : WakeWords.parseTokenSet(tokens);
+        WakeWords.Built b = WakeWords.build("小智小智,小爱同学,你好小度", set);
+        assertTrue(b.labels.contains("小智小智"));
+        assertTrue("中文自定义唤醒词应生效：" + b.warnings, b.labels.contains("小爱同学"));
+        assertTrue("中文自定义唤醒词应生效：" + b.warnings, b.labels.contains("你好小度"));
+        assertTrue(b.keywordsText.contains("@小爱同学"));
+        assertTrue(b.keywordsText.contains("@你好小度"));
+        if (set != null) {
+            for (String line : b.keywordsText.split("\n")) {
+                if (line.trim().length() == 0) {
+                    continue;
+                }
+                assertEquals("每行都应该通过真实 tokens 校验：" + line, null, WakeWords.validateLine(line, set));
+            }
+        }
+    }
+
+    @Test
+    public void phonemeConversionHandlesCommonSyllables() {
+        assertEquals("x iǎo zh ì", WakePinyin.toPhonemes("小智"));
+        assertEquals("n ǐ h ǎo", WakePinyin.toPhonemes("你好"));
+        assertEquals("sh ì j iè", WakePinyin.toPhonemes("世界"));
+        assertEquals("ch ōng f ēng", WakePinyin.toPhonemes("冲锋"));
+        assertTrue(WakePinyin.isChineseWord("小爱同学"));
+        assertFalse(WakePinyin.isChineseWord("小A"));
+        assertFalse(WakePinyin.isChineseWord("小"));
     }
 
     @Test

@@ -31,7 +31,7 @@ import java.util.concurrent.ArrayBlockingQueue;
  * 端侧唤醒词引擎（sherpa-onnx KWS，zipformer wenetspeech 3.3M）。
  *
  * <p>定位：<b>不需要录制</b>的唤醒词。模型只吃关键词的音素序列，
- * 内置「小智小智 / 小智同学 / 你好小智」，
+ * 内置「小智小智 / 小智同学 / 你好小智 / 小智你好」，并支持中文自定义词，
  * 自定义按 {@code x iǎo zh ì @小智} 的格式写拼音即可（{@link WakeWords}）。
  *
  * <p>线程模型：
@@ -590,6 +590,36 @@ public final class LocalKws {
             sb.append(w);
         }
         return sb.toString();
+    }
+
+    /** 读取当前 KWS tokens.txt 的合法 token 集合（校验自定义音素行/唤醒词用）。 */
+    public static Set<String> tokens(Context c) {
+        if (c == null) {
+            return null;
+        }
+        try {
+            File f = new File(new File(c.getFilesDir(), "kws"), FILE_TOKENS);
+            if (f.isFile()) {
+                return WakeWords.parseTokenSet(readFile(f));
+            }
+            InputStream in = c.getAssets().open(ASSET_DIR + "/" + FILE_TOKENS);
+            try {
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    bos.write(buf, 0, n);
+                }
+                return WakeWords.parseTokenSet(new String(bos.toByteArray(), "UTF-8"));
+            } finally {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /** assets/models/kws → files/kws（首次或版本变更时拷贝）。 */

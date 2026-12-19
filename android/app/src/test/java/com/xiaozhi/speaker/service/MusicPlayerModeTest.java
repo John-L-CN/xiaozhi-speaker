@@ -28,6 +28,37 @@ public class MusicPlayerModeTest {
     }
 
     @Test
+    public void completionFollowsQueueKindAndRequestedMode() {
+        // 单曲/搜索结果：默认播放一遍；只有显式单曲循环才重播
+        assertEquals(MusicPlayer.COMPLETE_STOP,
+                MusicPlayer.completionAction(MusicPlayer.KIND_SINGLE, MusicPlayer.MODE_ORDER, 0, 5));
+        assertEquals(MusicPlayer.COMPLETE_STOP,
+                MusicPlayer.completionAction(MusicPlayer.KIND_SINGLE, MusicPlayer.MODE_SHUFFLE, 0, 5));
+        assertEquals(MusicPlayer.COMPLETE_REPLAY,
+                MusicPlayer.completionAction(MusicPlayer.KIND_SINGLE, MusicPlayer.MODE_SINGLE, 0, 1));
+
+        // 歌单：顺序/随机按队列继续循环，单曲循环保持
+        assertEquals(MusicPlayer.COMPLETE_NEXT,
+                MusicPlayer.completionAction(MusicPlayer.KIND_PLAYLIST, MusicPlayer.MODE_ORDER, 3, 4));
+        assertEquals(MusicPlayer.COMPLETE_NEXT,
+                MusicPlayer.completionAction(MusicPlayer.KIND_PLAYLIST, MusicPlayer.MODE_SHUFFLE, 3, 4));
+        assertEquals(MusicPlayer.COMPLETE_REPLAY,
+                MusicPlayer.completionAction(MusicPlayer.KIND_PLAYLIST, MusicPlayer.MODE_SINGLE, 3, 4));
+
+        // 绘本：按章节顺序播完整个专辑就停，最后一章绝不回绕
+        assertEquals(MusicPlayer.COMPLETE_NEXT,
+                MusicPlayer.completionAction(MusicPlayer.KIND_BOOK, MusicPlayer.MODE_ORDER, 0, 3));
+        assertEquals(MusicPlayer.COMPLETE_STOP,
+                MusicPlayer.completionAction(MusicPlayer.KIND_BOOK, MusicPlayer.MODE_ORDER, 2, 3));
+        assertEquals(MusicPlayer.COMPLETE_STOP,
+                MusicPlayer.completionAction(MusicPlayer.KIND_BOOK, MusicPlayer.MODE_SINGLE, 2, 3));
+
+        assertEquals(MusicPlayer.KIND_BOOK, MusicPlayer.queueKindFor("", "listenbook"));
+        assertEquals(MusicPlayer.KIND_PLAYLIST, MusicPlayer.queueKindFor("助眠歌单", "kw"));
+        assertEquals(MusicPlayer.KIND_SINGLE, MusicPlayer.queueKindFor("", "kw"));
+    }
+
+    @Test
     public void shufflePlaysAllTracksWithoutRepeatingUntilCycleCompletes() {
         List<Integer> bag = new ArrayList<Integer>();
         List<Integer> history = new ArrayList<Integer>();
