@@ -44,7 +44,7 @@ public final class LocalAsr {
     private static final int MIN_SDK = 21;
 
     /** 单次识别的音频上限：30 s @16 kHz。超过就截断，避免低端机卡死。 */
-    private static final int MAX_SAMPLES = 30 * 16000;
+    private static final int MAX_SAMPLES = 60 * 16000;
 
     private static final LocalAsr INSTANCE = new LocalAsr();
 

@@ -14,13 +14,16 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.InputType;
 import android.view.View;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.service.LocalKws;
 import com.xiaozhi.speaker.service.SpeakerService;
+import com.xiaozhi.speaker.service.WakePinyin;
 import com.xiaozhi.speaker.service.WakeWords;
 import com.xiaozhi.speaker.ui.kit.IOSSlider;
 import com.xiaozhi.speaker.ui.kit.IOSSwitch;
@@ -36,12 +39,14 @@ import com.xiaozhi.speaker.util.Perms;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 唤醒与语音：唤醒开关、灵敏度、三组本地关键词开关、麦克风增益、硬件 AEC、实时电平自检。
+ * 唤醒与语音：唤醒开关、灵敏度、内置 4 组本地关键词开关 + 中文自定义唤醒词、麦克风增益、硬件 AEC、实时电平自检。
  */
 public class VoiceSettingsActivity extends Activity {
 
@@ -50,6 +55,7 @@ public class VoiceSettingsActivity extends Activity {
     private final ExecutorService bg = Executors.newSingleThreadExecutor();
 
     private SettingsRow kwsRow;
+    private SettingsRow customWordsRow;
     private final IOSSwitch[] wordSwitches = new IOSSwitch[WakeWords.BUILTIN_WORDS.length];
     private final boolean[] wordEnabled = new boolean[WakeWords.BUILTIN_WORDS.length];
     private SettingsRow sensRow;
@@ -76,9 +82,11 @@ public class VoiceSettingsActivity extends Activity {
 
         buildWakeSection();
         buildKwsSection();
+        buildCustomWakeSection();
         buildMicSection();
         buildMeterSection();
-        page.note("端侧仅运行轻量唤醒词识别，内置三组中文唤醒词：小智小智、小智同学、你好小智；唤醒后再走云端对话。");
+        page.note("端侧仅运行轻量唤醒词识别，内置四组中文唤醒词：小智小智、小智同学、你好小智、小智你好；"
+                + "还支持用中文添加自定义唤醒词，唤醒后再走云端对话。");
         page.note("「唤醒门限」越小、关键词增益越大 → 越容易被叫醒；远场/正常音量建议门限 0.10~0.18、增益 2.5。"
                 + "叫不太醒就先把门限降到 0.12；误唤醒多再往上调回 0.20 以上。");
 
@@ -90,6 +98,7 @@ public class VoiceSettingsActivity extends Activity {
         super.onResume();
         refreshKwsRow();
         syncWordSwitches();
+        refreshCustomRow();
     }
 
     @Override
@@ -271,10 +280,10 @@ public class VoiceSettingsActivity extends Activity {
                 + ",\"kwsThreshold\":0}}");
     }
 
-    // ---------------------------------------------------------------- 三组本地唤醒词
+    // ---------------------------------------------------------------- 内置 4 组本地唤醒词 + 自定义
 
     private void buildKwsSection() {
-        SettingsSection sec = page.section("离线唤醒词（固定 3 组）");
+        SettingsSection sec = page.section("离线唤醒词（内置 " + WakeWords.BUILTIN_WORDS.length + " 组）");
         kwsRow = sec.row(IconDraw.MIC, "唤醒引擎", "", false);
         refreshKwsRow();
 
@@ -355,6 +364,10 @@ public class VoiceSettingsActivity extends Activity {
                 arr.put(WakeWords.BUILTIN_WORDS[i]);
             }
         }
+        // 保留用户自定义唤醒词（中文或音素行），切内置开关不能把它们冲掉
+        for (String custom : customWords()) {
+            arr.put(custom);
+        }
         try {
             Prefs.patch(this, new JSONObject().put("wake", new JSONObject().put("words", arr)));
         } catch (Throwable t) {
@@ -365,8 +378,174 @@ public class VoiceSettingsActivity extends Activity {
             @Override
             public void run() {
                 refreshKwsRow();
+                refreshCustomRow();
             }
         }, 450);
+    }
+
+    // ---------------------------------------------------------------- 自定义唤醒词
+
+    private static boolean isBuiltinWord(String w) {
+        for (String b : WakeWords.BUILTIN_WORDS) {
+            if (b.equals(w)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 当前配置里的非内置唤醒词（中文自定义词或高级音素行）。 */
+    private List<String> customWords() {
+        List<String> out = new ArrayList<String>();
+        JSONArray arr = Prefs.words(this);
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String w = arr.optString(i, "").trim();
+                if (w.length() > 0 && !isBuiltinWord(w) && !out.contains(w)) {
+                    out.add(w);
+                }
+            }
+        }
+        return out;
+    }
+
+    private void buildCustomWakeSection() {
+        SettingsSection sec = page.section("自定义唤醒词（中文）");
+        customWordsRow = sec.row(IconDraw.MIC, "我的唤醒词", "", true);
+        refreshCustomRow();
+        Ui.clickable(customWordsRow, new Runnable() {
+            @Override
+            public void run() {
+                showCustomWordsDialog();
+            }
+        });
+    }
+
+    private void refreshCustomRow() {
+        if (customWordsRow == null) {
+            return;
+        }
+        List<String> list = customWords();
+        if (list.isEmpty()) {
+            customWordsRow.subtitle("点击添加中文唤醒词，例如：小爱同学");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String w : list) {
+            if (sb.length() > 0) {
+                sb.append('、');
+            }
+            sb.append(w);
+        }
+        customWordsRow.subtitle("当前：" + sb + "（点击编辑）");
+    }
+
+    private void showCustomWordsDialog() {
+        final EditText et = new EditText(this);
+        et.setSingleLine(false);
+        et.setMinLines(2);
+        et.setMaxLines(5);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        et.setTextColor(Theme.TEXT);
+        et.setHintTextColor(Theme.TEXT_FAINT);
+        et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, Theme.sp(Theme.T_BODY));
+        et.setBackground(Ui.round(Theme.CONTROL_BG, 12));
+        int pad = Ui.dp(12);
+        et.setPadding(pad, pad, pad, pad);
+        et.setHint("多个用逗号或换行分隔，例如：小爱同学，你好小度");
+        List<String> cur = customWords();
+        StringBuilder init = new StringBuilder();
+        for (String w : cur) {
+            if (init.length() > 0) {
+                init.append('，');
+            }
+            init.append(w);
+        }
+        et.setText(init.toString());
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("自定义唤醒词")
+                .setView(et)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        saveCustomWords(et.getText() == null ? "" : et.getText().toString());
+                    }
+                })
+                .show();
+    }
+
+    private void saveCustomWords(String raw) {
+        java.util.Set<String> tokens = LocalKws.tokens(this);
+        String[] parts = raw.split("[,\n，、;；]+");
+        List<String> customs = new ArrayList<String>();
+        for (String p : parts) {
+            String w = p == null ? "" : p.trim();
+            if (w.length() == 0) {
+                continue;
+            }
+            if (isBuiltinWord(w)) {
+                continue; // 内置词由上方开关管理
+            }
+            if (w.indexOf(' ') >= 0 || w.indexOf('\t') >= 0) {
+                // 高级写法：直接写音素行（x iǎo zh ì @小智）
+                String why = WakeWords.validateLine(w, tokens);
+                if (why != null) {
+                    Toast2.show(this, "自定义唤醒词「" + w + "」无效：" + why);
+                    return;
+                }
+            } else if (!WakePinyin.isChineseWord(w) || w.length() > 10) {
+                Toast2.show(this, "「" + w + "」请填写 2~10 个汉字，例如：小爱同学");
+                return;
+            } else if (WakePinyin.toLine(w) == null) {
+                Toast2.show(this, "「" + w + "」里的字暂不支持转成拼音");
+                return;
+            }
+            if (!customs.contains(w)) {
+                customs.add(w);
+            }
+        }
+        JSONArray arr = new JSONArray();
+        // 保留当前启用的内置词
+        JSONArray cur = Prefs.words(this);
+        if (cur != null) {
+            for (int i = 0; i < cur.length(); i++) {
+                String w = cur.optString(i, "").trim();
+                if (isBuiltinWord(w) && !contains(arr, w)) {
+                    arr.put(w);
+                }
+            }
+        }
+        for (String w : customs) {
+            arr.put(w);
+        }
+        if (arr.length() == 0) {
+            Toast2.show(this, "至少保留一个唤醒词");
+            return;
+        }
+        try {
+            Prefs.patch(this, new JSONObject().put("wake", new JSONObject().put("words", arr)));
+        } catch (Throwable t) {
+            Toast2.show(this, "保存唤醒词失败");
+            return;
+        }
+        Toast2.show(this, "已保存，正在重载唤醒词");
+        refreshCustomRow();
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                refreshKwsRow();
+            }
+        }, 700);
+    }
+
+    private static boolean contains(JSONArray arr, String w) {
+        for (int i = 0; i < arr.length(); i++) {
+            if (w.equals(arr.optString(i, ""))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void refreshKwsRow() {

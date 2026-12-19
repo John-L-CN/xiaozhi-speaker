@@ -313,7 +313,7 @@ public class SettingsActivity extends Activity {
         if (LocalKws.get().isReady()) {
             if (wordsValue != null) {
                 String active = LocalKws.get().activeWords();
-                wordsValue.setText(active.length() > 0 ? active : "小智小智 · 小智同学 · 你好小智");
+                wordsValue.setText(active.length() > 0 ? active : "小智小智 · 小智同学 · 你好小智 · 小智你好");
                 wordsValue.setTextColor(Theme.GREEN);
             }
             return;
@@ -365,7 +365,7 @@ public class SettingsActivity extends Activity {
 
     private void buildEntries() {
         SettingsSection voice = page.section("语音");
-        link(voice, IconDraw.MIC, "语音与唤醒", "三组固定唤醒词、灵敏度、麦克风电平", VoiceSettingsActivity.class);
+        link(voice, IconDraw.MIC, "语音与唤醒", "内置 4 组唤醒词 + 中文自定义、灵敏度、麦克风电平", VoiceSettingsActivity.class);
         link(voice, IconDraw.INTERRUPT, "打断与对话", "实时对话、打断模式与灵敏度", InterruptSettingsActivity.class);
         link(voice, IconDraw.MUSIC, "音乐与技能", "导入洛雪音源 JSON 即可播放、关键词试听与本地技能",
                 MusicSettingsActivity.class);

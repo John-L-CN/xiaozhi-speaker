@@ -47,6 +47,16 @@ pub enum Intent {
     VolumeDown,
     VolumeSet { percent: u32 },
     Mute { on: bool },
+    /// 屏幕亮度
+    BrightnessUp,
+    BrightnessDown,
+    BrightnessSet { percent: u32 },
+    /// 屏幕开关（应用层黑屏/亮屏）
+    ScreenOn,
+    ScreenOff,
+    /// 打开/关闭应用（name 为空表示回桌面/关闭当前应用）
+    AppOpen { name: String },
+    AppClose { name: String },
     /// 查询
     AskTime,
     AskWeather,
@@ -350,16 +360,8 @@ pub fn parse(text: &str) -> Intent {
         return Intent::Mute { on };
     }
     if t.contains("音量") || t.contains("声音") || t.contains("大声") || t.contains("小声") {
-        if let Some(p) = t.find("调到").or_else(|| t.find("设为")).or_else(|| t.find("到")) {
-            let tail = &t[p..];
-            let num: String = tail
-                .chars()
-                .filter(|c| c.is_ascii_digit() || cn_digit(*c).is_some() || *c == '十' || *c == '百')
-                .collect();
-            if let Some(v) = parse_number(&num) {
-                let v = if v <= 10 { v * 10 } else { v };
-                return Intent::VolumeSet { percent: v.min(100) };
-            }
+        if let Some(p) = parse_set_percent(&t) {
+            return Intent::VolumeSet { percent: p };
         }
         if t.contains("大") || t.contains("高") || t.contains("响") {
             return Intent::VolumeUp;
@@ -368,6 +370,47 @@ pub fn parse(text: &str) -> Intent {
             return Intent::VolumeDown;
         }
         return Intent::VolumeUp;
+    }
+
+    // 2.5) 屏幕亮度 / 屏幕开关（优先于「打开应用」）
+    if t.contains("关闭屏幕") || t.contains("关屏") || t.contains("熄屏") || t.contains("息屏")
+        || t.contains("黑屏") || t.contains("锁屏") || (t.contains("关闭") && t.contains("屏幕"))
+    {
+        return Intent::ScreenOff;
+    }
+    if t.contains("打开屏幕") || t.contains("开启屏幕") || t.contains("点亮屏幕")
+        || t.contains("亮屏") || t.contains("开屏") || t.contains("解锁屏幕")
+    {
+        return Intent::ScreenOn;
+    }
+    if t.contains("亮度") || t.contains("调亮") || t.contains("调暗")
+        || t.contains("亮一点") || t.contains("亮一些") || t.contains("暗一点") || t.contains("暗一些")
+        || t.contains("太暗") || t.contains("太亮") || t.contains("刺眼")
+    {
+        if let Some(p) = parse_set_percent(&t) {
+            return Intent::BrightnessSet { percent: p };
+        }
+        if t.contains("太亮") || t.contains("刺眼") || t.contains("调暗") || t.contains("变暗")
+            || t.contains("暗一点") || t.contains("暗一些")
+            || t.contains("调低") || t.contains("降低") || t.contains("低一点")
+        {
+            return Intent::BrightnessDown;
+        }
+        if t.contains("太暗") || t.contains("调亮") || t.contains("变亮")
+            || t.contains("亮一点") || t.contains("亮一些") || t.contains("调高")
+        {
+            return Intent::BrightnessUp;
+        }
+        if t.contains("亮度") {
+            if t.contains("低") || t.contains("小") || t.contains("减") || t.contains("降") {
+                return Intent::BrightnessDown;
+            }
+            return Intent::BrightnessUp;
+        }
+        if t.contains("暗") {
+            return Intent::BrightnessDown;
+        }
+        return Intent::BrightnessUp;
     }
 
     // 3) 倒计时 / 计时
@@ -449,6 +492,11 @@ pub fn parse(text: &str) -> Intent {
         return Intent::MusicPlay { query: q, play_mode };
     }
 
+    // 5.5) 打开/关闭应用（放在音乐/闹钟等之后，避免抢已有指令）
+    if let Some(app) = try_app_intent(&t) {
+        return app;
+    }
+
     // 6) 查询
     if t.contains("几点") || t.contains("现在时间") || t.contains("报时") {
         return Intent::AskTime;
@@ -464,6 +512,91 @@ pub fn parse(text: &str) -> Intent {
     }
 
     Intent::Chat { text: raw.to_string() }
+}
+
+/// 从「调到/设为/到」后面解析百分比（支持中文数字与「百分之」），<=10 按 10 倍处理。
+fn parse_set_percent(t: &str) -> Option<u32> {
+    let t2 = t.replace("百分之", "");
+    if let Some(p) = t2.find("调到").or_else(|| t2.find("设为")).or_else(|| t2.find("调成")).or_else(|| t2.find("到")) {
+        let tail = &t2[p..];
+        let num: String = tail
+            .chars()
+            .filter(|c| c.is_ascii_digit() || cn_digit(*c).is_some() || *c == '十' || *c == '百')
+            .collect();
+        if let Some(v) = parse_number(&num) {
+            let v = if v <= 10 { v * 10 } else { v };
+            return Some(v.min(100));
+        }
+    }
+    None
+}
+
+fn looks_like_known_app(name: &str) -> bool {
+    const KNOWN: [&str; 30] = [
+        "设置", "系统设置", "相机", "照相机", "浏览器", "相册", "图库", "时钟", "日历", "计算器",
+        "文件管理", "微信", "QQ", "qq", "抖音", "哔哩哔哩", "B站", "b站", "爱奇艺", "腾讯视频",
+        "优酷", "网易云音乐", "QQ音乐", "酷狗音乐", "高德地图", "百度地图", "电话", "信息",
+        "短信", "联系人",
+    ];
+    KNOWN.iter().any(|k| name == *k)
+}
+
+fn clean_app_name(raw: &str) -> String {
+    let mut s = raw.to_string();
+    for w in [
+        "应用程序", "应用软件", "这个应用", "那个应用", "应用", "软件", "app", "APP", "App",
+        "程序", "一下吧", "一下", "吧", "。", "，", "!", "！",
+    ] {
+        s = s.replace(w, "");
+    }
+    let s = s.trim().trim_matches(|c: char| c.is_whitespace() || "，。！？、,.!?".contains(c));
+    s.to_string()
+}
+
+fn try_app_intent(t: &str) -> Option<Intent> {
+    let mut s = t.to_string();
+    for w in ["请帮我", "帮我", "请你", "请", "给我", "我想", "我要", "麻烦"] {
+        s = s.replace(w, "");
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "回到桌面" || s == "返回桌面" || s == "回到主屏" || s == "返回主屏幕"
+        || s == "退出应用" || s == "关闭应用" || s == "关闭当前应用" || s == "退出当前应用"
+    {
+        return Some(Intent::AppClose { name: String::new() });
+    }
+    let explicit = s.contains("应用") || s.contains("软件") || s.to_lowercase().contains("app")
+        || s.contains("程序");
+    for verb in ["关闭", "关掉", "退出", "结束"] {
+        if let Some(rest) = s.strip_prefix(verb) {
+            let rest = rest.trim();
+            if rest.contains("当前应用") || rest.contains("这个应用") || rest.contains("当前程序") {
+                return Some(Intent::AppClose { name: String::new() });
+            }
+            let name = clean_app_name(rest);
+            if !name.is_empty() && (explicit || looks_like_known_app(&name)) {
+                return Some(Intent::AppClose { name });
+            }
+        }
+    }
+    for verb in ["打开", "启动", "运行", "进入"] {
+        if let Some(rest) = s.strip_prefix(verb) {
+            let rest = rest.trim();
+            let name = clean_app_name(rest);
+            if name.is_empty() {
+                if explicit {
+                    return Some(Intent::AppOpen { name: String::new() });
+                }
+                return None;
+            }
+            if explicit || looks_like_known_app(&name) {
+                return Some(Intent::AppOpen { name });
+            }
+        }
+    }
+    None
 }
 
 fn is_web_url_query(low: &str) -> bool {
@@ -848,4 +981,26 @@ mod tests {
         assert!(!is_goodbye_command("为什么还不说再见呢请问"));
         assert!(!is_goodbye_command("播放周杰伦的晴天"));
     }
+    #[test]
+    fn brightness_screen_and_app_intents() {
+        assert_eq!(parse("亮度调到 50"), Intent::BrightnessSet { percent: 50 });
+        assert_eq!(parse("屏幕亮度调到百分之八十"), Intent::BrightnessSet { percent: 80 });
+        assert_eq!(parse("亮度调低一点"), Intent::BrightnessDown);
+        assert_eq!(parse("太亮了"), Intent::BrightnessDown);
+        assert_eq!(parse("调亮一点"), Intent::BrightnessUp);
+        assert_eq!(parse("把亮度调高"), Intent::BrightnessUp);
+        assert_eq!(parse("关闭屏幕"), Intent::ScreenOff);
+        assert_eq!(parse("息屏"), Intent::ScreenOff);
+        assert_eq!(parse("打开屏幕"), Intent::ScreenOn);
+        assert_eq!(parse("亮屏"), Intent::ScreenOn);
+        assert_eq!(parse("帮我打开微信"), Intent::AppOpen { name: "微信".into() });
+        assert_eq!(parse("打开设置"), Intent::AppOpen { name: "设置".into() });
+        assert_eq!(parse("启动哔哩哔哩应用"), Intent::AppOpen { name: "哔哩哔哩".into() });
+        assert_eq!(parse("关闭微信"), Intent::AppClose { name: "微信".into() });
+        assert_eq!(parse("退出抖音app"), Intent::AppClose { name: "抖音".into() });
+        assert_eq!(parse("回到桌面"), Intent::AppClose { name: String::new() });
+        assert_eq!(parse("关闭当前应用"), Intent::AppClose { name: String::new() });
+        assert!(matches!(parse("打开心扉"), Intent::Chat { .. }));
+    }
+
 }

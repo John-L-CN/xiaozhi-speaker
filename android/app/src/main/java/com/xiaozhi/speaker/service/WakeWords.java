@@ -22,8 +22,8 @@ import java.util.Set;
  */
 public final class WakeWords {
 
-    public static final String DEFAULT_WAKE_WORDS = "小智小智,小智同学,你好小智";
-    public static final String[] BUILTIN_WORDS = {"小智小智", "小智同学", "你好小智"};
+    public static final String DEFAULT_WAKE_WORDS = "小智小智,小智同学,你好小智,小智你好";
+    public static final String[] BUILTIN_WORDS = {"小智小智", "小智同学", "你好小智", "小智你好"};
     public static final int DEFAULT_THRESHOLD_PERCENT = 15;
     public static final int MIN_THRESHOLD_PERCENT = 5;
     public static final int MAX_THRESHOLD_PERCENT = 60;
@@ -59,7 +59,7 @@ public final class WakeWords {
         }
     }
 
-    /** 内置三组唤醒词的音素表（保留完整带韵母发音及平翘舌变体，抑制过短音素误唤醒）。 */
+    /** 内置四组唤醒词的音素表（保留完整带韵母发音及平翘舌变体，抑制过短音素误唤醒）。 */
     private static final String[][] PRESETS = {
             {"小智小智", "x iǎo zh ì x iǎo zh ì @小智小智\n"
                     + "x iǎo z ì x iǎo z ì @小智小智"},
@@ -67,6 +67,8 @@ public final class WakeWords {
                     + "x iǎo z ì t óng x ué @小智同学"},
             {"你好小智", "n ǐ h ǎo x iǎo zh ì @你好小智\n"
                     + "n ǐ h ǎo x iǎo z ì @你好小智"},
+            {"小智你好", "x iǎo zh ì n ǐ h ǎo @小智你好\n"
+                    + "x iǎo z ì n ǐ h ǎo @小智你好"},
     };
 
     public static int clampThreshold(int percent) {
@@ -233,8 +235,20 @@ public final class WakeWords {
                     warnings.add("忽略无效唤醒词「" + entry + "」：" + why);
                 }
             } else {
-                warnings.add("唤醒词「" + entry + "」不是内置词，自定义请用空格分隔拼音："
-                        + "如 x iǎo zh ì @小智");
+                // 用户自定义中文唤醒词：自动转成 KWS 音素行（x iǎo zh ì @小智）
+                String autoLine = WakePinyin.toLine(entry);
+                if (autoLine != null) {
+                    String why = validateLine(autoLine, validTokens);
+                    if (why == null) {
+                        lines.add(tune(autoLine, thr, bst));
+                        labels.add(entry);
+                    } else {
+                        warnings.add("自定义唤醒词「" + entry + "」无法发音：" + why);
+                    }
+                } else {
+                    warnings.add("唤醒词「" + entry + "」不是内置词，自定义请用中文（2 字以上）"
+                            + "或空格分隔拼音：如 x iǎo zh ì @小智");
+                }
             }
         }
 
@@ -248,7 +262,7 @@ public final class WakeWords {
                 labels.add(p[0]);
             }
             if (input.trim().length() > 0) {
-                warnings.add("没有可用的唤醒词，已回退到默认：小智小智,小智同学,你好小智");
+                warnings.add("没有可用的唤醒词，已回退到默认：小智小智,小智同学,你好小智,小智你好");
             }
         }
 
@@ -296,7 +310,7 @@ public final class WakeWords {
     }
 
     /** 单行语法校验：@标签、:加权、#阈值 之外都是音素；至少两个音素。 */
-    static String validateLine(String line, Set<String> validTokens) {
+    public static String validateLine(String line, Set<String> validTokens) {
         String[] parts = line.trim().split("\\s+");
         int tokenCount = 0;
         for (String part : parts) {

@@ -714,7 +714,7 @@ public class SpeakerService extends Service {
                 broadcastError("core", "语音核心启动失败");
             }
             if (ok) {
-                // 端侧唤醒词引擎（sherpa KWS，固定 3 组唤醒词）：结果经 kws_ready 回报核心。
+                // 端侧唤醒词引擎（sherpa KWS，内置 4 组唤醒词 + 自定义词）：结果经 kws_ready 回报核心。
                 // 初始化已在 ensureCore() 提前并行启动；这里补发一次状态（若已就绪则立即回报）。
                 LocalKws.get().init(this);
                 LocalKws.get().publishStatus();

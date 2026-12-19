@@ -248,6 +248,42 @@ public final class SkillRouter {
                 case "mute":
                     onMute(j.optBoolean("on", true));
                     break;
+                case "brightnessUp":
+                    onBrightness("up", 0, silent);
+                    break;
+                case "brightnessDown":
+                    onBrightness("down", 0, silent);
+                    break;
+                case "brightnessSet":
+                    onBrightness("set", j.optInt("percent", -1), silent);
+                    break;
+                case "screenOn":
+                    DeviceControl.screenOn(app);
+                    if (!silent) {
+                        say("屏幕已打开");
+                    }
+                    break;
+                case "screenOff": {
+                    boolean locked = DeviceControl.screenOff(app);
+                    if (!silent) {
+                        say(locked ? "屏幕已关闭" : "请先在屏幕上的系统弹窗里允许设备管理员权限，确认后会自动熄屏");
+                    }
+                    break;
+                }
+                case "appOpen": {
+                    String msg = DeviceControl.openApp(app, j.optString("name", ""));
+                    if (!silent) {
+                        say(msg);
+                    }
+                    break;
+                }
+                case "appClose": {
+                    String msg = DeviceControl.closeApp(app, j.optString("name", ""));
+                    if (!silent) {
+                        say(msg);
+                    }
+                    break;
+                }
                 case "askTime":
                     askTime();
                     break;
@@ -662,6 +698,23 @@ public final class SkillRouter {
             // 部分 ROM 禁止第三方静音媒体流
             Logs.w(TAG, "mute failed", t);
             say(on ? "静音没成功" : "取消静音没成功");
+        }
+    }
+
+    // ---------------------------------------------------------------- 亮度 / 屏幕 / 应用
+
+    private void onBrightness(String what, int percent, boolean silent) {
+        int actual;
+        if ("up".equals(what)) {
+            actual = DeviceControl.adjustBrightness(app, true);
+        } else if ("down".equals(what)) {
+            actual = DeviceControl.adjustBrightness(app, false);
+        } else {
+            int p = percent < 0 ? DeviceControl.currentBrightnessPercent(app) : percent;
+            actual = DeviceControl.setBrightness(app, p);
+        }
+        if (!silent) {
+            say("亮度已调到 " + actual + "%");
         }
     }
 

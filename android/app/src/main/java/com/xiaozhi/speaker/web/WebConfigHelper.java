@@ -152,7 +152,7 @@ public final class WebConfigHelper {
                 ui.put("siriEffects", ui.optBoolean("siriEffects", true));
             }
             if (ui.has("brightness")) {
-                ui.put("brightness", round(clamp(ui.optDouble("brightness", 0.85), 0.3, 1.0), 3));
+                ui.put("brightness", round(clamp(ui.optDouble("brightness", 0.85), 0.05, 1.0), 3));
             }
             if (ui.has("keepScreenOn")) {
                 ui.put("keepScreenOn", ui.optBoolean("keepScreenOn", true));

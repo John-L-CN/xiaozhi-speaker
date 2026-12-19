@@ -10,6 +10,8 @@
     <!-- 自动更新：下载完 APK 后拉起系统安装器（用户仍须在系统弹窗确认） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 语音「关闭应用」：先回桌面，再尽力清理目标应用后台进程 -->
+    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
@@ -29,6 +31,14 @@
     <!-- 闹钟必须准点：12+ 需要精确闹钟权限，闹钟类应用可用 USE_EXACT_ALARM 自动授予 -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+
+    <!-- Android 11+ 包可见性：语音「打开应用」按桌面标签/别名查找已安装应用 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
 
     <uses-feature android:name="android.hardware.microphone" android:required="true" />
     <!-- 摄像头不是必需硬件：没有相机的音箱仍可正常安装与使用，只是拍照工具不可用 -->
@@ -184,6 +194,19 @@
         <receiver
             android:name=".service.TimerReceiver"
             android:exported="false" />
+
+        <!-- 语音「关闭屏幕」：设备管理员仅申请 force-lock，用于 lockNow() 真正熄屏 -->
+        <receiver
+            android:name=".service.XiaozhiDeviceAdmin"
+            android:exported="true"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
 
         <receiver
             android:name=".service.BootReceiver"

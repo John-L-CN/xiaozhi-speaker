@@ -26,7 +26,7 @@ CoreBridge.nativePushPcm(short[], n)          ← 唯一的高频 JNI 调用
    ├─ Vad.push(frame)      → rms_db / is_speech / speech_ms / silent_ms
    ├─ Kws.push(160×2)      → 唤醒词命中（仅待机/关键词打断时跑）
    └─ 状态机 on_frame()
-         ├─ 录音缓冲（VAD 判首尾，最长 30s，静音 1.6s 收尾（云端监听走 manual，句尾只由本地判定））
+         ├─ 录音缓冲（VAD 判首尾，最长 60s，静音 1.6s 收尾（云端监听走 manual，句尾只由本地判定））
          ├─ 打断仲裁（播报期间，见 §4）
          └─ 收尾 → mpsc 交给工作线程
    ▼

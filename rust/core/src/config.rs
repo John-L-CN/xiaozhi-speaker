@@ -217,7 +217,7 @@ impl Default for XiaozhiCfg {
             client_id: String::new(),
             // 默认 manual：本地 VAD 决定句尾，服务端不在停顿处抢先断句
             mode: "manual".into(),
-            // 默认小智云端识别（上行 Opus）；端侧引擎仅负责三组唤醒词
+            // 默认小智云端识别（上行 Opus）；端侧引擎负责内置 4 组唤醒词与自定义词
             asr_mode: "cloud".into(),
             allow_photo: false,
         }
@@ -285,6 +285,7 @@ impl Default for WakeCfg {
                 "小智小智".to_string(),
                 "小智同学".to_string(),
                 "你好小智".to_string(),
+                "小智你好".to_string(),
             ],
         }
     }
@@ -475,7 +476,7 @@ mod tests {
         assert_eq!(c2.album.scale_mode, "cover");
         assert_eq!(c2.album.transition, "fade");
         assert_eq!(c2.album.motion, "ken_burns");
-        assert_eq!(c2.wake.words.len(), 3);
+        assert_eq!(c2.wake.words.len(), 4);
         assert!(c2.web.enabled);
         assert_eq!(c2.web.port, 8080);
         assert!(c2.web.pin.is_empty());

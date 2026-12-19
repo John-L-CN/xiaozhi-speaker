@@ -40,8 +40,8 @@ const PRE_ROLL_FRAMES: usize = 15; // 300ms
 /// 播报排空后进入追问窗口的额外静音保护（Java 侧 OnDrained 已等过硬件缓冲，80ms 足够）。
 const FOLLOWUP_GUARD_MS: u64 = 80;
 /// 单轮录音的硬上限（防录音失控）：按本轮总录音长度计，超过才强制收尾。
-/// 12s 太短——用户说长句或中间有停顿时会被从句子中间截断，助手抢答。
-const MAX_UTTERANCE_MS: u32 = 30_000;
+/// 60s 给长句、思考停顿留足余量，避免用户还没说完就被从句子中间截断。
+const MAX_UTTERANCE_MS: u32 = 60_000;
 /// 说完判定：连续静音超过 1.6s 才收尾。
 /// 1.1s 会把正常思考停顿（尤其说长句时的换气/想词）当成说完；
 /// 服务端监听统一走 manual（见 `XiaozhiCfg::listen_mode`），句尾只由这里的本地 VAD 决定。
@@ -3064,12 +3064,12 @@ mod barge_tests {
         }
         a.begin_listen(&shared, now, true, 0);
         now += 20;
-        // 连续说 15s（旧的 12s 硬上限会从句子中间截断）
-        for _ in 0..750 {
+        // 连续说 59s（旧的 12s/30s 上限都会从句子中间截断）
+        for _ in 0..2950 {
             a.on_frame(&frame(-20.0), now, &shared, &tx);
             now += 20;
         }
-        assert_eq!(a.state, State::Listening, "15s 长句不应被截断");
+        assert_eq!(a.state, State::Listening, "59s 长句不应被截断");
         for _ in 0..(END_SILENCE_MS / 20 + 2) {
             a.on_frame(&frame(-55.0), now, &shared, &tx);
             now += 20;

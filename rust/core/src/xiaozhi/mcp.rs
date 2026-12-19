@@ -296,6 +296,94 @@ fn tool_specs(audio: &Arc<Mutex<AudioPath>>) -> Value {
             }
         }),
         json!({
+            "name": "self.audio_speaker.adjust_volume",
+            "description": "相对调整音箱媒体音量：direction 为 up（大一点/调高）、down（小一点/调低）、mute（静音）或 unmute（取消静音）。用户要求音量调大/调小时优先调用本工具。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "enum": ["up", "down", "mute", "unmute"],
+                        "description": "调整方向"
+                    }
+                },
+                "required": ["direction"]
+            }
+        }),
+        json!({
+            "name": "self.device.set_brightness",
+            "description": "设置音箱屏幕亮度（0 到 100 的整数百分比）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "brightness": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100,
+                        "description": "目标亮度百分比，0 最暗，100 最亮"
+                    }
+                },
+                "required": ["brightness"]
+            }
+        }),
+        json!({
+            "name": "self.device.adjust_brightness",
+            "description": "相对调整屏幕亮度：direction 为 up（调亮一点）或 down（调暗一点）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "enum": ["up", "down"],
+                        "description": "调整方向"
+                    }
+                },
+                "required": ["direction"]
+            }
+        }),
+        json!({
+            "name": "self.device.screen",
+            "description": "打开或关闭音箱屏幕（应用层亮屏/黑屏）。action 为 on（打开屏幕/亮屏）或 off（关闭屏幕/熄屏）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["on", "off"],
+                        "description": "屏幕开关动作"
+                    }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "self.device.open_app",
+            "description": "在音箱所在设备上打开一个已安装的应用（如设置、相机、浏览器、微信、哔哩哔哩等）。name 填应用中文名或包名。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "应用名称（中文名或包名），例如：设置、微信、哔哩哔哩"
+                    }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "self.device.close_app",
+            "description": "关闭设备上的应用并回到桌面；name 省略或为空表示回到桌面/关闭当前应用。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "可选，要关闭的应用名称或包名；留空则回到桌面"
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "self.music.play",
             "description": "通过洛雪音乐接口搜索并播放歌曲。可传歌名、歌手名，以及 play_mode（如需单曲循环/循环播放某首歌请传 single）。",
             "inputSchema": {
@@ -552,6 +640,134 @@ fn call_tool(
                 }),
                 false,
             )
+        }
+        "self.audio_speaker.adjust_volume" => {
+            let dir = pick_str(&args, &["direction", "action", "how"]).to_lowercase();
+            let intent = match dir.as_str() {
+                "up" | "raise" | "increase" | "higher" | "调高" | "大" | "大一点" => "volumeUp",
+                "down" | "lower" | "decrease" | "smaller" | "调低" | "小" | "小一点" => "volumeDown",
+                "mute" | "静音" => {
+                    shared.push_event(Event::Skill {
+                        intent: json!({ "intent": "mute", "on": true, "silent": true }),
+                    });
+                    return tool_result(json!({ "ok": true, "direction": "mute" }), false);
+                }
+                "unmute" | "取消静音" | "解除静音" => {
+                    shared.push_event(Event::Skill {
+                        intent: json!({ "intent": "mute", "on": false, "silent": true }),
+                    });
+                    return tool_result(json!({ "ok": true, "direction": "unmute" }), false);
+                }
+                _ => {
+                    return tool_result(
+                        json!({ "ok": false, "error": format!("不支持的音量调整方向: {}", dir) }),
+                        true,
+                    );
+                }
+            };
+            shared.push_event(Event::Skill {
+                intent: json!({ "intent": intent, "silent": true }),
+            });
+            tool_result(json!({
+                "ok": true,
+                "direction": dir,
+                "message": "已调整音量"
+            }), false)
+        }
+        "self.device.set_brightness" => {
+            let raw = args
+                .get("brightness")
+                .or_else(|| args.get("percent"))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(-1);
+            if !(0..=100).contains(&raw) {
+                return tool_result(
+                    json!({ "ok": false, "error": "亮度需为 0 到 100 的整数" }),
+                    true,
+                );
+            }
+            shared.push_event(Event::Skill {
+                intent: json!({ "intent": "brightnessSet", "percent": raw, "silent": true }),
+            });
+            tool_result(json!({
+                "ok": true,
+                "brightness": raw,
+                "message": format!("已将亮度调到 {}%", raw)
+            }), false)
+        }
+        "self.device.adjust_brightness" => {
+            let dir = pick_str(&args, &["direction", "action", "how"]).to_lowercase();
+            let intent = match dir.as_str() {
+                "up" | "raise" | "increase" | "brighter" | "调亮" | "亮" => "brightnessUp",
+                "down" | "lower" | "decrease" | "dimmer" | "调暗" | "暗" => "brightnessDown",
+                _ => {
+                    return tool_result(
+                        json!({ "ok": false, "error": format!("不支持的亮度调整方向: {}", dir) }),
+                        true,
+                    );
+                }
+            };
+            shared.push_event(Event::Skill {
+                intent: json!({ "intent": intent, "silent": true }),
+            });
+            tool_result(json!({
+                "ok": true,
+                "direction": dir,
+                "message": if intent == "brightnessUp" { "已调亮屏幕" } else { "已调暗屏幕" }
+            }), false)
+        }
+        "self.device.screen" => {
+            let action = pick_str(&args, &["action", "state", "on"]).to_lowercase();
+            let intent = match action.as_str() {
+                "on" | "open" | "wake" | "true" | "打开" | "亮屏" => "screenOn",
+                "off" | "close" | "sleep" | "false" | "关闭" | "熄屏" => "screenOff",
+                _ => {
+                    return tool_result(
+                        json!({ "ok": false, "error": format!("不支持的屏幕动作: {}", action) }),
+                        true,
+                    );
+                }
+            };
+            shared.push_event(Event::Skill {
+                intent: json!({ "intent": intent, "silent": true }),
+            });
+            tool_result(json!({
+                "ok": true,
+                "action": action,
+                "message": if intent == "screenOn" { "已打开屏幕" } else { "已关闭屏幕" }
+            }), false)
+        }
+        "self.device.open_app" => {
+            let name = pick_str(&args, &["name", "app", "package", "package_name", "label"]);
+            if name.is_empty() {
+                return tool_result(
+                    json!({ "ok": false, "error": "请提供要打开的应用名称" }),
+                    true,
+                );
+            }
+            shared.push_event(Event::Skill {
+                intent: json!({ "intent": "appOpen", "name": name, "silent": true }),
+            });
+            tool_result(json!({
+                "ok": true,
+                "name": name,
+                "message": format!("已请求打开「{}」", name)
+            }), false)
+        }
+        "self.device.close_app" => {
+            let name = pick_str(&args, &["name", "app", "package", "package_name", "label"]);
+            shared.push_event(Event::Skill {
+                intent: json!({ "intent": "appClose", "name": name, "silent": true }),
+            });
+            tool_result(json!({
+                "ok": true,
+                "name": name,
+                "message": if name.is_empty() {
+                    "已回到桌面".to_string()
+                } else {
+                    format!("已请求关闭「{}」并回到桌面", name)
+                }
+            }), false)
         }
         "self.audio_speaker.set_volume" => {
             let raw_vol = args
@@ -1109,6 +1325,12 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "self.music.play_playlist"));
         assert!(tools.iter().any(|t| t["name"] == "self.music.control"));
         assert!(tools.iter().any(|t| t["name"] == "self.audio_speaker.set_volume"));
+        assert!(tools.iter().any(|t| t["name"] == "self.audio_speaker.adjust_volume"));
+        assert!(tools.iter().any(|t| t["name"] == "self.device.set_brightness"));
+        assert!(tools.iter().any(|t| t["name"] == "self.device.adjust_brightness"));
+        assert!(tools.iter().any(|t| t["name"] == "self.device.screen"));
+        assert!(tools.iter().any(|t| t["name"] == "self.device.open_app"));
+        assert!(tools.iter().any(|t| t["name"] == "self.device.close_app"));
         assert!(tools.iter().any(|t| t["name"] == "self.audio.play_url"));
         assert!(!tools.iter().any(|t| t["name"] == "self.book.play"));
 
@@ -1547,4 +1769,47 @@ mod tests {
         let v: Value = serde_json::from_str(&r).unwrap();
         assert_eq!(v["payload"]["result"]["isError"], true);
     }
+    #[test]
+    fn calls_device_control_tools() {
+        let (s, a) = test_ctx(Config::default());
+        let cases = [
+            ("self.audio_speaker.adjust_volume", json!({"direction":"up"}), "volumeUp"),
+            ("self.device.set_brightness", json!({"brightness":42}), "brightnessSet"),
+            ("self.device.adjust_brightness", json!({"direction":"down"}), "brightnessDown"),
+            ("self.device.screen", json!({"action":"off"}), "screenOff"),
+            ("self.device.open_app", json!({"name":"设置"}), "appOpen"),
+            ("self.device.close_app", json!({}), "appClose"),
+        ];
+        for (i, (tool, args, intent)) in cases.iter().enumerate() {
+            let r = handle(
+                &s,
+                &a,
+                "s",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + i,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+            )
+            .unwrap();
+            let v: Value = serde_json::from_str(&r).unwrap();
+            assert_eq!(v["payload"]["result"]["isError"], false, "{}", tool);
+            match s.poll_event() {
+                Some(Event::Skill { intent: got }) => assert_eq!(got["intent"], *intent, "{}", tool),
+                other => panic!("{} unexpected event: {:?}", tool, other),
+            }
+        }
+        // 缺少应用名应报错
+        let bad = handle(
+            &s,
+            &a,
+            "s",
+            &json!({"jsonrpc":"2.0","id":200,"method":"tools/call","params":{"name":"self.device.open_app","arguments":{}}}),
+        )
+        .unwrap();
+        let bv: Value = serde_json::from_str(&bad).unwrap();
+        assert_eq!(bv["payload"]["result"]["isError"], true);
+    }
+
 }
