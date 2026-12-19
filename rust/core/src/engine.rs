@@ -1362,6 +1362,23 @@ impl Brain {
                 return;
             }
         };
+        // 豆包输入法的「智能文字整理 / 智能纠错」：ASR 定稿后的二次处理。
+        // 失败不影响识别结果，沿用原始文本继续对话。
+        let text = if doubao && cfg.asr.doubao_organize && !text.is_empty() {
+            match crate::net::doubao::organize_text(&self.files_dir, &text) {
+                Ok(t2) if !t2.trim().is_empty() => t2,
+                Ok(_) => text,
+                Err(e) => {
+                    self.shared.push_event(Event::Log {
+                        level: "warn".into(),
+                        msg: format!("豆包智能整理失败，沿用原始识别：{}", e),
+                    });
+                    text
+                }
+            }
+        } else {
+            text
+        };
 
         if text.is_empty() {
             self.shared.push_event(Event::error("asr", "没听清，请再说一次"));
