@@ -1,6 +1,7 @@
 package com.xiaozhi.speaker.service;
 
 import android.content.Context;
+import android.os.Process;
 import android.os.SystemClock;
 
 import com.k2fsa.sherpa.onnx.FeatureConfig;
@@ -60,6 +61,8 @@ public final class LocalKws {
 
     /** 命中后的冷却（与核心的 wake.cooldownMs 叠加，避免一连串重复命中）。 */
     private static final long HIT_COOLDOWN_MS = 1200;
+    /** KWS 异步队列上限：50 帧 = 1 秒。正常情况下应始终接近 0，积压说明推理跟不上实时。 */
+    private static final int QUEUE_FRAMES = 50;
 
     private static final LocalKws INSTANCE = new LocalKws();
 
@@ -96,9 +99,16 @@ public final class LocalKws {
     private volatile long lastHitAtMs;
     private volatile int reported = -1;
 
-    private final ArrayBlockingQueue<short[]> decodeQueue = new ArrayBlockingQueue<short[]>(25);
+    private final ArrayBlockingQueue<short[]> decodeQueue =
+            new ArrayBlockingQueue<short[]>(QUEUE_FRAMES);
     private final Object workerLock = new Object();
     private Thread decodeWorker;
+    /** 推理跟不上、丢弃过旧帧时必须重置 sherpa 流，不能把有缺口的两段音频硬拼在一起。 */
+    private volatile boolean resetPending;
+    private volatile int droppedFrames;
+    private volatile long lastOverflowLogMs;
+    /** 单次推理异常不再永久停用 KWS：先重置流重试，连续多次才判定引擎不可用。 */
+    private volatile int consecutiveErrors;
 
     /** 喂帧用的临时缓冲（采集线程固定 320 采样，避免每帧 new）。 */
     private volatile float[] scratch;
@@ -135,6 +145,16 @@ public final class LocalKws {
     /** 累计解码次数（诊断用；只增不减）。 */
     public int decodeCount() {
         return decodes;
+    }
+
+    /** 因推理积压而丢弃的帧数（诊断用；>0 表示设备 CPU 跟不上 KWS 实时）。 */
+    public int droppedFrames() {
+        return droppedFrames;
+    }
+
+    /** 当前待解码帧数（诊断用）。 */
+    public int queuedFrames() {
+        return decodeQueue.size();
     }
 
     /** 已加载的唤醒灵敏度（配置变化比对用）。 */
@@ -298,6 +318,10 @@ public final class LocalKws {
                 if (!ready || k == null || s == null) {
                     return null;
                 }
+                if (resetPending) {
+                    resetPending = false;
+                    k.reset(s);
+                }
                 s.acceptWaveform(buf, 16000);
                 boolean rdy = k.isReady(s);
                 while (rdy) {
@@ -311,6 +335,7 @@ public final class LocalKws {
                         long now = android.os.SystemClock.elapsedRealtime();
                         if (now - lastHitAtMs >= HIT_COOLDOWN_MS) {
                             lastHitAtMs = now;
+                            consecutiveErrors = 0;
                             return hit;
                         }
                     }
@@ -318,9 +343,15 @@ public final class LocalKws {
                     rdy = k.isReady(s);
                 }
             }
+            consecutiveErrors = 0;
         } catch (Throwable t) {
-            Logs.w(TAG, "kws feed failed", t);
-            setUnavailable("唤醒引擎运行时异常：" + t.getClass().getSimpleName());
+            int n = consecutiveErrors + 1;
+            consecutiveErrors = n;
+            resetPending = true;
+            Logs.w(TAG, "kws feed failed (" + n + ")", t);
+            if (n >= 5 || t instanceof OutOfMemoryError || t instanceof UnsatisfiedLinkError) {
+                setUnavailable("唤醒引擎运行时异常：" + t.getClass().getSimpleName());
+            }
         }
         return null;
     }
@@ -338,8 +369,19 @@ public final class LocalKws {
         ensureWorker();
         short[] copy = Arrays.copyOf(pcm, len);
         if (!decodeQueue.offer(copy)) {
+            // 队列已满：丢掉最旧一帧并标记在下一帧解码前重置引擎。
+            // 旧实现只丢帧不重置，sherpa 会把断档前后硬拼成一段“新语音”，
+            // 播放/思考时 CPU 一忙就再也拼不出完整唤醒词（远场/打断识别率骤降）。
             decodeQueue.poll();
             decodeQueue.offer(copy);
+            resetPending = true;
+            droppedFrames = droppedFrames + 1;
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastOverflowLogMs > 5000L) {
+                lastOverflowLogMs = now;
+                Logs.w(TAG, "kws queue overflow: dropped=" + droppedFrames
+                        + " queued=" + decodeQueue.size() + " (reset stream)");
+            }
         }
     }
 
@@ -351,6 +393,12 @@ public final class LocalKws {
             Thread t = new Thread(new Runnable() {
                 @Override
                 public void run() {
+                    try {
+                        // 唤醒识别必须优先于普通后台任务；TTS/Opus 同时跑时也不能被饿死。
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+                    } catch (Throwable ignored) {
+                        // 个别 ROM 限制线程优先级
+                    }
                     while (true) {
                         try {
                             short[] pcm = decodeQueue.take();
@@ -463,8 +511,10 @@ public final class LocalKws {
                     new File(dir, FILE_DECODER).getAbsolutePath(),
                     new File(dir, FILE_JOINER).getAbsolutePath());
             mc.tokens = new File(dir, FILE_TOKENS).getAbsolutePath();
-            // 推理本身按帧调用；低端四核上用 2 线程即可，线程过多反而与录音/播放抢核。
-            mc.numThreads = Runtime.getRuntime().availableProcessors() >= 4 ? 2 : 1;
+            // 3M zipformer fp32 在 8 核机上给 4 线程，四核 2 线程，双核 1 线程，
+            // 避免播放/Opus 同时占核时 KWS 推理掉到实时以下。
+            int cores = Runtime.getRuntime().availableProcessors();
+            mc.numThreads = cores >= 8 ? 4 : (cores >= 4 ? 2 : 1);
             mc.provider = "cpu";
             mc.modelType = "zipformer2";
             mc.debug = false;
@@ -476,7 +526,9 @@ public final class LocalKws {
             cfg.keywordsFile = keywordsFile.getAbsolutePath();
             cfg.keywordsScore = boost;
             cfg.keywordsThreshold = thr;
-            cfg.numTrailingBlanks = 2;
+            // 官方默认 1；原来用 2，关键词后必须再等更多空白帧才确认，
+            // 在连续说话/播报中喊唤醒词时容易错过。改为 1 提升即时打断。
+            cfg.numTrailingBlanks = 1;
 
             long tBuild = SystemClock.elapsedRealtime();
             builtK = new KeywordSpotter(cfg);

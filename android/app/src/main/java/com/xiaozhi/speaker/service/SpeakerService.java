@@ -230,6 +230,21 @@ public class SpeakerService extends Service {
         }
     }
 
+    /** 当前麦克风采集链路/AEC 状态（设置页与运行日志诊断用）。 */
+    public static String audioDiagnostics() {
+        SpeakerService s = INSTANCE;
+        if (s == null || s.audio == null) {
+            return "麦克风未启动";
+        }
+        return s.audio.pathSummary();
+    }
+
+    /** 运行中的采集是否已有可用 AEC（HAL 通话链路或效果接口）。 */
+    public static boolean audioAecActive() {
+        SpeakerService s = INSTANCE;
+        return s != null && s.audio != null && s.audio.hasAecPath();
+    }
+
     /** 调试用：暂停采集投递（不停止采集线程）。 */
     public static void pauseAudioInput(boolean paused) {
         SpeakerService s = INSTANCE;
@@ -1022,7 +1037,8 @@ public class SpeakerService extends Service {
             AudioInput a = audio;
             if (a != null) {
                 a.setVoiceSession(!"sleep".equals(curState) && curState.length() > 0);
-                a.setKwsMuted("listening".equals(curState));
+                // 端侧 KWS 不再在 listening 时静音：聆听中命中由核心忽略，
+                // 但流保持连续，进入 thinking/speaking 后能立刻用于唤醒词打断。
                 a.setSpeaking(speaking || "speaking".equals(curState));
             }
             if ("listening".equals(curState) && !micMuted) {
