@@ -168,7 +168,7 @@ public class AboutActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
-        String msg = UpdateManager.get(this).resumePendingInstall();
+        String msg = UpdateManager.get(this).resumePendingInstall(this);
         if (msg != null) {
             Toast2.show(this, msg);
         }
@@ -183,7 +183,7 @@ public class AboutActivity extends Activity {
             autoInstallFired = true;
             watchingDownload = false;
             if (s.downloaded) {
-                msg = m.installDownloaded();
+                msg = m.installDownloaded(this);
                 if (msg != null) {
                     Toast2.show(this, msg);
                 }
@@ -209,7 +209,7 @@ public class AboutActivity extends Activity {
         }
         autoInstallFired = true;
         watchingDownload = false;
-        String msg = UpdateManager.get(this).installDownloaded();
+        String msg = UpdateManager.get(this).installDownloaded(this);
         if (msg != null) {
             Toast2.show(this, msg);
         }
@@ -268,7 +268,7 @@ public class AboutActivity extends Activity {
         UpdateManager m = UpdateManager.get(this);
         UpdateManager.State s = m.getState();
         if (s.downloaded) {
-            String msg = m.installDownloaded();
+            String msg = m.installDownloaded(this);
             if (msg != null) {
                 Toast2.show(this, msg);
             }

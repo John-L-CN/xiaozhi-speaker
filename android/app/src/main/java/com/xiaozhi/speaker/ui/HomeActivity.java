@@ -1,8 +1,10 @@
 package com.xiaozhi.speaker.ui;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
@@ -42,6 +44,7 @@ import com.xiaozhi.speaker.ui.settings.MusicSettingsActivity;
 import com.xiaozhi.speaker.ui.settings.SettingsActivity;
 import com.xiaozhi.speaker.ui.settings.WebSettingsActivity;
 import com.xiaozhi.speaker.ui.settings.XiaozhiSettingsActivity;
+import com.xiaozhi.speaker.update.UpdateManager;
 import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.util.PerfDiag;
 import com.xiaozhi.speaker.util.Perms;
@@ -173,6 +176,14 @@ public class HomeActivity extends Activity {
 
     private FrameLayout overlay;
     private View guideCard;
+    private AlertDialog updateDialog;
+    private String dismissedUpdateVersion = "";
+    private final UpdateManager.Listener updateListener = new UpdateManager.Listener() {
+        @Override
+        public void onUpdateChanged(UpdateManager.State state) {
+            maybePromptUpdateInstall(state);
+        }
+    };
     private View permCard;
     private TextView webHint;
     private TextView guideWebHint;
@@ -272,6 +283,7 @@ public class HomeActivity extends Activity {
         registerRx();
         Prefs.addListener(prefsListener);
         WebAdminServer.get(this).addListener(webStatusListener);
+        UpdateManager.get(this).addListener(updateListener);
         try {
             com.xiaozhi.speaker.data.AlarmStore.all(this);
         } catch (Throwable ignored) {
@@ -1472,6 +1484,11 @@ public class HomeActivity extends Activity {
         syncWebHint();
         updateStageLayout(true);
         resetScreenTimer();
+        String resumeMsg = UpdateManager.get(this).resumePendingInstall(this);
+        if (resumeMsg != null) {
+            Toast2.show(this, resumeMsg);
+        }
+        maybePromptUpdateInstall(UpdateManager.get(this).getState());
     }
 
     @Override
@@ -1497,6 +1514,14 @@ public class HomeActivity extends Activity {
         unregisterRx();
         Prefs.removeListener(prefsListener);
         WebAdminServer.get(this).removeListener(webStatusListener);
+        UpdateManager.get(this).removeListener(updateListener);
+        if (updateDialog != null) {
+            try {
+                updateDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            updateDialog = null;
+        }
         ui.removeCallbacksAndMessages(null);
         if (album != null) {
             album.release();
@@ -1510,6 +1535,52 @@ public class HomeActivity extends Activity {
             } catch (Throwable ignored) {
             }
             tone = null;
+        }
+    }
+
+    private void maybePromptUpdateInstall(UpdateManager.State s) {
+        if (!resumedUi || isFinishing() || s == null || s.checking || s.downloading
+                || !s.downloaded || s.info == null) {
+            return;
+        }
+        final String version = s.info.version;
+        if (version == null || version.length() == 0 || version.equals(dismissedUpdateVersion)) {
+            return;
+        }
+        if (updateDialog != null && updateDialog.isShowing()) {
+            return;
+        }
+        updateDialog = new AlertDialog.Builder(this)
+                .setTitle("发现新版本 v" + version)
+                .setMessage("更新包已下载完成并通过校验，是否立即安装？")
+                .setPositiveButton("立即安装", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        dismissedUpdateVersion = version;
+                        String msg = UpdateManager.get(HomeActivity.this).installDownloaded(HomeActivity.this);
+                        if (msg != null) {
+                            Toast2.show(HomeActivity.this, msg);
+                        }
+                    }
+                })
+                .setNegativeButton("稍后", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        dismissedUpdateVersion = version;
+                    }
+                })
+                .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                    @Override
+                    public void onCancel(DialogInterface dialog) {
+                        dismissedUpdateVersion = version;
+                    }
+                })
+                .create();
+        try {
+            updateDialog.show();
+        } catch (Throwable t) {
+            updateDialog = null;
+            Logs.w("XZHome", "弹出更新安装确认框失败", t);
         }
     }
 

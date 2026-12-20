@@ -41,11 +41,11 @@
         <!-- OTA：查询系统包安装器并显式授予 APK 的 content URI 读权限 -->
         <intent>
             <action android:name="android.intent.action.INSTALL_PACKAGE" />
-            <data android:scheme="content" />
+            <data android:scheme="content" android:mimeType="application/vnd.android.package-archive" />
         </intent>
         <intent>
             <action android:name="android.intent.action.VIEW" />
-            <data android:mimeType="application/vnd.android.package-archive" />
+            <data android:scheme="content" android:mimeType="application/vnd.android.package-archive" />
         </intent>
     </queries>
 
