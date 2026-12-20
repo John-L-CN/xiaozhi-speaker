@@ -11,7 +11,7 @@ package com.xiaozhi.speaker.service;
 public final class AutoGain {
 
     private static final float TARGET_DB = -22f;
-    private static final float MAX_GAIN_DB = 30f;
+    private static final float MAX_GAIN_DB = 22f;
     private static final float MIN_GAIN_DB = 0f;
     private static final float RISE_STEP_DB = 1.5f;
     private static final float FALL_STEP_DB = 3.0f;
@@ -20,16 +20,28 @@ public final class AutoGain {
     private static final float SPEECH_MARGIN_DB = 6f;
     private static final float NOISE_INIT_DB = -50f;
     private static final float SOFT_KNEE = 0.85f;
+    /** 连续静音超过 15 帧（~300ms）后缓慢回落增益，防止说完话底噪被永久抬高卡死 VAD。 */
+    private static final int RELEASE_HOLD_FRAMES = 15;
+    private static final float RELEASE_STEP_DB = 0.5f;
 
     private float currentGainDb = 0f;
     private float noiseFloorDb = NOISE_INIT_DB;
+    private int quietFrames;
     private boolean converged;
     private volatile boolean frozen;
 
-    /** 重置噪声底与增益（重开采集会话时调用）。 */
+    /** 重置噪声底与增益（重开采集会话或开始播放媒体时调用）。 */
     public synchronized void reset() {
         currentGainDb = 0f;
         noiseFloorDb = NOISE_INIT_DB;
+        quietFrames = 0;
+        converged = false;
+    }
+
+    /** 仅将当前残留增益清零（保留已适应的噪声底，用于音乐播放期间避免削波）。 */
+    public synchronized void resetGain() {
+        currentGainDb = 0f;
+        quietFrames = 0;
         converged = false;
     }
 
@@ -81,6 +93,7 @@ public final class AutoGain {
             }
 
             if (isSpeech) {
+                quietFrames = 0;
                 float desired = clamp(TARGET_DB - rmsDb, MIN_GAIN_DB, MAX_GAIN_DB);
                 float maxSafeByPeak = PEAK_CEILING_DB - peakDb;
                 if (maxSafeByPeak < desired) {
@@ -100,10 +113,20 @@ public final class AutoGain {
                     }
                 }
                 currentGainDb = clamp(currentGainDb, MIN_GAIN_DB, MAX_GAIN_DB);
-            } else if (peakDb + currentGainDb > PEAK_CEILING_DB) {
-                // 突发尖峰未判成语音时也迅速压低增益保护不削波
-                float safe = Math.max(MIN_GAIN_DB, PEAK_CEILING_DB - peakDb);
-                currentGainDb = Math.max(safe, currentGainDb - FALL_STEP_DB);
+            } else {
+                if (peakDb + currentGainDb > PEAK_CEILING_DB) {
+                    // 突发尖峰未判成语音时也迅速压低增益保护不削波
+                    float safe = Math.max(MIN_GAIN_DB, PEAK_CEILING_DB - peakDb);
+                    currentGainDb = Math.max(safe, currentGainDb - FALL_STEP_DB);
+                }
+                quietFrames++;
+                if (quietFrames > RELEASE_HOLD_FRAMES && currentGainDb > MIN_GAIN_DB) {
+                    // 静音保持期过后平滑回落，避免说完话后环境底噪仍被永久抬高 15~22 dB
+                    currentGainDb = Math.max(MIN_GAIN_DB, currentGainDb - RELEASE_STEP_DB);
+                    if (currentGainDb <= MIN_GAIN_DB) {
+                        converged = false;
+                    }
+                }
             }
         }
 

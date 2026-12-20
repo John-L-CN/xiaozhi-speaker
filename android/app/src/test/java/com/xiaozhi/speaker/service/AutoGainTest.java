@@ -65,4 +65,33 @@ public class AutoGainTest {
         }
         assertEquals(0f, agc.currentGainDb(), 0.01f);
     }
+
+    @Test
+    public void decaysGainAfterSpeechEnds() {
+        AutoGain agc = new AutoGain();
+        // 先适应 -65 dBFS 静音底噪
+        for (int i = 0; i < 20; i++) {
+            agc.process(sineFrame(0.0008), 320);
+        }
+        // 说一句轻声话拉高增益
+        float boosted = agc.process(sineFrame(0.0056), 320);
+        assertTrue("应提升远场增益，实测=" + boosted, boosted >= 15f);
+
+        // 持续静音 ~1.6s（80 帧 × 20ms）：增益应平滑回落，不再永久锁死高位
+        for (int i = 0; i < 80; i++) {
+            agc.process(sineFrame(0.0008), 320);
+        }
+        assertEquals("静音后增益应回落到 0 dB", 0f, agc.currentGainDb(), 0.5f);
+    }
+
+    @Test
+    public void resetGainClearsLeftoverBoostForMedia() {
+        AutoGain agc = new AutoGain();
+        for (int i = 0; i < 20; i++) {
+            agc.process(sineFrame(0.0008), 320);
+        }
+        assertTrue(agc.process(sineFrame(0.0056), 320) >= 15f);
+        agc.resetGain();
+        assertEquals(0f, agc.currentGainDb(), 0.01f);
+    }
 }
