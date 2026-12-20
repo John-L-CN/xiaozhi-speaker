@@ -385,7 +385,7 @@ fn tool_specs(audio: &Arc<Mutex<AudioPath>>) -> Value {
         }),
         json!({
             "name": "self.music.play",
-            "description": "通过洛雪音乐接口搜索并播放歌曲。可传歌名、歌手名，以及 play_mode（如需单曲循环/循环播放某首歌请传 single）。",
+            "description": "通过洛雪音乐接口搜索并播放歌曲。可传歌名、歌手名，以及 play_mode（如需单曲循环/循环播放某首歌请传 single）。拿到结果后，请简洁向用户播报「现在为你播放」及歌名和歌手。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -433,7 +433,7 @@ fn tool_specs(audio: &Arc<Mutex<AudioPath>>) -> Value {
         }),
         json!({
             "name": "self.music.play_playlist",
-            "description": "播放指定歌单内的歌曲，支持顺序播放（order）或随机播放（shuffle）。可传 index（最近一次 search_playlists 返回的 1~5 编号）、playlist_id + source，或直接传 keyword 模糊匹配并播放。",
+            "description": "播放指定歌单内的歌曲，支持顺序播放（order）或随机播放（shuffle）。可传 index（最近一次 search_playlists 返回的 1~5 编号）、playlist_id + source，或直接传 keyword 模糊匹配并播放。拿到结果后，请简洁向用户播报「现在为你播放歌单」及歌单名称。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -826,6 +826,11 @@ fn call_tool(
                     true,
                 );
             }
+            if !shared.is_playing() {
+                shared.push_event(Event::MusicCue {
+                    text: format!("好的，现在为你搜索{}", query),
+                });
+            }
             match music::search_and_resolve_with_failover(&music_cfg, &query) {
                 Ok(res) => {
                     let display = res.track.display();
@@ -949,6 +954,15 @@ fn call_tool(
             let idx = args.get("index").and_then(|x| x.as_u64()).map(|n| n as u32);
             let raw_mode = pick_str(&args, &["play_mode", "playMode", "mode"]);
             let mode = music::normalize_play_mode(&raw_mode).unwrap_or("order").to_string();
+
+            if !shared.is_playing() {
+                let hint = if !kw.is_empty() {
+                    format!("好的，现在为你搜索{}歌单", kw)
+                } else {
+                    "好的，现在为你搜索歌单".to_string()
+                };
+                shared.push_event(Event::MusicCue { text: hint });
+            }
 
             let target = if !pid.is_empty() && !psrc.is_empty() {
                 let cached = cache
@@ -1516,6 +1530,7 @@ mod tests {
 
         // Events queued
         assert!(matches!(s.poll_event(), Some(Event::Skill { .. })));
+        assert!(matches!(s.poll_event(), Some(Event::MusicCue { text }) if text.contains("晴天")));
         assert!(matches!(s.poll_event(), Some(Event::MusicPlay { .. })));
         assert!(matches!(s.poll_event(), Some(Event::Skill { .. })));
         assert!(matches!(s.poll_event(), Some(Event::Skill { .. })));

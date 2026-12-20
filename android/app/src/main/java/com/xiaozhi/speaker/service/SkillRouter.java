@@ -141,9 +141,13 @@ public final class SkillRouter {
                             music.playByQuery(q, "", mode);
                         }
                     });
-                    if (!silent && q.length() == 0) {
-                        say(MusicPlayer.MODE_SINGLE.equals(MusicPlayer.normalizePlayMode(mode))
-                                && mode.length() > 0 ? "好的，单曲循环播放" : "好的，放音乐");
+                    if (!silent) {
+                        if (q.length() == 0) {
+                            say(MusicPlayer.MODE_SINGLE.equals(MusicPlayer.normalizePlayMode(mode))
+                                    && mode.length() > 0 ? "好的，单曲循环播放" : "好的，放音乐");
+                        } else {
+                            say("好的，现在为你搜索" + q);
+                        }
                     }
                     break;
                 }

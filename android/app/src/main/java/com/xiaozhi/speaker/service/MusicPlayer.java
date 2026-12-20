@@ -122,6 +122,12 @@ public final class MusicPlayer {
     private volatile Handler playerHandler;
     /** 仅 playerHandler 线程读写。 */
     private MediaPlayer hostPlayer;
+    /** 播报歌名期间暂存已预加载好的播放器，等 TTS 说完再 mp.start() 避免声音重叠。 */
+    private final Object announceLock = new Object();
+    private boolean announceWaiting;
+    private int announceWaitGen = -1;
+    private MediaPlayer preparedPendingStart;
+    private int preparedPendingDur;
     /** 后台轮询缓存的位置（主线程 / Web 线程只读这个字段，绝不同步调用 MediaPlayer）。 */
     private volatile int cachedPositionMs;
     private volatile int pollGen = -1;
@@ -1015,16 +1021,32 @@ public final class MusicPlayer {
         state = S_PREPARING;
         broadcast();
 
-        if (allowAnnounce && Prefs.getBool(app, "skills.announceTrack", true) && trackName.length() > 0) {
-            // 播报歌名：走媒体流的系统 TTS，念完紧接着出声；TTS 在主线程调用
-            final String say = "播放" + (trackArtist.length() > 0 ? trackArtist + "的" : "") + trackName;
+        boolean needAnnounce = allowAnnounce && Prefs.getBool(app, "skills.announceTrack", true)
+                && trackName.length() > 0;
+        synchronized (announceLock) {
+            announceWaiting = needAnnounce;
+            announceWaitGen = needAnnounce ? g : -1;
+            preparedPendingStart = null;
+            preparedPendingDur = 0;
+        }
+        if (needAnnounce) {
+            // 播报歌名：走媒体流的系统 TTS，先并行预加载音频，等播报真正结束再开播，避免叠音
+            final String say = playlistName.length() > 0 && index == 0
+                    ? "现在为你播放歌单" + playlistName
+                    : "现在为你播放" + (trackArtist.length() > 0 ? trackArtist + "的" : "") + trackName;
             main.post(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        SkillTts.get(app).speak(say);
+                        SkillTts.get(app).speak(say, new Runnable() {
+                            @Override
+                            public void run() {
+                                onAnnounceFinished(g);
+                            }
+                        });
                     } catch (Throwable ignored) {
-                        // 播报失败不影响播放
+                        // 播报失败不阻塞播放
+                        onAnnounceFinished(g);
                     }
                 }
             });
@@ -1073,48 +1095,22 @@ public final class MusicPlayer {
                         d = 0;
                     }
                     final int dur = d;
-                    boolean started = true;
-                    Throwable startErr = null;
                     try {
-                        try {
-                            mp.setLooping(queueKind != KIND_BOOK && MODE_SINGLE.equals(playMode));
-                        } catch (Throwable ignored) {
-                        }
-                        mp.start();
-                    } catch (Throwable t) {
-                        started = false;
-                        startErr = t;
+                        mp.setLooping(queueKind != KIND_BOOK && MODE_SINGLE.equals(playMode));
+                    } catch (Throwable ignored) {
                     }
-                    if (!started) {
-                        final Throwable err = startErr;
-                        main.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                if (g != gen) {
-                                    return;
-                                }
-                                Logs.w(TAG, "start failed", err);
-                                fail("开始播放失败");
-                            }
-                        });
+                    boolean deferStart = false;
+                    synchronized (announceLock) {
+                        if (announceWaiting && announceWaitGen == g) {
+                            preparedPendingStart = mp;
+                            preparedPendingDur = dur;
+                            deferStart = true;
+                        }
+                    }
+                    if (deferStart) {
                         return;
                     }
-                    startPositionPoll(g, mp);
-                    main.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (g != gen) {
-                                return;
-                            }
-                            prepared = true;
-                            durationMs = dur;
-                            consecutiveErrors = 0;
-                            state = S_PLAYING;
-                            broadcast();
-                            // 媒体真正开声即退出实时对话（聆听/追问/思考），待机态仍保留唤醒词
-                            SpeakerService.onMediaPlaybackStarted(app);
-                        }
-                    });
+                    startPreparedPlayer(g, mp, dur);
                 }
             });
             p.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
@@ -1273,7 +1269,81 @@ public final class MusicPlayer {
         fail(msg);
     }
 
+    private void onAnnounceFinished(final int g) {
+        final MediaPlayer pending;
+        final int dur;
+        synchronized (announceLock) {
+            if (g != announceWaitGen) {
+                return;
+            }
+            announceWaiting = false;
+            pending = preparedPendingStart;
+            dur = preparedPendingDur;
+            preparedPendingStart = null;
+            preparedPendingDur = 0;
+        }
+        if (pending == null || g != gen) {
+            return;
+        }
+        postPlayer(new Runnable() {
+            @Override
+            public void run() {
+                startPreparedPlayer(g, pending, dur);
+            }
+        });
+    }
+
+    private void startPreparedPlayer(final int g, final MediaPlayer mp, final int dur) {
+        if (g != gen || mp == null) {
+            return;
+        }
+        boolean started = true;
+        Throwable startErr = null;
+        try {
+            mp.start();
+        } catch (Throwable t) {
+            started = false;
+            startErr = t;
+        }
+        if (!started) {
+            final Throwable err = startErr;
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (g != gen) {
+                        return;
+                    }
+                    Logs.w(TAG, "start failed", err);
+                    fail("开始播放失败");
+                }
+            });
+            return;
+        }
+        startPositionPoll(g, mp);
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                if (g != gen) {
+                    return;
+                }
+                prepared = true;
+                durationMs = dur;
+                consecutiveErrors = 0;
+                state = S_PLAYING;
+                broadcast();
+                // 媒体真正开声即退出实时对话（聆听/追问/思考），待机态仍保留唤醒词
+                SpeakerService.onMediaPlaybackStarted(app);
+            }
+        });
+    }
+
     private void releasePlayer() {
+        synchronized (announceLock) {
+            announceWaiting = false;
+            announceWaitGen = -1;
+            preparedPendingStart = null;
+            preparedPendingDur = 0;
+        }
         prepared = false;
         durationMs = 0;
         bufferedPercent = 0;
