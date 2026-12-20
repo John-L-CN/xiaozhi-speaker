@@ -12,7 +12,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.text.InputType;
 import android.view.View;
 import android.widget.EditText;
@@ -25,7 +24,6 @@ import com.xiaozhi.speaker.service.LocalKws;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.service.WakePinyin;
 import com.xiaozhi.speaker.service.WakeWords;
-import com.xiaozhi.speaker.ui.kit.IOSSlider;
 import com.xiaozhi.speaker.ui.kit.IOSSwitch;
 import com.xiaozhi.speaker.ui.kit.IconDraw;
 import com.xiaozhi.speaker.ui.kit.SegmentedControl;
@@ -48,8 +46,8 @@ import java.util.concurrent.Executors;
 
 /**
  * 唤醒与语音：唤醒开关、一个灵敏度档位（更灵敏 / 标准 / 更保守）、内置 4 组本地关键词开关
- * + 中文自定义唤醒词。门限、关键词增益、输入增益、AGC、AEC 等收进「高级调试」，默认折叠；
- * 引擎参数由档位统一换算（见 {@link WakeWords#patchForLevel}）。
+ * + 中文自定义唤醒词。增益、门限、AGC 与 AEC 已由算法自动管理，界面不再暴露调节旋钮；
+ * 仅保留只读的麦克风自检（默认折叠）。
  */
 public class VoiceSettingsActivity extends Activity {
 
@@ -67,9 +65,7 @@ public class VoiceSettingsActivity extends Activity {
     private final IOSSwitch[] wordSwitches = new IOSSwitch[WakeWords.BUILTIN_WORDS.length];
     private final boolean[] wordEnabled = new boolean[WakeWords.BUILTIN_WORDS.length];
     private SettingsRow levelRow;
-    private SettingsRow gainRow;
     private SettingsRow aecRow;
-    private final Throttle gainThrottle = new Throttle();
 
     private LevelBar meter;
     private SettingsRow meterRow;
@@ -90,7 +86,7 @@ public class VoiceSettingsActivity extends Activity {
         buildCustomWakeSection();
         buildAdvancedSection();
         page.note("唤醒只需要一个灵敏度档位：标准适合大多数场景；远场或小声叫不醒选「更灵敏」，"
-                + "电视/聊天误唤醒多选「更保守」。门限、增益等参数由档位自动换算。");
+                + "电视/聊天误唤醒多选「更保守」。增益、门限与回声消除已自动管理，无需手动调节。");
         page.note("端侧仅运行轻量唤醒词识别，内置四组中文唤醒词：小智小智、小智同学、你好小智、小智你好；"
                 + "还支持用中文添加自定义唤醒词，唤醒后再走云端对话。");
 
@@ -118,7 +114,6 @@ public class VoiceSettingsActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        gainThrottle.stop();
         ui.removeCallbacksAndMessages(null);
         unregisterEvents();
         bg.shutdownNow();
@@ -504,55 +499,20 @@ public class VoiceSettingsActivity extends Activity {
         }
     }
 
-    // ---------------------------------------------------------------- 麦克风
+    // ---------------------------------------------------------------- 诊断工具（只读自检，默认折叠）
 
-    private SettingsSection buildMicSection() {
-        SettingsSection mic = page.section("麦克风");
-
-        mic.switchRow(IconDraw.WAVE, "自动增益（远场 AGC）",
-                "自动抬升远距离或轻声说话的电平（最高 +30 dB 柔和限幅）",
-                Prefs.getBool(this, "audio.autoGain", true), new IOSSwitch.OnCheckedChange() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        Prefs.setBool(VoiceSettingsActivity.this, "audio.autoGain", checked);
-                    }
-                });
-
-        float gain = Prefs.getFloat(this, "audio.inputGain", 2.2f);
-        gain = Math.max(0.5f, Math.min(4.0f, gain));
-        gainRow = mic.sliderRow(IconDraw.VOLUME, "输入增益", (gain - 0.5f) / 3.5f,
-                new IOSSlider.OnValueChange() {
-                    @Override
-                    public void onChanged(float value, boolean fromUser) {
-                        final float g = Math.round((0.5f + 3.5f * value) * 100f) / 100f;
-                        gainRow.subtitle("×" + String.format(Locale.US, "%.2f", g));
-                        gainThrottle.submit(new Runnable() {
-                            @Override
-                            public void run() {
-                                Prefs.setFloat(VoiceSettingsActivity.this, "audio.inputGain", g);
-                            }
-                        });
-                    }
-                });
-        gainRow.subtitle("×" + String.format(Locale.US, "%.2f", gain));
-
-        aecRow = mic.switchRow(IconDraw.SPEAKER, "通话降噪与回声消除（AEC / NS）",
-                aecSubtitle(),
-                Prefs.getBool(this, "audio.aec", true), new IOSSwitch.OnCheckedChange() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        Prefs.setBool(VoiceSettingsActivity.this, "audio.aec", checked);
-                    }
-                });
+    private SettingsSection buildDiagInfoSection() {
+        SettingsSection mic = page.section("采集状态");
+        aecRow = mic.row(IconDraw.SPEAKER, "当前采集链路", aecSubtitle(), false);
         return mic;
     }
 
-    /** 高级调试默认折叠：麦克风参数与电平自检只给排查问题用，日常无需调整。 */
+    /** 诊断工具默认折叠：仅展示只读链路状态与输入电平，不提供任何需要用户手动微调的参数。 */
     private void buildAdvancedSection() {
         final SettingsSection[] hidden = new SettingsSection[2];
-        SettingsSection sec = page.section("高级调试");
-        sec.switchRow(IconDraw.INFO, "显示工程师参数",
-                "唤醒门限、关键词增益、输入增益、AEC、电平自检；日常无需调整",
+        SettingsSection sec = page.section("诊断工具");
+        sec.switchRow(IconDraw.INFO, "显示硬件自检",
+                "查看麦克风实时输入电平与采集链路状态；日常无需打开",
                 false, new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {
@@ -563,11 +523,11 @@ public class VoiceSettingsActivity extends Activity {
                         }
                     }
                 });
-        SettingsSection mic = buildMicSection();
+        SettingsSection info = buildDiagInfoSection();
         SettingsSection meter = buildMeterSection();
-        mic.setVisibility(View.GONE);
+        info.setVisibility(View.GONE);
         meter.setVisibility(View.GONE);
-        hidden[0] = mic;
+        hidden[0] = info;
         hidden[1] = meter;
     }
 
@@ -778,40 +738,6 @@ public class VoiceSettingsActivity extends Activity {
         super.onRequestPermissionsResult(code, perms, results);
         if (code == 102 && !Perms.hasMic(this)) {
             Toast2.show(this, "没有录音权限");
-        }
-    }
-
-    private static final class Throttle {
-        private final Handler h = new Handler(Looper.getMainLooper());
-        private long last;
-        private Runnable pending;
-
-        void submit(final Runnable r) {
-            long now = SystemClock.uptimeMillis();
-            if (pending != null) {
-                h.removeCallbacks(pending);
-                pending = null;
-            }
-            long wait = 60 - (now - last);
-            if (wait <= 0) {
-                last = now;
-                r.run();
-                return;
-            }
-            pending = new Runnable() {
-                @Override
-                public void run() {
-                    pending = null;
-                    last = SystemClock.uptimeMillis();
-                    r.run();
-                }
-            };
-            h.postDelayed(pending, wait);
-        }
-
-        void stop() {
-            h.removeCallbacksAndMessages(null);
-            pending = null;
         }
     }
 }

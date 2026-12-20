@@ -367,14 +367,11 @@
       levelLabel.textContent = lvl === "sensitive" ? "更灵敏 · 适合远场或说话轻声"
         : (lvl === "conservative" ? "更保守 · 减少电视/聊天误唤醒" : "标准 · 推荐");
     }
-    const gain = parseFloat($('[data-cfg="audio.inputGain"]').value || "2.2");
-    $("#audio-gain-label").textContent = "×" + gain.toFixed(2);
-    const follow = parseInt($('[data-cfg="dialog.followupMs"]').value || "6000", 10);
-    $("#dlg-follow-label").textContent = (follow / 1000).toFixed(1) + " 秒";
-    const ratio = parseFloat($('[data-cfg="dialog.bargeRatio"]').value || "1.55");
-    $("#dlg-ratio-label").textContent = "×" + ratio.toFixed(2) + (ratio <= 1.45 ? "（较灵敏）" : ratio <= 1.95 ? "（平衡）" : "（较保守）");
-    const minMs = parseInt($('[data-cfg="dialog.bargeMinMs"]').value || "200", 10);
-    $("#dlg-min-label").textContent = minMs + " ms";
+    const followEl = $('[data-cfg="dialog.followupMs"]');
+    if (followEl && $("#dlg-follow-label")) {
+      const follow = parseInt(followEl.value || "6000", 10);
+      $("#dlg-follow-label").textContent = (follow / 1000).toFixed(1) + " 秒";
+    }
     $("#ui-lines-label").textContent = $('[data-cfg="ui.captionLines"]').value + " 条";
     $("#ui-bright-label").textContent = Math.round(parseFloat($('[data-cfg="ui.brightness"]').value || "0.85") * 100) + "%";
     const cscale = parseFloat($('[data-cfg="ui.clockScale"]').value || "1");
@@ -518,11 +515,14 @@
     $("#wake-engine-sub").textContent = eng.kwsReady
       ? `本地 KWS 就绪：${eng.kwsWords || ""}（门限 ${Math.round((eng.kwsThreshold || 0.25) * 100)}%）`
       : `本地 KWS：${eng.kwsReason || "待常驻服务启动后加载"}`;
-    $("#audio-aec-sub").textContent = svc.aecPathActive
-      ? `当前已启用 AEC：${svc.audioPath || "通话采集链路"}`
-      : (svc.aecEffectApi
-        ? "AEC 可用；播放/对话时自动走系统通话采集链路（HAL AEC/NS）"
-        : "未暴露 AEC 效果接口；播放/对话时仍会启用 HAL 通话链路，实际以采集路径日志为准");
+    const aecSub = $("#audio-aec-sub");
+    if (aecSub) {
+      aecSub.textContent = svc.aecPathActive
+        ? `当前已启用 AEC：${svc.audioPath || "通话采集链路"}`
+        : (svc.aecEffectApi
+          ? "AEC 可用；对话时自动启用系统通话链路，待机放歌保持远场拾音"
+          : "未暴露 AEC 效果接口；对话时仍会启用 HAL 通话链路，实际以采集路径日志为准");
+    }
     $("#asr-model-sub").textContent = eng.asrReady
       ? "端侧识别引擎已就绪"
       : `${eng.asrInstalled ? "模型已安装" : "模型未安装"}（${Math.round((eng.asrBytes || 0) / 1048576)} MB）${eng.asrReason ? " · " + eng.asrReason : ""}`;
@@ -742,19 +742,9 @@
     $("#btn-wake-save").addEventListener("click", () => {
       const arr = $("#wake-words-text").value.split(/[,，\n;；]/).map((s) => s.trim()).filter(Boolean);
       if (!arr.length) return toast("至少保留一个唤醒词");
-      const cooldown = parseInt($('[data-cfg="wake.cooldownMs"]').value || "1200", 10);
-      patchConfig({ wake: { words: arr, cooldownMs: cooldown } })
+      patchConfig({ wake: { words: arr } })
         .then(() => toast("唤醒词已热重载"))
         .catch((e) => toast(e.message));
-    });
-    $('[data-cfg="wake.cooldownMs"]').addEventListener("change", (e) => {
-      patchConfig({ wake: { cooldownMs: parseInt(e.target.value || "1200", 10) } }).catch((err) => toast(err.message));
-    });
-    $('[data-cfg="dialog.maxTurns"]').addEventListener("change", (e) => {
-      patchConfig({ dialog: { maxTurns: parseInt(e.target.value || "12", 10) } }).catch((err) => toast(err.message));
-    });
-    $('[data-cfg="dialog.bargeGraceMs"]').addEventListener("change", (e) => {
-      patchConfig({ dialog: { bargeGraceMs: parseInt(e.target.value || "260", 10) } }).catch((err) => toast(err.message));
     });
 
     $("#btn-meter-toggle").addEventListener("click", () => {

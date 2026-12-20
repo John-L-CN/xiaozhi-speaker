@@ -201,16 +201,13 @@ public final class Perms {
 - 唤醒开关；**唤醒灵敏度三档分段控件**（更灵敏 / 标准 / 更保守 → 写 `wake.level`，
   并同步派生 `wake.sensitivity` / `wake.threshold` / `wake.kwsThreshold` / `wake.kwsScore`）；
 - 唤醒词列表：内置四组开关 + 自定义中文唤醒词（逗号/换行分隔，自动转拼音音素）；
-- 「高级调试」开关（默认折叠）：展开后才有麦克风 AGC 开关、输入增益滑块（`audio.inputGain` 0.5..4.0）、
-  AEC 开关（`audio.aec`）与「实时输入电平」自检（`diag.vad_db`，每 500ms 刷新）。
-- 日常主界面不再出现唤醒门限、关键词增益、输入增益、AEC 等引擎参数（仍保留在配置里兼容旧值）。
+- 「诊断工具」开关（默认折叠）：仅展示只读采集链路状态与「实时输入电平」自检（`diag.vad_db`，每 500ms 刷新）。
+- 唤醒门限、关键词增益、输入增益、AGC、AEC 等已全部交由算法自动管理，界面不再暴露旋钮。
 
 ### InterruptSettingsActivity（E）
-- 连续对话开关（`dialog.continuous`）+ 等待时长滑块（`dialog.followupMs` 2000..12000）；
-- **「允许说话打断」总开关**：开 → `dialog.bargeIn = auto`，关 → `off`；
-- 「高级调试」开关（默认折叠）：展开后才有打断模式分段控件（关闭 / 唤醒词 / 自动）、
-  「无 AEC 自动降级」开关、`bargeRatio` 滑块、`bargeMinMs` 滑块。自动模式在检测到强回声且无 AEC 时
-  自动降级为唤醒词打断，无需用户手动选择模式。
+- 连续对话开关（`dialog.continuous`）+ 追问等待三档分段控件（短 4s / 中 6s / 长 10s → `dialog.followupMs`）；
+- **「允许说话打断」总开关**：开 → `dialog.bargeIn = auto`，关 → `off`。
+- 打断模式、无 AEC 自动降级、`bargeRatio`、`bargeMinMs`、`bargeGraceMs` 均由算法内部自适应管理，不再暴露 UI。
 
 ### DisplaySettingsActivity（E）
 字幕开关、字幕行数、24 小时制、亮度、夜间自动变暗、息屏时间、时钟样式（hero/minimal）。
