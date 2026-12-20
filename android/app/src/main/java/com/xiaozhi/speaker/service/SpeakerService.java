@@ -805,12 +805,18 @@ public class SpeakerService extends Service {
      */
     private void playWakeAckAndListen() {
         WakeAck ack = WakeAck.get();
-        AudioInput ain = audio;
+        final AudioInput ain = audio;
         if (ain != null) {
             ain.setVoiceSession(false);
             ain.muteFor(ack.durationMs() + 1200L);
         }
-        ack.play(this, new Runnable() {
+        Runnable beforePlay = ain == null ? null : new Runnable() {
+            @Override
+            public void run() {
+                ain.waitVoiceAudioModeReleased(250L);
+            }
+        };
+        ack.play(this, beforePlay, new Runnable() {
             @Override
             public void run() {
                 onWakeAckDone();

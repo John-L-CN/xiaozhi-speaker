@@ -37,15 +37,29 @@ public final class WakeAck {
     private static final int FALLBACK_RATE = 44100;
     /** 资源缺失时的蜂鸣兜底时长（ToneGenerator 220ms + 余量）。 */
     private static final int FALLBACK_MS = 260;
-    /** 播放头追平后额外等待 DAC 硬件尾音排空（ms）。 */
+    /**
+     * 前导静音（ms）：待机 3 秒后 Android Audio HAL 会进入 standby 并关闭外放功放（PA），
+     * 唤醒起播时 HAL 退出 standby + 功放上电消爆音通常耗时 100~200ms；
+     * wake_ack.pcm 第 20ms 即起音「我」，注入前导静音确保功放完全打开后再吐出「我」字。
+     */
+    static final int LEAD_SILENCE_MS = 220;
+    /**
+     * 尾随静音（ms）：getPlaybackHeadPosition() 统计的是 AudioFlinger Mixer 消耗帧数而非 DAC 实际播出帧数，
+     * 尾部追加静音既确保总数据量远超 AudioTrack 启动阈值（避免短音频无声），
+     * 又保证「我在」全部走出 HAL/功放管线后再释放音轨和切入 MODE_IN_COMMUNICATION。
+     */
+    static final int TAIL_SILENCE_MS = 180;
+    /** 播放头追平后额外等待硬件尾音排空（ms）。 */
     private static final long TAIL_PAD_MS = 40L;
     /** 播放头卡死时的额外超时上限（clipMs + 600ms）。 */
     private static final long DRAIN_TIMEOUT_EXTRA_MS = 600L;
 
-    private static final WakeAck INSTANCE = new WakeAck();
+    private static final class Holder {
+        static final WakeAck INSTANCE = new WakeAck();
+    }
 
     public static WakeAck get() {
-        return INSTANCE;
+        return Holder.INSTANCE;
     }
 
     private WakeAck() {
@@ -119,26 +133,36 @@ public final class WakeAck {
         }
     }
 
-    /** 这段应答音的精确时长（毫秒）。 */
+    /** 这段应答音的完整播放时长（含前后防截断静音，毫秒）。 */
     public int durationMs() {
         synchronized (lock) {
-            return pcm != null ? (int) (pcm.length * 1000L / SAMPLE_RATE) : FALLBACK_MS;
+            return pcm != null
+                    ? totalDurationMs(pcm.length, SAMPLE_RATE, LEAD_SILENCE_MS, TAIL_SILENCE_MS)
+                    : FALLBACK_MS;
         }
     }
 
     /** 播放唤醒应答音「我在」（异步，无完成回调）。 */
     public void play(Context c) {
-        play(c, null);
+        play(c, null, null);
     }
 
     /**
      * 播放唤醒应答音「我在」（异步，不阻塞调用线程）。
      *
-     * <p>通过 AudioTrack 播放头确认全部采样真实播完（含 {@link #TAIL_PAD_MS} 硬件尾音余量）
+     * <p>通过 AudioTrack 播放头确认全部采样真实播完（含前后防截断静音与 {@link #TAIL_PAD_MS} 余量）
      * 后，在主线程调用 {@code onDone} 一次；若播放被新的 {@link #play} 或 {@link #stop}
      * 取消，则不会再触发旧回调。
      */
     public void play(Context c, final Runnable onDone) {
+        play(c, null, onDone);
+    }
+
+    /**
+     * 播放唤醒应答音「我在」（异步），可选传入 {@code beforePlay} 在后台线程建轨起播前执行
+     * （如等待采集线程退出 {@code MODE_IN_COMMUNICATION}，避免播放中途被音频路由切换掐断）。
+     */
+    public void play(Context c, final Runnable beforePlay, final Runnable onDone) {
         if (c != null) {
             preload(c);
         }
@@ -152,59 +176,82 @@ public final class WakeAck {
             return;
         }
         final int myGen;
-        final AudioTrack t;
-        final short[] out;
-        final int sr;
-        final long baseFrames;
         synchronized (lock) {
             releaseLocked();
             myGen = ++gen;
-            int useSr = SAMPLE_RATE;
-            AudioTrack built = buildStreamTrack(stream, useSr);
-            short[] samples = data;
-            if (built == null) {
-                useSr = FALLBACK_RATE;
-                samples = resample(data, SAMPLE_RATE, FALLBACK_RATE);
-                built = buildStreamTrack(stream, useSr);
-            }
-            if (built == null) {
-                Logs.w(TAG, "play wake ack failed",
-                        new IllegalStateException("AudioTrack not initialized"));
-                beep(stream, onDone);
-                return;
-            }
-            t = built;
-            out = samples;
-            sr = useSr;
-            track = t;
-            try {
-                t.play();
-                baseFrames = t.getPlaybackHeadPosition() & 0xffffffffL;
-            } catch (Throwable e) {
-                Logs.w(TAG, "play wake ack failed", e);
-                releaseTrackLocked();
-                beep(stream, onDone);
-                return;
-            }
         }
-        final int clipMs = Math.max(1, (int) (out.length * 1000L / sr));
-        final long playStartMs = SystemClock.elapsedRealtime();
-        Logs.i(TAG, "wake ack start sr=" + sr + " stream=" + streamName(stream)
-                + " samples=" + out.length + " clipMs=" + clipMs);
         try {
             writer.execute(new Runnable() {
                 @Override
                 public void run() {
+                    if (beforePlay != null) {
+                        try {
+                            beforePlay.run();
+                        } catch (Throwable t) {
+                            Logs.w(TAG, "wake ack beforePlay failed", t);
+                        }
+                    }
+                    synchronized (lock) {
+                        if (gen != myGen) {
+                            return;
+                        }
+                    }
+
+                    int useSr = SAMPLE_RATE;
+                    int[] bufBytesHolder = new int[1];
+                    AudioTrack built = buildStreamTrack(stream, useSr, bufBytesHolder);
+                    short[] speech = data;
+                    if (built == null) {
+                        useSr = FALLBACK_RATE;
+                        speech = resample(data, SAMPLE_RATE, FALLBACK_RATE);
+                        built = buildStreamTrack(stream, useSr, bufBytesHolder);
+                    }
+                    if (built == null) {
+                        Logs.w(TAG, "play wake ack failed",
+                                new IllegalStateException("AudioTrack not initialized"));
+                        beep(stream, onDone);
+                        return;
+                    }
+
+                    final AudioTrack t = built;
+                    final short[] out = buildPaddedPcm(speech, useSr, LEAD_SILENCE_MS, TAIL_SILENCE_MS);
+                    final int bufFrames = Math.max(1024, bufBytesHolder[0] / 2);
+                    final int clipMs = Math.max(1, (int) (out.length * 1000L / useSr));
+
+                    synchronized (lock) {
+                        if (gen != myGen) {
+                            safeReleaseTrack(t);
+                            return;
+                        }
+                        track = t;
+                    }
+
+                    final long playStartMs = SystemClock.elapsedRealtime();
                     int off = 0;
                     long framesWritten = 0;
+                    long baseFrames = 0;
                     try {
+                        // 预填最多半个缓冲区再 play()，避免 MODE_STREAM 起步 underrun 且不会满缓冲阻塞
+                        int prime = Math.min(bufFrames / 2, out.length);
+                        if (prime > 0) {
+                            int w = t.write(out, 0, prime);
+                            if (w > 0) {
+                                off += w;
+                                framesWritten += w;
+                            }
+                        }
+                        t.play();
+                        baseFrames = t.getPlaybackHeadPosition() & 0xffffffffL;
+                        Logs.i(TAG, "wake ack start sr=" + useSr + " stream=" + streamName(stream)
+                                + " samples=" + out.length + " clipMs=" + clipMs
+                                + " bufBytes=" + bufBytesHolder[0] + " primed=" + framesWritten);
                         while (off < out.length) {
                             synchronized (lock) {
                                 if (gen != myGen) {
                                     return;
                                 }
                             }
-                            int n = Math.min(1024, out.length - off);
+                            int n = Math.min(2048, out.length - off);
                             int wrote = t.write(out, off, n);
                             if (wrote <= 0) {
                                 break;
@@ -213,8 +260,14 @@ public final class WakeAck {
                             framesWritten += wrote;
                         }
                     } catch (Throwable e) {
-                        Logs.w(TAG, "wake ack write failed", e);
+                        Logs.w(TAG, "wake ack write/play failed", e);
+                        synchronized (lock) {
+                            releaseIfLocked(t);
+                        }
+                        beep(stream, onDone);
+                        return;
                     }
+
                     long lastPlayed = 0;
                     if (framesWritten > 0) {
                         lastPlayed = waitDrained(t, myGen, baseFrames, framesWritten,
@@ -237,7 +290,7 @@ public final class WakeAck {
                         return;
                     }
                     long elapsed = SystemClock.elapsedRealtime() - playStartMs;
-                    Logs.i(TAG, "wake ack done sr=" + sr + " stream=" + streamName(stream)
+                    Logs.i(TAG, "wake ack done sr=" + useSr + " stream=" + streamName(stream)
                             + " clipMs=" + clipMs + " elapsedMs=" + elapsed
                             + " played=" + lastPlayed + "/" + framesWritten);
                     postDone(myGen, onDone);
@@ -245,9 +298,6 @@ public final class WakeAck {
             });
         } catch (Throwable e) {
             Logs.w(TAG, "play wake ack failed", e);
-            synchronized (lock) {
-                releaseIfLocked(t);
-            }
             beep(stream, onDone);
         }
     }
@@ -340,7 +390,7 @@ public final class WakeAck {
      * STATE_UNINITIALIZED，导致「我在」每次都失败退回蜂鸣。MODE_STREAM 与 TTS/小智播放同一条
      * 已验证可用的路径。
      */
-    private static AudioTrack buildStreamTrack(int stream, int sr) {
+    private static AudioTrack buildStreamTrack(int stream, int sr, int[] outBufBytes) {
         AudioTrack t = null;
         try {
             int min = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO,
@@ -349,30 +399,47 @@ public final class WakeAck {
                 return null;
             }
             int bytes = Math.max(min * 2, 8192);
+            if (outBufBytes != null && outBufBytes.length > 0) {
+                outBufBytes[0] = bytes;
+            }
             t = new AudioTrack(stream, sr, AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, bytes, AudioTrack.MODE_STREAM);
             if (t.getState() != AudioTrack.STATE_INITIALIZED) {
-                try {
-                    t.release();
-                } catch (Throwable ignored) {
-                }
+                safeReleaseTrack(t);
                 return null;
             }
             return t;
         } catch (Throwable e) {
             Logs.w(TAG, "new AudioTrack(" + stream + "," + sr + ") failed", e);
-            if (t != null) {
-                try {
-                    t.release();
-                } catch (Throwable ignored) {
-                }
-            }
+            safeReleaseTrack(t);
             return null;
         }
     }
 
+    /** 为短提示音拼接前导静音（唤醒待机功放/HAL）与尾随静音（保护尾音排空与满足缓冲阈值）。 */
+    static short[] buildPaddedPcm(short[] speech, int sampleRate, int leadSilenceMs, int tailSilenceMs) {
+        if (speech == null || speech.length == 0) {
+            return new short[0];
+        }
+        int sr = Math.max(1, sampleRate);
+        int lead = Math.max(0, (int) ((long) sr * Math.max(0, leadSilenceMs) / 1000L));
+        int tail = Math.max(0, (int) ((long) sr * Math.max(0, tailSilenceMs) / 1000L));
+        short[] padded = new short[lead + speech.length + tail];
+        System.arraycopy(speech, 0, padded, lead, speech.length);
+        return padded;
+    }
+
+    /** 计算含前后防截断静音的完整播放时长（毫秒）。 */
+    static int totalDurationMs(int rawSamples, int sampleRate, int leadSilenceMs, int tailSilenceMs) {
+        if (rawSamples <= 0 || sampleRate <= 0) {
+            return FALLBACK_MS;
+        }
+        int speechMs = (int) ((long) rawSamples * 1000L / sampleRate);
+        return Math.max(1, Math.max(0, leadSilenceMs) + speechMs + Math.max(0, tailSilenceMs));
+    }
+
     /** 线性插值重采样（仅用于 16k → 44.1k 兜底）。 */
-    private static short[] resample(short[] src, int from, int to) {
+    static short[] resample(short[] src, int from, int to) {
         int n = Math.max(1, (int) ((long) src.length * to / from));
         short[] out = new short[n];
         for (int i = 0; i < n; i++) {
@@ -438,6 +505,10 @@ public final class WakeAck {
     private void releaseTrackLocked() {
         AudioTrack t = track;
         track = null;
+        safeReleaseTrack(t);
+    }
+
+    private static void safeReleaseTrack(AudioTrack t) {
         if (t == null) {
             return;
         }

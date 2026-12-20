@@ -64,7 +64,8 @@ public final class AudioInput {
     private long lastMediaPollMs;
     private volatile String pathSummary = "麦克风未启动";
     private int previousAudioMode = AudioManager.MODE_INVALID;
-    private boolean audioModeOwned;
+    private volatile boolean audioModeOwned;
+    private final Object audioModeLock = new Object();
     private volatile float levelDb = -120f; // 最近一帧 dBFS，UI 自检用
     private volatile XiaozhiAudio xz;      // 小智上行（uplink 关闭时它自己立刻返回）
     /** 端侧唤醒词引擎（sherpa KWS）：开着才喂帧，模型没就绪时内部直接返回。 */
@@ -181,6 +182,32 @@ public final class AudioInput {
         this.voiceSession = active;
         if (want && before != desiredVoiceComm()) {
             reopenRequested = true;
+        }
+    }
+
+    /**
+     * 等待采集线程完成退出 {@code MODE_IN_COMMUNICATION}（仅在唤醒词打断等通话态切待机时生效）。
+     * 待机唤醒时 {@code audioModeOwned} 本身就是 false，0ms 立即返回；
+     * 避免 {@link WakeAck} 刚起播时被后台异步 {@code setMode(MODE_NORMAL)} 重置音频路由掐断。
+     */
+    public void waitVoiceAudioModeReleased(long timeoutMs) {
+        if (!audioModeOwned || timeoutMs <= 0) {
+            return;
+        }
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        synchronized (audioModeLock) {
+            while (audioModeOwned) {
+                long remain = deadline - SystemClock.elapsedRealtime();
+                if (remain <= 0) {
+                    break;
+                }
+                try {
+                    audioModeLock.wait(remain);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
     }
 
@@ -517,25 +544,27 @@ public final class AudioInput {
         if (!audioModeOwned) {
             return;
         }
-        audioModeOwned = false;
         int target = previousAudioMode;
         previousAudioMode = AudioManager.MODE_INVALID;
         if (target == AudioManager.MODE_INVALID) {
             target = AudioManager.MODE_NORMAL;
         }
         AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
-        if (am == null) {
-            return;
+        if (am != null) {
+            try {
+                am.setSpeakerphoneOn(false);
+            } catch (Throwable ignored) {
+            }
+            try {
+                am.setMode(target);
+                Logs.i(TAG, "音频模式还原 -> " + target);
+            } catch (Throwable t) {
+                Logs.w(TAG, "还原音频模式失败", t);
+            }
         }
-        try {
-            am.setSpeakerphoneOn(false);
-        } catch (Throwable ignored) {
-        }
-        try {
-            am.setMode(target);
-            Logs.i(TAG, "音频模式还原 -> " + target);
-        } catch (Throwable t) {
-            Logs.w(TAG, "还原音频模式失败", t);
+        synchronized (audioModeLock) {
+            audioModeOwned = false;
+            audioModeLock.notifyAll();
         }
     }
 
