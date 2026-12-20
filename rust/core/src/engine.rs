@@ -1741,6 +1741,12 @@ impl Brain {
             skills::Intent::PlaylistPlay { query, index, play_mode } => {
                 let kw = query.clone().unwrap_or_default();
                 let mode = play_mode.as_deref().unwrap_or("order");
+                let hint = if !kw.trim().is_empty() {
+                    format!("好的，现在为你搜索{}歌单", kw.trim())
+                } else {
+                    "好的，现在为你搜索歌单".to_string()
+                };
+                self.shared.push_event(Event::MusicCue { text: hint });
                 match self.resolve_target_playlist(&cfg.music, "", "", "", *index, &kw) {
                     Ok(target) => match self.exec_playlist_play(&cfg.music, &target, mode) {
                         Ok(res) => {

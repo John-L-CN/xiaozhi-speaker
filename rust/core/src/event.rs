@@ -26,6 +26,8 @@ pub enum Event {
     /// 云端 TTS 音频流结束，等待播放器把剩余缓冲播完再发 SpeakEnd
     SpeakStreamEnd,
     SpeakEnd { interrupted: bool },
+    /// 轻量本地口播提示（如「好的，现在为你搜索」）：不占用对话状态机，交由 Java SkillTts 播报
+    MusicCue { text: String },
     /// 音乐搜索并取流成功，交给 Java 音乐播放器播放（可在播报完提示语后自动开播）
     MusicPlay {
         track: crate::music::Track,

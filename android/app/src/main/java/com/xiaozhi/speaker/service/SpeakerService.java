@@ -88,6 +88,8 @@ public class SpeakerService extends Service {
     /** 上次已知的「允许 AI 拍照」开关；变化时刷新前台服务类型（相机/麦克风）。 */
     private volatile boolean lastAllowPhoto;
     private JSONObject pendingMusicPlay;
+    /** 本轮暂存的音乐播放等待期间，云端 TTS 是否已实际开播（用于决定是否由本地兜底播报歌名）。 */
+    private boolean pendingMusicCloudSpoke;
     private Runnable pendingMusicFallback;
     /** 等本轮 TTS 播完再执行的本地音乐动作（切歌 / 继续播放 / 随机播放后恢复）。 */
     private final List<Runnable> pendingAfterSpeak = new ArrayList<>();
@@ -910,9 +912,11 @@ public class SpeakerService extends Service {
                 if (speaking || "speaking".equals(curState) || "thinking".equals(curState)) {
                     clearPendingMusicPlay();
                     pendingMusicPlay = json;
+                    pendingMusicCloudSpoke = speaking || "speaking".equals(curState);
                     schedulePendingMusicFallback();
                 } else {
-                    MusicPlayer.get(SpeakerService.this).playResolved(json, false);
+                    // 无云端播报流程（如本地歌单/绘本直出）：按 skills.announceTrack 本地播报「现在为你播放」
+                    MusicPlayer.get(SpeakerService.this).playResolved(json, true);
                 }
             }
         });
@@ -942,14 +946,16 @@ public class SpeakerService extends Service {
 
     private void flushPendingMusicPlay() {
         JSONObject j = pendingMusicPlay;
+        boolean announceLocally = !pendingMusicCloudSpoke;
         clearPendingMusicPlay();
         if (j != null) {
-            MusicPlayer.get(this).playResolved(j, false);
+            MusicPlayer.get(this).playResolved(j, announceLocally);
         }
     }
 
     private void clearPendingMusicPlay() {
         pendingMusicPlay = null;
+        pendingMusicCloudSpoke = false;
         if (pendingMusicFallback != null) {
             main.removeCallbacks(pendingMusicFallback);
             pendingMusicFallback = null;
@@ -1153,6 +1159,14 @@ public class SpeakerService extends Service {
             finishSpeaking(json, false);
             return;
         }
+        if ("music_cue".equals(type) || "musicCue".equals(type)) {
+            String cue = json.optString("text", "").trim();
+            if (cue.length() > 0 && !speaking && !"speaking".equals(curState)
+                    && Prefs.getBool(this, "skills.announceTrack", true)) {
+                SkillTts.get(this).speak(cue);
+            }
+            return;
+        }
         if ("music_play".equals(type) || "musicPlay".equals(type)) {
             onMusicPlayEvent(json);
             broadcastEvent("music_play", json.toString(), null);
@@ -1231,6 +1245,11 @@ public class SpeakerService extends Service {
         int sampleRate = json.optInt("sample_rate", 24000);
         float rate = (float) json.optDouble("rate", 0.5);
         String text = json.optString("text", "");
+        // 云端/核心正式开播时立刻停掉本地垫话（如「好的，现在为你搜索」），避免双声叠加
+        SkillTts.get(this).stop();
+        if (pendingMusicPlay != null) {
+            pendingMusicCloudSpoke = true;
+        }
         // 先转发给 UI（字幕要立刻出现），再做播放侧动作
         broadcastEvent("speak_start", json.toString(), null);
         speaking = true;
