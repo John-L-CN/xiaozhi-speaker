@@ -72,6 +72,9 @@ const QUIET_WINDOW_RATIO: f32 = 0.80;
 /// 打断后等播放器真正停下来的缓冲：这段时间的麦克风帧一律丢弃，
 /// 否则 AudioTrack 尾音会被 VAD 当成「用户说话」，上行一段噪声后卡在思考中。
 const BARGE_RESUME_GUARD_MS: u64 = 250;
+/// 唤醒应答「我在」期间等待 Java 回调 `wake_ack_done` 的兜底超时；
+/// 正常约 0.5s 内就会收到精确的播完通知，超时仅防异常状态下永久卡在 Waked。
+const WAKED_FALLBACK_MS: u64 = 2000;
 const THINKING_TIMEOUT_MS: u64 = 12_000;
 const ENROLL_TAKE_MAX_MS: u32 = 3000;
 const ENROLL_TAKE_END_SILENCE_MS: u32 = 600;
@@ -284,6 +287,8 @@ pub struct AudioPath {
     listen_reanchor_sum_db: f32,
     listen_reanchor_count: u32,
     listen_deadline: u64,
+    /// 唤醒应答「我在」兜底截止时间（0 = 未在应答中）
+    waked_deadline: u64,
     pub followup_deadline: u64,
     followup_guard_until_ms: u64,
     /// 追问窗口内云端上行是否已提前打开（避免只在检测到说话后才开，漏掉句首）。
@@ -374,6 +379,7 @@ impl AudioPath {
             listen_reanchor_sum_db: 0.0,
             listen_reanchor_count: 0,
             listen_deadline: 0,
+            waked_deadline: 0,
             followup_deadline: 0,
             followup_guard_until_ms: 0,
             followup_uplink_started: false,
@@ -519,12 +525,23 @@ impl AudioPath {
                         }
                         self.last_wake_ms = now;
                         shared.push_event(Event::Wake { word: hit.name, score: hit.score });
-                        self.begin_listen(shared, now, true, 0);
+                        self.enter_waked(shared, now);
                         return;
                     }
                 }
             }
-            State::Waked | State::Listening => {
+            State::Waked => {
+                // 等待「我在」应答音播完：丢弃期间所有帧，避免自激进 VAD/ASR；
+                // 正常由 Java 的 wake_ack_done 推进到 Listening，超时则兜底进入聆听。
+                self.vad.clear_speech();
+                self.rec.clear();
+                self.had_speech = false;
+                if self.waked_deadline > 0 && now >= self.waked_deadline {
+                    self.begin_listen(shared, now, true, 0);
+                }
+                return;
+            }
+            State::Listening => {
                 // 打断后的播放器尾音/硬件缓冲：直接丢掉，不录也不让 VAD 记住
                 if now < self.listen_guard_until_ms {
                     self.vad.clear_speech();
@@ -999,8 +1016,14 @@ impl AudioPath {
                 mode, self.level_db, baseline, thr
             ),
         });
-        shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
+        // 先发 SpeakEnd 让 Java 停掉旧 TTS/Opus 音轨，再发 BargeIn 触发「我在」应答
         shared.push_event(Event::SpeakEnd { interrupted: true });
+        shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
+        if mode == "keyword" {
+            // 唤醒词打断：先进入 Waked 播报「我在」，播完收到 wake_ack_done 再进入 Listening
+            self.enter_waked(shared, now);
+            return;
+        }
         // 关键：播放器的 flush 是异步的。先把接下来 250ms 的麦克风帧丢掉，
         // 等 Java 回调 notify_playback(false) 后再补 150ms，避免把 TTS 尾音录进新一轮；
         // listen_start 也推迟到屏蔽结束，否则 uplink 一开，Java 就把尾音编码上去了。
@@ -1072,7 +1095,7 @@ impl AudioPath {
                 }
                 self.last_wake_ms = now;
                 shared.push_event(Event::Wake { word: word.to_string(), score });
-                self.begin_listen(shared, now, true, 0);
+                self.enter_waked(shared, now);
             }
             State::Speaking | State::Thinking => {
                 if BargeMode::parse(&self.cfg.dialog.barge_in) == BargeMode::Off {
@@ -1088,7 +1111,23 @@ impl AudioPath {
         }
     }
 
+    fn enter_waked(&mut self, shared: &Shared, now: u64) {
+        self.pending_barge_listen = false;
+        self.listen_start_pending = false;
+        self.followup_uplink_started = false;
+        self.awaiting_cloud_stt = false;
+        self.rec.clear();
+        self.had_speech = false;
+        self.vad.clear_speech();
+        self.preroll.clear();
+        self.kws.reset();
+        self.listen_deadline = 0;
+        self.waked_deadline = now + WAKED_FALLBACK_MS;
+        self.set_state(shared, State::Waked);
+    }
+
     fn begin_listen(&mut self, shared: &Shared, now: u64, from_wake: bool, guard_ms: u64) {
+        self.waked_deadline = 0;
         self.followup_uplink_started = false;
         self.awaiting_cloud_stt = false;
         self.rec.clear();
@@ -1256,6 +1295,7 @@ impl AudioPath {
         self.server_ended_turn = false;
         self.end_after_playback = false;
         self.listen_deadline = 0;
+        self.waked_deadline = 0;
         self.followup_deadline = 0;
         self.followup_uplink_started = false;
         self.awaiting_cloud_stt = false;
@@ -2853,6 +2893,17 @@ impl Engine {
                 self.audio.lock().unwrap().external_wake(&shared, &word, score);
                 json!({ "ok": true, "word": word }).to_string()
             }
+            "wake_ack_done" => {
+                // 「我在」应答音已实际播完（Java 按 AudioTrack 播放头确认），正式进入聆听
+                let shared = self.shared.clone();
+                let mut a = self.audio.lock().unwrap();
+                if a.state == State::Waked {
+                    let now = now_ms();
+                    a.waked_deadline = 0;
+                    a.begin_listen(&shared, now, true, 0);
+                }
+                json!({ "ok": true, "state": a.state.as_str() }).to_string()
+            }
             "kws_ready" => {
                 let ready = v.get("ready").and_then(|x| x.as_bool()).unwrap_or(false);
                 let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
@@ -3730,5 +3781,66 @@ mod barge_tests {
             }
         }
         assert_eq!(a.state, State::Thinking, "周期性 100ms 噪声尖峰不应无限拖住聆听");
+    }
+
+    #[test]
+    fn wake_enters_waked_ignores_audio_and_waits_for_ack_done() {
+        let mut a = endpoint_audio_path("wake-ack-wait");
+        a.cfg.wake.enabled = true;
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        let now = 1000u64;
+        a.external_wake(&shared, "小智小智", 1.0);
+        assert_eq!(a.state, State::Waked, "唤醒后应先进入 Waked 播报「我在」");
+        assert!(a.waked_deadline > 0);
+        // 播报「我在」期间的大声帧不应被当成用户说话
+        for i in 0..10 {
+            a.on_frame(&speech_frame(i), now + i as u64 * 20, &shared, &tx);
+        }
+        assert_eq!(a.state, State::Waked);
+        assert!(a.rec.is_empty());
+        assert!(!a.had_speech);
+        // Java 回报「我在」播完，进入聆听并清掉兜底计时
+        a.waked_deadline = 0;
+        a.begin_listen(&shared, now + 500, true, 0);
+        assert_eq!(a.state, State::Listening);
+        assert_eq!(a.waked_deadline, 0);
+        assert_eq!(a.listen_deadline, now + 500 + LISTEN_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn waked_fallback_timeout_enters_listening() {
+        let mut a = endpoint_audio_path("wake-ack-fallback");
+        a.cfg.wake.enabled = true;
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        a.external_wake(&shared, "小智小智", 1.0);
+        assert_eq!(a.state, State::Waked);
+        let deadline = a.waked_deadline;
+        a.on_frame(&frame(-50.0), deadline - 1, &shared, &tx);
+        assert_eq!(a.state, State::Waked);
+        a.on_frame(&frame(-50.0), deadline, &shared, &tx);
+        assert_eq!(a.state, State::Listening, "未收到 wake_ack_done 超时后应兜底进入 Listening");
+    }
+
+    #[test]
+    fn keyword_barge_in_emits_speak_end_then_barge_in_and_waked() {
+        let mut a = endpoint_audio_path("wake-barge-waked");
+        let shared = Shared::new();
+        a.set_state(&shared, State::Speaking);
+        // Drain state event
+        while shared.poll_event().is_some() {}
+        a.external_wake(&shared, "小智小智", 1.0);
+        assert_eq!(a.state, State::Waked, "唤醒词打断应先进入 Waked 播报「我在」");
+        let mut types = Vec::new();
+        while let Some(e) = shared.poll_event() {
+            let v: Value = serde_json::from_str(&e.to_json()).unwrap();
+            if let Some(t) = v.get("type").and_then(|x| x.as_str()) {
+                types.push(t.to_string());
+            }
+        }
+        let end_idx = types.iter().position(|t| t == "speak_end").expect("missing speak_end");
+        let barge_idx = types.iter().position(|t| t == "barge_in").expect("missing barge_in");
+        assert!(end_idx < barge_idx, "speak_end 应先于 barge_in 发出: {:?}", types);
     }
 }

@@ -797,6 +797,36 @@ public class SpeakerService extends Service {
         }, 3000L);
     }
 
+    /**
+     * 播放「我在」应答音并在实际播完（按 AudioTrack 播放头确认）后通知核心进入聆听。
+     * 播放前先给采集线程设保守静默上限，并退出通话音频模式避免切路由吞音。
+     */
+    private void playWakeAckAndListen() {
+        WakeAck ack = WakeAck.get();
+        AudioInput ain = audio;
+        if (ain != null) {
+            ain.setVoiceSession(false);
+            ain.muteFor(ack.durationMs() + 1200L);
+        }
+        ack.play(this, new Runnable() {
+            @Override
+            public void run() {
+                onWakeAckDone();
+            }
+        });
+    }
+
+    private void onWakeAckDone() {
+        if (micMuted) {
+            return;
+        }
+        AudioInput ain = audio;
+        if (ain != null) {
+            ain.overrideMuteFor(60L);
+        }
+        enqueueCmd("{\"cmd\":\"wake_ack_done\"}");
+    }
+
     private void pauseMusicIfPlaying() {
         main.post(new Runnable() {
             @Override
@@ -1039,7 +1069,8 @@ public class SpeakerService extends Service {
             curState = json.optString("state", "");
             AudioInput a = audio;
             if (a != null) {
-                a.setVoiceSession(!"sleep".equals(curState) && curState.length() > 0);
+                // waked 阶段正在播报「我在」，保持待机音频模式避免切 IN_COMMUNICATION 打断或压哑应答音
+                a.setVoiceSession(!"sleep".equals(curState) && !"waked".equals(curState) && curState.length() > 0);
                 // 端侧 KWS 不再在 listening 时静音：聆听中命中由核心忽略，
                 // 但流保持连续，进入 thinking/speaking 后能立刻用于唤醒词打断。
                 a.setSpeaking(speaking || "speaking".equals(curState));
@@ -1061,15 +1092,10 @@ public class SpeakerService extends Service {
             if (micMuted) {
                 return;
             }
-            // 唤醒词打断：喊唤醒词让正在播报的音箱停下时，也给一声清晰的提示音，
-            // 否则用户只能听到 TTS 突然静音、没有任何「已唤醒」反馈。
+            // 唤醒词打断：喊唤醒词让正在播报的音箱停下时，先退出通话模式再播报「我在」，
+            // 播完后由 onWakeAckDone 通知核心正式进入聆听。
             if ("keyword".equals(json.optString("mode", ""))) {
-                WakeAck ack = WakeAck.get();
-                AudioInput ain = audio;
-                if (ain != null) {
-                    ain.muteFor(ack.durationMs() + 100L);
-                }
-                ack.play(this);
+                playWakeAckAndListen();
             }
             broadcastEvent(type, json.toString(), null);
             return;
@@ -1079,14 +1105,7 @@ public class SpeakerService extends Service {
                 return;
             }
             pauseMusicIfPlaying();
-            // 唤醒提示音：先给采集线程下静默窗口（防止提示音被自己的 VAD/ASR 当成人声），
-            // 再播放。窗口覆盖整段提示音 + 100ms 余量。
-            WakeAck ack = WakeAck.get();
-            AudioInput ain = audio;
-            if (ain != null) {
-                ain.muteFor(ack.durationMs() + 100L);
-            }
-            ack.play(this);
+            playWakeAckAndListen();
         }
         if ("xiaozhi_status".equals(type)) {
             String st = json.optString("state", "");

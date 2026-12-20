@@ -216,6 +216,14 @@ public final class AudioInput {
         }
     }
 
+    /**
+     * 精确覆写静默截止时间：「我在」真正播完时把兜底静默窗口收紧到尾音余量（如 60ms），
+     * 避免提前开麦录进自己，也避免硬等超时吞掉用户首字。
+     */
+    public void overrideMuteFor(long ms) {
+        muteUntilMs = android.os.SystemClock.elapsedRealtime() + Math.max(0L, ms);
+    }
+
     /** 挂上小智上行通路：同一帧 PCM 在 uplink 打开时也会被编码成 Opus 推给核心。 */
     public void setXiaozhi(XiaozhiAudio z) {
         xz = z;
