@@ -442,6 +442,11 @@ public final class LocalKws {
         }
     }
 
+    /** 采集链路切换或重开时标记重置流，避免把前后不同增益/有缺口的音频拼在一起。 */
+    public void resetStream() {
+        resetPending = true;
+    }
+
     /** 调试/测试用：临时只让外部喂帧（不打断音频线程的其它逻辑）。 */
     public void setPaused(boolean p) {
         paused = p;

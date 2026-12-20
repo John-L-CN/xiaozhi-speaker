@@ -195,7 +195,11 @@ public final class AudioInput {
     }
 
     private boolean desiredVoiceComm() {
-        return aecWanted && (voiceSession || mediaActive);
+        // 仅在对话会话（voiceSession）切入 VOICE_COMMUNICATION / MODE_IN_COMMUNICATION。
+        // 背景音乐（STREAM_MUSIC / USAGE_MEDIA）强切通话模式在多数 ROM 上拿不到音乐参考信号，
+        // 反而触发半双工回声抑制把人声压闷，导致放歌时更难唤醒；待机放歌改走干净的 VOICE_RECOGNITION
+        // 并归零残留增益防削波。
+        return aecWanted && voiceSession;
     }
 
     /**
@@ -256,6 +260,10 @@ public final class AudioInput {
         }
         boolean before = desiredVoiceComm();
         mediaActive = active;
+        if (active && !voiceSession) {
+            // 进入背景音乐播放时清掉此前说话残留的高增益，避免音乐漏音被放大削波淹没唤醒词
+            autoGain.resetGain();
+        }
         autoGain.setFrozen(speaking || active);
         if (want && before != desiredVoiceComm()) {
             reopenRequested = true;
@@ -295,8 +303,8 @@ public final class AudioInput {
                     }
                     rec = r;
                     // 待机只做唤醒，不挂 AEC 效果（部分 ROM 的软件 AEC 会削弱远场语音）；
-                    // 只有播放/对话开始需要压回声时才挂。
-                    aec = attachAec(r, openedSource[0], voiceSession || mediaActive);
+                    // 仅对话会话（voiceSession）需要压 TTS 回声时才挂。
+                    aec = attachAec(r, openedSource[0], voiceSession);
                     boolean halAec = useVoiceComm
                             && openedSource[0] == MediaRecorder.AudioSource.VOICE_COMMUNICATION;
                     boolean effectAec = aecEnabled(aec);
@@ -304,6 +312,8 @@ public final class AudioInput {
                     pathSummary = describePath(openedSource[0], halAec, effectAec);
                     Logs.i(TAG, "AudioRecord opened " + pathSummary
                             + " voiceComm=" + useVoiceComm + " aecEffect=" + effectAec);
+                    // 重开采集后重置 KWS 流，避免不同音源/增益曲线的帧硬拼接
+                    LocalKws.get().resetStream();
                     // startRecording 在状态不符时抛 IllegalStateException（getRecordingState 是 API 24+，不用）
                     r.startRecording();
                     active = true;
@@ -620,7 +630,8 @@ public final class AudioInput {
 
     /** 原地应用增益，short 乘法 + 饱和裁剪（不引入浮点分配）。 */
     private void applyGain(int n) {
-        float g = gain;
+        // 放音乐等待唤醒期间限制手动增益 <= 1.0，防止外放音乐被 ×2.2 放大顶到限幅膝部
+        float g = (mediaActive && !voiceSession) ? Math.min(gain, 1.0f) : gain;
         if (g <= 1.0001f && g >= 0.9999f) {
             return;
         }

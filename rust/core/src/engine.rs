@@ -53,6 +53,12 @@ const LISTEN_TIMEOUT_MS: u64 = 8000;
 const LISTEN_RMS_WINDOW: usize = 50;
 const STEADY_NOISE_MIN_FRAMES: usize = 40;
 const STEADY_NOISE_RANGE_DB: f32 = 4.5;
+/// 说完话后的底噪回落识别：观察窗口内整段都比「本轮人声峰值」低 >= 10 dB 且波动 < 8 dB，
+/// 判定为抬高的背景噪声（例如 AGC 尾段或切音源后的底噪），重标定底噪并保留已录语音尽快收尾。
+const POST_SPEECH_STEADY_RANGE_DB: f32 = 8.0;
+const POST_SPEECH_DROP_FROM_PEAK_DB: f32 = 10.0;
+/// 静音收尾防抖：说话确认后，偶发 < 80ms 的噪声尖峰不重置静音计时。
+const VOICE_DEBOUNCE_MS: u32 = 80;
 /// 打断后等播放器真正停下来的缓冲：这段时间的麦克风帧一律丢弃，
 /// 否则 AudioTrack 尾音会被 VAD 当成「用户说话」，上行一段噪声后卡在思考中。
 const BARGE_RESUME_GUARD_MS: u64 = 250;
@@ -249,6 +255,14 @@ pub struct AudioPath {
     voice_run_ms: u32,
     /// 聆听/追问中的近期帧 RMS（dBFS），用于识别并重新标定稳态环境噪声
     listen_rms: VecDeque<f32>,
+    /// 本轮已确认人声的峰值 RMS（dBFS），用于区分「仍在说话」和「说完后抬高的底噪」
+    listen_speech_peak_db: f32,
+    /// 上次 Java 上报的采集源名称（切换源时触发重新标定）
+    last_audio_source: String,
+    /// 切音源后的重标定倒计时帧数（仅在尚未确认开口时用于吸收过渡爆音和底噪跳变）
+    listen_reanchor_frames: u32,
+    listen_reanchor_sum_db: f32,
+    listen_reanchor_count: u32,
     listen_deadline: u64,
     pub followup_deadline: u64,
     followup_guard_until_ms: u64,
@@ -329,6 +343,11 @@ impl AudioPath {
             voice_idle_ms: 0,
             voice_run_ms: 0,
             listen_rms: VecDeque::new(),
+            listen_speech_peak_db: -90.0,
+            last_audio_source: String::new(),
+            listen_reanchor_frames: 0,
+            listen_reanchor_sum_db: 0.0,
+            listen_reanchor_count: 0,
             listen_deadline: 0,
             followup_deadline: 0,
             followup_guard_until_ms: 0,
@@ -494,6 +513,24 @@ impl AudioPath {
                         xz.send(XzCmd::ListenStart);
                     }
                 }
+                if self.listen_reanchor_frames > 0 {
+                    self.listen_reanchor_frames -= 1;
+                    self.listen_reanchor_sum_db += vf.rms_db;
+                    self.listen_reanchor_count += 1;
+                    self.voice_run_ms = 0;
+                    self.voice_idle_ms = 0;
+                    self.rec.clear();
+                    if self.listen_reanchor_frames == 0 && self.listen_reanchor_count > 0 {
+                        let avg = self.listen_reanchor_sum_db / self.listen_reanchor_count as f32;
+                        self.listen_ambient_db = avg;
+                        self.ambient_db = avg;
+                        self.ambient_ready = true;
+                        self.listen_reanchor_sum_db = 0.0;
+                        self.listen_reanchor_count = 0;
+                        self.listen_rms.clear();
+                    }
+                    return;
+                }
                 if self.absorb_steady_noise(vf.rms_db, shared) {
                     return;
                 }
@@ -512,7 +549,15 @@ impl AudioPath {
                     if self.voice_run_ms >= 160 {
                         self.had_speech = true;
                     }
-                    self.voice_idle_ms = 0;
+                    if self.voice_run_ms >= VOICE_DEBOUNCE_MS && vf.rms_db > self.listen_speech_peak_db {
+                        self.listen_speech_peak_db = vf.rms_db;
+                    }
+                    // 防抖：说完话后偶发 20~60ms 的噪声尖峰不重置静音收尾计时
+                    if self.voice_run_ms >= VOICE_DEBOUNCE_MS || !self.had_speech {
+                        self.voice_idle_ms = 0;
+                    } else {
+                        self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
+                    }
                 } else {
                     self.voice_run_ms = 0;
                     self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
@@ -558,6 +603,7 @@ impl AudioPath {
                         self.vad.noise_db()
                     };
                     self.listen_rms.clear();
+                    self.listen_speech_peak_db = -90.0;
                     if self.use_cloud_asr() {
                         if let Some(xz) = &self.xz {
                             xz.send(XzCmd::ListenStart);
@@ -575,7 +621,14 @@ impl AudioPath {
                     if self.voice_run_ms >= 160 {
                         self.had_speech = true;
                     }
-                    self.voice_idle_ms = 0;
+                    if self.voice_run_ms >= VOICE_DEBOUNCE_MS && vf.rms_db > self.listen_speech_peak_db {
+                        self.listen_speech_peak_db = vf.rms_db;
+                    }
+                    if self.voice_run_ms >= VOICE_DEBOUNCE_MS || !self.had_speech {
+                        self.voice_idle_ms = 0;
+                    } else {
+                        self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
+                    }
                 } else {
                     self.voice_run_ms = 0;
                     self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
@@ -666,24 +719,56 @@ impl AudioPath {
             sum += v;
         }
         let mean = sum / self.listen_rms.len() as f32;
-        if min <= self.listen_ambient_db + 6.0 || max - min >= STEADY_NOISE_RANGE_DB {
+        if min <= self.listen_ambient_db + 6.0 {
             return false;
         }
-        // 整段窗口都高于旧人声门槛且几乎没有起伏 → 环境底噪整体抬高
-        self.listen_ambient_db = mean;
-        self.ambient_db = mean;
-        self.ambient_ready = true;
-        self.ambient_loud_ms = 0;
-        self.voice_run_ms = 0;
-        self.voice_idle_ms = 0;
-        self.had_speech = false;
-        self.rec.clear();
-        self.listen_rms.clear();
-        shared.push_event(Event::Log {
-            level: "debug".into(),
-            msg: format!("聆听中检测到稳态环境噪声（{:.1} dBFS），已重新标定底噪", mean),
-        });
-        true
+        let range = max - min;
+        // 情况 1：整段窗口波动极小（< 4.5dB）且从开口到现在从未出现明显高出当前噪声底的人声峰值
+        // （含「尚未开口」及「刚切源就被稳态噪声误触发 had_speech」）→ 判定为纯稳态环境噪声，
+        // 重标定底噪并丢弃这段噪声。
+        let no_real_speech_peak = !self.had_speech
+            || (self.listen_speech_peak_db - mean < 6.0);
+        if range < STEADY_NOISE_RANGE_DB && no_real_speech_peak {
+            self.listen_ambient_db = mean;
+            self.ambient_db = mean;
+            self.ambient_ready = true;
+            self.ambient_loud_ms = 0;
+            self.voice_run_ms = 0;
+            self.voice_idle_ms = 0;
+            self.had_speech = false;
+            self.listen_speech_peak_db = -90.0;
+            self.rec.clear();
+            self.listen_rms.clear();
+            shared.push_event(Event::Log {
+                level: "debug".into(),
+                msg: format!("聆听中检测到稳态环境噪声（{:.1} dBFS），已重新标定底噪", mean),
+            });
+            return true;
+        }
+        // 情况 2：已确认说过话后，观察窗口明显低于本轮人声峰值（>= 10dB）且波动平缓（< 8dB），
+        // 说明用户已经说完，只是底噪被 AGC 或切音源抬高了。此时只重标定底噪并保留录音，
+        // 绝不清空 self.rec / self.had_speech，让静音计时正常收尾上传。
+        if self.had_speech
+            && range < POST_SPEECH_STEADY_RANGE_DB
+            && self.listen_speech_peak_db - max >= POST_SPEECH_DROP_FROM_PEAK_DB
+        {
+            let window_ms = (self.listen_rms.len() as u32) * 20;
+            self.listen_ambient_db = mean;
+            self.ambient_db = mean;
+            self.ambient_ready = true;
+            self.ambient_loud_ms = 0;
+            self.voice_run_ms = 0;
+            self.voice_idle_ms = self.voice_idle_ms.max(window_ms);
+            self.listen_rms.clear();
+            shared.push_event(Event::Log {
+                level: "debug".into(),
+                msg: format!(
+                    "说完后检测到抬高底噪（{:.1} dBFS，较人声峰值 {:.1} dBFS 低），已重标定底噪并保留录音收尾",
+                    mean, self.listen_speech_peak_db
+                ),
+            });
+        }
+        false
     }
 
     fn track_ambient(&mut self, rms_db: f32, alpha: f32) {
@@ -906,6 +991,10 @@ impl AudioPath {
         self.voice_idle_ms = 0;
         self.voice_run_ms = 0;
         self.listen_rms.clear();
+        self.listen_speech_peak_db = -90.0;
+        self.listen_reanchor_frames = 0;
+        self.listen_reanchor_sum_db = 0.0;
+        self.listen_reanchor_count = 0;
         self.listen_ambient_db = if self.ambient_ready { self.ambient_db } else { self.vad.noise_db() };
         self.server_ended_turn = false;
         self.end_after_playback = false;
@@ -2671,13 +2760,27 @@ impl Engine {
                 // HAL AEC 或 AcousticEchoCanceler 已成功 enable，不依赖 isAvailable() 猜测。
                 let aec = v.get("aec").and_then(|x| x.as_bool()).unwrap_or(false);
                 let source = v.get("source").and_then(|x| x.as_str()).unwrap_or("");
-                let changed = {
+                let (changed, src_changed) = {
                     let mut a = self.audio.lock().unwrap();
                     let old = a.aec_path;
                     a.aec_path = aec;
-                    old != aec
+                    let sc = !source.is_empty() && !a.last_audio_source.is_empty() && a.last_audio_source != source;
+                    if !source.is_empty() {
+                        a.last_audio_source = source.to_string();
+                    }
+                    // 聆听中且尚未确认开口时发生采集源切换（如 VOICE_RECOGNITION -> VOICE_COMMUNICATION）：
+                    // 吸收前 10 帧（200ms）过渡爆音并重标定新源的真实底噪。
+                    if sc && matches!(a.state, State::Waked | State::Listening | State::Followup) && !a.had_speech {
+                        a.listen_reanchor_frames = 10;
+                        a.listen_reanchor_sum_db = 0.0;
+                        a.listen_reanchor_count = 0;
+                        a.listen_rms.clear();
+                        a.voice_run_ms = 0;
+                        a.voice_idle_ms = 0;
+                    }
+                    (old != aec, sc)
                 };
-                if changed {
+                if changed || src_changed {
                     let msg = format!(
                         "采集链路更新：source={} aec={}",
                         if source.is_empty() { "unknown" } else { source },
@@ -3346,6 +3449,111 @@ mod barge_tests {
             "应交给 Rust 识别线程走豆包 ASR"
         );
         assert!(a.pending_utterance.is_none(), "不应走 sherpa 端侧回调路径");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn post_speech_elevated_noise_finishes_utterance_without_clearing() {
+        let mut a = endpoint_audio_path("post-speech-noise");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        let mut now = 1000u64;
+        // 待机底噪 -55 dBFS
+        for _ in 0..40 {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        a.begin_listen(&shared, now, true, 0);
+        now += 20;
+        // 用户正常说话 600ms（峰值 -20 dBFS）
+        for i in 0..30 {
+            a.on_frame(&speech_frame(i), now, &shared, &tx);
+            now += 20;
+        }
+        assert!(a.had_speech);
+        // 说完话后底噪整体抬高到 -42..-37 dBFS（旧算法会认为一直 > -49 而卡死到 60s）
+        for i in 0..120 {
+            let db = if i % 3 == 0 { -37.0 } else { -42.0 };
+            a.on_frame(&frame(db), now, &shared, &tx);
+            now += 20;
+            if a.state == State::Thinking {
+                break;
+            }
+        }
+        assert_eq!(a.state, State::Thinking, "说完话后的抬高底噪应在数秒内收尾，不应卡死到 60s");
+        assert!(
+            matches!(rx.try_recv(), Ok(Job::Utterance(pcm)) if pcm.len() >= 30 * FRAME),
+            "必须保留用户刚才说的话并送去识别"
+        );
+    }
+
+    #[test]
+    fn brief_noise_spike_does_not_reset_end_silence() {
+        let mut a = endpoint_audio_path("spike-debounce");
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        let mut now = 1000u64;
+        for _ in 0..40 {
+            a.on_frame(&frame(-55.0), now, &shared, &tx);
+            now += 20;
+        }
+        a.begin_listen(&shared, now, true, 0);
+        now += 20;
+        for _ in 0..20 {
+            a.on_frame(&frame(-20.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert!(a.had_speech);
+        // 静音中每隔 0.5s 夹杂 40ms（2 帧）短暂噪声尖峰，不应重置静音收尾计时
+        for i in 0..85 {
+            let db = if i == 25 || i == 26 || i == 50 || i == 51 { -30.0 } else { -55.0 };
+            a.on_frame(&frame(db), now, &shared, &tx);
+            now += 20;
+            if a.state == State::Thinking {
+                break;
+            }
+        }
+        assert_eq!(a.state, State::Thinking, "偶发 40ms 噪声尖峰不应阻止静音收尾");
+    }
+
+    #[test]
+    fn audio_source_switch_recalibrates_ambient_without_60s_hang() {
+        let mut cfg = Config::default();
+        cfg.wake.enabled = false;
+        cfg.xiaozhi.enabled = false;
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xz-src-switch-test-{}", n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::new(cfg, dir.clone());
+        e.start();
+        let _ = e.request(r#"{"cmd":"audio_path","aec":false,"source":"VOICE_RECOGNITION"}"#);
+        let shared = e.shared.clone();
+        let (tx, _rx) = channel();
+        let mut now = 1000u64;
+        {
+            let mut a = e.audio.lock().unwrap();
+            for _ in 0..30 {
+                a.on_frame(&frame(-58.0), now, &shared, &tx);
+                now += 20;
+            }
+            a.begin_listen(&shared, now, true, 0);
+        }
+        // 切换到 VOICE_COMMUNICATION，底噪跳到 -40 dBFS
+        let _ = e.request(r#"{"cmd":"audio_path","aec":true,"source":"VOICE_COMMUNICATION"}"#);
+        {
+            let mut a = e.audio.lock().unwrap();
+            for _ in 0..15 {
+                a.on_frame(&frame(-40.0), now, &shared, &tx);
+                now += 20;
+            }
+            assert!(!a.had_speech, "切源过渡期不应误判为开口");
+            assert!(
+                (a.listen_ambient_db - (-40.0)).abs() < 1.5,
+                "应已重标定到新源底噪 -40 dBFS，实测={}",
+                a.listen_ambient_db
+            );
+        }
+        e.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
 }
