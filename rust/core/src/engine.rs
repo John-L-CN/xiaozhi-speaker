@@ -57,8 +57,18 @@ const STEADY_NOISE_RANGE_DB: f32 = 4.5;
 /// 判定为抬高的背景噪声（例如 AGC 尾段或切音源后的底噪），重标定底噪并保留已录语音尽快收尾。
 const POST_SPEECH_STEADY_RANGE_DB: f32 = 8.0;
 const POST_SPEECH_DROP_FROM_PEAK_DB: f32 = 10.0;
-/// 静音收尾防抖：说话确认后，偶发 < 80ms 的噪声尖峰不重置静音计时。
-const VOICE_DEBOUNCE_MS: u32 = 80;
+/// 聆听期底噪余量（dB）：比默认 6dB 略宽，减少轻微环境噪声误判为人声。
+const NOISE_MARGIN_DB: f32 = 7.0;
+/// 相对人声门限：确认开口后，比本轮平滑人声电平低 >= 14dB 的帧视为环境噪声而非继续说话。
+const SPEECH_REL_DROP_DB: f32 = 14.0;
+/// 静音收尾防抖：说话确认后，偶发 < 120ms 的噪声尖峰不重置静音计时。
+const VOICE_DEBOUNCE_MS: u32 = 120;
+/// 滚动 2s 窗口（100 帧）用第 20 百分位（p20）追踪真实环境底噪。
+const LISTEN_FLOOR_WINDOW: usize = 100;
+/// 滚动 2.5s 静默占比兜底：若最近 2.5s 内 >= 80% 为非人声且 >= 1.6s 没有持续 >= 200ms 开口，
+/// 即使中间夹杂偶发噪声尖峰也收尾结束聆听。
+const QUIET_WINDOW_FRAMES: usize = 125;
+const QUIET_WINDOW_RATIO: f32 = 0.80;
 /// 打断后等播放器真正停下来的缓冲：这段时间的麦克风帧一律丢弃，
 /// 否则 AudioTrack 尾音会被 VAD 当成「用户说话」，上行一段噪声后卡在思考中。
 const BARGE_RESUME_GUARD_MS: u64 = 250;
@@ -257,6 +267,16 @@ pub struct AudioPath {
     listen_rms: VecDeque<f32>,
     /// 本轮已确认人声的峰值 RMS（dBFS），用于区分「仍在说话」和「说完后抬高的底噪」
     listen_speech_peak_db: f32,
+    /// 本轮平滑人声电平（抗单帧爆音），用于双门限相对人声收尾判定
+    listen_speech_ref_db: f32,
+    /// 滚动 2s RMS 窗口（p20 动态底噪追踪）
+    listen_floor_win: VecDeque<f32>,
+    /// 滚动 2.5s 是否有声历史（抗周期性短噪声的静默占比兜底）
+    listen_voiced_hist: VecDeque<bool>,
+    /// 距上次持续 >= 200ms 人声的毫秒数
+    ms_since_sustained_speech: u32,
+    /// 上次打印聆听诊断日志的 elapsed_ms（每 5s 一条，便于现场排障）
+    last_listen_diag_ms: u32,
     /// 上次 Java 上报的采集源名称（切换源时触发重新标定）
     last_audio_source: String,
     /// 切音源后的重标定倒计时帧数（仅在尚未确认开口时用于吸收过渡爆音和底噪跳变）
@@ -344,6 +364,11 @@ impl AudioPath {
             voice_run_ms: 0,
             listen_rms: VecDeque::new(),
             listen_speech_peak_db: -90.0,
+            listen_speech_ref_db: -90.0,
+            listen_floor_win: VecDeque::new(),
+            listen_voiced_hist: VecDeque::new(),
+            ms_since_sustained_speech: 0,
+            last_listen_diag_ms: 0,
             last_audio_source: String::new(),
             listen_reanchor_frames: 0,
             listen_reanchor_sum_db: 0.0,
@@ -538,33 +563,27 @@ impl AudioPath {
                     self.flush_preroll();
                 }
                 self.rec.extend_from_slice(frame);
-                // 用自己标定的环境底噪判断「真人开口」，不再依赖可能被冻结的 VAD 噪声底；
-                // 噪声帧不让 had_speech 置真，否则 8s 无语音超时永远不会触发、噪声录满 12s 上送。
-                let voiced = self.ambient_ready && vf.rms_db > self.listen_ambient_db + 6.0;
                 let frame_ms = (frame.len() * 1000 / SR as usize).max(1) as u32;
-                if voiced {
-                    self.voice_run_ms = self.voice_run_ms.saturating_add(frame_ms);
-                    // 连续开口够久才确认是真人说话：AudioRecord 从 MIC 切 VOICE_COMMUNICATION
-                    // 的瞬间常有一两帧爆音，单帧过门槛会把整轮聆听污染成「用户说过话」。
-                    if self.voice_run_ms >= 160 {
-                        self.had_speech = true;
-                    }
-                    if self.voice_run_ms >= VOICE_DEBOUNCE_MS && vf.rms_db > self.listen_speech_peak_db {
-                        self.listen_speech_peak_db = vf.rms_db;
-                    }
-                    // 防抖：说完话后偶发 20~60ms 的噪声尖峰不重置静音收尾计时
-                    if self.voice_run_ms >= VOICE_DEBOUNCE_MS || !self.had_speech {
-                        self.voice_idle_ms = 0;
-                    } else {
-                        self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
-                    }
-                } else {
-                    self.voice_run_ms = 0;
-                    self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
-                }
+                let (voiced, thr_db) = self.eval_listen_frame(vf.rms_db, frame_ms);
                 let elapsed_ms = (self.rec.len() * 1000 / SR as usize) as u32;
+                let quiet_ratio = self.listen_quiet_ratio();
+                if self.had_speech && elapsed_ms >= self.last_listen_diag_ms.saturating_add(5000) {
+                    self.last_listen_diag_ms = elapsed_ms;
+                    shared.push_event(Event::Log {
+                        level: "info".into(),
+                        msg: format!(
+                            "聆听持续中：elapsed={}ms rms={:.1}dB ambient={:.1}dB thr={:.1}dB ref={:.1}dB idle={}ms quiet={:.0}%",
+                            elapsed_ms, vf.rms_db, self.listen_ambient_db, thr_db, self.listen_speech_ref_db,
+                            self.voice_idle_ms, quiet_ratio * 100.0
+                        ),
+                    });
+                }
+                let end_by_quiet_ratio = self.had_speech
+                    && self.listen_voiced_hist.len() >= QUIET_WINDOW_FRAMES
+                    && quiet_ratio >= QUIET_WINDOW_RATIO
+                    && self.ms_since_sustained_speech >= END_SILENCE_MS;
                 let end_by_silence = self.had_speech
-                    && self.voice_idle_ms >= END_SILENCE_MS
+                    && (self.voice_idle_ms >= END_SILENCE_MS || end_by_quiet_ratio)
                     && elapsed_ms > 500;
                 if end_by_silence || elapsed_ms >= MAX_UTTERANCE_MS {
                     self.finalize_utterance(shared, tx, now);
@@ -604,6 +623,11 @@ impl AudioPath {
                     };
                     self.listen_rms.clear();
                     self.listen_speech_peak_db = -90.0;
+                    self.listen_speech_ref_db = -90.0;
+                    self.listen_floor_win.clear();
+                    self.listen_voiced_hist.clear();
+                    self.ms_since_sustained_speech = 0;
+                    self.last_listen_diag_ms = 0;
                     if self.use_cloud_asr() {
                         if let Some(xz) = &self.xz {
                             xz.send(XzCmd::ListenStart);
@@ -614,25 +638,8 @@ impl AudioPath {
                     return;
                 }
                 self.rec.extend_from_slice(frame);
-                let voiced = self.ambient_ready && vf.rms_db > self.listen_ambient_db + 6.0;
                 let frame_ms = (frame.len() * 1000 / SR as usize).max(1) as u32;
-                if voiced {
-                    self.voice_run_ms = self.voice_run_ms.saturating_add(frame_ms);
-                    if self.voice_run_ms >= 160 {
-                        self.had_speech = true;
-                    }
-                    if self.voice_run_ms >= VOICE_DEBOUNCE_MS && vf.rms_db > self.listen_speech_peak_db {
-                        self.listen_speech_peak_db = vf.rms_db;
-                    }
-                    if self.voice_run_ms >= VOICE_DEBOUNCE_MS || !self.had_speech {
-                        self.voice_idle_ms = 0;
-                    } else {
-                        self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
-                    }
-                } else {
-                    self.voice_run_ms = 0;
-                    self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
-                }
+                let (_voiced, _thr_db) = self.eval_listen_frame(vf.rms_db, frame_ms);
                 if self.had_speech {
                     // 确认用户开口后切到 Listening（STT 只在该状态被接受），
                     // 录音缓存与上行都不重置，句首已经完整保留。
@@ -641,7 +648,11 @@ impl AudioPath {
                         self.set_state(shared, State::Listening);
                     }
                     let elapsed_ms = (self.rec.len() * 1000 / SR as usize) as u32;
-                    let end_by_silence = self.voice_idle_ms >= END_SILENCE_MS && elapsed_ms > 500;
+                    let end_by_quiet_ratio = self.listen_voiced_hist.len() >= QUIET_WINDOW_FRAMES
+                        && self.listen_quiet_ratio() >= QUIET_WINDOW_RATIO
+                        && self.ms_since_sustained_speech >= END_SILENCE_MS;
+                    let end_by_silence = (self.voice_idle_ms >= END_SILENCE_MS || end_by_quiet_ratio)
+                        && elapsed_ms > 500;
                     if end_by_silence {
                         self.finalize_utterance(shared, tx, now);
                     }
@@ -689,6 +700,100 @@ impl AudioPath {
                 }
             }
         }
+    }
+
+    /// 聆听/追问单帧语音与静音判定（双门限 + 滚动 p20 底噪 + 静默占比历史）。
+    fn eval_listen_frame(&mut self, rms_db: f32, frame_ms: u32) -> (bool, f32) {
+        self.track_listen_floor(rms_db);
+        let noise_thr = self.listen_ambient_db + NOISE_MARGIN_DB;
+        let rel_thr = if self.had_speech && self.listen_speech_ref_db > -80.0 {
+            self.listen_speech_ref_db - SPEECH_REL_DROP_DB
+        } else {
+            -120.0
+        };
+        let thr_db = noise_thr.max(rel_thr);
+        let voiced = self.ambient_ready && rms_db > thr_db;
+        if voiced {
+            self.voice_run_ms = self.voice_run_ms.saturating_add(frame_ms);
+            if self.voice_run_ms >= 160 {
+                self.had_speech = true;
+            }
+            if self.voice_run_ms >= 80 && rms_db > self.listen_speech_peak_db {
+                self.listen_speech_peak_db = rms_db;
+            }
+            if self.voice_run_ms >= 160 {
+                if self.listen_speech_ref_db <= -80.0 {
+                    self.listen_speech_ref_db = rms_db;
+                } else if rms_db > self.listen_speech_ref_db {
+                    // 限幅上升（<= +4dB/帧），防止单次关门/拍桌把相对门限顶高
+                    let capped = rms_db.min(self.listen_speech_ref_db + 4.0);
+                    self.listen_speech_ref_db += 0.25 * (capped - self.listen_speech_ref_db);
+                } else {
+                    self.listen_speech_ref_db += 0.02 * (rms_db - self.listen_speech_ref_db);
+                }
+            }
+            if self.voice_run_ms >= 200 {
+                self.ms_since_sustained_speech = 0;
+            } else {
+                self.ms_since_sustained_speech = self.ms_since_sustained_speech.saturating_add(frame_ms);
+            }
+            // 防抖：说完话后偶发 < 120ms 的噪声尖峰不重置静音收尾计时
+            if self.voice_run_ms >= VOICE_DEBOUNCE_MS || !self.had_speech {
+                self.voice_idle_ms = 0;
+            } else {
+                self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
+            }
+        } else {
+            self.voice_run_ms = 0;
+            self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
+            self.ms_since_sustained_speech = self.ms_since_sustained_speech.saturating_add(frame_ms);
+        }
+        if self.listen_voiced_hist.len() >= QUIET_WINDOW_FRAMES {
+            self.listen_voiced_hist.pop_front();
+        }
+        self.listen_voiced_hist.push_back(voiced);
+        (voiced, thr_db)
+    }
+
+    /// 用滚动 2s 窗口的第 20 百分位（p20）追踪真实底噪：
+    /// 变安静时快速向下跟随；变吵时仅当 p20 仍比本轮人声低 >= 10dB 才缓慢上调，
+    /// 避免连续长句把自己吞掉，同时能在嘈杂房间里自动抬高门限摆脱 60s 卡死。
+    fn track_listen_floor(&mut self, rms_db: f32) {
+        if self.listen_floor_win.len() >= LISTEN_FLOOR_WINDOW {
+            self.listen_floor_win.pop_front();
+        }
+        self.listen_floor_win.push_back(rms_db);
+        if self.listen_floor_win.len() < 40 || self.listen_floor_win.len() % 10 != 0 {
+            return;
+        }
+        let mut sorted: Vec<f32> = self.listen_floor_win.iter().copied().collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = sorted.len() / 5; // 20th percentile
+        let p20 = sorted[idx];
+        if !self.ambient_ready {
+            self.listen_ambient_db = p20;
+            self.ambient_db = p20;
+            self.ambient_ready = true;
+            return;
+        }
+        if p20 < self.listen_ambient_db {
+            self.listen_ambient_db += 0.25 * (p20 - self.listen_ambient_db);
+            self.ambient_db = self.listen_ambient_db;
+        } else if self.had_speech
+            && self.listen_speech_ref_db > -80.0
+            && self.listen_speech_ref_db - p20 >= 10.0
+        {
+            self.listen_ambient_db += 0.18 * (p20 - self.listen_ambient_db);
+            self.ambient_db = self.listen_ambient_db;
+        }
+    }
+
+    fn listen_quiet_ratio(&self) -> f32 {
+        if self.listen_voiced_hist.is_empty() {
+            return 0.0;
+        }
+        let quiet = self.listen_voiced_hist.iter().filter(|&&v| !v).count();
+        quiet as f32 / self.listen_voiced_hist.len() as f32
     }
 
     /// 聆听/追问时识别「稳态抬高的环境噪声」并重新标定底噪。
@@ -992,6 +1097,11 @@ impl AudioPath {
         self.voice_run_ms = 0;
         self.listen_rms.clear();
         self.listen_speech_peak_db = -90.0;
+        self.listen_speech_ref_db = -90.0;
+        self.listen_floor_win.clear();
+        self.listen_voiced_hist.clear();
+        self.ms_since_sustained_speech = 0;
+        self.last_listen_diag_ms = 0;
         self.listen_reanchor_frames = 0;
         self.listen_reanchor_sum_db = 0.0;
         self.listen_reanchor_count = 0;
@@ -3547,13 +3657,78 @@ mod barge_tests {
                 now += 20;
             }
             assert!(!a.had_speech, "切源过渡期不应误判为开口");
-            assert!(
-                (a.listen_ambient_db - (-40.0)).abs() < 1.5,
-                "应已重标定到新源底噪 -40 dBFS，实测={}",
-                a.listen_ambient_db
-            );
+        assert!(
+            (a.listen_ambient_db - (-40.0)).abs() < 1.5,
+            "应已重标定到新源底噪 -40 dBFS，实测={}",
+            a.listen_ambient_db
+        );
         }
         e.stop();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn noisy_room_fluctuating_after_speech_finishes_utterance() {
+        let mut a = endpoint_audio_path("noisy-fluct");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        let mut now = 1000u64;
+        // 待机略微安静的瞬间：-48 dBFS
+        for _ in 0..40 {
+            a.on_frame(&frame(-48.0), now, &shared, &tx);
+            now += 20;
+        }
+        a.begin_listen(&shared, now, true, 0);
+        now += 20;
+        // 用户正常说话 800ms（-20..-26 dBFS）
+        for i in 0..40 {
+            a.on_frame(&speech_frame(i), now, &shared, &tx);
+            now += 20;
+        }
+        assert!(a.had_speech);
+        // 说完话后房间有明显波动噪音（-44..-34 dBFS，波动 10dB），旧算法会一直卡到 60s
+        let pattern = [-44.0, -42.0, -39.0, -36.0, -34.0, -38.0, -41.0, -43.0];
+        for i in 0..250 {
+            let db = pattern[i % pattern.len()];
+            a.on_frame(&frame(db), now, &shared, &tx);
+            now += 20;
+            if a.state == State::Thinking {
+                break;
+            }
+        }
+        assert_eq!(a.state, State::Thinking, "波动环境噪声下说完话也应在数秒内收尾");
+        assert!(
+            matches!(rx.try_recv(), Ok(Job::Utterance(pcm)) if pcm.len() >= 40 * FRAME),
+            "必须保留用户语音并送去识别"
+        );
+    }
+
+    #[test]
+    fn noisy_room_with_periodic_100ms_spikes_finishes_utterance() {
+        let mut a = endpoint_audio_path("noisy-spikes");
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        let mut now = 1000u64;
+        for _ in 0..40 {
+            a.on_frame(&frame(-50.0), now, &shared, &tx);
+            now += 20;
+        }
+        a.begin_listen(&shared, now, true, 0);
+        now += 20;
+        for i in 0..30 {
+            a.on_frame(&speech_frame(i), now, &shared, &tx);
+            now += 20;
+        }
+        assert!(a.had_speech);
+        // 每 1.0s（50 帧）出现一次 100ms（5 帧）突发噪声到 -30 dBFS（足以击败旧 80ms 防抖）
+        for i in 0..200 {
+            let db = if (i % 50) >= 20 && (i % 50) < 25 { -30.0 } else { -45.0 };
+            a.on_frame(&frame(db), now, &shared, &tx);
+            now += 20;
+            if a.state == State::Thinking {
+                break;
+            }
+        }
+        assert_eq!(a.state, State::Thinking, "周期性 100ms 噪声尖峰不应无限拖住聆听");
     }
 }

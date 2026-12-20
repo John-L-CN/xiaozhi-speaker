@@ -16,8 +16,10 @@ public final class AutoGain {
     private static final float RISE_STEP_DB = 1.5f;
     private static final float FALL_STEP_DB = 3.0f;
     private static final float PEAK_CEILING_DB = -3f;
-    private static final float NOISE_RISE_DB = 0.02f;
-    private static final float SPEECH_MARGIN_DB = 6f;
+    /** 噪声底向上跟随速度（约 3 dB/s）：嘈杂房间能更快收敛，减少误把背景噪当轻声语音放大。 */
+    private static final float NOISE_RISE_DB = 0.06f;
+    /** 疑似人声相对噪声底的余量：9 dB 抑制 6~8 dB 的室内噪声起伏触发 AGC 泵浦。 */
+    private static final float SPEECH_MARGIN_DB = 9f;
     private static final float NOISE_INIT_DB = -50f;
     private static final float SOFT_KNEE = 0.85f;
     /** 连续静音超过 15 帧（~300ms）后缓慢回落增益，防止说完话底噪被永久抬高卡死 VAD。 */
