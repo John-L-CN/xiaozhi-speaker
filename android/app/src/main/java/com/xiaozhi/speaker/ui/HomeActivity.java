@@ -23,6 +23,7 @@ import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
@@ -173,6 +174,7 @@ public class HomeActivity extends Activity {
     private HomeChrome chrome;
     private ApplePlayerCard applePlayer;
     private SiriEffectOverlay siriOverlay;
+    private GestureHudView gestureHud;
 
     private FrameLayout overlay;
     private View guideCard;
@@ -190,6 +192,12 @@ public class HomeActivity extends Activity {
     private TextView permWebHint;
 
     private GestureDetector gestures;
+    private ScreenSwipeGesture swipeGesture;
+    private float dragStartBrightness = 0.85f;
+    private float dragLastBrightness = 0.85f;
+    private int dragStartVolume;
+    private int dragMaxVolume = 15;
+    private int dragLastVolume = -1;
     private ToneGenerator tone;
     private boolean hasWeather;
     private boolean chromeShown = true;
@@ -322,7 +330,35 @@ public class HomeActivity extends Activity {
         int w = dm.widthPixels;
         int compact = (w < Ui.dp(500) || dm.heightPixels < Ui.dp(460)) ? 1 : 0;
 
-        root = new FrameLayout(this);
+        root = new FrameLayout(this) {
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent ev) {
+                resetScreenTimer();
+                if (swipeGesture != null && swipeGesture.onInterceptTouchEvent(ev, getWidth(), getHeight())) {
+                    cancelTapGestureDetector(ev);
+                    return true;
+                }
+                return super.onInterceptTouchEvent(ev);
+            }
+
+            @Override
+            public boolean onTouchEvent(MotionEvent ev) {
+                resetScreenTimer();
+                if (swipeGesture != null) {
+                    boolean wasDragging = swipeGesture.isDragging();
+                    if (swipeGesture.onTouchEvent(ev, getWidth(), getHeight())) {
+                        if (!wasDragging) {
+                            cancelTapGestureDetector(ev);
+                        }
+                        return true;
+                    }
+                }
+                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN && !chromeShown) {
+                    setChromeVisible(true);
+                }
+                return gestures != null ? gestures.onTouchEvent(ev) : super.onTouchEvent(ev);
+            }
+        };
         root.setBackgroundColor(Theme.BG);
         setContentView(root);
 
@@ -417,6 +453,14 @@ public class HomeActivity extends Activity {
         // 4) Siri 语音动效层（非拦截触摸，待机零耗时）
         siriOverlay = new SiriEffectOverlay(this);
         root.addView(siriOverlay, match());
+
+        // 5) 亮度/音量手势调节浮动胶囊 HUD（非拦截触摸，拖动时展示）
+        gestureHud = new GestureHudView(this);
+        FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        hudLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        hudLp.topMargin = Ui.dp(56f);
+        root.addView(gestureHud, hudLp);
 
         buildOverlay(w);
         updateStageLayout(true);
@@ -735,14 +779,73 @@ public class HomeActivity extends Activity {
                 return true;
             }
         });
-        root.setOnTouchListener(new View.OnTouchListener() {
+        int touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        swipeGesture = new ScreenSwipeGesture(touchSlop, new ScreenSwipeGesture.Callback() {
             @Override
-            public boolean onTouch(View v, MotionEvent e) {
-                resetScreenTimer();
-                if (e.getActionMasked() == MotionEvent.ACTION_DOWN && !chromeShown) {
-                    setChromeVisible(true);
+            public boolean isGestureEnabled() {
+                return overlay == null || overlay.getVisibility() != View.VISIBLE;
+            }
+
+            @Override
+            public void onDragStart(int zone) {
+                if (zone == ScreenSwipeGesture.ZONE_BRIGHTNESS) {
+                    float winB = getWindow().getAttributes().screenBrightness;
+                    dragStartBrightness = winB > 0f ? winB : DeviceControl.configuredBrightness(HomeActivity.this);
+                    dragLastBrightness = dragStartBrightness;
+                    if (gestureHud != null) {
+                        gestureHud.showValue(zone, dragStartBrightness, Math.round(dragStartBrightness * 100f));
+                    }
+                } else if (zone == ScreenSwipeGesture.ZONE_VOLUME) {
+                    AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                    if (am != null) {
+                        dragMaxVolume = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                        dragStartVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                        dragLastVolume = dragStartVolume;
+                        float ratio = dragStartVolume / (float) dragMaxVolume;
+                        if (gestureHud != null) {
+                            gestureHud.showValue(zone, ratio, Math.round(ratio * 100f));
+                        }
+                    }
                 }
-                return gestures.onTouchEvent(e);
+            }
+
+            @Override
+            public void onDragMove(int zone, float deltaY, int height) {
+                if (zone == ScreenSwipeGesture.ZONE_BRIGHTNESS) {
+                    float b = ScreenSwipeGesture.computeBrightness(dragStartBrightness, deltaY, height);
+                    dragLastBrightness = b;
+                    applyWindowBrightnessValue(b);
+                    if (gestureHud != null) {
+                        gestureHud.showValue(zone, b, Math.round(b * 100f));
+                    }
+                } else if (zone == ScreenSwipeGesture.ZONE_VOLUME) {
+                    AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                    if (am == null) {
+                        return;
+                    }
+                    int vol = ScreenSwipeGesture.computeVolume(dragStartVolume, dragMaxVolume, deltaY, height);
+                    if (vol != dragLastVolume) {
+                        dragLastVolume = vol;
+                        try {
+                            am.setStreamVolume(AudioManager.STREAM_MUSIC, vol, 0);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    float ratio = vol / (float) dragMaxVolume;
+                    if (gestureHud != null) {
+                        gestureHud.showValue(zone, ratio, Math.round(ratio * 100f));
+                    }
+                }
+            }
+
+            @Override
+            public void onDragEnd(int zone) {
+                if (zone == ScreenSwipeGesture.ZONE_BRIGHTNESS) {
+                    DeviceControl.setBrightness(HomeActivity.this, Math.round(dragLastBrightness * 100f));
+                }
+                if (gestureHud != null) {
+                    gestureHud.scheduleHide();
+                }
             }
         });
 
@@ -1359,9 +1462,23 @@ public class HomeActivity extends Activity {
                 o.optString("desc", ""));
     }
 
+    /** 取消单击/双击检测器，避免左右滑动手势结束后误触发单击或双击。 */
+    private void cancelTapGestureDetector(MotionEvent source) {
+        if (gestures == null || source == null) {
+            return;
+        }
+        MotionEvent cancel = MotionEvent.obtain(source);
+        cancel.setAction(MotionEvent.ACTION_CANCEL);
+        gestures.onTouchEvent(cancel);
+        cancel.recycle();
+    }
+
     /** 把 ui.brightness 应用到当前窗口。 */
     private void applyWindowBrightness() {
-        float b = DeviceControl.configuredBrightness(this);
+        applyWindowBrightnessValue(DeviceControl.configuredBrightness(this));
+    }
+
+    private void applyWindowBrightnessValue(float b) {
         try {
             WindowManager.LayoutParams lp = getWindow().getAttributes();
             lp.screenBrightness = Math.max(0.01f, Math.min(1f, b));
@@ -1431,6 +1548,9 @@ public class HomeActivity extends Activity {
         }
         if (webHint != null) {
             webHint.setTextColor(Theme.TEXT_FAINT);
+        }
+        if (gestureHud != null) {
+            gestureHud.applyTheme();
         }
         rebuildOverlayForTheme();
         applyConfig();
@@ -1504,6 +1624,9 @@ public class HomeActivity extends Activity {
         syncUiJankMonitor(false);
         if (siriOverlay != null) {
             siriOverlay.pause();
+        }
+        if (gestureHud != null) {
+            gestureHud.hideImmediate();
         }
         album.pause();
     }
