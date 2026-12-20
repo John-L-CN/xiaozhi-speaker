@@ -108,7 +108,7 @@ fn enroll_wake_and_finish_utterance() {
         ev.iter().map(|e| e.to_json()).collect::<Vec<_>>()
     );
 
-    // 3) 说唤醒词 → 应该命中并进入 listening
+    // 3) 说唤醒词 → 应该命中并先进入 waked（「我在」播完后再进入 listening）
     push(&mut engine, &word);
     sleep(Duration::from_millis(50));
     let ev = drain(&mut engine);
@@ -118,8 +118,20 @@ fn enroll_wake_and_finish_utterance() {
         ev.iter().map(|e| e.to_json()).collect::<Vec<_>>()
     );
     assert!(
+        ev.iter().any(|e| matches!(e, Event::State { state, .. } if state == "waked")),
+        "唤醒后应先进入 waked 播报「我在」"
+    );
+    assert!(
+        !ev.iter().any(|e| matches!(e, Event::State { state, .. } if state == "listening")),
+        "未收到 wake_ack_done 前不应提前进入 listening"
+    );
+    let r = engine.request(r#"{"cmd":"wake_ack_done"}"#);
+    assert!(r.contains("\"state\":\"listening\""), "wake_ack_done: {}", r);
+    sleep(Duration::from_millis(50));
+    let ev = drain(&mut engine);
+    assert!(
         ev.iter().any(|e| matches!(e, Event::State { state, .. } if state == "listening")),
-        "唤醒后应进入 listening"
+        "「我在」播完后应进入 listening"
     );
 
     // 4) 说一句话再静音 → 应进入 thinking 并因未配置 ASR 报错
