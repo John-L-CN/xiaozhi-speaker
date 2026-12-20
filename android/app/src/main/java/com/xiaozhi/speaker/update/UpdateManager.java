@@ -1,6 +1,7 @@
 package com.xiaozhi.speaker.update;
 
 import android.annotation.TargetApi;
+import android.app.Activity;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
@@ -55,6 +56,7 @@ public final class UpdateManager {
     private static final String KEY_LAST_MIRROR = "last_mirror";
     private static final String KEY_INFO = "pending_info";
     private static final String KEY_FILE = "pending_file";
+    private static final String KEY_PENDING_INSTALL_PERM = "pending_install_perm";
     private static final String APK_MIME = "application/vnd.android.package-archive";
     private static final int MAX_API_BYTES = 2 * 1024 * 1024;
     private static final long RETRY_INTERVAL_MS = 10L * 60L * 1000L;
@@ -174,6 +176,7 @@ public final class UpdateManager {
         });
         state.installedVersion = readVersionName(app);
         state.lastChecked = sp.getLong(KEY_LAST_CHECK, 0L);
+        pendingInstallPermission = sp.getBoolean(KEY_PENDING_INSTALL_PERM, false);
         loadPending();
         if (state.lastChecked > 0L && !state.updateAvailable) {
             state.message = "已是最新版本 v" + state.installedVersion;
@@ -288,11 +291,25 @@ public final class UpdateManager {
     }
 
     /**
-     * 交给系统安装器安装已下载 APK。
+     * 交给系统安装器安装已下载 APK（兼容旧的无参调用）。
      *
      * @return null 表示已成功拉起安装器；否则返回给用户看的提示文本。
      */
     public String installDownloaded() {
+        return installDownloaded(null);
+    }
+
+    /**
+     * 交给系统安装器安装已下载 APK。
+     *
+     * <p>优先使用前台 {@link Activity} 上下文 + {@link Intent#ACTION_VIEW}（API 29 起
+     * {@code ACTION_INSTALL_PACKAGE} 已废弃，部分国产 ROM 会静默吞掉而不抛异常）；
+     * 并显式向解析到的安装器授予 content URI 读权限。
+     *
+     * @param host 当前前台 Activity（可为 null，回退 Application Context）
+     * @return null 表示已成功拉起安装器；否则返回给用户看的提示文本。
+     */
+    public String installDownloaded(Activity host) {
         final File file;
         synchronized (opLock) {
             file = state.apk;
@@ -300,27 +317,44 @@ public final class UpdateManager {
         if (file == null || !file.isFile()) {
             return "安装包尚未下载";
         }
+        final Context launcher = host != null ? host : app;
         if (Build.VERSION.SDK_INT >= 26 && !Api26.canRequestPackageInstalls(app)) {
             try {
-                pendingInstallPermission = true;
-                app.startActivity(Api26.unknownSourcesIntent(app));
+                setPendingInstallPermission(true);
+                Intent permIntent = Api26.unknownSourcesIntent(app);
+                if (host != null) {
+                    permIntent.setFlags(0);
+                }
+                launcher.startActivity(permIntent);
                 return "请在系统设置中允许“安装未知应用”，返回后继续安装";
             } catch (Throwable t) {
-                pendingInstallPermission = false;
+                setPendingInstallPermission(false);
                 Logs.w(TAG, "打开安装权限设置失败", t);
                 return "打开安装权限设置失败";
             }
         }
-        Uri uri;
-        if (Build.VERSION.SDK_INT >= 24) {
-            uri = UpdateFileProvider.uriFor(app, file);
-        } else {
-            uri = Uri.fromFile(file);
+        setPendingInstallPermission(false);
+        Uri uri = Build.VERSION.SDK_INT >= 24
+                ? UpdateFileProvider.uriFor(app, file)
+                : Uri.fromFile(file);
+        grantInstallerReadPermission(uri, Intent.ACTION_VIEW);
+        grantInstallerReadPermission(uri, Intent.ACTION_INSTALL_PACKAGE);
+        if (tryLaunchInstaller(launcher, host == null, uri, Intent.ACTION_VIEW)) {
+            Logs.i(TAG, "已通过 ACTION_VIEW 拉起系统安装器: " + file.getName());
+            return null;
         }
+        if (tryLaunchInstaller(launcher, host == null, uri, Intent.ACTION_INSTALL_PACKAGE)) {
+            Logs.i(TAG, "已通过 ACTION_INSTALL_PACKAGE 拉起系统安装器: " + file.getName());
+            return null;
+        }
+        return "启动系统安装器失败";
+    }
+
+    private void grantInstallerReadPermission(Uri uri, String action) {
         // 部分 ROM 的包安装器不会继承 Intent 上的临时 URI 授权，显式授予读权限兜底。
         try {
-            android.content.pm.PackageManager pm = app.getPackageManager();
-            Intent probe = new Intent(Intent.ACTION_INSTALL_PACKAGE);
+            PackageManager pm = app.getPackageManager();
+            Intent probe = new Intent(action);
             probe.setDataAndType(uri, APK_MIME);
             List<android.content.pm.ResolveInfo> handlers = pm.queryIntentActivities(probe, 0);
             for (int k = 0; k < handlers.size(); k++) {
@@ -332,46 +366,50 @@ public final class UpdateManager {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    private static boolean tryLaunchInstaller(Context launcher, boolean newTask, Uri uri, String action) {
         try {
-            Intent i = new Intent(Intent.ACTION_INSTALL_PACKAGE);
+            Intent i = new Intent(action);
             i.setDataAndType(uri, APK_MIME);
             i.setClipData(ClipData.newRawUri("apk", uri));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            app.startActivity(i);
-            Logs.i(TAG, "已拉起系统安装器: " + file.getName());
-            return null;
-        } catch (Throwable t) {
-            Logs.w(TAG, "ACTION_INSTALL_PACKAGE 失败，尝试 ACTION_VIEW", t);
-            try {
-                Intent v = new Intent(Intent.ACTION_VIEW);
-                v.setDataAndType(uri, APK_MIME);
-                v.setClipData(ClipData.newRawUri("apk", uri));
-                v.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                app.startActivity(v);
-                Logs.i(TAG, "已通过 ACTION_VIEW 拉起系统安装器: " + file.getName());
-                return null;
-            } catch (Throwable t2) {
-                Logs.w(TAG, "启动系统安装器失败", t2);
-                return "启动系统安装器失败";
+            int flags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            if (newTask) {
+                flags |= Intent.FLAG_ACTIVITY_NEW_TASK;
             }
+            i.addFlags(flags);
+            launcher.startActivity(i);
+            return true;
+        } catch (Throwable t) {
+            Logs.w(TAG, action + " 拉起安装器失败", t);
+            return false;
         }
+    }
+
+    private void setPendingInstallPermission(boolean pending) {
+        pendingInstallPermission = pending;
+        sp.edit().putBoolean(KEY_PENDING_INSTALL_PERM, pending).apply();
     }
 
     /**
      * 从“安装未知应用”设置页返回时调用：权限已放开则自动继续拉起安装器。
      */
     public String resumePendingInstall() {
+        return resumePendingInstall(null);
+    }
+
+    public String resumePendingInstall(Activity host) {
         if (!pendingInstallPermission) {
             return null;
         }
-        pendingInstallPermission = false;
         if (Build.VERSION.SDK_INT >= 26 && !Api26.canRequestPackageInstalls(app)) {
             return null;
         }
+        setPendingInstallPermission(false);
         if (!state.downloaded) {
             return null;
         }
-        return installDownloaded();
+        return installDownloaded(host);
     }
 
     // ------------------------------------------------------------------ 检查
@@ -476,6 +514,7 @@ public final class UpdateManager {
         notifyChanged();
         if (already) {
             Logs.i(TAG, "已存在完整更新包: " + target.getAbsolutePath());
+            UpdateNotifier.notifyReady(app, info.version);
             return;
         }
         download(info, result.mirrorIndex);
