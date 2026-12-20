@@ -630,7 +630,12 @@ public final class AudioInput {
 
     /** 原地应用增益，short 乘法 + 饱和裁剪（不引入浮点分配）。 */
     private void applyGain(int n) {
-        // 放音乐等待唤醒期间限制手动增益 <= 1.0，防止外放音乐被 ×2.2 放大顶到限幅膝部
+        // 自动增益（AutoGain）启用时统一交由 AGC 把人声收敛至 -22 dBFS，避免叠加固定 ×2.2 预放大导致
+        // 底噪抬升与削波；仅旧配置显式关闭 autoGain 时才使用手动 inputGain。
+        if (autoGainOn) {
+            return;
+        }
+        // 放音乐等待唤醒期间限制手动增益 <= 1.0，防止外放音乐被放大顶到限幅膝部
         float g = (mediaActive && !voiceSession) ? Math.min(gain, 1.0f) : gain;
         if (g <= 1.0001f && g >= 0.9999f) {
             return;

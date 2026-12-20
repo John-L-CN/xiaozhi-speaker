@@ -139,8 +139,8 @@
 | `off` | 允许说话打断 = 关 | 播报时不理人声 |
 
 `auto` 与 `any` 在引擎里等价；`auto` 是界面写入的新值（语义更清晰），旧配置里的 `any` 继续有效。
-界面主入口只有一个「允许说话打断」开关：开 → `auto`，关 → `off`；模式选择、自动降级开关、
-`bargeRatio`、`bargeMinMs`、`bargeGraceMs` 收进「高级调试」默认折叠。
+界面只保留「允许说话打断」开关：开 → `auto`，关 → `off`。打断模式、自动降级与
+`bargeRatio`、`bargeMinMs`、`bargeGraceMs` 由算法内部管理，界面（App 与 Web 后台）已不再暴露。
 
 ### 音乐源（`music`）
 
@@ -179,17 +179,13 @@
   - `keyword`：播报时必须再次命中唤醒词才打断（抗噪最强，适合无 AEC 设备）。
   - `auto` / `any`：播报时任何人声（超过自适应回声门）持续 `bargeMinMs` 即打断；
     强回声且无 AEC 时自动降级为 `keyword`。
-- `bargeRatio`：回声门倍数。实际门限为 `回声峰值 + max(20·log10(ratio), 9dB)`；
-  可调区间 1.15~2.60 对应的 `20·log10(ratio)` 恒小于 9dB，因此该滑块在当前实现里不改变门限
-  （有效余量恒为 9dB；强回声设备恒为 12dB）。保留字段仅作兼容，界面已移入高级调试。
-- `bargeMinMs`：确认时长，实际生效值还要过自适应下限：普通链路 `max(minMs, 300ms)`、
-  强回声链路 `max(minMs, 450ms)`；界面默认 200ms 等价于下限 300ms。已移入高级调试。
-- `bargeGraceMs`：每次播报开始后的静默期（防 TTS 起播爆音）。已移入高级调试。
-- `bargeAutoFallback`（默认 `true`）：标定后若回声峰值比环境噪声底高 24dB 以上，
-  且 Java 上报的实际采集链路没有启用 AEC（不能用 `AcousticEchoCanceler.isAvailable()`
-  推断，HAL 的 `VOICE_COMMUNICATION` AEC 不通过该接口暴露），`any`/`auto` 才自动降级为
-  `keyword`，主页提示一次。实际 AEC 链路启用时不再误报“没有硬件 AEC”。
-  关掉后强行保留 `any`/`auto`，但无 AEC 设备仍可能被自己的外放触发。已移入高级调试。
+- `bargeRatio`：回声门倍数（兼容保留字段，已从 App/Web 界面移除）。实际门限为
+  `回声峰值 + max(20·log10(ratio), 9dB)`；原可调区间 1.15~2.60 对应的 `20·log10(ratio)`
+  恒小于 9dB，滑块实际不起作用，由算法内部统一管理。
+- `bargeMinMs` / `bargeGraceMs` / `bargeAutoFallback`：已由算法内部自适应管理，从 App/Web 界面移除，
+  仅保留 JSON 字段兼容旧配置。
+- `audio.autoGain` / `audio.inputGain` / `audio.aec`：已由自动音频管线统一管理，从 App/Web 界面移除
+  （仅保留诊断工具中的只读采集状态与电平监测）。`autoGain` 开启时忽略手动 `inputGain`，避免双重放大削波。
 - `ui.clockScale`：时钟大小 0.6~1.8（1.0 = 自适应基准字号），主屏与 Web 后台共用。
 - `ui.clockAlign`：时钟水平位置 `left` / `center` / `right`。
 - `ui.clockOffsetY`：时钟上下偏移 -60~60（dp，正数向下）。
