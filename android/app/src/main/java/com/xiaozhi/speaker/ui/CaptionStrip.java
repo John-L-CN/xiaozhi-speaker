@@ -150,7 +150,15 @@ public class CaptionStrip extends LinearLayout {
             return;
         }
         partialUserOpen = false;
-        addLine("你：" + t, true);
+        String full = "你：" + t;
+        // 避免本地技能回落 xz_send_text 时连续显示两条完全相同的用户提问
+        if (!views.isEmpty() && isUser.get(views.size() - 1)
+                && full.equals(views.get(views.size() - 1).getText().toString())) {
+            scrollToBottom();
+            reveal();
+            return;
+        }
+        addLine(full, true);
     }
 
     /** ASR 中间结果：就地刷新上一条临时识别文本。 */

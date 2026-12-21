@@ -500,6 +500,8 @@ public class SpeakerService extends Service {
         BootTrace.mark(this, "svc:notifier");
         // 本地技能执行器（单例）：持有音乐播放器，并顺手缓存最近一次天气事件
         SkillRouter.get(this);
+        // 预探测系统 TTS 是否可用（精简 ROM 无语音引擎时可尽早对问答技能回落小智云端）
+        SkillTts.get(this).prewarm();
         BootTrace.mark(this, "svc:skillRouter");
         acquireWakeLock();
         tts = new TtsPlayer(this);
@@ -1199,7 +1201,9 @@ public class SpeakerService extends Service {
         }
         // 本地技能 / 音乐：交给 SkillRouter 执行（倒计时、闹钟、音量、报时、播放）。
         // 不 return：广播照旧发给 UI，设置页与主页还要看这些事件。
-        if ("skill".equals(type) || "musicResult".equals(type) || "music_result".equals(type)
+        if ("asr_final".equals(type)) {
+            SkillRouter.get(this).rememberLastUserText(json.optString("text", ""));
+        } else if ("skill".equals(type) || "musicResult".equals(type) || "music_result".equals(type)
                 || "musicUrl".equals(type) || "music_url".equals(type)) {
             SkillRouter.get(this).onEvent(type, json);
         } else if ("cmd_result".equals(type) && json.optBoolean("ok", false)
@@ -1585,6 +1589,23 @@ public class SpeakerService extends Service {
     }
 
     // ---- 广播 ----
+
+    /** 本地技能播报确认语/问答时同步发一条 reply_final 给主页字幕框，避免无系统 TTS 时界面无反馈。 */
+    static void emitReplyText(Context c, String text) {
+        if (c == null || text == null || text.trim().length() == 0) {
+            return;
+        }
+        try {
+            JSONObject j = new JSONObject();
+            j.put("type", "reply_final");
+            j.put("text", text.trim());
+            Intent i = new Intent(ACTION_EVENT).setPackage(c.getPackageName());
+            i.putExtra(EXTRA_TYPE, "reply_final");
+            i.putExtra(EXTRA_JSON, j.toString());
+            c.getApplicationContext().sendBroadcast(i);
+        } catch (Throwable ignored) {
+        }
+    }
 
     private void broadcastEvent(String type, String json, String cmd) {
         try {

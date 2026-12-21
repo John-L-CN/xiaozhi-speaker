@@ -72,6 +72,7 @@ public final class SkillRouter {
 
     /** 最近一次 weather 事件（问「今天天气怎么样」时优先用它）。 */
     private volatile JSONObject lastWeather;
+    private volatile String lastUserText = "";
 
     private BroadcastReceiver weatherReceiver;
 
@@ -289,12 +290,22 @@ public final class SkillRouter {
                     break;
                 }
                 case "askTime":
+                    if (SkillTts.get(app).isUnavailable() && fallbackToXiaozhi("现在几点了")) {
+                        break;
+                    }
                     askTime();
                     break;
                 case "askDate":
+                    if (SkillTts.get(app).isUnavailable() && fallbackToXiaozhi("今天几号星期几")) {
+                        break;
+                    }
                     askDate();
                     break;
                 case "askWeather":
+                    if ((SkillTts.get(app).isUnavailable() || isForecastWeatherQuery(lastUserText))
+                            && fallbackToXiaozhi("今天天气怎么样")) {
+                        break;
+                    }
                     askWeather();
                     break;
                 case "askWebUrl":
@@ -319,6 +330,45 @@ public final class SkillRouter {
     /** 音乐动作排到本轮播报结束后执行，避免一开播就把助手的确认语打断。 */
     private void deferMusic(Runnable action) {
         SpeakerService.runAfterSpeaking(app, action);
+    }
+
+    /** 记录最近一句用户语音转写文本（用于本地技能无法播报或需预报时回落给小智云端）。 */
+    public void rememberLastUserText(String text) {
+        lastUserText = text == null ? "" : text.trim();
+    }
+
+    /**
+     * 设备无系统 TTS 或询问多日/明天天气等本地缓存答不了的问题时，回落交给小智云端回答并播报。
+     */
+    private boolean fallbackToXiaozhi(String defaultQuery) {
+        if (!Prefs.getBool(app, "xiaozhi.enabled", true)) {
+            return false;
+        }
+        String q = lastUserText;
+        if (q == null || q.length() == 0) {
+            q = defaultQuery;
+        }
+        if (q == null || q.length() == 0) {
+            return false;
+        }
+        try {
+            String cmd = "{\"cmd\":\"xz_send_text\",\"text\":" + JSONObject.quote(q) + "}";
+            Logs.i(TAG, "fallback local skill to xiaozhi: " + q);
+            SpeakerService.command(app, cmd);
+            return true;
+        } catch (Throwable t) {
+            Logs.w(TAG, "fallback to xiaozhi failed", t);
+            return false;
+        }
+    }
+
+    private static boolean isForecastWeatherQuery(String text) {
+        if (text == null || text.length() == 0) {
+            return false;
+        }
+        return text.contains("明天") || text.contains("后天") || text.contains("大后天")
+                || text.contains("下周") || text.contains("周末") || text.contains("未来")
+                || text.contains("几天") || text.contains("预报");
     }
 
     /** 缓存最近一次天气（供 Web 后台总览使用）。 */
@@ -887,6 +937,9 @@ public final class SkillRouter {
     // ---------------------------------------------------------------- 工具
 
     private void say(String text) {
+        if (text != null && text.trim().length() > 0) {
+            SpeakerService.emitReplyText(app, text.trim());
+        }
         SkillTts.get(app).speak(text);
     }
 

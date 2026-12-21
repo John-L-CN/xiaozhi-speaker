@@ -70,6 +70,18 @@ final class SkillTts {
         this.app = app;
     }
 
+    /** 服务启动时预探测系统 TTS 引擎是否可用（精简 ROM 无语音引擎时尽早标记 failed）。 */
+    void prewarm() {
+        ensure();
+    }
+
+    /** 系统 TTS 是否已确认不可用（如精简 ROM 返回 status=-1）。 */
+    boolean isUnavailable() {
+        synchronized (lock) {
+            return failed;
+        }
+    }
+
     /** 播一句话（引擎还在初始化时先记下，初始化完再播）。 */
     void speak(String text) {
         speak(text, null);
