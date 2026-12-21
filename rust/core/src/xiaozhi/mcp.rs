@@ -647,12 +647,14 @@ fn call_tool(
                 "up" | "raise" | "increase" | "higher" | "调高" | "大" | "大一点" => "volumeUp",
                 "down" | "lower" | "decrease" | "smaller" | "调低" | "小" | "小一点" => "volumeDown",
                 "mute" | "静音" => {
+                    audio.lock().unwrap().end_after_playback = true;
                     shared.push_event(Event::Skill {
                         intent: json!({ "intent": "mute", "on": true, "silent": true }),
                     });
                     return tool_result(json!({ "ok": true, "direction": "mute" }), false);
                 }
                 "unmute" | "取消静音" | "解除静音" => {
+                    audio.lock().unwrap().end_after_playback = true;
                     shared.push_event(Event::Skill {
                         intent: json!({ "intent": "mute", "on": false, "silent": true }),
                     });
@@ -665,6 +667,7 @@ fn call_tool(
                     );
                 }
             };
+            audio.lock().unwrap().end_after_playback = true;
             shared.push_event(Event::Skill {
                 intent: json!({ "intent": intent, "silent": true }),
             });
@@ -775,6 +778,7 @@ fn call_tool(
                 .and_then(|x| x.as_i64())
                 .unwrap_or(50)
                 .clamp(0, 100);
+            audio.lock().unwrap().end_after_playback = true;
             shared.push_event(Event::Skill {
                 intent: json!({
                     "intent": "volumeSet",
