@@ -23,6 +23,7 @@ public class CaptionStrip extends LinearLayout {
 
     private final TextView headerLabel;
     private final TextView clearBtn;
+    private final View divider;
     private final ScrollView scroll;
     private final LinearLayout lines;
     private final List<TextView> views = new ArrayList<TextView>();
@@ -39,8 +40,8 @@ public class CaptionStrip extends LinearLayout {
         super(c);
         setOrientation(VERTICAL);
         setClickable(true);
-        setClipChildren(false);
-        setClipToPadding(false);
+        setClipChildren(true);
+        setClipToPadding(true);
         Ui.pad(this, 16f, 12f, 16f, 14f);
 
         // 顶部细栏：标题 + 右侧清空按钮
@@ -69,10 +70,17 @@ public class CaptionStrip extends LinearLayout {
         topLp.bottomMargin = Ui.dp(6f);
         addView(header, topLp);
 
-        // 可滚动对话列表（横向/竖向自适应撑满剩余空间）
+        divider = new View(c);
+        LinearLayout.LayoutParams divLp = Ui.llp(LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(0.6f)));
+        divLp.bottomMargin = Ui.dp(6f);
+        addView(divider, divLp);
+
+        // 可滚动对话列表（横向/竖向自适应撑满剩余空间，严格裁剪防止滚出顶栏重叠）
         scroll = new ScrollView(c);
         scroll.setVerticalScrollBarEnabled(true);
         scroll.setFillViewport(false);
+        scroll.setClipChildren(true);
+        scroll.setClipToPadding(true);
         scroll.setOverScrollMode(OVER_SCROLL_IF_CONTENT_SCROLLS);
 
         lines = Ui.column(c);
@@ -94,6 +102,7 @@ public class CaptionStrip extends LinearLayout {
         Ui.bg(this, Ui.roundStroke(cardBg, 20f, border, 0.9f));
         headerLabel.setTextColor(Theme.TEXT_DIM);
         clearBtn.setTextColor(Theme.TEXT_DIM);
+        divider.setBackgroundColor(Theme.alpha(Theme.STROKE, 0.7f));
         Ui.pressable(clearBtn, 999f, Theme.alpha(Theme.CONTROL_BG, 0.8f), Theme.CARD_PRESS);
         for (int i = 0; i < views.size(); i++) {
             boolean u = isUser.get(i);

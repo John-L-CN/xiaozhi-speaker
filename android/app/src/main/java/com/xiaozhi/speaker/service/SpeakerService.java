@@ -882,7 +882,8 @@ public class SpeakerService extends Service {
                                     .put("sourceName", s.optString("name", ""))
                                     .put("base", s.optString("base", ""))
                                     .put("apiKey", s.optString("apiKey", ""))
-                                    .put("directUrl", s.optString("directUrl", ""));
+                                    .put("directUrl", s.optString("directUrl", ""))
+                                    .put("scriptFile", s.optString("scriptFile", ""));
                             if (s.optString("searchPath", "").length() > 0) {
                                 patch.put("searchPath", s.optString("searchPath", ""));
                             }

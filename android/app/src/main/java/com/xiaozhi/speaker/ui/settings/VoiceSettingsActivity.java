@@ -1,21 +1,30 @@
 package com.xiaozhi.speaker.ui.settings;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.util.DisplayMetrics;
+import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
@@ -61,8 +70,7 @@ public class VoiceSettingsActivity extends Activity {
     private final ExecutorService bg = Executors.newSingleThreadExecutor();
 
     private SettingsRow kwsRow;
-    private SettingsRow customWordsRow;
-    private final IOSSwitch[] wordSwitches = new IOSSwitch[WakeWords.BUILTIN_WORDS.length];
+    private LinearLayout wordGridBox;
     private final boolean[] wordEnabled = new boolean[WakeWords.BUILTIN_WORDS.length];
     private SettingsRow levelRow;
     private SettingsRow aecRow;
@@ -83,7 +91,6 @@ public class VoiceSettingsActivity extends Activity {
 
         buildWakeSection();
         buildKwsSection();
-        buildCustomWakeSection();
         buildAdvancedSection();
         page.note("唤醒只需要一个灵敏度档位：标准适合大多数场景；远场或小声叫不醒选「更灵敏」，"
                 + "电视/聊天误唤醒多选「更保守」。增益、门限与回声消除已自动管理，无需手动调节。");
@@ -97,8 +104,7 @@ public class VoiceSettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshKwsRow();
-        syncWordSwitches();
-        refreshCustomRow();
+        rebuildWordGrid();
         refreshAecRow();
     }
 
@@ -210,27 +216,17 @@ public class VoiceSettingsActivity extends Activity {
         return Math.abs(ks - WakeWords.DEFAULT_KWS_BOOST) > 0.005f;
     }
 
-    // ---------------------------------------------------------------- 内置 4 组本地唤醒词 + 自定义
+    // ---------------------------------------------------------------- 离线唤醒词（内置 + 自定义紧凑标签网格）
 
     private void buildKwsSection() {
-        SettingsSection sec = page.section("离线唤醒词（内置 " + WakeWords.BUILTIN_WORDS.length + " 组）");
+        SettingsSection sec = page.section("离线唤醒词");
         kwsRow = sec.row(IconDraw.MIC, "唤醒引擎", "", false);
         refreshKwsRow();
 
-        syncWordStateFromPrefs();
-        for (int i = 0; i < WakeWords.BUILTIN_WORDS.length; i++) {
-            final int idx = i;
-            final String word = WakeWords.BUILTIN_WORDS[i];
-            SettingsRow r = sec.switchRow(IconDraw.SPEAKER, word,
-                    "喊「" + word + "」本地直接唤醒",
-                    wordEnabled[idx], new IOSSwitch.OnCheckedChange() {
-                        @Override
-                        public void onChanged(boolean checked) {
-                            onWordToggle(idx, checked);
-                        }
-                    });
-            wordSwitches[idx] = findSwitch(r);
-        }
+        wordGridBox = Ui.column(this);
+        Ui.pad(wordGridBox, 14f, 10f, 14f, 14f);
+        sec.addFull(wordGridBox);
+        rebuildWordGrid();
     }
 
     private void syncWordStateFromPrefs() {
@@ -248,7 +244,7 @@ public class VoiceSettingsActivity extends Activity {
             }
             wordEnabled[i] = found;
         }
-        boolean any = false;
+        boolean any = !customWords().isEmpty();
         for (boolean on : wordEnabled) {
             if (on) {
                 any = true;
@@ -262,40 +258,172 @@ public class VoiceSettingsActivity extends Activity {
         }
     }
 
-    private void syncWordSwitches() {
-        syncWordStateFromPrefs();
-        for (int i = 0; i < wordSwitches.length; i++) {
-            if (wordSwitches[i] != null) {
-                wordSwitches[i].setChecked(wordEnabled[i], false);
-            }
+    /** 以 2~3 列紧凑苹果风胶囊网格展示内置唤醒词 + 已添加的自定义唤醒词 + 添加入口。 */
+    private void rebuildWordGrid() {
+        if (wordGridBox == null) {
+            return;
         }
+        syncWordStateFromPrefs();
+        List<String> customs = customWords();
+        wordGridBox.removeAllViews();
+
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        float widthDp = dm.widthPixels / Math.max(1f, dm.density);
+        int cols = widthDp >= 520f ? 3 : 2;
+
+        List<View> chips = new ArrayList<View>();
+        for (int i = 0; i < WakeWords.BUILTIN_WORDS.length; i++) {
+            final int idx = i;
+            final String word = WakeWords.BUILTIN_WORDS[i];
+            final boolean on = wordEnabled[i];
+            chips.add(buildWordChip(word, on ? "✓" : "", on, false, new Runnable() {
+                @Override
+                public void run() {
+                    onWordToggle(idx, !wordEnabled[idx]);
+                }
+            }));
+        }
+        for (final String cw : customs) {
+            String display = cw;
+            int at = display.indexOf('@');
+            if (at >= 0 && at + 1 < display.length()) {
+                display = display.substring(at + 1).trim();
+            }
+            chips.add(buildWordChip(display, "×", true, true, new Runnable() {
+                @Override
+                public void run() {
+                    removeCustomWord(cw);
+                }
+            }));
+        }
+        chips.add(buildAddChip());
+
+        int gap = Ui.dp(8f);
+        for (int i = 0; i < chips.size(); i += cols) {
+            LinearLayout row = Ui.row(this);
+            LinearLayout.LayoutParams rlp = Ui.llp(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (i > 0) {
+                rlp.topMargin = gap;
+            }
+            for (int c = 0; c < cols; c++) {
+                int pos = i + c;
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                if (c > 0) {
+                    clp.leftMargin = gap;
+                }
+                if (pos < chips.size()) {
+                    row.addView(chips.get(pos), clp);
+                } else {
+                    row.addView(new View(this), clp);
+                }
+            }
+            wordGridBox.addView(row, rlp);
+        }
+
+        TextView hint = Ui.text(this,
+                "点按内置词开关；点按绿色自定义词可移除，或点「+ 自定义」批量编辑",
+                Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
+        LinearLayout.LayoutParams hlp = Ui.llp(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = Ui.dp(10f);
+        wordGridBox.addView(hint, hlp);
+    }
+
+    private View buildWordChip(String label, String badge, boolean active, boolean isCustom,
+                               Runnable onClick) {
+        LinearLayout chip = Ui.row(this);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setMinimumHeight(Ui.dp(40f));
+        Ui.pad(chip, 12f, 8f, 12f, 8f);
+        int accent = isCustom ? Theme.GREEN : Theme.ACCENT;
+        if (active) {
+            Ui.bg(chip, Ui.roundStroke(
+                    Theme.alpha(accent, Theme.isDark() ? 0.22f : 0.12f),
+                    12f, Theme.alpha(accent, 0.45f), 0.9f));
+        } else {
+            Ui.bg(chip, Ui.roundStroke(Theme.CONTROL_BG, 12f, Theme.STROKE, 0.6f));
+        }
+        TextView tv = Ui.text(this, label, Theme.T_SUB,
+                active ? accent : Theme.TEXT_DIM, active ? Theme.medium() : Theme.regular());
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        chip.addView(tv, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        if (badge != null && badge.length() > 0) {
+            TextView bv = Ui.text(this, badge, Theme.T_SUB,
+                    Theme.alpha(accent, 0.85f), Theme.medium());
+            LinearLayout.LayoutParams blp = Ui.llp(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            blp.leftMargin = Ui.dp(6f);
+            chip.addView(bv, blp);
+        }
+        Ui.clickable(chip, onClick);
+        return chip;
+    }
+
+    private View buildAddChip() {
+        LinearLayout chip = Ui.row(this);
+        chip.setGravity(Gravity.CENTER);
+        chip.setMinimumHeight(Ui.dp(40f));
+        Ui.pad(chip, 12f, 8f, 12f, 8f);
+        Ui.bg(chip, Ui.roundStroke(Theme.CONTROL_BG, 12f, Theme.alpha(Theme.ACCENT, 0.4f), 0.8f));
+        TextView tv = Ui.text(this, "+ 自定义", Theme.T_SUB, Theme.ACCENT, Theme.medium());
+        tv.setSingleLine(true);
+        chip.addView(tv);
+        Ui.clickable(chip, new Runnable() {
+            @Override
+            public void run() {
+                showCustomWordsDialog();
+            }
+        });
+        return chip;
     }
 
     private void onWordToggle(int idx, boolean checked) {
+        List<String> customs = customWords();
         if (!checked) {
-            int otherOn = 0;
+            int otherOn = customs.size();
             for (int i = 0; i < wordEnabled.length; i++) {
                 if (i != idx && wordEnabled[i]) {
                     otherOn++;
                 }
             }
             if (otherOn == 0) {
-                if (wordSwitches[idx] != null) {
-                    wordSwitches[idx].setChecked(true, false);
-                }
                 Toast2.show(this, "至少保留一组唤醒词");
                 return;
             }
         }
         wordEnabled[idx] = checked;
+        persistWakeWords(customs);
+    }
+
+    private void removeCustomWord(String word) {
+        List<String> customs = customWords();
+        customs.remove(word);
+        int enabledBuiltins = 0;
+        for (boolean on : wordEnabled) {
+            if (on) {
+                enabledBuiltins++;
+            }
+        }
+        if (enabledBuiltins + customs.size() == 0) {
+            Toast2.show(this, "至少保留一组唤醒词");
+            return;
+        }
+        persistWakeWords(customs);
+        Toast2.show(this, "已移除唤醒词「" + word + "」");
+    }
+
+    private void persistWakeWords(List<String> customs) {
         JSONArray arr = new JSONArray();
         for (int i = 0; i < WakeWords.BUILTIN_WORDS.length; i++) {
             if (wordEnabled[i]) {
                 arr.put(WakeWords.BUILTIN_WORDS[i]);
             }
         }
-        // 保留用户自定义唤醒词（中文或音素行），切内置开关不能把它们冲掉
-        for (String custom : customWords()) {
+        for (String custom : customs) {
             arr.put(custom);
         }
         try {
@@ -304,11 +432,11 @@ public class VoiceSettingsActivity extends Activity {
             Toast2.show(this, "保存唤醒词失败");
             return;
         }
+        rebuildWordGrid();
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
                 refreshKwsRow();
-                refreshCustomRow();
             }
         }, 450);
     }
@@ -339,50 +467,43 @@ public class VoiceSettingsActivity extends Activity {
         return out;
     }
 
-    private void buildCustomWakeSection() {
-        SettingsSection sec = page.section("自定义唤醒词（中文）");
-        customWordsRow = sec.row(IconDraw.MIC, "我的唤醒词", "", true);
-        refreshCustomRow();
-        Ui.clickable(customWordsRow, new Runnable() {
-            @Override
-            public void run() {
-                showCustomWordsDialog();
-            }
-        });
-    }
-
-    private void refreshCustomRow() {
-        if (customWordsRow == null) {
-            return;
-        }
-        List<String> list = customWords();
-        if (list.isEmpty()) {
-            customWordsRow.subtitle("点击添加中文唤醒词，例如：小爱同学");
-            return;
-        }
-        StringBuilder sb = new StringBuilder();
-        for (String w : list) {
-            if (sb.length() > 0) {
-                sb.append('、');
-            }
-            sb.append(w);
-        }
-        customWordsRow.subtitle("当前：" + sb + "（点击编辑）");
-    }
-
+    /** 纯苹果风圆角弹窗，替代原生老安卓 AlertDialog。 */
     private void showCustomWordsDialog() {
+        final Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout card = Ui.column(this);
+        Ui.bg(card, Ui.roundStroke(Theme.CARD, 20f, Theme.STROKE, 0.8f));
+
+        LinearLayout body = Ui.column(this);
+        Ui.pad(body, 20f, 20f, 20f, 18f);
+
+        TextView title = Ui.text(this, "自定义唤醒词", 17f, Theme.TEXT, Theme.medium());
+        title.setGravity(Gravity.CENTER);
+        body.addView(title, Ui.llp(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView sub = Ui.text(this, "支持 2~10 个汉字，多个用逗号或换行分隔",
+                Theme.T_TINY, Theme.TEXT_DIM, Theme.regular());
+        sub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams slp = Ui.llp(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dp(6f);
+        slp.bottomMargin = Ui.dp(14f);
+        body.addView(sub, slp);
+
         final EditText et = new EditText(this);
         et.setSingleLine(false);
         et.setMinLines(2);
-        et.setMaxLines(5);
+        et.setMaxLines(4);
         et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         et.setTextColor(Theme.TEXT);
         et.setHintTextColor(Theme.TEXT_FAINT);
         et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, Theme.sp(Theme.T_BODY));
-        et.setBackground(Ui.round(Theme.CONTROL_BG, 12));
-        int pad = Ui.dp(12);
+        et.setBackground(Ui.roundStroke(Theme.CONTROL_BG, 12f, Theme.STROKE, 0.8f));
+        int pad = Ui.dp(12f);
         et.setPadding(pad, pad, pad, pad);
-        et.setHint("多个用逗号或换行分隔，例如：小爱同学，你好小度");
+        et.setHint("例如：小爱同学，你好小度");
         List<String> cur = customWords();
         StringBuilder init = new StringBuilder();
         for (String w : cur) {
@@ -392,20 +513,69 @@ public class VoiceSettingsActivity extends Activity {
             init.append(w);
         }
         et.setText(init.toString());
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("自定义唤醒词")
-                .setView(et)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("保存", new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface dialog, int which) {
-                        saveCustomWords(et.getText() == null ? "" : et.getText().toString());
-                    }
-                })
-                .show();
+        et.setSelection(et.getText().length());
+        body.addView(et, Ui.llp(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        card.addView(body, Ui.llp(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        View hDiv = new View(this);
+        hDiv.setBackgroundColor(Theme.STROKE);
+        card.addView(hDiv, Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(0.6f))));
+
+        LinearLayout actions = Ui.row(this);
+        TextView cancelBtn = Ui.text(this, "取消", Theme.T_BODY, Theme.TEXT_DIM, Theme.regular());
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setMinimumHeight(Ui.dp(46f));
+        Ui.clickable(cancelBtn, new Runnable() {
+            @Override
+            public void run() {
+                dlg.dismiss();
+            }
+        });
+        actions.addView(cancelBtn, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        View vDiv = new View(this);
+        vDiv.setBackgroundColor(Theme.STROKE);
+        actions.addView(vDiv, Ui.llp(Math.max(1, Ui.dp(0.6f)), Ui.dp(46f)));
+
+        TextView saveBtn = Ui.text(this, "保存", Theme.T_BODY, Theme.ACCENT, Theme.medium());
+        saveBtn.setGravity(Gravity.CENTER);
+        saveBtn.setMinimumHeight(Ui.dp(46f));
+        Ui.clickable(saveBtn, new Runnable() {
+            @Override
+            public void run() {
+                if (saveCustomWords(et.getText() == null ? "" : et.getText().toString())) {
+                    dlg.dismiss();
+                }
+            }
+        });
+        actions.addView(saveBtn, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        card.addView(actions, Ui.llp(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        dlg.setContentView(card);
+        Window w = dlg.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            int dialogW = Math.min(dm.widthPixels - Ui.dp(48f), Ui.dp(400f));
+            WindowManager.LayoutParams lp = w.getAttributes();
+            lp.width = dialogW;
+            lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            lp.dimAmount = 0.45f;
+            w.setAttributes(lp);
+            w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        dlg.show();
     }
 
-    private void saveCustomWords(String raw) {
+    private boolean saveCustomWords(String raw) {
         java.util.Set<String> tokens = LocalKws.tokens(this);
         String[] parts = raw.split("[,\n，、;；]+");
         List<String> customs = new ArrayList<String>();
@@ -415,21 +585,21 @@ public class VoiceSettingsActivity extends Activity {
                 continue;
             }
             if (isBuiltinWord(w)) {
-                continue; // 内置词由上方开关管理
+                continue; // 内置词由上方标签管理
             }
             if (w.indexOf(' ') >= 0 || w.indexOf('\t') >= 0) {
                 // 高级写法：直接写音素行（x iǎo zh ì @小智）
                 String why = WakeWords.validateLine(w, tokens);
                 if (why != null) {
                     Toast2.show(this, "自定义唤醒词「" + w + "」无效：" + why);
-                    return;
+                    return false;
                 }
             } else if (!WakePinyin.isChineseWord(w) || w.length() > 10) {
                 Toast2.show(this, "「" + w + "」请填写 2~10 个汉字，例如：小爱同学");
-                return;
+                return false;
             } else if (WakePinyin.toLine(w) == null) {
                 Toast2.show(this, "「" + w + "」里的字暂不支持转成拼音");
-                return;
+                return false;
             }
             if (!customs.contains(w)) {
                 customs.add(w);
@@ -451,22 +621,23 @@ public class VoiceSettingsActivity extends Activity {
         }
         if (arr.length() == 0) {
             Toast2.show(this, "至少保留一个唤醒词");
-            return;
+            return false;
         }
         try {
             Prefs.patch(this, new JSONObject().put("wake", new JSONObject().put("words", arr)));
         } catch (Throwable t) {
             Toast2.show(this, "保存唤醒词失败");
-            return;
+            return false;
         }
         Toast2.show(this, "已保存，正在重载唤醒词");
-        refreshCustomRow();
+        rebuildWordGrid();
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
                 refreshKwsRow();
             }
         }, 700);
+        return true;
     }
 
     private static boolean contains(JSONArray arr, String w) {
