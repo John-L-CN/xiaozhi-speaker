@@ -164,7 +164,7 @@ pub struct AudioCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AsrCfg {
-    /// "openai"（默认，OpenAI 兼容端点）| "doubao"（豆包输入法 ASR，内置免配置）
+    /// "doubao"（默认，豆包输入法 ASR，内置免配置）| "openai"（小智云端/端侧或 OpenAI 兼容端点）
     pub provider: String,
     /// 豆包 ASR 定稿后再调「智能文字整理 / 智能纠错」做二次处理（失败沿用原始识别文本）
     pub doubao_organize: bool,
@@ -376,7 +376,7 @@ impl Default for AudioCfg {
 impl Default for AsrCfg {
     fn default() -> Self {
         AsrCfg {
-            provider: "openai".to_string(),
+            provider: "doubao".to_string(),
             doubao_organize: true,
             endpoint: String::new(),
             api_key: String::new(),
@@ -586,22 +586,25 @@ mod tests {
     #[test]
     fn asr_provider_defaults_and_doubao_needs_no_endpoint() {
         let mut c = Config::default();
-        assert_eq!(c.asr.provider, "openai");
+        assert_eq!(c.asr.provider, "doubao");
         assert!(c.asr.doubao_organize);
+        // 豆包 provider 不需要 asr.endpoint，只要 llm.endpoint 配好就算就绪
         assert!(!c.cloud_ready());
-        c.asr.endpoint = "https://api.x/v1".into();
         c.llm.endpoint = "https://api.x/v1".into();
         assert!(c.cloud_ready());
-        // 老配置无 provider 字段 → 默认 openai
+        // 老配置无 provider 字段 → 默认 doubao
         let c2 = Config::from_json(r#"{"asr":{"endpoint":"https://api.x/v1"}}"#);
-        assert_eq!(c2.asr.provider, "openai");
-        // 部分补丁只改 provider，不丢 endpoint
+        assert_eq!(c2.asr.provider, "doubao");
+        // 部分补丁改回 openai 时需要 asr.endpoint
+        c.apply_json(r#"{"asr":{"provider":"openai"}}"#);
+        assert_eq!(c.asr.provider, "openai");
+        assert!(!c.cloud_ready());
+        c.asr.endpoint = "https://api.x/v1".into();
+        assert!(c.cloud_ready());
+        // 切回 doubao 不丢 endpoint
         c.apply_json(r#"{"asr":{"provider":"doubao"}}"#);
         assert_eq!(c.asr.provider, "doubao");
         assert_eq!(c.asr.endpoint, "https://api.x/v1");
-        // 豆包 provider 不需要 asr.endpoint 也算“就绪”
-        c.asr.endpoint.clear();
-        assert!(c.cloud_ready());
     }
 
     #[test]

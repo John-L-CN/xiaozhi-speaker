@@ -78,9 +78,11 @@ public class XiaozhiSettingsActivity extends Activity {
     private TextView statsText;
     private TextView testResult;
     private EditText testInput;
-    /** 连续对话等待时长行 / 打断开关行（配置变化时要改副标题）。 */
+    /** 连续对话等待时长行 / 打断开关行 / 语音识别行（配置变化时要改副标题或可见性）。 */
     private SettingsRow followupRow;
     private SettingsRow bargeWakeRow;
+    private SettingsRow asrProviderRow;
+    private SettingsRow doubaoOrganizeRow;
     /** 「允许 AI 拍照」开关与权限申请状态。 */
     private IOSSwitch photoSwitch;
     private boolean syncingPhoto;
@@ -119,6 +121,7 @@ public class XiaozhiSettingsActivity extends Activity {
         ensureIdentity();
         buildConnect();
         buildActivation();
+        buildAsr();
         buildDialog();
         buildBarge();
         buildPhoto();
@@ -305,6 +308,52 @@ public class XiaozhiSettingsActivity extends Activity {
         } catch (Throwable t) {
             Logs.w(TAG, "clipboard failed", t);
             Toast2.show(this, "复制失败：" + t.getClass().getSimpleName());
+        }
+    }
+
+    // ---------------------------------------------------------------- 语音识别（ASR）
+
+    /** 语音识别引擎：默认豆包输入法 ASR（内置免配置 + 智能二次纠错），也可切回小智云端/自定义。 */
+    private void buildAsr() {
+        SettingsSection sec = page.section("语音识别（ASR）");
+        String curProv = Prefs.getString(this, "asr.provider", "doubao");
+        boolean isDoubao = !"openai".equalsIgnoreCase(curProv);
+        asrProviderRow = sec.segmentRow(IconDraw.MIC, "识别引擎",
+                new String[]{"豆包输入法（默认）", "小智云端 / 自定义"}, isDoubao ? 0 : 1,
+                new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int index) {
+                        boolean useDoubao = (index == 0);
+                        String next = useDoubao ? "doubao" : "openai";
+                        Prefs.setString(XiaozhiSettingsActivity.this, "asr.provider", next);
+                        updateAsrUi(useDoubao);
+                        Toast2.show(XiaozhiSettingsActivity.this,
+                                useDoubao ? "已切换为豆包输入法 ASR" : "已切换为小智云端 / 自定义 ASR");
+                    }
+                });
+
+        doubaoOrganizeRow = sec.switchRow(IconDraw.TEXT, "豆包二次整理（智能纠错）",
+                "识别定稿后再用豆包大模型纠错、补标点、去口头语（失败自动沿用原文本）",
+                Prefs.getBool(this, "asr.doubaoOrganize", true),
+                new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(XiaozhiSettingsActivity.this, "asr.doubaoOrganize", checked);
+                        Toast2.show(XiaozhiSettingsActivity.this,
+                                checked ? "已开启豆包二次纠错" : "已关闭豆包二次纠错");
+                    }
+                });
+        updateAsrUi(isDoubao);
+    }
+
+    private void updateAsrUi(boolean isDoubao) {
+        if (asrProviderRow != null) {
+            asrProviderRow.subtitle(isDoubao
+                    ? "内置豆包 ASR，免配置；转成文字后再发给小智"
+                    : "小智启用时走云端 Opus / 端侧模型；停用小智时走自定义端点");
+        }
+        if (doubaoOrganizeRow != null) {
+            doubaoOrganizeRow.setVisibility(isDoubao ? View.VISIBLE : View.GONE);
         }
     }
 
