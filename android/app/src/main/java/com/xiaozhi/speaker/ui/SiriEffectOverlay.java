@@ -128,10 +128,8 @@ public class SiriEffectOverlay extends View {
                     || StatusOrb.LISTENING.equals(state)
                     || StatusOrb.FOLLOWUP.equals(state)) {
                 next = MODE_LISTEN;
-            } else if (StatusOrb.THINKING.equals(state)) {
-                next = MODE_LISTEN;
-                targetLevel = 0.22f;
             }
+            // THINKING 态录音已结束，不再显示聆听波形（由 StatusOrb 橙色圆点 +「小智思考中…」提示）
         }
         if (next == mode) {
             return;

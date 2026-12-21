@@ -34,7 +34,7 @@ public final class Prefs {
             + "\"dialog\":{\"continuous\":true,\"followupMs\":6000,\"maxTurns\":12,\"bargeIn\":\"keyword\","
             + "\"bargeRatio\":1.55,\"bargeMinMs\":200,\"bargeGraceMs\":350,\"bargeAutoFallback\":true},"
             + "\"audio\":{\"inputGain\":2.2,\"autoGain\":true,\"aec\":true,\"sampleRate\":16000},"
-            + "\"asr\":{\"provider\":\"doubao\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
+            + "\"asr\":{\"provider\":\"openai\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
             + "\"llm\":{\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"gpt-4o-mini\","
             + "\"systemPrompt\":\"你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
             + "\"maxTokens\":300,\"temperature\":0.6},"
@@ -53,7 +53,7 @@ public final class Prefs {
             + "\"urlPath\":\"/url?id={id}&source={source}&quality={quality}\",\"directUrl\":\"\",\"scriptFile\":\"\",\"timeoutMs\":15000,\"limit\":8,"
             + "\"sources\":[],\"activeSourceId\":\"\"},"
             + "\"book\":{\"enabled\":false,\"baseUrl\":\"\",\"token\":\"\",\"timeoutMs\":15000},"
-            + "\"skills\":{\"enabled\":true,\"announceTrack\":true},"
+            + "\"skills\":{\"enabled\":false,\"announceTrack\":true},"
             + "\"xiaozhi\":{\"enabled\":true,\"otaUrl\":\"https://api.tenclass.net/xiaozhi/ota/\","
             + "\"wsUrl\":\"\",\"token\":\"\",\"deviceMac\":\"\",\"clientId\":\"\","
             + "\"mode\":\"manual\",\"asrMode\":\"cloud\",\"allowPhoto\":false},"
@@ -75,8 +75,9 @@ public final class Prefs {
      * 10 = 默认背景由内置《星月夜》HTML 换成内置 10 秒静音循环视频（只迁移仍在使用旧默认的用户）
      * 11 = 新增内置唤醒词「小智你好」（旧默认三词组自动补上，自定义过的不动）
      * 12 = 默认启用豆包输入法 ASR（未自定义 OpenAI 兼容端点的旧配置自动切换为 doubao）
+     * 13 = 小智模式默认改回云端 Opus 识别并关闭本地技能截胡（统一由云端小智 + MCP 处理与语音回复）
      */
-    private static final int MIG_VERSION = 12;
+    private static final int MIG_VERSION = 13;
 
     private Prefs() {
     }
@@ -467,6 +468,22 @@ public final class Prefs {
                 if (!asr12.has("doubaoOrganize")) {
                     asr12.put("doubaoOrganize", true);
                 }
+            }
+            if (mig < 13) {
+                // 小智官方 WS 不支持长文本 detect；小智模式默认切回云端 Opus 识别并关闭本地技能截胡，
+                // 统一由云端小智 + MCP 完成理解、工具调用与云端语音回复。
+                JSONObject xz13 = cfg.optJSONObject("xiaozhi");
+                boolean xzOn = xz13 == null || xz13.optBoolean("enabled", true);
+                JSONObject asr13 = cfg.optJSONObject("asr");
+                if (xzOn && asr13 != null && "doubao".equalsIgnoreCase(asr13.optString("provider", "").trim())) {
+                    asr13.put("provider", "openai");
+                }
+                JSONObject sk13 = cfg.optJSONObject("skills");
+                if (sk13 == null) {
+                    sk13 = new JSONObject();
+                    cfg.put("skills", sk13);
+                }
+                sk13.put("enabled", false);
             }
         } catch (Throwable ignored) {
         }

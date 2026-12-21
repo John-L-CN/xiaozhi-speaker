@@ -724,6 +724,8 @@ fn handle_text(ctx: &Ctx, raw: &str) -> bool {
             if status == "error" || !message.is_empty() {
                 push_status(ctx, "error", &message);
                 ctx.shared.push_event(Event::error("xiaozhi", message));
+                // 服务端报错（如协议拒收）时立刻结束未完成的聆听/思考态，避免干等 10 秒回复超时
+                reset_unfinished_state(ctx);
             }
         }
         ServerEvent::Mcp { session_id, payload } => {
