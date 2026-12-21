@@ -282,7 +282,7 @@ impl Default for XiaozhiCfg {
 impl Default for SkillsCfg {
     fn default() -> Self {
         SkillsCfg {
-            enabled: true,
+            enabled: false,
             announce_track: true,
         }
     }
@@ -376,7 +376,7 @@ impl Default for AudioCfg {
 impl Default for AsrCfg {
     fn default() -> Self {
         AsrCfg {
-            provider: "doubao".to_string(),
+            provider: "openai".to_string(),
             doubao_organize: true,
             endpoint: String::new(),
             api_key: String::new(),
@@ -586,15 +586,20 @@ mod tests {
     #[test]
     fn asr_provider_defaults_and_doubao_needs_no_endpoint() {
         let mut c = Config::default();
-        assert_eq!(c.asr.provider, "doubao");
+        assert_eq!(c.asr.provider, "openai");
+        assert!(!c.skills.enabled);
         assert!(c.asr.doubao_organize);
-        // 豆包 provider 不需要 asr.endpoint，只要 llm.endpoint 配好就算就绪
+        // 默认 openai provider 需要 asr.endpoint + llm.endpoint
         assert!(!c.cloud_ready());
         c.llm.endpoint = "https://api.x/v1".into();
+        assert!(!c.cloud_ready());
+        // 切到 doubao 后不需要 asr.endpoint，只要 llm.endpoint 配好就算就绪
+        c.apply_json(r#"{"asr":{"provider":"doubao"}}"#);
+        assert_eq!(c.asr.provider, "doubao");
         assert!(c.cloud_ready());
-        // 老配置无 provider 字段 → 默认 doubao
+        // 老配置无 provider 字段 → 默认 openai
         let c2 = Config::from_json(r#"{"asr":{"endpoint":"https://api.x/v1"}}"#);
-        assert_eq!(c2.asr.provider, "doubao");
+        assert_eq!(c2.asr.provider, "openai");
         // 部分补丁改回 openai 时需要 asr.endpoint
         c.apply_json(r#"{"asr":{"provider":"openai"}}"#);
         assert_eq!(c.asr.provider, "openai");
