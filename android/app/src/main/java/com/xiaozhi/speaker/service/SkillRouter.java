@@ -703,7 +703,16 @@ public final class SkillRouter {
             return;
         }
         int max = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        int prevMode = am.getMode();
+        boolean switchedMode = false;
+        int cur;
         try {
+            // 对话期间 AudioInput 会切到 MODE_IN_COMMUNICATION，Android 7 等系统下此时调 STREAM_MUSIC
+            // 会落在本机 speaker 而非已连接的蓝牙 A2DP 音箱；临时切回 MODE_NORMAL 让系统把音量作用到真实媒体输出设备。
+            if (prevMode == AudioManager.MODE_IN_COMMUNICATION) {
+                am.setMode(AudioManager.MODE_NORMAL);
+                switchedMode = true;
+            }
             if ("up".equals(what)) {
                 am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE,
                         AudioManager.FLAG_SHOW_UI);
@@ -720,13 +729,20 @@ public final class SkillRouter {
                 }
                 return;
             }
+            cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
         } catch (Throwable t) {
             // 免打扰/固定音量设备（部分车机）禁止改音量
             Logs.w(TAG, "volume change failed", t);
             say("改不了音量，可能被系统限制");
             return;
+        } finally {
+            if (switchedMode) {
+                try {
+                    am.setMode(prevMode);
+                } catch (Throwable ignored) {
+                }
+            }
         }
-        int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
         int pct = Math.round(cur * 100f / max);
         if (!silent) {
             say(pct <= 0 ? "已静音" : "音量 " + pct + "%");
@@ -738,7 +754,13 @@ public final class SkillRouter {
         if (am == null) {
             return;
         }
+        int prevMode = am.getMode();
+        boolean switchedMode = false;
         try {
+            if (prevMode == AudioManager.MODE_IN_COMMUNICATION) {
+                am.setMode(AudioManager.MODE_NORMAL);
+                switchedMode = true;
+            }
             if (Build.VERSION.SDK_INT >= 23) {
                 am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
                         on ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE,
@@ -752,6 +774,13 @@ public final class SkillRouter {
             // 部分 ROM 禁止第三方静音媒体流
             Logs.w(TAG, "mute failed", t);
             say(on ? "静音没成功" : "取消静音没成功");
+        } finally {
+            if (switchedMode) {
+                try {
+                    am.setMode(prevMode);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 

@@ -81,6 +81,8 @@ public class SpeakerService extends Service {
     private volatile boolean coreReady;
     private volatile boolean coreInitStarted;
     private volatile boolean speaking;
+    /** 音乐是因本次语音唤醒临时暂停的；若本轮未触发显式切歌/暂停指令，回到 sleep 后自动续播。 */
+    private volatile boolean musicPausedByVoice;
     /** 麦克风静音：采集线程/唤醒/上行全部停掉，但常驻服务与音乐继续运行。 */
     private volatile boolean micMuted;
     private volatile String curState = "sleep";
@@ -844,10 +846,41 @@ public class SpeakerService extends Service {
             public void run() {
                 MusicPlayer mp = MusicPlayer.get(SpeakerService.this);
                 if (mp.isPlaying()) {
+                    musicPausedByVoice = true;
                     mp.pause();
                 }
             }
         });
+    }
+
+    private void resumeMusicIfPausedByVoice() {
+        if (!musicPausedByVoice) {
+            return;
+        }
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!musicPausedByVoice || speaking || !"sleep".equals(curState)) {
+                    return;
+                }
+                musicPausedByVoice = false;
+                MusicPlayer mp = MusicPlayer.get(SpeakerService.this);
+                if (mp.isPaused()) {
+                    mp.resume();
+                }
+            }
+        }, 260L);
+    }
+
+    private static boolean isExplicitMusicSkillIntent(String intent) {
+        return "musicPlay".equals(intent)
+                || "musicPause".equals(intent)
+                || "musicStop".equals(intent)
+                || "musicResume".equals(intent)
+                || "musicNext".equals(intent)
+                || "musicPrev".equals(intent)
+                || "bookPlay".equals(intent)
+                || "playlistPlay".equals(intent);
     }
 
     private static boolean isBookReady(JSONObject cfg) {
@@ -1101,6 +1134,8 @@ public class SpeakerService extends Service {
             }
             if ("listening".equals(curState) && !micMuted) {
                 pauseMusicIfPlaying();
+            } else if ("sleep".equals(curState)) {
+                resumeMusicIfPausedByVoice();
             }
             try {
                 Intent i = new Intent(ACTION_STATE).setPackage(getPackageName());
@@ -1186,6 +1221,7 @@ public class SpeakerService extends Service {
             return;
         }
         if ("music_play".equals(type) || "musicPlay".equals(type)) {
+            musicPausedByVoice = false;
             onMusicPlayEvent(json);
             broadcastEvent("music_play", json.toString(), null);
             return;
@@ -1205,6 +1241,9 @@ public class SpeakerService extends Service {
             SkillRouter.get(this).rememberLastUserText(json.optString("text", ""));
         } else if ("skill".equals(type) || "musicResult".equals(type) || "music_result".equals(type)
                 || "musicUrl".equals(type) || "music_url".equals(type)) {
+            if ("skill".equals(type) && isExplicitMusicSkillIntent(json.optString("intent", ""))) {
+                musicPausedByVoice = false;
+            }
             SkillRouter.get(this).onEvent(type, json);
         } else if ("cmd_result".equals(type) && json.optBoolean("ok", false)
                 && "weather_locate".equals(json.optString("cmd", ""))) {
