@@ -1,6 +1,7 @@
 package com.xiaozhi.speaker.service;
 
 import android.content.Context;
+import android.os.Build;
 
 import com.whl.quickjs.android.QuickJSLoader;
 import com.whl.quickjs.wrapper.JSObject;
@@ -25,8 +26,15 @@ import java.security.KeyFactory;
 import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.X509EncodedKeySpec;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -144,6 +152,44 @@ public final class LxScriptEngine {
                 20, 20, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>());
         ex.allowCoreThreadTimeOut(true);
         return ex;
+    }
+
+    private static volatile SSLSocketFactory LEGACY_SSL_FACTORY;
+
+    private static SSLSocketFactory getLegacySslSocketFactory() {
+        SSLSocketFactory sf = LEGACY_SSL_FACTORY;
+        if (sf != null) {
+            return sf;
+        }
+        synchronized (LxScriptEngine.class) {
+            if (LEGACY_SSL_FACTORY != null) {
+                return LEGACY_SSL_FACTORY;
+            }
+            try {
+                TrustManager[] trustAll = new TrustManager[] {
+                        new X509TrustManager() {
+                            @Override
+                            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                            }
+
+                            @Override
+                            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                            }
+
+                            @Override
+                            public X509Certificate[] getAcceptedIssuers() {
+                                return new X509Certificate[0];
+                            }
+                        }
+                };
+                SSLContext sc = SSLContext.getInstance("TLS");
+                sc.init(null, trustAll, new SecureRandom());
+                LEGACY_SSL_FACTORY = sc.getSocketFactory();
+            } catch (Throwable t) {
+                Logs.w(TAG, "legacy SSLContext init failed", t);
+            }
+            return LEGACY_SSL_FACTORY;
+        }
     }
 
     private static final class HttpControl {
@@ -788,6 +834,13 @@ public final class LxScriptEngine {
                 HttpURLConnection conn = null;
                 try {
                     conn = (HttpURLConnection) new URL(curUrl).openConnection();
+                    if (conn instanceof HttpsURLConnection && Build.VERSION.SDK_INT < 28) {
+                        // Android 7/8 系统根证书库缺少 ISRG Root X1 / ZeroSSL，第三方音乐源 HTTPS 常报 Trust anchor not found
+                        SSLSocketFactory sf = getLegacySslSocketFactory();
+                        if (sf != null) {
+                            ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
+                        }
+                    }
                     if (ctrl != null) {
                         ctrl.conn = conn;
                         if (ctrl.cancelled) {

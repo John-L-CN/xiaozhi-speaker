@@ -44,13 +44,14 @@ const DEFAULT_SEARCH_PATH: &str = "/search?keyword={keyword}&source={source}&pag
 const DEFAULT_URL_PATH: &str = "/url?id={id}&source={source}&quality={quality}";
 
 /// 校验 HTTP/HTTPS 地址是否合法（必须含有效主机名或 IP，禁止 `"http:"`、`http://${host}` 等残缺模板）。
+/// 允许 RFC 3986 合法子分隔符 `$`（如酷我 CDN 直链 `?bitrate$320&format$mp3`），仅拦截 `${` / `{` / `}` 模板占位符。
 pub fn is_valid_http_url(raw: &str) -> bool {
     let u = raw.trim();
-    if u.is_empty() {
+    if u.is_empty() || u.contains("${") {
         return false;
     }
     if u.chars().any(|c| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '$' | '{' | '}' | '<' | '>' | '\\')
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '{' | '}' | '<' | '>' | '\\')
     }) {
         return false;
     }
@@ -4090,6 +4091,10 @@ mod tests {
         assert!(is_valid_http_url("https://ts.niuj.de5.net:18443/api/lx"));
         assert!(is_valid_http_url("http://localhost:8080/test"));
         assert!(is_valid_http_url("http://[::1]:3000/url"));
+        // 酷我 CDN 直链在查询参数里用 `$` 做键值分隔符（RFC 3986 合法 sub-delim）
+        assert!(is_valid_http_url(
+            "http://car-lw.kuwo.cn/4af11b04/6b292c43/resource/30106/trackmedia/M800002QE4Dt4Gkrgd.mp3?bitrate$320&format$mp3&user$0"
+        ));
 
         assert!(!is_valid_http_url(""));
         assert!(!is_valid_http_url("http:"));
