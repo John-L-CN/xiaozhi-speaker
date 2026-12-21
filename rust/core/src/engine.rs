@@ -1866,8 +1866,14 @@ impl Brain {
                     self.shared.push_event(Event::Skill {
                         intent: serde_json::to_value(&intent).unwrap_or(json!({})),
                     });
-                    // 播一句确认语由 Java 用系统 TTS 完成；这里只把状态收回到等待追问
-                    self.after_turn(&cfg);
+                    // 播歌/切歌/续播类意图随后即进入媒体播放，直接回待机，
+                    // 避免搜歌或缓冲期间停留在追问窗口误录环境音。
+                    if Self::should_sleep_after_local_skill(&intent) {
+                        self.to_sleep();
+                    } else {
+                        // 播一句确认语由 Java 用系统 TTS 完成；这里只把状态收回到等待追问
+                        self.after_turn(&cfg);
+                    }
                     return;
                 }
                 _ => {}
@@ -1992,6 +1998,18 @@ impl Brain {
             since_ms: now_ms(),
         });
     }
+
+/// 本地技能执行后是否应直接回待机（不进入连续对话追问窗口）。
+/// 播歌/续播/切歌类意图随后会进入搜索或音频播放，停在追问态容易误录环境音。
+fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
+    matches!(
+        intent,
+        skills::Intent::MusicPlay { .. }
+            | skills::Intent::MusicResume
+            | skills::Intent::MusicPrev
+            | skills::Intent::MusicNext
+    )
+}
 
     /// 一轮结束：连续对话开着就进 Followup 窗口，否则回 Sleep。
     fn after_turn(&self, cfg: &Config) {
@@ -3393,6 +3411,19 @@ mod barge_tests {
         let ev = collect(&shared);
         assert!(ev.iter().any(|e| matches!(e, Event::XiaozhiUplink { on: false })));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn music_playback_skills_sleep_instead_of_followup() {
+        assert!(Brain::should_sleep_after_local_skill(&skills::Intent::MusicPlay {
+            query: Some("周杰伦".into()),
+            play_mode: None,
+        }));
+        assert!(Brain::should_sleep_after_local_skill(&skills::Intent::MusicResume));
+        assert!(Brain::should_sleep_after_local_skill(&skills::Intent::MusicNext));
+        assert!(Brain::should_sleep_after_local_skill(&skills::Intent::MusicPrev));
+        assert!(!Brain::should_sleep_after_local_skill(&skills::Intent::VolumeUp));
+        assert!(!Brain::should_sleep_after_local_skill(&skills::Intent::AskTime));
     }
 
     #[test]
