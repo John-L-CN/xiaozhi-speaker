@@ -983,6 +983,9 @@ public class HomeActivity extends Activity {
         clock.applyConfig();
         album.onConfigChanged();
         clock.setOnWallpaper(album.hasVisualBackground());
+        if (orb != null) {
+            orb.refreshWakeHint();
+        }
 
         captions.setMaxLines(Prefs.getInt(this, "ui.captionLines", 6));
         captions.applyTheme();

@@ -10,8 +10,11 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import com.xiaozhi.speaker.data.Prefs;
 import com.xiaozhi.speaker.ui.kit.Theme;
 import com.xiaozhi.speaker.ui.kit.Ui;
+
+import org.json.JSONArray;
 
 /**
  * 极简对话状态胶囊：取代整屏发光大球，零常驻动画零过绘，老设备不卡顿也不挡时钟。
@@ -115,12 +118,53 @@ public class StatusOrb extends LinearLayout {
             } else if ("error".equals(connState)) {
                 customLabel = "未连小智 · 点按对话";
             } else if ("connected".equals(connState)) {
-                customLabel = "小智已就绪 · 说「小智小智」";
+                customLabel = readyHint();
             } else {
                 customLabel = null;
             }
         }
         render();
+    }
+
+    /** 唤醒词或开关变化后刷新左上角就绪提示（不再硬编码「小智小智」）。 */
+    public void refreshWakeHint() {
+        if (SLEEP.equals(cur) && "connected".equals(connState)) {
+            customLabel = readyHint();
+        }
+        render();
+    }
+
+    private String readyHint() {
+        Context ctx = getContext();
+        if (ctx == null || !Prefs.getBool(ctx, "wake.enabled", true)) {
+            return "小智已就绪 · 点按对话";
+        }
+        String word = firstActiveWakeWord(ctx);
+        if (word.length() == 0) {
+            return "小智已就绪 · 点按对话";
+        }
+        return "小智已就绪 · 说「" + word + "」";
+    }
+
+    private static String firstActiveWakeWord(Context ctx) {
+        JSONArray arr = Prefs.words(ctx);
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String w = arr.optString(i, "").trim();
+                if (w.length() == 0) {
+                    continue;
+                }
+                // 高级音素行格式（x iǎo zh ì @名称）：优先取 @ 后面的展示名
+                int at = w.indexOf('@');
+                if (at >= 0 && at + 1 < w.length()) {
+                    w = w.substring(at + 1).trim();
+                }
+                if (w.length() > 0) {
+                    return w;
+                }
+            }
+        }
+        return "小智小智";
     }
 
     public void setOnOrbClick(Runnable r) {

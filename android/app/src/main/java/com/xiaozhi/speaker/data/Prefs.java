@@ -50,7 +50,7 @@ public final class Prefs {
             + "\"kenBurns\":true,\"dim\":0.22},"
             + "\"music\":{\"mode\":\"lx_api\",\"source\":\"all\",\"quality\":\"320k\",\"sourceName\":\"\",\"apiKey\":\"\","
             + "\"base\":\"\",\"searchPath\":\"/search?keyword={keyword}&source={source}&page=1&limit={limit}\","
-            + "\"urlPath\":\"/url?id={id}&source={source}&quality={quality}\",\"directUrl\":\"\",\"timeoutMs\":15000,\"limit\":8,"
+            + "\"urlPath\":\"/url?id={id}&source={source}&quality={quality}\",\"directUrl\":\"\",\"scriptFile\":\"\",\"timeoutMs\":15000,\"limit\":8,"
             + "\"sources\":[],\"activeSourceId\":\"\"},"
             + "\"book\":{\"enabled\":false,\"baseUrl\":\"\",\"token\":\"\",\"timeoutMs\":15000},"
             + "\"skills\":{\"enabled\":true,\"announceTrack\":true},"
@@ -104,8 +104,49 @@ public final class Prefs {
         }
         migrate(c, base);
         ensureIdentity(c, base);
+        syncActiveMusicSource(c, base);
         cache = base;
         return cache;
+    }
+
+    /**
+     * 启动/升级时校正顶层 music 摘要字段与 activeSourceId 指向的音源条目保持一致
+     * （修复历史版本切换/故障转移时漏写 scriptFile 导致升级后顶层脚本名错位的问题）。
+     */
+    private static void syncActiveMusicSource(Context c, JSONObject cfg) {
+        try {
+            JSONObject mus = cfg.optJSONObject("music");
+            if (mus == null) {
+                return;
+            }
+            String activeId = mus.optString("activeSourceId", "").trim();
+            JSONArray srcs = mus.optJSONArray("sources");
+            if (activeId.isEmpty() || srcs == null) {
+                return;
+            }
+            for (int i = 0; i < srcs.length(); i++) {
+                JSONObject s = srcs.optJSONObject(i);
+                if (s != null && activeId.equals(s.optString("id", ""))) {
+                    String sf = s.optString("scriptFile", "").trim();
+                    String mode = s.optString("mode", "").trim();
+                    boolean changed = false;
+                    if (!mode.isEmpty() && !mode.equals(mus.optString("mode", ""))) {
+                        mus.put("mode", mode);
+                        changed = true;
+                    }
+                    if ("lx_script".equals(mode) && !sf.isEmpty()
+                            && !sf.equals(mus.optString("scriptFile", ""))) {
+                        mus.put("scriptFile", sf);
+                        changed = true;
+                    }
+                    if (changed) {
+                        sp(c).edit().putString(KEY, cfg.toString()).apply();
+                    }
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     public static String configJson(Context c) {
