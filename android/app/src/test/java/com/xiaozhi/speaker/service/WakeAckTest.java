@@ -46,6 +46,19 @@ public class WakeAckTest {
     }
 
     @Test
+    public void readyFrameCount_triggersBeforeFullTailDrain() {
+        short[] padded = WakeAck.buildPaddedPcm(new short[6240], 16000,
+                WakeAck.LEAD_SILENCE_MS, WakeAck.TAIL_SILENCE_MS);
+        long ready = WakeAck.readyFrameCount(6240, 16000,
+                WakeAck.LEAD_SILENCE_MS, WakeAck.READY_TAIL_MS, padded.length);
+        long expected = (16000L * WakeAck.LEAD_SILENCE_MS / 1000L)
+                + 6240L
+                + (16000L * WakeAck.READY_TAIL_MS / 1000L);
+        assertEquals(expected, ready);
+        assertTrue("ready should be earlier than full tail", ready < padded.length);
+    }
+
+    @Test
     public void resample_preservesApproximateDuration() {
         short[] src = new short[6240];
         src[1000] = 12345;

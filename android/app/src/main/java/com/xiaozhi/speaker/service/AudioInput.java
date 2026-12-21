@@ -377,17 +377,18 @@ public final class AudioInput {
                             continue;
                         }
                         filled = 0;
-                        applyGain(FRAME);
-                        if (autoGainOn) {
-                            autoGain.process(frame, FRAME);
-                        }
                         if (paused) {
                             continue;
                         }
                         if (muteUntilMs > 0
                                 && android.os.SystemClock.elapsedRealtime() < muteUntilMs) {
-                            // 唤醒应答音期间：帧照常读（保持节拍），但不投递
+                            // 唤醒应答音期间：帧照常读（保持节拍），不投递也不喂 AGC，
+                            // 避免外放「我在」的高电平回声把 AGC 增益压回 0 dB 导致用户首字过轻被吞。
                             continue;
+                        }
+                        applyGain(FRAME);
+                        if (autoGainOn) {
+                            autoGain.process(frame, FRAME);
                         }
                         // 先喂唤醒引擎，避免 Rust/VAD/Opus 处理占用采集线程时把关键词帧挤掉。
                         // 唤醒引擎全状态常开：聆听中命中虽不重复唤醒，但流不断档，

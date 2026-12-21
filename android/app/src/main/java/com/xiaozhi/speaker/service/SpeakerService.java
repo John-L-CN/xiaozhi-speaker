@@ -830,7 +830,8 @@ public class SpeakerService extends Service {
         }
         AudioInput ain = audio;
         if (ain != null) {
-            ain.overrideMuteFor(60L);
+            // WakeAck 已在语音主体播完后等待 READY_TAIL_MS，直接解除静默避免吞掉用户首字
+            ain.overrideMuteFor(0L);
         }
         enqueueCmd("{\"cmd\":\"wake_ack_done\"}");
     }
@@ -1081,8 +1082,16 @@ public class SpeakerService extends Service {
             curState = json.optString("state", "");
             AudioInput a = audio;
             if (a != null) {
-                // waked 阶段正在播报「我在」，保持待机音频模式避免切 IN_COMMUNICATION 打断或压哑应答音
-                a.setVoiceSession(!"sleep".equals(curState) && !"waked".equals(curState) && curState.length() > 0);
+                // sleep / waked 保持待机采集（VOICE_RECOGNITION），避免切 IN_COMMUNICATION 掐断「我在」；
+                // thinking / speaking / followup 开启通话 AEC 链路（为播报打断提前就绪）；
+                // listening 沿用当前采集链路：唤醒后保持 VOICE_RECOGNITION 零重开（消除 150~350ms
+                // 重开断流 + 200ms 切源重标定丢字），追问/打断后保持 VOICE_COMMUNICATION 同样零重开。
+                if ("sleep".equals(curState) || "waked".equals(curState) || curState.length() == 0) {
+                    a.setVoiceSession(false);
+                } else if ("thinking".equals(curState) || "speaking".equals(curState)
+                        || "followup".equals(curState)) {
+                    a.setVoiceSession(true);
+                }
                 // 端侧 KWS 不再在 listening 时静音：聆听中命中由核心忽略，
                 // 但流保持连续，进入 thinking/speaking 后能立刻用于唤醒词打断。
                 a.setSpeaking(speaking || "speaking".equals(curState));

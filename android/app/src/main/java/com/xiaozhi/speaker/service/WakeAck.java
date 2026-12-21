@@ -46,9 +46,16 @@ public final class WakeAck {
     /**
      * 尾随静音（ms）：getPlaybackHeadPosition() 统计的是 AudioFlinger Mixer 消耗帧数而非 DAC 实际播出帧数，
      * 尾部追加静音既确保总数据量远超 AudioTrack 启动阈值（避免短音频无声），
-     * 又保证「我在」全部走出 HAL/功放管线后再释放音轨和切入 MODE_IN_COMMUNICATION。
+     * 又保证「我在」全部走出 HAL/功放管线后再释放音轨。
      */
     static final int TAIL_SILENCE_MS = 180;
+    /**
+     * 语音主体播完后触发 onDone（进入聆听）的额外尾音等待（ms）：
+     * wake_ack.pcm 末尾 ~60ms 已自然衰减至 -38~-67 dBFS，再等 60ms 即可让「在」字走出
+     * HAL/DAC 管线并避免自激，无需等到整段 TAIL_SILENCE_MS + TAIL_PAD_MS 排空才开麦；
+     * 音轨本身仍会播完全部尾随静音后再 release。
+     */
+    static final int READY_TAIL_MS = 60;
     /** 播放头追平后额外等待硬件尾音排空（ms）。 */
     private static final long TAIL_PAD_MS = 40L;
     /** 播放头卡死时的额外超时上限（clipMs + 600ms）。 */
@@ -269,12 +276,32 @@ public final class WakeAck {
                     }
 
                     long lastPlayed = 0;
+                    boolean donePosted = false;
                     if (framesWritten > 0) {
-                        lastPlayed = waitDrained(t, myGen, baseFrames, framesWritten,
-                                playStartMs + clipMs + DRAIN_TIMEOUT_EXTRA_MS);
+                        long readyFrames = Math.min(framesWritten, readyFrameCount(
+                                speech.length, useSr, LEAD_SILENCE_MS, READY_TAIL_MS, out.length));
+                        int readyMs = Math.max(1, (int) (readyFrames * 1000L / useSr));
+                        lastPlayed = waitDrained(t, myGen, baseFrames, readyFrames,
+                                playStartMs + readyMs + DRAIN_TIMEOUT_EXTRA_MS);
                         synchronized (lock) {
                             if (gen != myGen) {
                                 return;
+                            }
+                        }
+                        long readyElapsed = SystemClock.elapsedRealtime() - playStartMs;
+                        Logs.i(TAG, "wake ack ready sr=" + useSr + " stream=" + streamName(stream)
+                                + " readyMs=" + readyMs + " elapsedMs=" + readyElapsed
+                                + " played=" + lastPlayed + "/" + readyFrames);
+                        postDone(myGen, onDone);
+                        donePosted = true;
+
+                        if (framesWritten > readyFrames) {
+                            lastPlayed = waitDrained(t, myGen, baseFrames, framesWritten,
+                                    playStartMs + clipMs + DRAIN_TIMEOUT_EXTRA_MS);
+                            synchronized (lock) {
+                                if (gen != myGen) {
+                                    return;
+                                }
                             }
                         }
                         sleepQuiet(TAIL_PAD_MS);
@@ -293,7 +320,9 @@ public final class WakeAck {
                     Logs.i(TAG, "wake ack done sr=" + useSr + " stream=" + streamName(stream)
                             + " clipMs=" + clipMs + " elapsedMs=" + elapsed
                             + " played=" + lastPlayed + "/" + framesWritten);
-                    postDone(myGen, onDone);
+                    if (!donePosted) {
+                        postDone(myGen, onDone);
+                    }
                 }
             });
         } catch (Throwable e) {
@@ -328,7 +357,7 @@ public final class WakeAck {
             if (played >= framesWritten) {
                 return played;
             }
-            sleepQuiet(15L);
+            sleepQuiet(10L);
         }
         return played;
     }
@@ -427,6 +456,17 @@ public final class WakeAck {
         short[] padded = new short[lead + speech.length + tail];
         System.arraycopy(speech, 0, padded, lead, speech.length);
         return padded;
+    }
+
+    /** 计算可触发 onDone 进入聆听的播放头目标帧数（前导静音 + 语音主体 + READY_TAIL_MS）。 */
+    static long readyFrameCount(int speechSamples, int sampleRate,
+                                int leadSilenceMs, int readyTailMs, int totalSamples) {
+        if (speechSamples <= 0 || sampleRate <= 0 || totalSamples <= 0) {
+            return 0L;
+        }
+        long lead = Math.max(0L, (long) sampleRate * Math.max(0, leadSilenceMs) / 1000L);
+        long readyTail = Math.max(0L, (long) sampleRate * Math.max(0, readyTailMs) / 1000L);
+        return Math.min(totalSamples, lead + speechSamples + readyTail);
     }
 
     /** 计算含前后防截断静音的完整播放时长（毫秒）。 */
