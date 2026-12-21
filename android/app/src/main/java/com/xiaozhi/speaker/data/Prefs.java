@@ -34,7 +34,7 @@ public final class Prefs {
             + "\"dialog\":{\"continuous\":true,\"followupMs\":6000,\"maxTurns\":12,\"bargeIn\":\"keyword\","
             + "\"bargeRatio\":1.55,\"bargeMinMs\":200,\"bargeGraceMs\":350,\"bargeAutoFallback\":true},"
             + "\"audio\":{\"inputGain\":2.2,\"autoGain\":true,\"aec\":true,\"sampleRate\":16000},"
-            + "\"asr\":{\"provider\":\"openai\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
+            + "\"asr\":{\"provider\":\"doubao\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
             + "\"llm\":{\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"gpt-4o-mini\","
             + "\"systemPrompt\":\"你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
             + "\"maxTokens\":300,\"temperature\":0.6},"
@@ -74,8 +74,9 @@ public final class Prefs {
      * 9 = 默认开启洛雪风格全平台聚合搜索（music.source: kw -> all）
      * 10 = 默认背景由内置《星月夜》HTML 换成内置 10 秒静音循环视频（只迁移仍在使用旧默认的用户）
      * 11 = 新增内置唤醒词「小智你好」（旧默认三词组自动补上，自定义过的不动）
+     * 12 = 默认启用豆包输入法 ASR（未自定义 OpenAI 兼容端点的旧配置自动切换为 doubao）
      */
-    private static final int MIG_VERSION = 11;
+    private static final int MIG_VERSION = 12;
 
     private Prefs() {
     }
@@ -408,6 +409,22 @@ public final class Prefs {
                             wk11.put("words", words11);
                         }
                     }
+                }
+            }
+            if (mig < 12) {
+                // 默认切换为豆包输入法 ASR（未手动配置自定义 OpenAI ASR 端点的老配置自动迁移）
+                JSONObject asr12 = cfg.optJSONObject("asr");
+                if (asr12 == null) {
+                    asr12 = new JSONObject();
+                    cfg.put("asr", asr12);
+                }
+                String prov12 = asr12.optString("provider", "").trim();
+                String ep12 = asr12.optString("endpoint", "").trim();
+                if ((prov12.isEmpty() || "openai".equalsIgnoreCase(prov12)) && ep12.isEmpty()) {
+                    asr12.put("provider", "doubao");
+                }
+                if (!asr12.has("doubaoOrganize")) {
+                    asr12.put("doubaoOrganize", true);
                 }
             }
         } catch (Throwable ignored) {

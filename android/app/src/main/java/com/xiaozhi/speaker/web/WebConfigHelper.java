@@ -115,9 +115,9 @@ public final class WebConfigHelper {
         JSONObject asr = p.optJSONObject("asr");
         if (asr != null) {
             if (asr.has("provider")) {
-                String prov = asr.optString("provider", "openai").trim().toLowerCase(Locale.ROOT);
-                if (!"doubao".equals(prov)) {
-                    prov = "openai";
+                String prov = asr.optString("provider", "doubao").trim().toLowerCase(Locale.ROOT);
+                if (!"openai".equals(prov) && !"doubao".equals(prov)) {
+                    prov = "doubao";
                 }
                 asr.put("provider", prov);
             }
