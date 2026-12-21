@@ -47,10 +47,82 @@ const CONNECT_TIMEOUT_MS: u64 = 12_000;
 const SESSION_TIMEOUT_MS: u64 = 60_000;
 const READ_SLICE_MS: u64 = 2_000;
 
+/// 瞬时服务端/网络故障退避重试间隔（毫秒）：保留原凭据，不触发重注册。
+const TRANSIENT_BACKOFF_MS: &[u64] = &[350, 900];
+
 /// 采样率固定 16 kHz；20 ms 一帧。
 const SAMPLE_RATE: u32 = 16_000;
 const FRAME_SAMPLES: usize = 320;
 const FRAME_BYTES: usize = FRAME_SAMPLES * 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AsrError {
+    /// 服务端正常结束会话，但未识别出有效语音（静音/纯环境噪音）。
+    NoSpeech,
+    /// 服务端瞬时故障或网络抖动（如 50700000 service discovery failure、5xx、WS 断连/超时）。
+    Transient(String),
+    /// 凭据/token 失效、配额或风控类错误（400xxxxx–499xxxxx、401/403 等）。
+    AuthOrQuota(String),
+    /// 其他不可重试错误。
+    Other(String),
+}
+
+impl AsrError {
+    fn into_message(self) -> String {
+        match self {
+            AsrError::NoSpeech => "没有识别到语音".to_string(),
+            AsrError::Transient(m) | AsrError::AuthOrQuota(m) | AsrError::Other(m) => m,
+        }
+    }
+}
+
+fn classify_server_error(status_code: i32, status_message: &str, step: Option<&str>) -> AsrError {
+    let suffix = resp_suffix(status_code, status_message);
+    let msg = match step {
+        Some(s) => format!("豆包{}失败：{}", s, suffix),
+        None => format!("豆包语音识别失败：{}", suffix),
+    };
+    let lower = status_message.to_ascii_lowercase();
+    if status_code >= 50_000_000
+        || lower.contains("service discovery")
+        || lower.contains("rpc error")
+        || lower.contains("backend")
+        || lower.contains("timeout")
+        || lower.contains("temporarily")
+        || lower.contains("unavailable")
+        || lower.contains("overload")
+        || lower.contains("internal")
+    {
+        return AsrError::Transient(msg);
+    }
+    if (40_000_000..50_000_000).contains(&status_code)
+        || lower.contains("token")
+        || lower.contains("auth")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("expired")
+        || lower.contains("quota")
+        || lower.contains("invalid device")
+        || lower.contains("risk")
+        || lower.contains("limit")
+    {
+        return AsrError::AuthOrQuota(msg);
+    }
+    AsrError::Other(msg)
+}
+
+fn classify_transport_error(err: String) -> AsrError {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+    {
+        AsrError::AuthOrQuota(err)
+    } else {
+        AsrError::Transient(err)
+    }
+}
 
 // ───────────────────────── 凭据 ─────────────────────────
 
@@ -613,13 +685,10 @@ impl RecvState {
         }
     }
 
-    fn absorb(&mut self, r: &AsrResp) -> Result<(), String> {
+    fn absorb(&mut self, r: &AsrResp) -> Result<(), AsrError> {
         match r.message_type.as_str() {
             "TaskFailed" | "SessionFailed" => {
-                return Err(format!(
-                    "豆包语音识别失败：{}",
-                    resp_suffix(r.status_code, &r.status_message)
-                ))
+                return Err(classify_server_error(r.status_code, &r.status_message, None));
             }
             "SessionFinished" => {
                 self.finished = true;
@@ -649,41 +718,41 @@ impl RecvState {
     }
 }
 
-fn read_resp(ws: &mut WsConn, deadline: Instant) -> Result<AsrResp, String> {
+fn read_resp(ws: &mut WsConn, deadline: Instant) -> Result<AsrResp, AsrError> {
     loop {
         if Instant::now() >= deadline {
-            return Err("豆包语音识别超时".into());
+            return Err(AsrError::Transient("豆包语音识别超时".into()));
         }
         match ws.read() {
-            Ok(Some(WsEvent::Binary(b))) => return decode_response(&b),
+            Ok(Some(WsEvent::Binary(b))) => return decode_response(&b).map_err(AsrError::Other),
             Ok(Some(WsEvent::Text(t))) => {
                 if let Ok(r) = decode_response(t.as_bytes()) {
                     return Ok(r);
                 }
             }
             Ok(Some(WsEvent::Closed { code, reason })) => {
-                return Err(format!(
+                return Err(AsrError::Transient(format!(
                     "豆包语音连接已关闭：{}",
                     resp_suffix(code.map(|c| c as i32).unwrap_or(0), &reason)
-                ))
+                )));
             }
             Ok(None) => continue, // 读超时：回到循环顶部检查总截止时间
-            Err(e) => return Err(e),
+            Err(e) => return Err(classify_transport_error(e)),
         }
     }
 }
 
-fn wait_for(ws: &mut WsConn, deadline: Instant, want: &str, step: &str) -> Result<(), String> {
+fn wait_for(ws: &mut WsConn, deadline: Instant, want: &str, step: &str) -> Result<(), AsrError> {
     loop {
         let r = read_resp(ws, deadline)?;
         match r.message_type.as_str() {
             t if t == want => return Ok(()),
             "TaskFailed" | "SessionFailed" => {
-                return Err(format!(
-                    "豆包{}失败：{}",
-                    step,
-                    resp_suffix(r.status_code, &r.status_message)
-                ))
+                return Err(classify_server_error(
+                    r.status_code,
+                    &r.status_message,
+                    Some(step),
+                ));
             }
             _ => {}
         }
@@ -691,7 +760,7 @@ fn wait_for(ws: &mut WsConn, deadline: Instant, want: &str, step: &str) -> Resul
 }
 
 /// 非阻塞地读掉当前已经到达的响应（按 1ms 读超时），防止音频连续发送时接收缓冲堆满。
-fn drain_available(ws: &mut WsConn, st: &mut RecvState) -> Result<(), String> {
+fn drain_available(ws: &mut WsConn, st: &mut RecvState) -> Result<(), AsrError> {
     ws.set_read_timeout(1);
     let res = loop {
         match ws.read() {
@@ -706,7 +775,7 @@ fn drain_available(ws: &mut WsConn, st: &mut RecvState) -> Result<(), String> {
                 }
             }
             Ok(Some(_)) | Ok(None) => break Ok(()),
-            Err(e) => break Err(e),
+            Err(e) => break Err(classify_transport_error(e)),
         }
     };
     ws.set_read_timeout(READ_SLICE_MS);
@@ -715,20 +784,21 @@ fn drain_available(ws: &mut WsConn, st: &mut RecvState) -> Result<(), String> {
 
 /// 一次完整的「PCM → 文本」：注册/取 token → StartTask → StartSession →
 /// TaskRequest 连续帧（`format: "pcm"`）→ FinishSession → 收 SessionFinished。
-fn transcribe_once(creds: &Creds, pcm: &[i16]) -> Result<String, String> {
+fn transcribe_once(creds: &Creds, pcm: &[i16]) -> Result<String, AsrError> {
     let url = format!("{}?aid={}&device_id={}", WS_BASE, AID, creds.device_id);
     let headers = vec![
         ("User-Agent", USER_AGENT.to_string()),
         ("proto-version", "v2".to_string()),
         ("x-custom-keepalive", "true".to_string()),
     ];
-    let mut ws = WsConn::connect(&url, &headers, READ_SLICE_MS)?;
+    let mut ws = WsConn::connect(&url, &headers, READ_SLICE_MS).map_err(classify_transport_error)?;
     let deadline = Instant::now() + Duration::from_millis(SESSION_TIMEOUT_MS);
     let request_id = random_uuid();
     let token = creds.token.as_str();
 
     // 1) StartTask
-    ws.send_binary(&encode_request(token, "StartTask", None, None, &request_id, None))?;
+    ws.send_binary(&encode_request(token, "StartTask", None, None, &request_id, None))
+        .map_err(classify_transport_error)?;
     wait_for(&mut ws, deadline, "TaskStarted", "任务启动")?;
 
     // 2) StartSession：audio_info.format=pcm，直接上传 16k/mono/i16 PCM
@@ -753,7 +823,8 @@ fn transcribe_once(creds: &Creds, pcm: &[i16]) -> Result<String, String> {
         None,
         &request_id,
         None,
-    ))?;
+    ))
+    .map_err(classify_transport_error)?;
     wait_for(&mut ws, deadline, "SessionStarted", "会话启动")?;
 
     // 3) 音频帧：16k 单声道 i16，每帧 20ms（640 字节）；首帧 1、中间 3、末帧 9。
@@ -792,7 +863,7 @@ fn transcribe_once(creds: &Creds, pcm: &[i16]) -> Result<String, String> {
             &request_id,
             Some(state),
         );
-        ws.send_binary(&msg)?;
+        ws.send_binary(&msg).map_err(classify_transport_error)?;
         if i % 4 == 3 {
             drain_available(&mut ws, &mut recv)?;
             if recv.finished {
@@ -800,13 +871,14 @@ fn transcribe_once(creds: &Creds, pcm: &[i16]) -> Result<String, String> {
             }
         }
         if Instant::now() >= deadline {
-            return Err("豆包语音识别超时".into());
+            return Err(AsrError::Transient("豆包语音识别超时".into()));
         }
     }
 
     // 4) FinishSession，然后读到 SessionFinished / 失败。
     if !recv.finished {
-        ws.send_binary(&encode_request(token, "FinishSession", None, None, &request_id, None))?;
+        ws.send_binary(&encode_request(token, "FinishSession", None, None, &request_id, None))
+            .map_err(classify_transport_error)?;
         loop {
             let r = read_resp(&mut ws, deadline)?;
             recv.absorb(&r)?;
@@ -821,17 +893,77 @@ fn transcribe_once(creds: &Creds, pcm: &[i16]) -> Result<String, String> {
 
     let text = recv.text();
     if text.is_empty() {
-        return Err("没有识别到语音".into());
+        return Err(AsrError::NoSpeech);
     }
     Ok(text)
+}
+
+/// 分级重试状态机（纯逻辑，便于单测）：
+/// - `NoSpeech`：服务端正常结束且无语音，直接返回，不重试也不重注册；
+/// - `Transient`：5xx / RPC 抖动 / 断连超时，沿用原凭据按退避表重试；
+/// - `AuthOrQuota`：缓存凭据遇 4xx 鉴权/风控时重注册一次再试；
+/// - `Other`：直接返回。
+fn run_with_retry<FAttempt, FReg, FSleep>(
+    mut creds: Creds,
+    from_cache: bool,
+    mut attempt: FAttempt,
+    mut reregister: FReg,
+    mut sleep_ms: FSleep,
+) -> Result<String, String>
+where
+    FAttempt: FnMut(&Creds) -> Result<String, AsrError>,
+    FReg: FnMut() -> Result<Creds, String>,
+    FSleep: FnMut(u64),
+{
+    let mut transient_retries = 0usize;
+    let mut reregistered = false;
+    let mut auth_first_err: Option<String> = None;
+
+    loop {
+        match attempt(&creds) {
+            Ok(text) => return Ok(text),
+            Err(AsrError::NoSpeech) => return Err(AsrError::NoSpeech.into_message()),
+            Err(AsrError::Transient(msg)) => {
+                if transient_retries < TRANSIENT_BACKOFF_MS.len() {
+                    sleep_ms(TRANSIENT_BACKOFF_MS[transient_retries]);
+                    transient_retries += 1;
+                    continue;
+                }
+                return Err(match auth_first_err {
+                    Some(first) => format!("{}；重新注册后仍失败：{}", first, msg),
+                    None => msg,
+                });
+            }
+            Err(AsrError::AuthOrQuota(msg)) => {
+                if from_cache && !reregistered {
+                    reregistered = true;
+                    auth_first_err = Some(msg);
+                    creds = reregister()?;
+                    continue;
+                }
+                return Err(match auth_first_err {
+                    Some(first) => format!("{}；重新注册后仍失败：{}", first, msg),
+                    None => msg,
+                });
+            }
+            Err(AsrError::Other(msg)) => {
+                return Err(match auth_first_err {
+                    Some(first) => format!("{}；重新注册后仍失败：{}", first, msg),
+                    None => msg,
+                });
+            }
+        }
+    }
 }
 
 // ───────────────────────── 对外入口 ─────────────────────────
 
 /// 把 16 kHz 单声道 i16 PCM 交给豆包输入法 ASR，返回识别文本。
 ///
-/// 首次调用会匿名注册设备并缓存凭据；之后直接用缓存。若缓存凭据失效，
-/// 自动重新注册一次再重试（仅重试一次）。
+/// 首次调用会匿名注册设备并缓存凭据；之后直接用缓存。
+/// - 服务端瞬时故障（如 50700000 service discovery failure）：保留原凭据退避重试；
+/// - 缓存凭据遇鉴权/配额/风控错误：重新注册一次再试；
+/// - 服务端正常结束但无语音：直接返回，不重试也不重注册。
 pub fn transcribe(files_dir: &Path, pcm: &[i16]) -> Result<String, String> {
     if pcm.is_empty() {
         return Err("没有识别到语音".to_string());
@@ -843,17 +975,13 @@ pub fn transcribe(files_dir: &Path, pcm: &[i16]) -> Result<String, String> {
         Some(c) => c,
         None => register_and_fetch(&path)?,
     };
-    match transcribe_once(&creds, pcm) {
-        Ok(t) => Ok(t),
-        Err(first) => {
-            if !from_cache {
-                return Err(first);
-            }
-            // 缓存 token 可能过期/被风控：重新注册一次再试
-            let fresh = register_and_fetch(&path)?;
-            transcribe_once(&fresh, pcm).map_err(|e| format!("{}；重新注册后仍失败：{}", first, e))
-        }
-    }
+    run_with_retry(
+        creds,
+        from_cache,
+        |c| transcribe_once(c, pcm),
+        || register_and_fetch(&path),
+        |ms| std::thread::sleep(Duration::from_millis(ms)),
+    )
 }
 
 #[cfg(test)]
@@ -956,7 +1084,137 @@ mod tests {
                 ..Default::default()
             })
             .unwrap_err();
-        assert!(err.contains("40200011"));
+        assert!(matches!(err, AsrError::AuthOrQuota(ref m) if m.contains("40200011")));
+    }
+
+    #[test]
+    fn classify_server_error_splits_transient_and_auth() {
+        let e507 = classify_server_error(
+            50700000,
+            "read backend response: rpc error: code = 2 desc = service discovery failure",
+            None,
+        );
+        assert!(matches!(e507, AsrError::Transient(ref m) if m.contains("50700000")));
+
+        let e402 = classify_server_error(40200011, "quota exceeded", None);
+        assert!(matches!(e402, AsrError::AuthOrQuota(ref m) if m.contains("40200011")));
+
+        let e_other = classify_server_error(10001, "bad request", Some("会话启动"));
+        assert!(matches!(e_other, AsrError::Other(ref m) if m.contains("会话启动")));
+    }
+
+    fn fake_creds(id: &str) -> Creds {
+        Creds {
+            device_id: id.into(),
+            token: format!("tok-{}", id),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn retry_transient_keeps_creds_and_backs_off() {
+        let mut calls = Vec::new();
+        let mut sleeps = Vec::new();
+        let mut rereg = 0usize;
+        let out = run_with_retry(
+            fake_creds("d1"),
+            true,
+            |c| {
+                calls.push(c.device_id.clone());
+                if calls.len() < 3 {
+                    Err(AsrError::Transient("50700000".into()))
+                } else {
+                    Ok("播放周杰伦的歌".into())
+                }
+            },
+            || {
+                rereg += 1;
+                Ok(fake_creds("d2"))
+            },
+            |ms| sleeps.push(ms),
+        );
+        assert_eq!(out.unwrap(), "播放周杰伦的歌");
+        assert_eq!(calls, vec!["d1", "d1", "d1"]);
+        assert_eq!(rereg, 0);
+        assert_eq!(sleeps, vec![350, 900]);
+    }
+
+    #[test]
+    fn retry_no_speech_never_retries_or_reregisters() {
+        let mut calls = 0usize;
+        let mut rereg = 0usize;
+        let mut sleeps = Vec::new();
+        let err = run_with_retry(
+            fake_creds("d1"),
+            true,
+            |_| {
+                calls += 1;
+                Err(AsrError::NoSpeech)
+            },
+            || {
+                rereg += 1;
+                Ok(fake_creds("d2"))
+            },
+            |ms| sleeps.push(ms),
+        )
+        .unwrap_err();
+        assert_eq!(err, "没有识别到语音");
+        assert_eq!(calls, 1);
+        assert_eq!(rereg, 0);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn retry_transient_then_no_speech_returns_clean_no_speech() {
+        let mut calls = 0usize;
+        let mut rereg = 0usize;
+        let err = run_with_retry(
+            fake_creds("d1"),
+            true,
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err(AsrError::Transient("50700000".into()))
+                } else {
+                    Err(AsrError::NoSpeech)
+                }
+            },
+            || {
+                rereg += 1;
+                Ok(fake_creds("d2"))
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, "没有识别到语音");
+        assert_eq!(calls, 2);
+        assert_eq!(rereg, 0);
+    }
+
+    #[test]
+    fn retry_auth_error_reregisters_once() {
+        let mut calls = Vec::new();
+        let mut rereg = 0usize;
+        let out = run_with_retry(
+            fake_creds("d1"),
+            true,
+            |c| {
+                calls.push(c.device_id.clone());
+                if c.device_id == "d1" {
+                    Err(AsrError::AuthOrQuota("40200011".into()))
+                } else {
+                    Ok("你好".into())
+                }
+            },
+            || {
+                rereg += 1;
+                Ok(fake_creds("d2"))
+            },
+            |_| {},
+        );
+        assert_eq!(out.unwrap(), "你好");
+        assert_eq!(calls, vec!["d1", "d2"]);
+        assert_eq!(rereg, 1);
     }
 
     #[test]
