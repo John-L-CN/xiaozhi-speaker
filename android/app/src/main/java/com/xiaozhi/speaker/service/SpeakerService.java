@@ -883,6 +883,40 @@ public class SpeakerService extends Service {
                 || "playlistPlay".equals(intent);
     }
 
+    /** 识别到「再见/拜拜/退下/晚安」等告别语时，不再自动续播，并主动停止当前音乐。 */
+    private static boolean isGoodbyeSpeech(String raw) {
+        if (raw == null) {
+            return false;
+        }
+        String t = raw.trim().replaceAll("[\\s，。！？、,.!?~～]+", "");
+        if (t.isEmpty() || t.length() > 16) {
+            return false;
+        }
+        String[] words = {
+                "再见", "拜拜", "退下", "晚安", "休息吧", "回待机",
+                "结束对话", "关闭对话", "退出对话", "不用了", "没事了", "闭嘴", "别放了", "停止播放", "关掉音乐"
+        };
+        for (String w : words) {
+            if (t.contains(w)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void stopMusicOnGoodbye() {
+        musicPausedByVoice = false;
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                MusicPlayer mp = MusicPlayer.get(SpeakerService.this);
+                if (mp.isPlaying() || mp.isPaused()) {
+                    mp.stop();
+                }
+            }
+        });
+    }
+
     private static boolean isBookReady(JSONObject cfg) {
         if (cfg == null) {
             return false;
@@ -1238,7 +1272,11 @@ public class SpeakerService extends Service {
         // 本地技能 / 音乐：交给 SkillRouter 执行（倒计时、闹钟、音量、报时、播放）。
         // 不 return：广播照旧发给 UI，设置页与主页还要看这些事件。
         if ("asr_final".equals(type)) {
-            SkillRouter.get(this).rememberLastUserText(json.optString("text", ""));
+            String userText = json.optString("text", "");
+            SkillRouter.get(this).rememberLastUserText(userText);
+            if (isGoodbyeSpeech(userText)) {
+                stopMusicOnGoodbye();
+            }
         } else if ("skill".equals(type) || "musicResult".equals(type) || "music_result".equals(type)
                 || "musicUrl".equals(type) || "music_url".equals(type)) {
             if ("skill".equals(type) && isExplicitMusicSkillIntent(json.optString("intent", ""))) {
