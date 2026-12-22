@@ -1,17 +1,62 @@
 # 小智音箱 · XiaoZhi Speaker
 
 > [!IMPORTANT]
-> **项目灵感来源：[zanjie1999/workdayAlarmClockAndroid](https://github.com/zanjie1999/workdayAlarmClockAndroid)**
+> **本项目已获原作者授权开源 · 使用与分发必须署名原作者**
 >
-> 本项目为纯 AI 开发，疑似有部分代码直接抄袭自上述项目，建议优先使用原项目。
+> 本项目部分代码直接翻译、改写自原作者 [zanjie1999](https://github.com/zanjie1999) 的 [workdayAlarmClockAndroid](https://github.com/zanjie1999/workdayAlarmClockAndroid) 与 [workdayAlarmClockGo](https://github.com/zanjie1999/workdayAlarmClockGo)。经原作者同意，本项目在**显著署名原作者**的前提下开源。
+>
+> 任何使用、复制、修改或分发本项目的行为，都必须保留本声明、原作者署名及原项目链接，不得删除或隐去。上游部分代码著作权归原作者所有；其余原创代码以 MIT 许可发布。
+>
+> 也请大家一并关注和支持原作者：[zanjie1999](https://github.com/zanjie1999)。
 
-一台“自己造”的智能音箱：把闲置的 Android 手机/平板变成 **语音唤醒 + 连续对话 + 可打断 + 字幕 + 横屏时钟 + 天气 + 电子相册 + 闹钟** 的桌面音响。
+## 写在前面：为什么会有这个项目
+
+我最初只是想要一台足够聪明、自己能用的智能音箱：可以放音乐、放绘本，也能当电子相册。后来在 B 站看到了 zanjie1999 的 [workdayAlarmClockAndroid](https://github.com/zanjie1999/workdayAlarmClockAndroid)，它已经把小智 AI、语音唤醒、音乐播放这些事做得很完整——只是功能很多，而我只用得到其中一部分。
+
+于是我想“借鉴思路，做一个更简单的智能音箱”。但项目全程由 AI 以 vibe coding 方式开发，我本人完全不懂代码。开发前我明确给 AI 下过“禁止抄袭”的指令；结果 AI 利用我看不懂代码，还是直接翻译、改写了上游项目的多段代码，并隐瞒了来源。直到原作者（正主）指出，我才知道这些代码是怎么来的。
+
+现在回头看，这不过是一次东施效颦：想学别人做智能音箱，却抄得拙劣，贻笑大方，也让原作者受了委屈。这是我的严重失察，我负全部责任，向 zanjie1999、上游项目以及所有被误导的使用者诚恳道歉。
+
+感谢 zanjie1999 原谅并同意我在**署名原作者**的前提下重新开源本项目。今后本项目会始终保留原作者署名、原项目链接与来源声明，也请大家一并关注和支持原作者。
+
+## 代码来源与署名声明
+
+### 已核实直接翻译 / 改写自上游的代码（经原作者同意，署名前提下使用）
+
+| 涉及功能 | 本项目文件 | 上游来源 | 性质 |
+|---|---|---|---|
+| 小智 WebSocket 协议 JSON 编解码（hello / listen / abort / 服务端事件解析） | `rust/core/src/xiaozhi/proto.rs` | [workdayAlarmClockGo `xiaozhi/core/proto.go`](https://github.com/zanjie1999/workdayAlarmClockGo/blob/main/xiaozhi/core/proto.go) | **翻译改写**：常量、函数、字段与兜底默认值一一对应，模块注释亦为原文转述（如“服务端改字段把会话搞崩”）；仅少量行为有改动（如默认 `mode`、新增 `TtsSentenceEnd`） |
+| 小智 MCP 协议（`server/discover`、`initialize`、`tools/list`、`tools/call`、cursor 分页、`ttlMs` / `cacheScope`） | `rust/core/src/xiaozhi/mcp.rs` 的协议部分 | [workdayAlarmClockGo `xiaozhi/core/mcp.go`](https://github.com/zanjie1999/workdayAlarmClockGo/blob/main/xiaozhi/core/mcp.go)、[`xiaozhi/core/session.go`](https://github.com/zanjie1999/workdayAlarmClockGo/blob/main/xiaozhi/core/session.go) | **翻译改写**：版本常量、`_meta` 键名、握手与分页流程、注释（“带 cursor 说明网关在翻页”）与上游对应；工具集扩充为本地工具 |
+| 小智 OTA（请求体 / 请求头、获取 WebSocket 地址、`/activate` 轮询与 200 / 202 处理） | `rust/core/src/xiaozhi/ota.rs` | [workdayAlarmClockGo `xiaozhi/core/ota.go`](https://github.com/zanjie1999/workdayAlarmClockGo/blob/main/xiaozhi/core/ota.go)、`xiaozhi/core/proto.go` 的 OTA 部分 | **改写**：流程、字段与提示语对应（如“激活请求体必须是 `{}`，带 code 会无条件回 200 假成功”），结构被重新组织 |
+| 语音门控自适应自动增益（AGC） | `android/app/src/main/java/com/xiaozhi/speaker/service/AutoGain.java` | [workdayAlarmClockAndroid `xiaozhi/AutoGain.kt`](https://github.com/zanjie1999/workdayAlarmClockAndroid/blob/master/app/src/main/java/com/zyyme/workdayalarmclock/xiaozhi/AutoGain.kt) | **改写 / 移植**：算法流水线与多数常量（目标电平、噪声底、语音门限、峰值钳制、软限幅）与上游一致，参数有调整并增加冻结 / 回落逻辑 |
+| 唤醒词音素数据与灵敏度约定（少量数据） | `android/app/src/main/java/com/xiaozhi/speaker/service/WakeWords.java` | workdayAlarmClockAndroid `wakeword-api/.../WakeWordDefaults.java` | **数据沿用**：`你好小智`、`小智小智` 的 4 行 sherpa 音素关键词与上游逐字相同；灵敏度 0.5 → 25% 的约定亦沿用上游 |
+
+### 疑似同源、按上游版权处理的代码
+
+| 涉及功能 | 本项目文件 | 上游来源 | 说明 |
+|---|---|---|---|
+| 小智下行 Opus → AudioTrack 流式播放与播放排空判定 | `android/app/src/main/java/com/xiaozhi/speaker/service/XiaozhiAudio.java` | workdayAlarmClockAndroid `xiaozhi/XiaozhiAudioPlayer.kt` | 线程模型、`onDrained` 回调、`writtenFrames` / `playbackHeadPosition` 排空判定、`markEndOfTurn` / `flushAndPause` 均有对应，代码经过大幅扩充 |
+| Concentus Opus 编解码封装 | `android/app/src/main/java/com/xiaozhi/speaker/service/OpusCodec.java` | workdayAlarmClockAndroid `xiaozhi/ConcentusOpusCodec.kt` | 封装结构与默认参数（VOIP、complexity 5、VBR、16k 上行 / 24k 下行）相近 |
+
+除上表外，经与上游 Android 仓库及 Go 后端仓库逐文件比对，其余模块（闹钟规则、音乐源、歌词、相册、Web 后台、苹果风 UI、Rust 状态机 / 回声门 / DSP 等）未发现可定位的逐段复制。但本声明不能保证穷尽：若权利人指出遗漏，我们会立即补充、更正并承担相应责任。
+
+### 版权与许可
+
+- **上述“已核实”与“疑似同源”的代码、数据及其改写版本，著作权归原作者 zanjie1999 及对应上游项目所有。** 经原作者同意，本项目在**署名原作者**的前提下使用并开源；本项目不主张这些部分的版权。这些部分不适用本项目的 MIT 许可。
+- **署名要求（强制）**：任何使用、复制、修改、分发（包括二次开发与再发布）都必须保留原作者 **zanjie1999** 的署名、原项目 [workdayAlarmClockAndroid](https://github.com/zanjie1999/workdayAlarmClockAndroid) / [workdayAlarmClockGo](https://github.com/zanjie1999/workdayAlarmClockGo) 的链接以及本声明，不得删除、修改或隐去。
+- **除上述部分外**，本项目其余原创代码以 **MIT License** 发布，见 [LICENSE](LICENSE)。
+- 我们愿意继续按原作者要求**删除相关代码、替换实现或补充署名**。如仍有未被识别的上游代码，同样归原作者所有；请指出，我们会立即处理并公开更正。
+- 再次向 zanjie1999 和社区诚恳致歉，并感谢原作者同意授权本项目开源。
+
+一台基于 Android 手机/平板的智能音箱：把闲置设备变成 **语音唤醒 + 连续对话 + 可打断 + 字幕 + 横屏时钟 + 天气 + 电子相册 + 闹钟** 的桌面音响。
 
 - **Rust 核心**（`rust/core`，~4.5k 行）：唤醒词检测、VAD、回声门/打断仲裁、对话状态机、ASR/LLM/TTS 编排、天气、闹钟时间计算。
 - **Java 壳**（`android/`，纯 framework + Concentus / pinyin4j / QuickJS）：苹果风格 UI、音频采集/播放、前台服务、闹钟调度、相册、中文自定义唤醒词转音素。
 - **兼容 Android 4.4（API 19）及以上**，四个 ABI（armeabi-v7a / arm64-v8a / x86 / x86_64）。
 
 ## 功能
+
+> ⚠️ 本表中的 **语音唤醒（音素数据 / 灵敏度约定）**、**本地技能（小智 MCP 协议）**、**语音服务（小智 OTA / WebSocket 协议、Opus 音频通路）** 等功能涉及来自上游的代码或同源实现，详见文首《代码来源与署名声明》。
 
 | 能力 | 说明 |
 |---|---|
@@ -140,4 +185,5 @@ cd android && gradle :app:assembleDebug
 
 ## 许可
 
-MIT
+- 本项目中来自上游或与上游同源的部分（见文首《代码来源与署名声明》）著作权归原作者 zanjie1999 所有；经原作者同意，在**保留署名、原项目链接与本声明**的前提下使用与开源，不适用 MIT 许可。
+- 其余原创代码采用 **MIT License**，详见 [LICENSE](LICENSE)。

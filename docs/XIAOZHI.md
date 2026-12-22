@@ -1,9 +1,11 @@
 # 小智 AI 接入笔记（协议 + 我们的实现计划）
 
-> 这一页是「读透参考项目 + 官方协议」之后的结论，不是复述。参考项目是
+> 这一页是「读透参考项目 + 官方协议」之后的结论。参考项目是
 > [zanjie1999/workdayAlarmClockAndroid](https://github.com/zanjie1999/workdayAlarmClockAndroid)，
 > 它的闹钟调度在 Go 后端（[workdayAlarmClockGo](https://github.com/zanjie1999/workdayAlarmClockGo)），
-> 安卓端是播放器/控制台 + 小智语音链路。我们只借鉴思路，实现全部自己写。
+> 安卓端是播放器/控制台 + 小智语音链路。
+>
+> **更正（2026-12-23）**：原文写“我们只借鉴思路，实现全部自己写”，这与事实不符。经事后核查确认，`rust/core/src/xiaozhi/proto.rs`、`mcp.rs`、`ota.rs` 以及 `android/.../AutoGain.java` 等代码直接翻译、改写了上述参考项目（含 `workdayAlarmClockGo`）的代码，相关版权归原作者 zanjie1999 所有。经原作者同意，本项目在署名原作者的前提下开源；详见仓库根目录 README 的《代码来源与署名声明》。
 
 ## 1. 链路总览
 
