@@ -1,11 +1,13 @@
 # 小智音箱 · XiaoZhi Speaker
 
 > [!IMPORTANT]
-> **本项目已获原作者授权开源 · 使用与分发必须署名原作者**
+> **本项目是基于「工作咩闹钟」（workdayAlarmClock）的重构实现 · 原作者 zanjie1999 · 使用与分发必须署名原作者**
 >
-> 本项目部分代码直接翻译、改写自原作者 [zanjie1999](https://github.com/zanjie1999) 的 [workdayAlarmClockAndroid](https://github.com/zanjie1999/workdayAlarmClockAndroid) 与 [workdayAlarmClockGo](https://github.com/zanjie1999/workdayAlarmClockGo)。经原作者同意，本项目在**显著署名原作者**的前提下开源。
+> 本项目并非仅“基于小智”开发：部分代码直接翻译、改写自 zanjie1999 的 [workdayAlarmClockAndroid](https://github.com/zanjie1999/workdayAlarmClockAndroid) 与 [workdayAlarmClockGo](https://github.com/zanjie1999/workdayAlarmClockGo)，闹钟规则、音乐与天气播报等功能设计也基于工作咩闹钟重构。准确的说法是：**本项目基于工作咩闹钟重构**。
 >
-> 任何使用、复制、修改或分发本项目的行为，都必须保留本声明、原作者署名及原项目链接，不得删除或隐去。上游部分代码著作权归原作者所有；其余原创代码以 MIT 许可发布。
+> 承蒙原作者谅解，本项目在保留署名后继续开源（原作者原话：“别删啊，项目开源不就是给你抄的吗，抄了什么做好署名不就行了，这不丢人啊。”）。**这不是正式授权许可**，相关代码的著作权仍归原作者 zanjie1999 所有。
+>
+> 任何使用、复制、修改或分发本项目的行为，都必须保留原作者署名、原项目链接及本声明，不得删除或隐去。其余原创代码以 MIT 许可发布。
 >
 > 也请大家一并关注和支持原作者：[zanjie1999](https://github.com/zanjie1999)。
 
@@ -17,11 +19,13 @@
 
 现在回头看，这不过是一次东施效颦：想学别人做智能音箱，却抄得拙劣，贻笑大方，也让原作者受了委屈。这是我的严重失察，我负全部责任，向 zanjie1999、上游项目以及所有被误导的使用者诚恳道歉。
 
-感谢 zanjie1999 原谅并同意我在**署名原作者**的前提下重新开源本项目。今后本项目会始终保留原作者署名、原项目链接与来源声明，也请大家一并关注和支持原作者。
+另外，我之前把项目介绍成“基于小智开发”也是不准确的。除了小智协议，本项目的闹钟（法定工作日、调休补班、大小周、跳过下一次、响铃时天气播报等）、音乐与天气播报、Web 后台等不少功能和设定，同样来自工作咩闹钟；准确的说法应该是**基于工作咩闹钟重构**。我曾拿“都有提交记录”来辩解“不是抄的”，这站不住脚——提交记录只能说明代码是什么时候提交的，改变不了代码来自原作者的事实。
+
+原作者看到后说：“别删啊，项目开源不就是给你抄的吗，抄了什么做好署名不就行了，这不丢人啊。”承蒙原作者谅解，本项目在**做好署名**的前提下继续开源；这不是正式授权，相关代码的版权仍在原作者手里。我能做的是把来源和署名如实补齐，今后始终保留原作者署名、原项目链接与本声明，也请大家一并关注和支持原作者。
 
 ## 代码来源与署名声明
 
-### 已核实直接翻译 / 改写自上游的代码（经原作者同意，署名前提下使用）
+### 已核实直接翻译 / 改写自上游的代码（经原作者谅解，署名前提下使用）
 
 | 涉及功能 | 本项目文件 | 上游来源 | 性质 |
 |---|---|---|---|
@@ -31,6 +35,13 @@
 | 语音门控自适应自动增益（AGC） | `android/app/src/main/java/com/xiaozhi/speaker/service/AutoGain.java` | [workdayAlarmClockAndroid `xiaozhi/AutoGain.kt`](https://github.com/zanjie1999/workdayAlarmClockAndroid/blob/master/app/src/main/java/com/zyyme/workdayalarmclock/xiaozhi/AutoGain.kt) | **改写 / 移植**：算法流水线与多数常量（目标电平、噪声底、语音门限、峰值钳制、软限幅）与上游一致，参数有调整并增加冻结 / 回落逻辑 |
 | 唤醒词音素数据与灵敏度约定（少量数据） | `android/app/src/main/java/com/xiaozhi/speaker/service/WakeWords.java` | workdayAlarmClockAndroid `wakeword-api/.../WakeWordDefaults.java` | **数据沿用**：`你好小智`、`小智小智` 的 4 行 sherpa 音素关键词与上游逐字相同；灵敏度 0.5 → 25% 的约定亦沿用上游 |
 
+### 功能与规则基于工作咩闹钟重构
+
+| 涉及功能 | 本项目位置 | 上游来源 | 说明 |
+|---|---|---|---|
+| 闹钟规则体系：法定工作日 / 法定休息日（含调休补班）、一次性、每天、每周几、指定日期、同时间多类型叠加、大小周、跳过下一次、响铃时天气播报 | `rust/core/src/alarm.rs`、`holiday.rs`、`civil.rs`；`android/app/src/main/java/com/xiaozhi/speaker/data/Alarm*.java`、`ui/alarm/*`、`service/Alarm*.java` | workdayAlarmClockGo `workdayAlarmClock.go`、`conf/conf.go`（WorkDayApi / SmallWeekDate）、`alarm/*.go`、`router/static/alarm.html`；workdayAlarmClockAndroid 的闹钟设置与调度 | 规则语义、闹钟类型和功能设定源自工作咩闹钟；本地用 Rust 重写为规则引擎，并扩展到 10 种规则（新增倒班轮转、间隔 N 天、每月某日等）。双方代码结构不同，但按“基于工作咩闹钟重构”处理，版权归原作者。 |
+| 音乐播放 / 多平台音乐源 / 天气播报 / Web 后台等产品形态 | `rust/core/src/music.rs`、`net/weather.rs`、`web/*` 等 | workdayAlarmClockGo / workdayAlarmClockAndroid（音乐源、天气播报、Web 配置页） | 功能与产品形态沿用工作咩闹钟思路；本地改用 LX 音乐脚本、Open-Meteo、独立 Web 服务等另一套实现，未逐行对应。 |
+
 ### 疑似同源、按上游版权处理的代码
 
 | 涉及功能 | 本项目文件 | 上游来源 | 说明 |
@@ -38,17 +49,17 @@
 | 小智下行 Opus → AudioTrack 流式播放与播放排空判定 | `android/app/src/main/java/com/xiaozhi/speaker/service/XiaozhiAudio.java` | workdayAlarmClockAndroid `xiaozhi/XiaozhiAudioPlayer.kt` | 线程模型、`onDrained` 回调、`writtenFrames` / `playbackHeadPosition` 排空判定、`markEndOfTurn` / `flushAndPause` 均有对应，代码经过大幅扩充 |
 | Concentus Opus 编解码封装 | `android/app/src/main/java/com/xiaozhi/speaker/service/OpusCodec.java` | workdayAlarmClockAndroid `xiaozhi/ConcentusOpusCodec.kt` | 封装结构与默认参数（VOIP、complexity 5、VBR、16k 上行 / 24k 下行）相近 |
 
-除上表外，经与上游 Android 仓库及 Go 后端仓库逐文件比对，其余模块（闹钟规则、音乐源、歌词、相册、Web 后台、苹果风 UI、Rust 状态机 / 回声门 / DSP 等）未发现可定位的逐段复制。但本声明不能保证穷尽：若权利人指出遗漏，我们会立即补充、更正并承担相应责任。
+除上表外，经与上游 Android 仓库及 Go 后端仓库逐文件比对，其余模块（歌词、相册、苹果风 UI、Rust 状态机 / 回声门 / DSP 等）未发现可定位的逐段复制。但本声明不能保证穷尽：若权利人指出遗漏，我们会立即补充、更正并承担相应责任。
 
 ### 版权与许可
 
-- **上述“已核实”与“疑似同源”的代码、数据及其改写版本，著作权归原作者 zanjie1999 及对应上游项目所有。** 经原作者同意，本项目在**署名原作者**的前提下使用并开源；本项目不主张这些部分的版权。这些部分不适用本项目的 MIT 许可。
+- **上述“已核实”“功能与规则重构”与“疑似同源”的代码、数据、功能设计及其改写版本，著作权归原作者 zanjie1999 及对应上游项目所有。** 承蒙原作者谅解，本项目在**署名原作者**的前提下使用并开源；原作者并未出具正式授权文件，本声明不构成授权许可，本项目也不主张这些部分的版权。这些部分不适用本项目的 MIT 许可。
 - **署名要求（强制）**：任何使用、复制、修改、分发（包括二次开发与再发布）都必须保留原作者 **zanjie1999** 的署名、原项目 [workdayAlarmClockAndroid](https://github.com/zanjie1999/workdayAlarmClockAndroid) / [workdayAlarmClockGo](https://github.com/zanjie1999/workdayAlarmClockGo) 的链接以及本声明，不得删除、修改或隐去。
 - **除上述部分外**，本项目其余原创代码以 **MIT License** 发布，见 [LICENSE](LICENSE)。
 - 我们愿意继续按原作者要求**删除相关代码、替换实现或补充署名**。如仍有未被识别的上游代码，同样归原作者所有；请指出，我们会立即处理并公开更正。
-- 再次向 zanjie1999 和社区诚恳致歉，并感谢原作者同意授权本项目开源。
+- 再次向 zanjie1999 和社区诚恳致歉，并感谢原作者的宽容与谅解。
 
-一台基于 Android 手机/平板的智能音箱：把闲置设备变成 **语音唤醒 + 连续对话 + 可打断 + 字幕 + 横屏时钟 + 天气 + 电子相册 + 闹钟** 的桌面音响。
+**本项目是基于工作咩闹钟（workdayAlarmClock）重构的 Android 智能音箱**：把工作咩闹钟的闹钟、音乐、天气等能力与小智 AI 对话能力装进闲置的 Android 手机/平板，变成 **语音唤醒 + 连续对话 + 可打断 + 字幕 + 横屏时钟 + 天气 + 电子相册 + 闹钟** 的桌面音响。
 
 - **Rust 核心**（`rust/core`，~4.5k 行）：唤醒词检测、VAD、回声门/打断仲裁、对话状态机、ASR/LLM/TTS 编排、天气、闹钟时间计算。
 - **Java 壳**（`android/`，纯 framework + Concentus / pinyin4j / QuickJS）：苹果风格 UI、音频采集/播放、前台服务、闹钟调度、相册、中文自定义唤醒词转音素。
@@ -56,7 +67,7 @@
 
 ## 功能
 
-> ⚠️ 本表中的 **语音唤醒（音素数据 / 灵敏度约定）**、**本地技能（小智 MCP 协议）**、**语音服务（小智 OTA / WebSocket 协议、Opus 音频通路）** 等功能涉及来自上游的代码或同源实现，详见文首《代码来源与署名声明》。
+> ⚠️ 本表中的 **闹钟（规则体系与功能设计）**、**语音唤醒（音素数据 / 灵敏度约定）**、**本地技能（小智 MCP 协议）**、**语音服务（小智 OTA / WebSocket 协议、Opus 音频通路）**、**音乐 / 天气 / Web 后台（功能形态）** 等内容基于上游工作咩闹钟的代码或功能重构，详见文首《代码来源与署名声明》。
 
 | 能力 | 说明 |
 |---|---|
@@ -185,5 +196,5 @@ cd android && gradle :app:assembleDebug
 
 ## 许可
 
-- 本项目中来自上游或与上游同源的部分（见文首《代码来源与署名声明》）著作权归原作者 zanjie1999 所有；经原作者同意，在**保留署名、原项目链接与本声明**的前提下使用与开源，不适用 MIT 许可。
+- 本项目中来自上游或与上游同源的部分（见文首《代码来源与署名声明》）著作权归原作者 zanjie1999 所有；承蒙原作者谅解（非正式授权许可），在**保留署名、原项目链接与本声明**的前提下使用与开源，不适用 MIT 许可。
 - 其余原创代码采用 **MIT License**，详见 [LICENSE](LICENSE)。
