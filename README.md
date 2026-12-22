@@ -1,5 +1,10 @@
 # 小智音箱 · XiaoZhi Speaker
 
+> [!IMPORTANT]
+> **项目灵感来源：[zanjie1999/workdayAlarmClockAndroid](https://github.com/zanjie1999/workdayAlarmClockAndroid)**
+>
+> 本项目为纯 AI 开发，疑似有部分代码直接抄袭自上述项目，建议优先使用原项目。
+
 一台“自己造”的智能音箱：把闲置的 Android 手机/平板变成 **语音唤醒 + 连续对话 + 可打断 + 字幕 + 横屏时钟 + 天气 + 电子相册 + 闹钟** 的桌面音响。
 
 - **Rust 核心**（`rust/core`，~4.5k 行）：唤醒词检测、VAD、回声门/打断仲裁、对话状态机、ASR/LLM/TTS 编排、天气、闹钟时间计算。
