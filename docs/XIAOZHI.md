@@ -5,7 +5,7 @@
 > 它的闹钟调度在 Go 后端（[workdayAlarmClockGo](https://github.com/zanjie1999/workdayAlarmClockGo)），
 > 安卓端是播放器/控制台 + 小智语音链路。
 >
-> **更正（2026-12-23）**：原文写“我们只借鉴思路，实现全部自己写”，这与事实不符。经事后核查确认，`rust/core/src/xiaozhi/proto.rs`、`mcp.rs`、`ota.rs` 以及 `android/.../AutoGain.java` 等代码直接翻译、改写了上述参考项目（含 `workdayAlarmClockGo`）的代码，相关版权归原作者 zanjie1999 所有。经原作者同意，本项目在署名原作者的前提下开源；详见仓库根目录 README 的《代码来源与署名声明》。
+> **更正（2026-12-23）**：原文写“我们只借鉴思路，实现全部自己写”，这与事实不符。经事后核查确认，`rust/core/src/xiaozhi/proto.rs`、`mcp.rs`、`ota.rs`、`android/.../AutoGain.java` 等代码直接翻译、改写了上述参考项目（含 `workdayAlarmClockGo`）的代码，闹钟规则、音乐、天气播报等也基于工作咩闹钟重构；相关版权归原作者 zanjie1999 所有。承蒙原作者谅解（非正式授权许可），本项目在署名原作者的前提下开源；详见仓库根目录 README 的《代码来源与署名声明》。
 
 ## 1. 链路总览
 
