@@ -1,9 +1,7 @@
 package com.tangbao.speaker.ui.alarm;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
-import android.content.DialogInterface;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
@@ -28,6 +26,7 @@ import android.widget.TextView;
 import com.tangbao.speaker.data.Alarm;
 import com.tangbao.speaker.data.AlarmStore;
 import com.tangbao.speaker.data.Prefs;
+import com.tangbao.speaker.ui.kit.AppDialog;
 import com.tangbao.speaker.ui.kit.IOSSwitch;
 import com.tangbao.speaker.ui.kit.IconDraw;
 import com.tangbao.speaker.ui.kit.SegmentedControl;
@@ -2205,24 +2204,15 @@ public class AlarmEditActivity extends Activity {
         }
         final String id = editing.id;
         String name = editing.label == null || editing.label.length() == 0 ? "闹钟" : editing.label;
-        AlertDialog d = new AlertDialog.Builder(this)
-                .setTitle("删除闹钟")
-                .setMessage("「" + name + "」删除后不可恢复。")
-                .setPositiveButton("删除", new DialogInterface.OnClickListener() {
+        AppDialog.confirmDanger(this, "删除闹钟",
+                "「" + name + "」删除后不可恢复。",
+                "删除", new Runnable() {
                     @Override
-                    public void onClick(DialogInterface dia, int which) {
+                    public void run() {
                         AlarmStore.delete(AlarmEditActivity.this, id);
                         finish();
                     }
-                })
-                .setNegativeButton("取消", null)
-                .create();
-        d.show();
-        try {
-            d.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(Theme.RED);
-            d.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(Theme.TEXT_DIM);
-        } catch (Throwable ignored) {
-        }
+                });
     }
 
     /** 星期圆钮：外框 44dp 触摸区，内部 32dp 视觉圆。 */

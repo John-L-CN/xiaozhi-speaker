@@ -644,3 +644,245 @@ input[type="range"] {
 /* 语音高级参数折叠：主界面只留意图级控件（灵敏度档位 / 说话打断） */
 details.adv { margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--hairline); }
 details.adv > summary { cursor: pointer; font-size: 13px; color: var(--text-dim); padding: 6px 0; user-select: none; }
+
+/* ─── 统一选择框 / 日期时间选择器 / 确认弹窗（与项目一致的苹果风圆角卡片） ─── */
+.ui-layer { z-index: 80; }
+
+.select-wrap,
+.dt-wrap {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+.select-wrap.auto,
+.dt-wrap.auto {
+  display: inline-block;
+  width: auto;
+}
+.select-wrap.hidden,
+.dt-wrap.hidden { display: none !important; }
+
+select.ui-native-select,
+input.ui-native-datetime { display: none !important; }
+
+.select-trigger,
+.dt-trigger {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--control);
+  color: var(--text);
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius-sm);
+  padding: 9px 12px;
+  font-size: 14px;
+  line-height: 1.5;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+.select-wrap.auto .select-trigger,
+.dt-wrap.auto .dt-trigger { width: auto; }
+.dt-trigger {
+  padding: 9px 10px;
+  font-variant-numeric: tabular-nums;
+}
+.select-trigger:focus-visible,
+.dt-trigger:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+}
+.select-trigger:disabled,
+.dt-trigger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.select-trigger .select-label,
+.dt-trigger .select-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.select-trigger .select-caret,
+.dt-trigger .select-caret {
+  flex-shrink: 0;
+  color: var(--text-faint);
+  display: inline-flex;
+  align-items: center;
+}
+
+/* 选择列表面板 */
+.ui-picker {
+  max-width: 420px;
+  padding: 10px;
+  border-radius: 20px;
+  background: var(--card);
+  border: 1px solid var(--stroke);
+}
+.ui-picker-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-dim);
+  text-align: center;
+  padding: 10px 12px 8px;
+  line-height: 1.45;
+}
+.ui-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 58vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.ui-picker-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  padding: 13px 12px;
+  border-radius: 12px;
+  font-size: 15px;
+  line-height: 1.45;
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ui-picker-item:hover,
+.ui-picker-item:active { background: var(--card-hi); }
+.ui-picker-item.selected {
+  color: var(--accent);
+  font-weight: 600;
+}
+.ui-picker-check {
+  flex-shrink: 0;
+  width: 20px;
+  text-align: right;
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 700;
+  visibility: hidden;
+}
+.ui-picker-item.selected .ui-picker-check { visibility: visible; }
+.ui-picker-cancel {
+  width: 100%;
+  margin-top: 6px;
+  border: 0;
+  background: var(--card-hi);
+  color: var(--text-dim);
+  padding: 13px 12px;
+  border-radius: 14px;
+  font-size: 15px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+}
+.ui-picker-cancel:active { background: var(--control); }
+
+/* 日期 / 时间三列选择器 */
+.ui-datetime {
+  max-width: 380px;
+  padding: 14px 12px 12px;
+  border-radius: 20px;
+  background: var(--card);
+  border: 1px solid var(--stroke);
+}
+.ui-datetime-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-dim);
+  text-align: center;
+  padding: 2px 8px 10px;
+}
+.ui-datetime-cols {
+  display: flex;
+  gap: 6px;
+}
+.ui-datetime-col {
+  flex: 1;
+  min-width: 0;
+  max-height: 210px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ui-datetime-item {
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 9px 6px;
+  border-radius: 9px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  font-family: inherit;
+  cursor: pointer;
+  text-align: center;
+}
+.ui-datetime-item.selected {
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-weight: 600;
+}
+.ui-datetime-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.ui-datetime-actions .btn {
+  flex: 1;
+  padding: 11px 10px;
+  border-radius: 12px;
+  font-size: 14px;
+}
+
+/* 确认弹窗 */
+.ui-confirm {
+  max-width: 340px;
+  padding: 22px 20px 14px;
+  border-radius: 20px;
+  text-align: center;
+}
+.ui-confirm-title {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 8px;
+  line-height: 1.45;
+}
+.ui-confirm-msg {
+  font-size: 13px;
+  color: var(--text-dim);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 45vh;
+  overflow-y: auto;
+}
+.ui-confirm-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 18px;
+}
+.ui-confirm-actions .btn {
+  flex: 1;
+  padding: 11px 12px;
+  font-size: 15px;
+  border-radius: 12px;
+}

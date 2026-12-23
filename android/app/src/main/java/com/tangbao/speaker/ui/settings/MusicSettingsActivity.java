@@ -1,12 +1,10 @@
 package com.tangbao.speaker.ui.settings;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.net.Uri;
@@ -26,6 +24,7 @@ import com.tangbao.speaker.core.CoreBridge;
 import com.tangbao.speaker.data.Prefs;
 import com.tangbao.speaker.service.MusicPlayer;
 import com.tangbao.speaker.service.SpeakerService;
+import com.tangbao.speaker.ui.kit.AppDialog;
 import com.tangbao.speaker.ui.kit.IOSSwitch;
 import com.tangbao.speaker.ui.kit.IconDraw;
 import com.tangbao.speaker.ui.kit.SegmentedControl;
@@ -590,17 +589,14 @@ public class MusicSettingsActivity extends Activity {
             ops.addView(chipBtn("删除", Theme.CARD, Theme.RED, new Runnable() {
                 @Override
                 public void run() {
-                    new AlertDialog.Builder(MusicSettingsActivity.this)
-                            .setTitle("删除音源")
-                            .setMessage("确定删除「" + displayName + "」？")
-                            .setPositiveButton("删除", new DialogInterface.OnClickListener() {
+                    AppDialog.confirmDanger(MusicSettingsActivity.this, "删除音源",
+                            "确定删除「" + displayName + "」？",
+                            "删除", new Runnable() {
                                 @Override
-                                public void onClick(DialogInterface dialog, int which) {
+                                public void run() {
                                     musicSourceOpOnBg("music_source_delete", id, null);
                                 }
-                            })
-                            .setNegativeButton("取消", null)
-                            .show();
+                            });
                 }
             }));
 
@@ -671,26 +667,17 @@ public class MusicSettingsActivity extends Activity {
     }
 
     private void showPasteDialog() {
-        final EditText et = new EditText(this);
-        et.setHint("粘贴洛雪 .js 脚本文本或 JSON 配置（支持多条 JSON 数组）");
-        et.setTextColor(Theme.TEXT);
-        et.setHintTextColor(Theme.TEXT_FAINT);
-        et.setTextSize(TypedValue.COMPLEX_UNIT_PX, Theme.sp(Theme.T_SUB));
-        et.setBackground(Ui.round(Theme.CONTROL_BG, 12));
-        et.setPadding(Ui.dp(12), Ui.dp(10), Ui.dp(12), Ui.dp(10));
-        et.setMinLines(5);
-        et.setMaxLines(10);
-        et.setGravity(Gravity.TOP | Gravity.START);
-        new AlertDialog.Builder(this)
-                .setTitle("粘贴 .js / JSON 音源")
-                .setView(et)
-                .setPositiveButton("导入", new DialogInterface.OnClickListener() {
+        AppDialog.input(this, "粘贴 .js / JSON 音源",
+                "支持洛雪 .js 自定义源脚本、单条 JSON 或多条 JSON 数组",
+                "粘贴洛雪 .js 脚本文本或 JSON 配置（支持多条 JSON 数组）",
+                InputType.TYPE_CLASS_TEXT, 5, true, "导入",
+                new AppDialog.OnSubmit() {
                     @Override
-                    public void onClick(DialogInterface d, int which) {
-                        final String content = et.getText() == null ? "" : et.getText().toString().trim();
+                    public boolean onSubmit(String raw) {
+                        final String content = raw.trim();
                         if (content.length() == 0) {
                             Toast2.show(MusicSettingsActivity.this, "请先粘贴音源内容");
-                            return;
+                            return false;
                         }
                         bg.execute(new Runnable() {
                             @Override
@@ -698,23 +685,21 @@ public class MusicSettingsActivity extends Activity {
                                 importContentOnBg(content);
                             }
                         });
+                        return true;
                     }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                });
     }
 
     private void showGuideDialog() {
-        new AlertDialog.Builder(this)
-                .setTitle("如何使用洛雪音源（支持完整 JS 脚本 & 多源切换）")
-                .setMessage("不需要在设备上安装洛雪音乐 App！\n\n"
+        AppDialog.confirm(this, "如何使用洛雪音源（支持完整 JS 脚本 & 多源切换）",
+                "不需要在设备上安装洛雪音乐 App！\n\n"
                         + "1. 直接导入洛雪 .js 自定义源脚本（含多子源聚合/动态签名脚本）或 JSON 配置文件，支持一键启用。\n"
                         + "2. 当前首选源失效时，会自动切换到列表中下一个已启用的备用音源，并在脚本内多平台兜底。\n"
                         + "3. 也可以在底部手动添加聚合 API 或直链测试。\n\n"
-                        + "JSON 示例：\n" + SAMPLE_JSON)
-                .setPositiveButton("复制示例 JSON", new DialogInterface.OnClickListener() {
+                        + "JSON 示例：\n" + SAMPLE_JSON,
+                "复制示例 JSON", new Runnable() {
                     @Override
-                    public void onClick(DialogInterface d, int which) {
+                    public void run() {
                         try {
                             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                             if (cm != null) {
@@ -724,9 +709,8 @@ public class MusicSettingsActivity extends Activity {
                         } catch (Throwable ignored) {
                         }
                     }
-                })
-                .setNegativeButton("知道了", null)
-                .show();
+                },
+                "知道了", null);
     }
 
     private void importContentOnBg(String raw) {
