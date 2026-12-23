@@ -435,6 +435,24 @@ impl ChatParser {
     }
 }
 
+/// 当请求显式携带 `reasoning_effort` 且在尚未产生任何输出前收到 HTTP 400/422 参数错误时，
+/// 判定是否应剥离 `reasoning_effort` 后自动重试一次（兼容不认该字段的旧模型或网关）。
+fn should_retry_without_reasoning_effort(status: u16, err_text: &str) -> bool {
+    if status != 400 && status != 422 {
+        return false;
+    }
+    let low = err_text.to_ascii_lowercase();
+    low.contains("reasoning_effort")
+        || low.contains("reasoning effort")
+        || low.contains("unrecognized request argument")
+        || low.contains("unknown parameter")
+        || low.contains("unknown field")
+        || low.contains("extra inputs are not permitted")
+        || low.contains("not supported")
+        || low.contains("unsupported parameter")
+        || low.contains("unsupported value")
+}
+
 /// 流式对话（支持 Function Calling）。
 ///
 /// `sink` 收到正文增量，返回 `false` 立即取消；若模型发起工具调用，返回 `ChatTurnResult.tool_calls`。
@@ -453,73 +471,95 @@ pub fn stream_chat_with_tools(
     }
 
     let url = completions_url(endpoint);
-    let body = serde_json::to_vec(&build_messages_body(cfg, messages, tools, true))
-        .map_err(|e| format!("请求体序列化失败：{}", e))?;
+    let mut body_val = build_messages_body(cfg, messages, tools, true);
 
     let mut headers: Vec<(&str, String)> = vec![("Accept", "text/event-stream".to_string())];
     if !cfg.api_key.trim().is_empty() {
         headers.push(("Authorization", format!("Bearer {}", cfg.api_key.trim())));
     }
 
-    let mut parser = ChatParser::default();
-    let mut canceled = false;
+    let mut retried_without_effort = false;
 
-    let status = http::post_stream(
-        &url,
-        &headers,
-        &body,
-        cfg.timeout_ms.max(1),
-        &mut |line| {
-            let (delta, stop) = parser.feed(line);
-            if let Some(d) = delta {
-                if !sink(&d) {
-                    canceled = true;
+    loop {
+        let has_reasoning_effort = body_val.get("reasoning_effort").is_some();
+        let body = serde_json::to_vec(&body_val)
+            .map_err(|e| format!("请求体序列化失败：{}", e))?;
+
+        let mut parser = ChatParser::default();
+        let mut canceled = false;
+
+        let status = http::post_stream(
+            &url,
+            &headers,
+            &body,
+            cfg.timeout_ms.max(1),
+            &mut |line| {
+                let (delta, stop) = parser.feed(line);
+                if let Some(d) = delta {
+                    if !sink(&d) {
+                        canceled = true;
+                        return false;
+                    }
+                }
+                if stop {
                     return false;
                 }
-            }
-            if stop {
-                return false;
-            }
-            true
-        },
-    )?;
+                true
+            },
+        )?;
 
-    if canceled {
+        if canceled {
+            return Ok(ChatTurnResult {
+                text: parser.acc,
+                tool_calls: Vec::new(),
+            });
+        }
+
+        let no_output = parser.acc.trim().is_empty() && parser.finish_tool_calls().is_empty();
+        if no_output && has_reasoning_effort && !retried_without_effort {
+            let err_probe = match &parser.error {
+                Some(e) => format!("{} {}", e, parser.raw),
+                None => parser.raw.clone(),
+            };
+            if should_retry_without_reasoning_effort(status, &err_probe) {
+                if let Some(obj) = body_val.as_object_mut() {
+                    obj.remove("reasoning_effort");
+                }
+                retried_without_effort = true;
+                continue;
+            }
+        }
+
+        if let Some(e) = parser.error.clone() {
+            if no_output {
+                return Err(format!("大模型请求失败：{}", e));
+            }
+        }
+
+        if status >= 400 {
+            let msg = parser
+                .raw
+                .lines()
+                .find_map(sse::chat_error)
+                .unwrap_or_else(|| format!("HTTP {}", status));
+            return Err(format!("大模型请求失败：{}", msg));
+        }
+
+        if no_output {
+            if let Some(t) = parser.fallback_complete() {
+                let _ = sink(&t);
+            }
+        }
+
+        let tool_calls = parser.finish_tool_calls();
+        if parser.acc.trim().is_empty() && tool_calls.is_empty() {
+            return Err("模型没有返回内容".to_string());
+        }
         return Ok(ChatTurnResult {
             text: parser.acc,
-            tool_calls: Vec::new(),
+            tool_calls,
         });
     }
-
-    if let Some(e) = parser.error.clone() {
-        if parser.acc.trim().is_empty() && parser.finish_tool_calls().is_empty() {
-            return Err(format!("大模型请求失败：{}", e));
-        }
-    }
-
-    if status >= 400 {
-        let msg = parser
-            .raw
-            .lines()
-            .find_map(sse::chat_error)
-            .unwrap_or_else(|| format!("HTTP {}", status));
-        return Err(format!("大模型请求失败：{}", msg));
-    }
-
-    if parser.acc.trim().is_empty() && parser.finish_tool_calls().is_empty() {
-        if let Some(t) = parser.fallback_complete() {
-            let _ = sink(&t);
-        }
-    }
-
-    let tool_calls = parser.finish_tool_calls();
-    if parser.acc.trim().is_empty() && tool_calls.is_empty() {
-        return Err("模型没有返回内容".to_string());
-    }
-    Ok(ChatTurnResult {
-        text: parser.acc,
-        tool_calls,
-    })
 }
 
 /// 流式对话（兼容旧版纯文本签名）。
@@ -877,5 +917,26 @@ mod tests {
         c.enable_native_search = true;
         let b1 = build_messages_body(&c, &[ChatMessage::user("hi")], &[], true);
         assert_eq!(b1["enable_search"], true);
+    }
+
+    #[test]
+    fn retries_without_reasoning_effort_only_on_400_or_422_param_error() {
+        assert!(should_retry_without_reasoning_effort(
+            400,
+            r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#
+        ));
+        assert!(should_retry_without_reasoning_effort(
+            400,
+            r#"{"error":{"message":"Unsupported value: 'none' is not supported with this model."}}"#
+        ));
+        assert!(should_retry_without_reasoning_effort(
+            422,
+            r#"{"detail":[{"msg":"Extra inputs are not permitted"}]}"#
+        ));
+        // 鉴权/限流/服务端错误或无关业务错不应触发无意义重试
+        assert!(!should_retry_without_reasoning_effort(401, "Invalid API key"));
+        assert!(!should_retry_without_reasoning_effort(429, "Rate limit exceeded"));
+        assert!(!should_retry_without_reasoning_effort(500, "reasoning_effort internal"));
+        assert!(!should_retry_without_reasoning_effort(400, "Insufficient balance"));
     }
 }

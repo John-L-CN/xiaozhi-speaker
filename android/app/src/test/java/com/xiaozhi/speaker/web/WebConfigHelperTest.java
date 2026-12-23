@@ -270,7 +270,7 @@ public class WebConfigHelperTest {
 
         JSONObject effBad = WebConfigHelper.sanitizePatch(new JSONObject()
                 .put("llm", new JSONObject().put("reasoningEffort", "turbo_ultra")), new JSONObject());
-        assertEquals("default", effBad.getJSONObject("llm").getString("reasoningEffort"));
+        assertEquals("none", effBad.getJSONObject("llm").getString("reasoningEffort"));
 
         JSONObject msPatch = WebConfigHelper.sanitizePatch(new JSONObject()
                 .put("llm", new JSONObject()

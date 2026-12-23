@@ -102,8 +102,8 @@ public class DirectAiSettingsActivity extends Activity {
             "default", "none", "low", "medium", "high"
     };
     private static final String[] EFFORT_LABELS = {
-            "默认（按模型自带设置）",
-            "关闭思考（回复最快，推荐语音）",
+            "模型默认（不传参数，按模型自带设置）",
+            "关闭思考（默认 · 回复最快，推荐语音）",
             "轻度思考（low）",
             "中等思考（medium）",
             "深度思考（high）"
@@ -600,7 +600,7 @@ public class DirectAiSettingsActivity extends Activity {
         // 3. 大模型进阶参数
         llmEndpointEdit = addInput(adv, "大模型接口地址（选服务商自动填写）", "llm.endpoint",
                 "https://api.deepseek.com/v1", false);
-        String curEffort = Prefs.getString(this, "llm.reasoningEffort", "default");
+        String curEffort = Prefs.getString(this, "llm.reasoningEffort", "none");
         effortRow = new SettingsRow(this, IconDraw.INFO, "思考深度", effortLabelOf(curEffort), true);
         Ui.clickable(effortRow, new Runnable() {
             @Override

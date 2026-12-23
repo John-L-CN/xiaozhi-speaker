@@ -207,7 +207,7 @@
       const path = el.dataset.cfg;
       let val = getPath(cfg, path, "");
       if (path === "llm.reasoningEffort" && !String(val || "").trim()) {
-        val = "default";
+        val = "none";
       } else if (path === "llm.provider" && !String(val || "").trim()) {
         val = "deepseek";
       } else if (path === "llm.webSearchMode" && !String(val || "").trim()) {
@@ -825,7 +825,7 @@
         }
         listEl.innerHTML = items.map((it) => `
           <div class="sub-card" style="padding:8px 10px;">
-            <div style="flex:1; min-width:0; font-size:13px; word-break:break-word;">${esc(it.text || "")}</div>
+            <div style="flex:1; min-width:0; font-size:13px; word-break:break-word;">${esc(it.content || it.text || "")}</div>
             <button class="btn btn-sm btn-danger mem-del" data-id="${esc(it.id || "")}">删除</button>
           </div>`).join("");
         $$(".mem-del", listEl).forEach((b) => b.addEventListener("click", () => {
