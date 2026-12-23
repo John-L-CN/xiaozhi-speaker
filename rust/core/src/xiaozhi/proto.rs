@@ -59,15 +59,6 @@ pub fn abort(reason: &str) -> String {
     format!("{{\"type\":\"abort\",\"reason\":{}}}", quote(reason))
 }
 
-pub fn mcp_envelope(session_id: &str, payload: Value) -> String {
-    json!({
-        "session_id": session_id,
-        "type": "mcp",
-        "payload": payload,
-    })
-    .to_string()
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerEvent {
     Hello {
