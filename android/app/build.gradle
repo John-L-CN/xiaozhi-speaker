@@ -8,8 +8,8 @@ android {
         applicationId 'com.xiaozhi.speaker'
         minSdk 19
         targetSdk 34
-        versionCode 47
-        versionName '1.12.25'
+        versionCode 48
+        versionName '1.12.26'
         resConfigs 'zh', 'en'
     }
 
