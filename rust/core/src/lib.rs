@@ -9,6 +9,7 @@
 
 pub mod alarm;
 pub mod book;
+pub mod camera;
 pub mod civil;
 pub mod holiday;
 pub mod config;
@@ -22,7 +23,6 @@ pub mod net;
 pub mod skills;
 pub mod state;
 pub mod tools;
-pub mod xiaozhi;
 
 /// 版本号，Java 侧自检用。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

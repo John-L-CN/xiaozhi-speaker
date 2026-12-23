@@ -7,7 +7,7 @@
 //!   `patch_op`、思考块 10040 与正文块 10000 的事件形态。
 //! - `Chsw-CC/dsh-connect-doubao-plus`（MIT，仅协议对照）：2026-12 桌面客户端
 //!   身份参数、`SamanthaDoubao` UA 与 `chrome://doubao-chat/` Referer 约定。
-//! - `sanshidi/doubao-web-mcp`（Apache-2.0，仅协议对照）：新 `/chat/completion`
+//! - 社区公开协议分析（仅作字段对照，不复制源码）：新 `/chat/completion`
 //!   参数与「不携带失效 X-Bogus 签名」的结论。
 //!
 //! 登录态由 [`super::doubao_tts::cookie_header`] 读取，因此用户在 TTS 设置里

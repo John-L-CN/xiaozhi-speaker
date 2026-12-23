@@ -1,5 +1,7 @@
 # 自动更新（GitHub Release + 国内镜像）
 
+> 仓库名说明：`UpdatePolicy.REPO` 暂保留当前实际的 `John-L-CN/xiaozhi-speaker`，防止更新检查与资产下载 404；GitHub 仓库改名后需同步更新该常量与本文示例。
+
 ## 流程
 
 ```
@@ -22,7 +24,7 @@
 | `update/UpdatePolicy` | 纯逻辑：镜像列表、URL 拼接、版本比较、ABI 资产选择；有 JVM 单测 |
 | `update/UpdateManager` | 单线程后台检查/下载/校验、状态机、持久化、拉起安装器 |
 | `update/UpdateFileProvider` | Android 7.0+ 只读 `content://` 暴露私有目录里的 APK，防止路径穿越 |
-| `update/UpdateNotifier` | `xiaozhi_update` 通知通道，下载完成后点击进入更新页 |
+| `update/UpdateNotifier` | `tangbao_update` 通知通道，下载完成后点击进入更新页 |
 | `AboutActivity` | 「软件更新」区：开关、状态、检查/安装按钮 |
 
 ## 配置
@@ -34,7 +36,7 @@
 ```
 
 - `update.enabled=false`：停止启动自动检查与失败自动重试；手动检查仍会下载。
-- 调试包（`FLAG_DEBUGGABLE`，包名 `com.xiaozhi.speaker.debug`）不执行自动检查和下载，避免拿正式包覆盖调试包。
+- 调试包（`FLAG_DEBUGGABLE`，包名 `com.tangbao.speaker.debug`）不执行自动检查和下载，避免拿正式包覆盖调试包。
 
 ## 镜像说明
 
@@ -52,7 +54,7 @@
 ```bash
 # 纯逻辑单测（版本比较 / 镜像 URL / ABI 选择）
 cd android
-gradle :app:testDebugUnitTest --tests 'com.xiaozhi.speaker.update.UpdatePolicyTest'
+gradle :app:testDebugUnitTest --tests 'com.tangbao.speaker.update.UpdatePolicyTest'
 
 # Release 构建（含 R8/Manifest/Provider 检查）
 gradle :app:assembleRelease

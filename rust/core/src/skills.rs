@@ -1,7 +1,7 @@
 //! 本地技能：把一句中文变成一条可执行指令（倒计时、闹钟、音乐、音量、报时、天气）。
 //!
 //! 为什么放在本地而不是全交给云端：倒计时/音量/暂停这类操作**要求零延迟且断网可用**，
-//! 而云端大模型往返要 1~3 秒。这里的解析只做「高置信度」匹配，匹配不上就原样交给小智，
+//! 而云端大模型往返要 1~3 秒。这里的解析只做「高置信度」匹配，匹配不上就原样交给直连模型，
 //! 不会把「倒计时」误判成闲聊。
 //!
 //! 全部纯函数 + 单测，Java 只负责执行（起定时器、调 MediaPlayer、改音量）。
@@ -64,7 +64,7 @@ pub enum Intent {
     AskWebUrl,
     /// 停止当前播报/对话
     Stop,
-    /// 交给小智（云端）
+    /// 交给直连模型
     Chat { text: String },
 }
 
@@ -330,7 +330,7 @@ pub fn is_goodbye_command(text: &str) -> bool {
     GOODBYE_WORDS.iter().any(|w| clean.contains(w))
 }
 
-/// 把一句话解析成意图。匹配不到就返回 `Chat`（交给小智）。
+/// 把一句话解析成意图。匹配不到就返回 `Chat`（交给直连模型）。
 pub fn parse(text: &str) -> Intent {
     let raw = text.trim();
     let t = raw
@@ -932,7 +932,7 @@ mod tests {
         assert_eq!(parse("后台地址是什么"), Intent::AskWebUrl);
         assert_eq!(parse("管理地址"), Intent::AskWebUrl);
         assert_eq!(parse("查看IP地址"), Intent::AskWebUrl);
-        assert!(matches!(parse("你好小智"), Intent::Chat { .. }));
+        assert!(matches!(parse("你好呀"), Intent::Chat { .. }));
         assert!(matches!(parse("帮我在百度搜索后台地址怎么写"), Intent::Chat { .. }));
     }
 

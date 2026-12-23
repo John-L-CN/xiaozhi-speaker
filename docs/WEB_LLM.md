@@ -7,7 +7,7 @@
 
 ## 1. 当前形态
 
-小智 AI 官方云端（OTA / WebSocket / MCP）已从 App 用户入口和运行路径下线，语音链路固定为：
+历史云端中转（OTA / WebSocket / MCP）已从 App 用户入口和运行路径中彻底移除，语音链路固定为：
 
 ```
 本地唤醒 → 豆包输入法 ASR（默认）或 OpenAI 兼容 ASR
@@ -126,12 +126,11 @@ Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码
 - 工具调用轮缓冲整段输出（避免把 JSON 念出来），普通对话逐字流式；
 - 这是提示词层适配，稳定性低于官方 Function Calling；解析失败时会当普通文本回答。
 
-## 5. 与小智 AI 的关系
+## 5. 与历史云端代码的关系
 
-- App 与 Web 后台不再提供小智 AI 模式入口；旧配置的 `xiaozhi.enabled` 在迁移时强制写为 `false`；
-- 语音识别不再等待小智云端 Opus/STT，`use_cloud_asr()` 恒为 `false`；
-- `xz_*` 命令与 `/api/xiaozhi/*` 接口返回「已下线」；
-- 项目历史协议代码与署名声明保留用于开源合规和后续审计，不再参与对话运行链路。
+- Rust 核心与 Android 工程已彻底移除历史云端协议、MCP 层、Opus 上下行及对应配置；
+- 旧配置中的 `xiaozhi` 节点只在一次启动迁移中读取 `allowPhoto` 到 `camera.allowPhoto`，随后删除；
+- 语音识别、对话与合成全部走本文件描述的端侧直连链路，不再存在云端中转分支。
 
 ## 6. 协议参考与许可
 

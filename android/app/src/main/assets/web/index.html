@@ -20,7 +20,7 @@
 
       <nav class="nav" id="nav">
         <button class="nav-item active" data-tab="overview">总览与遥控</button>
-        <button class="nav-item" data-tab="xiaozhi">AI 对话服务</button>
+        <button class="nav-item" data-tab="ai">AI 对话服务</button>
         <button class="nav-item" data-tab="wake">唤醒与音频</button>
         <button class="nav-item" data-tab="dialog">打断与对话</button>
         <button class="nav-item" data-tab="music">音乐与技能</button>
@@ -70,7 +70,7 @@
             <div class="card">
               <div class="card-title">AI 对话服务</div>
               <div class="stat-value" id="ov-xz-state">直连 AI</div>
-              <div class="stat-sub" id="ov-xz-sub">小智 AI 官方云端已下线</div>
+              <div class="stat-sub" id="ov-xz-sub">端侧直连大模型</div>
             </div>
             <div class="card">
               <div class="card-title">音量与天气</div>
@@ -145,8 +145,8 @@
           </div>
         </section>
 
-        <!-- 2. AI 对话服务（小智 AI 官方云端已下线，仅保留直连大模型） -->
-        <section class="tab-pane hidden" data-pane="xiaozhi">
+        <!-- 2. AI 对话服务（端侧直连大模型） -->
+        <section class="tab-pane hidden" data-pane="ai">
           <!-- 直连 AI 模式（与 App 同构：2 步上手 + 常用功能 + 高级设置默认折叠） -->
           <div id="panel-mode-direct">
             <!-- 第 1 步：选择 AI 大模型 -->
@@ -271,7 +271,7 @@
                   <div class="row-title">允许 AI 拍照看画面</div>
                   <div class="row-sub">开启后可对音箱说「看看我手里拿的是什么」（需授予相机权限）</div>
                 </div>
-                <label class="switch"><input type="checkbox" data-cfg="xiaozhi.allowPhoto"><span class="slider"></span></label>
+                <label class="switch"><input type="checkbox" data-cfg="camera.allowPhoto"><span class="slider"></span></label>
               </div>
             </div>
 
@@ -349,7 +349,7 @@
                       <select data-cfg="llm.webSearchMode">
                         <option value="auto">自动（通义原生搜索 / 其他内置搜索）</option>
                         <option value="native">仅模型自带联网（enable_search）</option>
-                        <option value="tool">仅内置搜索工具（self.web.search）</option>
+                        <option value="tool">仅内置搜索工具（web_search）</option>
                       </select>
                     </div>
                     <div class="field"><div class="field-label">自定义搜索源</div>
@@ -372,7 +372,7 @@
 
           <div class="card">
             <div class="btn-row" style="justify-content:flex-end;">
-              <button class="btn btn-primary" id="btn-save-xiaozhi">保存当前页面设置</button>
+              <button class="btn btn-primary" id="btn-save-ai">保存当前页面设置</button>
             </div>
           </div>
         </section>
@@ -409,7 +409,7 @@
               <label class="chip"><input type="checkbox" class="wake-preset" value="糖包你好"> 糖包你好</label>
             </div>
             <div class="field">
-              <div class="field-label"><span>完整唤醒词列表（逗号或换行分隔，自定义可填中文如「小爱同学」，或音素行 `x iǎo zh ì @小智`）</span></div>
+              <div class="field-label"><span>完整唤醒词列表（逗号或换行分隔，自定义可填中文如「小爱同学」，或音素行 `t áng b āo @糖包`）</span></div>
               <textarea id="wake-words-text" placeholder="糖包糖包,你好糖包,糖包你好"></textarea>
             </div>
             <div class="btn-row">
@@ -944,7 +944,7 @@
               <button class="btn btn-danger" id="btn-config-reset">恢复默认设置（保留绑定与 Web 配置）</button>
             </div>
             <div class="stat-sub" style="margin-top:10px;">
-              设备行为异常（唤醒不灵、没声音、连不上小智）时，导出一份运行日志包最快定位问题。
+              设备行为异常（唤醒不灵、没声音、连不上 AI 服务）时，导出一份运行日志包最快定位问题。
             </div>
             <div class="btn-row" style="margin-top:10px;">
               <button class="btn" id="btn-backup-log">导出运行日志（TXT）</button>

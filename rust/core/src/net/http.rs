@@ -1,7 +1,7 @@
 //! HTTP 底座：ureq 同步客户端 + 中文错误文案 + 流式逐行回调。
 //!
 //! 契约（`docs/CORE_API.md` §7）：
-//! - 所有请求统一带 `User-Agent: XiaoZhiSpeaker/1.0 (Android)`；
+//! - 所有请求统一带 `User-Agent: TangbaoSpeaker/1.0 (Android)`；
 //! - **非 2xx 不算错误**：照常返回 `Resp { status, body }`，由上层决定怎么处理；
 //! - 只有网络层失败（DNS / 连接 / 超时 / TLS）才 `Err(String)`，文案是可读中文。
 //!
@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
 /// 统一 User-Agent，方便服务端风控与日志区分设备。
-pub const USER_AGENT: &str = "XiaoZhiSpeaker/1.0 (Android)";
+pub const USER_AGENT: &str = "TangbaoSpeaker/1.0 (Android)";
 
 /// 流式读取的最小读超时：LLM 组包间隔远小于 60s。
 const MIN_READ_TIMEOUT_MS: u64 = 60_000;
@@ -23,7 +23,7 @@ const MIN_READ_TIMEOUT_MS: u64 = 60_000;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// multipart 分隔边界；固定值便于单测断言结构。
-const MULTIPART_BOUNDARY: &str = "XiaoZhiSpeakerBoundary7MA4YWxkTrZu0gW";
+const MULTIPART_BOUNDARY: &str = "TangbaoSpeakerBoundary7MA4YWxkTrZu0gW";
 
 /// 一次 HTTP 响应。`status` 可能是 4xx/5xx，`body` 是原始字节，`headers` 保留全部响应头（含多个 Set-Cookie）。
 #[derive(Debug, Clone)]
@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn user_agent_is_fixed_contract_value() {
-        assert_eq!(USER_AGENT, "XiaoZhiSpeaker/1.0 (Android)");
+        assert_eq!(USER_AGENT, "TangbaoSpeaker/1.0 (Android)");
     }
 
     #[test]

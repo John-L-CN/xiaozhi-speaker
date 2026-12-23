@@ -9,28 +9,29 @@
 
 | 层 | 职责 | 语言 | 可测试性 |
 |---|---|---|---|
-| 核心 | 音频 DSP、唤醒、VAD、打断仲裁、状态机、ASR/LLM/TTS 编排、天气、闹钟时间 | Rust | `cargo test`，117 个用例，无需设备 |
-| 壳 | 采集/播放、UI、前台服务、闹钟调度、相册 | Java（纯 framework） | 手工/真机 |
+| 核心 | 音频 DSP（含动态范围处理器）、唤醒、VAD、打断仲裁、状态机、ASR/LLM/TTS 编排、天气、闹钟时间 | Rust | `cargo test`，数百个用例，无需设备 |
+| 壳 | 采集/播放、UI、前台服务、闹钟调度、相册、洛雪脚本引擎 | Java + 打包的 QuickJS | JVM 单测/真机 |
 
-两层之间只有 11 个 JNI 函数和一条 JSON 事件流（见 `docs/UI_CONTRACT.md` §2），**没有共享内存结构体**，改一边不会悄悄破坏另一边。
+两层之间只有 14 个 JNI 函数和一条 JSON 事件流（见 `docs/UI_CONTRACT.md` §2），**没有共享内存结构体**，改一边不会悄悄破坏另一边。
 
 ## 2. 音频流水线
 
 ```
 AudioRecord(16k/mono/16bit, 20ms=320 采样)
-   │  Java 采集线程，VOICE_RECOGNITION 源 + 可选 AcousticEchoCanceler
+   │  Java 采集线程（VOICE_RECOGNITION + 可选 AEC；手动增益仅关闭动态增益时生效）
    ▼
-CoreBridge.nativePushPcm(short[], n)          ← 唯一的高频 JNI 调用
+CoreBridge.nativeProcessAndPushPcm(short[], n)   ← 音频高频 JNI：单次调用
    │
-   ├─ Stream：增益 + 重采样（设备不按 16k 给数据时按需线性插值）
+   ├─ DynamicsProcessor：线性域功率包络 + 底噪追踪 + 向上压缩 + 软限幅（原地写回）
+   ├─ Stream：重采样（设备不按 16k 给数据时按需线性插值）
    ├─ Vad.push(frame)      → rms_db / is_speech / speech_ms / silent_ms
    ├─ Kws.push(160×2)      → 唤醒词命中（仅待机/关键词打断时跑）
-   └─ 状态机 on_frame()
-         ├─ 录音缓冲（VAD 判首尾，最长 60s，静音 1.6s 收尾（云端监听走 manual，句尾只由本地判定））
+   └─ 状态机 on_frame()（Java 随后把同一份处理后帧喂给端侧 sherpa KWS）
+         ├─ 录音缓冲（VAD 判首尾，最长 60s，静音 1.6s 收尾）
          ├─ 打断仲裁（播报期间，见 §4）
          └─ 收尾 → mpsc 交给工作线程
    ▼
-工作线程（网络）：ASR → LLM(流式) → TTS
+工作线程（网络）：ASR → LLM(流式/工具循环) → TTS
    ├─ reply_delta 事件 → UI 字幕逐字上屏
    ├─ 云端 TTS → PCM 写入环形缓冲 → Java 播放线程拉取
    └─ 系统 TTS → 事件带文本 → Java 调 TextToSpeech

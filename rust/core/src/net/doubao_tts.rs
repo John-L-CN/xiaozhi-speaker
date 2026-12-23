@@ -1512,7 +1512,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "xz_doubao_tts_test_{}_{}",
+            "tangbao_doubao_tts_test_{}_{}",
             tag,
             next_u64()
         ));
