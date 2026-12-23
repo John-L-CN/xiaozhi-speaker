@@ -30,6 +30,8 @@ pub struct LlmConfig {
     pub temperature: f32,
     /// 思考等级："default"（不传）| "none" | "low" | "medium" | "high"
     pub reasoning_effort: String,
+    /// 原生联网搜索透传（如通义千问 DashScope 的 `enable_search: true`）
+    pub enable_native_search: bool,
     pub timeout_ms: u64,
 }
 
@@ -43,6 +45,7 @@ impl Default for LlmConfig {
             max_tokens: 300,
             temperature: 0.6,
             reasoning_effort: "default".to_string(),
+            enable_native_search: false,
             timeout_ms: 60_000,
         }
     }
@@ -261,6 +264,9 @@ fn build_messages_body(
     let effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
     if matches!(effort.as_str(), "none" | "minimal" | "low" | "medium" | "high") {
         body["reasoning_effort"] = Value::String(effort);
+    }
+    if cfg.enable_native_search {
+        body["enable_search"] = Value::Bool(true);
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
@@ -846,5 +852,30 @@ mod tests {
         assert!(stream_chat(&c2, &[], "   ", &mut sink)
             .unwrap_err()
             .contains("没有要说"));
+    }
+
+    #[test]
+    fn reasoning_effort_only_sent_when_explicit() {
+        let mut c = cfg();
+        c.reasoning_effort = "default".into();
+        let b0 = build_messages_body(&c, &[ChatMessage::user("hi")], &[], true);
+        assert!(b0.get("reasoning_effort").is_none());
+
+        for lv in ["none", "low", "medium", "high"] {
+            c.reasoning_effort = lv.into();
+            let b = build_messages_body(&c, &[ChatMessage::user("hi")], &[], true);
+            assert_eq!(b["reasoning_effort"], lv);
+        }
+    }
+
+    #[test]
+    fn native_search_flag_only_sent_when_enabled() {
+        let mut c = cfg();
+        let b0 = build_messages_body(&c, &[ChatMessage::user("hi")], &[], true);
+        assert!(b0.get("enable_search").is_none());
+
+        c.enable_native_search = true;
+        let b1 = build_messages_body(&c, &[ChatMessage::user("hi")], &[], true);
+        assert_eq!(b1["enable_search"], true);
     }
 }

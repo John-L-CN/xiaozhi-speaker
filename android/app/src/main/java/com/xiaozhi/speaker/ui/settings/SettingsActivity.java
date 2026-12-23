@@ -67,6 +67,7 @@ public class SettingsActivity extends Activity {
     private TextView micValue;
     private TextView cloudValue;
     private TextView errorValue;
+    private SettingsRow aiRow;
     private SettingsRow webRow;
 
     private BroadcastReceiver evReceiver;
@@ -264,21 +265,28 @@ public class SettingsActivity extends Activity {
         micValue.setText(mic ? "已授予" : "未授予 · 点此授权");
         micValue.setTextColor(mic ? Theme.GREEN : Theme.ORANGE);
 
-        // AI 服务状态：兼容小智模式与直连模式
+        // AI 服务状态：兼容小智模式与直连模式，并同步更新单入口副标题
         boolean xzEnabled = Prefs.getBool(this, "xiaozhi.enabled", true);
+        String aiSummary;
         if (!xzEnabled) {
-            String asrProv = Prefs.getString(this, "asr.provider", "doubao");
+            String prov = Prefs.getString(this, "llm.provider", "deepseek");
             String llmEp = Prefs.getString(this, "llm.endpoint", "").trim();
+            String llmKey = Prefs.getString(this, "llm.apiKey", "").trim();
             String llmModel = Prefs.getString(this, "llm.model", "").trim();
-            String ttsEng = Prefs.getString(this, "tts.engine", "doubao");
-            String asrLabel = "doubao".equalsIgnoreCase(asrProv) ? "豆包 ASR" : "自定义 ASR";
-            String llmLabel = llmEp.isEmpty() ? "未配 LLM" : (llmModel.isEmpty() ? "已配 LLM" : llmModel);
-            String ttsLabel = "doubao".equalsIgnoreCase(ttsEng) ? "豆包 TTS"
-                    : ("cloud".equalsIgnoreCase(ttsEng) ? "自定义 TTS" : "系统 TTS");
-            cloudValue.setText("直连 · " + asrLabel + " / " + llmLabel + " / " + ttsLabel);
-            cloudValue.setTextColor(llmEp.isEmpty() ? Theme.ORANGE : Theme.GREEN);
+            String provName = "deepseek".equalsIgnoreCase(prov) ? "DeepSeek"
+                    : ("qwen".equalsIgnoreCase(prov) ? "通义千问"
+                    : ("siliconflow".equalsIgnoreCase(prov) ? "硅基流动"
+                    : ("ark".equalsIgnoreCase(prov) ? "火山方舟"
+                    : ("tokenrhythm".equalsIgnoreCase(prov) ? "基元律动"
+                    : ("openai".equalsIgnoreCase(prov) ? "OpenAI" : "自定义")))));
+            boolean ready = !llmEp.isEmpty() && (!llmKey.isEmpty()
+                    || llmEp.contains("://localhost") || llmEp.contains("://127.") || llmEp.contains("://192.168."));
+            String modelTag = llmModel.isEmpty() ? provName : (provName + " · " + llmModel);
+            aiSummary = ready ? ("直连模式 · " + modelTag) : ("直连模式 · 待填写密钥");
+            cloudValue.setText(aiSummary);
+            cloudValue.setTextColor(ready ? Theme.GREEN : Theme.ORANGE);
         } else {
-            String xzText = "未启用 · 点此开启";
+            String xzText = "小智 AI · 未连接";
             int xzColor = Theme.ORANGE;
             try {
                 org.json.JSONObject st = new org.json.JSONObject(CoreBridge.get().xzStatus());
@@ -289,13 +297,15 @@ public class SettingsActivity extends Activity {
                     xzColor = Theme.GREEN;
                 } else if (act != null && act.length() > 0) {
                     xzText = "小智 AI · 等待激活 " + act;
-                } else {
-                    xzText = "小智 AI · 未连接";
                 }
             } catch (Throwable ignored) {
             }
+            aiSummary = xzText;
             cloudValue.setText(xzText);
             cloudValue.setTextColor(xzColor);
+        }
+        if (aiRow != null) {
+            aiRow.subtitle("当前：" + aiSummary);
         }
 
         SharedPreferences sp = getSharedPreferences(SP, MODE_PRIVATE);
@@ -379,10 +389,15 @@ public class SettingsActivity extends Activity {
         link(voice, IconDraw.INTERRUPT, "打断与对话", "实时对话、等待时长与说话打断", InterruptSettingsActivity.class);
         link(voice, IconDraw.MUSIC, "音乐与技能", "导入洛雪音源 JSON 即可播放、关键词试听与本地技能",
                 MusicSettingsActivity.class);
-        link(voice, IconDraw.WAVE, "小智 AI", "云端对话与播报、激活码与设备标识",
-                XiaozhiSettingsActivity.class);
-        link(voice, IconDraw.WAVE, "直连 AI 模式", "豆包 ASR + 自定义 LLM / TokenRhythm + 豆包 TTS 与扫码登录",
-                DirectAiSettingsActivity.class);
+        aiRow = voice.row(IconDraw.WAVE, "AI 对话服务", "小智 AI 官方云端 / 直连大模型模式", true);
+        Ui.clickable(aiRow, new Runnable() {
+            @Override
+            public void run() {
+                boolean xzOn = Prefs.getBool(SettingsActivity.this, "xiaozhi.enabled", true);
+                startActivity(new Intent(SettingsActivity.this,
+                        xzOn ? XiaozhiSettingsActivity.class : DirectAiSettingsActivity.class));
+            }
+        });
 
         SettingsSection look = page.section("画面");
         link(look, IconDraw.TEXT, "外观与显示",

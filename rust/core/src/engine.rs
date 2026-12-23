@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -27,6 +27,7 @@ use crate::dsp::kws::{self, Kws, KwsConfig, Template};
 use crate::dsp::resample;
 use crate::dsp::vad::{Vad, VadConfig};
 use crate::event::Event;
+use crate::memory;
 use crate::music;
 use crate::net::{asr, doubao, doubao_tts, llm, tts, weather};
 use crate::skills;
@@ -77,6 +78,7 @@ const BARGE_RESUME_GUARD_MS: u64 = 250;
 /// 正常约 0.5s 内就会收到精确的播完通知，超时仅防异常状态下永久卡在 Waked。
 const WAKED_FALLBACK_MS: u64 = 2000;
 const THINKING_TIMEOUT_MS: u64 = 12_000;
+const DIRECT_THINKING_TIMEOUT_MS: u64 = 45_000;
 const ENROLL_TAKE_MAX_MS: u32 = 3000;
 const ENROLL_TAKE_END_SILENCE_MS: u32 = 600;
 const ENROLL_TAKES: usize = 3;
@@ -84,6 +86,8 @@ const ENROLL_TAKES: usize = 3;
 // ───────────────────────── 共享状态 ─────────────────────────
 
 pub struct Shared {
+    /// 应用私有目录（供工具层读写长期记忆等）
+    files_dir: Mutex<PathBuf>,
     /// 法定节假日日历（供闹钟规则与 UI 查询）
     holidays: Mutex<Holidays>,
     events: Mutex<VecDeque<Event>>,
@@ -91,6 +95,8 @@ pub struct Shared {
     tts_rate: Mutex<u32>,
     /// TTS 流是否已结束（true 且队列空时 tts_read 返回 -1 通知播放端收口）
     tts_eos: AtomicBool,
+    /// TTS 流代次：每次新流或 tts_clear 递增，防止旧合成线程延迟返回后污染新回合
+    tts_gen: AtomicU64,
     /// 工作线程需要尽快放弃当前回合
     interrupt: AtomicBool,
     pub playing: AtomicBool,
@@ -103,16 +109,22 @@ pub struct Shared {
 impl Shared {
     pub(crate) fn new() -> Shared {
         Shared {
+            files_dir: Mutex::new(std::env::temp_dir().join("xz-files-tmp")),
             holidays: Mutex::new(Holidays::new(std::env::temp_dir().join("xz-holidays-tmp"))),
             events: Mutex::new(VecDeque::new()),
             tts_pcm: Mutex::new(VecDeque::new()),
             tts_rate: Mutex::new(24000),
             tts_eos: AtomicBool::new(true),
+            tts_gen: AtomicU64::new(0),
             interrupt: AtomicBool::new(false),
             playing: AtomicBool::new(false),
             tts_opus: Mutex::new(VecDeque::new()),
             down_rate: AtomicU32::new(24_000),
         }
+    }
+
+    pub fn files_dir(&self) -> PathBuf {
+        self.files_dir.lock().unwrap().clone()
     }
 
     pub fn push_event(&self, e: Event) {
@@ -152,10 +164,51 @@ impl Shared {
         (n * 2) as isize
     }
 
-    pub fn tts_begin_stream(&self, rate: u32) {
-        self.tts_pcm.lock().unwrap().clear();
+    pub fn tts_next_gen(&self) -> u64 {
+        self.tts_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn tts_current_gen(&self) -> u64 {
+        self.tts_gen.load(Ordering::Acquire)
+    }
+
+    pub fn tts_begin_stream_gen(&self, gen: u64, rate: u32) -> bool {
+        let mut q = self.tts_pcm.lock().unwrap();
+        if gen != self.tts_gen.load(Ordering::Acquire) {
+            return false;
+        }
+        q.clear();
         *self.tts_rate.lock().unwrap() = rate.max(8_000);
         self.tts_eos.store(false, Ordering::Release);
+        true
+    }
+
+    pub fn tts_push_gen(&self, gen: u64, pcm: &[i16], rate: u32) -> bool {
+        let mut q = self.tts_pcm.lock().unwrap();
+        if gen != self.tts_gen.load(Ordering::Acquire) {
+            return false;
+        }
+        *self.tts_rate.lock().unwrap() = rate;
+        q.extend(pcm.iter().copied());
+        let cap = (rate as usize) * 60;
+        while q.len() > cap {
+            q.pop_front();
+        }
+        true
+    }
+
+    pub fn tts_finish_stream_gen(&self, gen: u64) -> bool {
+        let _q = self.tts_pcm.lock().unwrap();
+        if gen != self.tts_gen.load(Ordering::Acquire) {
+            return false;
+        }
+        self.tts_eos.store(true, Ordering::Release);
+        true
+    }
+
+    pub fn tts_begin_stream(&self, rate: u32) {
+        let g = self.tts_next_gen();
+        let _ = self.tts_begin_stream_gen(g, rate);
     }
 
     pub fn tts_finish_stream(&self) {
@@ -163,6 +216,7 @@ impl Shared {
     }
 
     pub fn tts_clear(&self) {
+        self.tts_gen.fetch_add(1, Ordering::AcqRel);
         self.tts_pcm.lock().unwrap().clear();
         self.tts_eos.store(true, Ordering::Release);
     }
@@ -722,21 +776,35 @@ impl AudioPath {
                         shared.push_event(Event::error("asr", "端侧识别超时，请再说一次"));
                         self.set_state(shared, State::Sleep);
                     }
-                } else if self.thinking_since_ms > 0
-                    && now.saturating_sub(self.thinking_since_ms) > THINKING_TIMEOUT_MS
-                {
-                    // 云端或弱网长时间无响应：兜底恢复到待机，防止 UI/状态机卡死在思考中
-                    self.thinking_since_ms = 0;
-                    self.awaiting_cloud_stt = false;
-                    if let Some(xz) = &self.xz {
-                        xz.send(XzCmd::Abort);
+                } else {
+                    let limit_ms = if self.cfg.xiaozhi.enabled {
+                        THINKING_TIMEOUT_MS
+                    } else {
+                        DIRECT_THINKING_TIMEOUT_MS
+                    };
+                    if self.thinking_since_ms > 0
+                        && now.saturating_sub(self.thinking_since_ms) > limit_ms
+                    {
+                        // 云端或弱网长时间无响应：兜底恢复到待机，防止 UI/状态机卡死在思考中
+                        self.thinking_since_ms = 0;
+                        self.awaiting_cloud_stt = false;
+                        if self.cfg.xiaozhi.enabled {
+                            if let Some(xz) = &self.xz {
+                                xz.send(XzCmd::Abort);
+                            }
+                            shared.tts_clear();
+                            shared.clear_tts_opus();
+                            shared.playing.store(false, Ordering::SeqCst);
+                            shared.push_event(Event::XiaozhiUplink { on: false });
+                            shared.push_event(Event::error("xiaozhi", "回复超时，请再说一次"));
+                        } else {
+                            shared.interrupt.store(true, Ordering::SeqCst);
+                            shared.tts_clear();
+                            shared.playing.store(false, Ordering::SeqCst);
+                            shared.push_event(Event::error("llm", "模型回复超时，请再说一次"));
+                        }
+                        self.set_state(shared, State::Sleep);
                     }
-                    shared.tts_clear();
-                    shared.clear_tts_opus();
-                    shared.playing.store(false, Ordering::SeqCst);
-                    shared.push_event(Event::XiaozhiUplink { on: false });
-                    shared.push_event(Event::error("xiaozhi", "回复超时，请再说一次"));
-                    self.set_state(shared, State::Sleep);
                 }
             }
         }
@@ -944,17 +1012,9 @@ impl AudioPath {
         }
     }
 
-    /// 是否走云端 ASR（上行 Opus）：云端模式，或端侧模式但引擎/模型没就绪。
+    /// 是否走小智云端 Opus 识别：小智模式固定走云端识别，直连模式固定走本地豆包/自定义 ASR。
     fn use_cloud_asr(&self) -> bool {
-        if !self.cfg.xiaozhi.enabled {
-            return false;
-        }
-        // 豆包输入法 ASR 接管识别：录音先由豆包转成文字，再 detect 给小智跑 LLM/TTS。
-        // 因此不能再走小智云端 stt（既不跑 sherpa，也不上行 Opus）。
-        if self.cfg.asr.provider.eq_ignore_ascii_case("doubao") {
-            return false;
-        }
-        self.cfg.xiaozhi.asr_mode == "cloud" || !self.asr_local_ready
+        self.cfg.xiaozhi.enabled
     }
 
     /// 播报期间的人声打断仲裁；返回 true 表示已触发打断。
@@ -1940,7 +2000,7 @@ impl Brain {
             .unwrap_or(0);
         let (today, min_of_day) = civil::local_parts(now_epoch_ms, 480);
         let (hh, mm) = (min_of_day / 60, min_of_day % 60);
-        let sys_prompt = format!(
+        let mut sys_prompt = format!(
             "{}\n当前本机时间：{} {:02}:{:02}（{}）。如需控制音箱（音量、亮度、亮灭屏、打开/关闭应用、播歌、歌单、设闹钟、绘本、拍照等），请直接调用对应工具，完成后用简短自然的口语告知用户。",
             cfg.llm.system_prompt.trim(),
             today.iso(),
@@ -1948,6 +2008,17 @@ impl Brain {
             mm,
             today.weekday_cn()
         );
+        if cfg.llm.memory_enabled {
+            let mem_block = memory::format_for_system_prompt(&self.files_dir);
+            if !mem_block.is_empty() {
+                sys_prompt.push('\n');
+                sys_prompt.push_str(&mem_block);
+            }
+            sys_prompt.push_str("\n如果用户明确让你记住某件事，或提到重要的长期偏好、家人信息、习惯，可调用 self_memory_save 保存；如果让你忘掉某件事，可调用 self_memory_delete。");
+        }
+        if tools::should_mount_search_tool(&cfg.llm) {
+            sys_prompt.push_str("\n遇到今天的新闻、实时价格、近期事件、赛事结果或你不确定的最新信息时，请主动调用 self_web_search 联网查询后再用简短口语回答。");
+        }
 
         let mut messages: Vec<llm::ChatMessage> = Vec::with_capacity(history.len() + 6);
         messages.push(llm::ChatMessage::system(sys_prompt));
@@ -1971,47 +2042,55 @@ impl Brain {
             max_tokens: cfg.llm.max_tokens,
             temperature: cfg.llm.temperature,
             reasoning_effort: cfg.llm.reasoning_effort.clone(),
+            enable_native_search: tools::should_use_native_search(&cfg.llm),
             timeout_ms: 60_000,
         };
 
         let use_stream_tts = cfg.tts.engine == "doubao"
             || (cfg.tts.engine == "cloud" && !cfg.tts.endpoint.is_empty());
 
+        // 整轮对话（含多轮工具调用）共用单条有序按句 TTS 通道与唯一 stream_gen，
+        // 彻底避免跨轮重复 tts_begin_stream / tts_finish_stream 冲突。
+        let mut splitter = SentenceSplitter::new();
+        let mut tts_tx: Option<Sender<String>> = None;
+        let mut tts_handle: Option<JoinHandle<(bool, Option<String>)>> = None;
+        if use_stream_tts {
+            let stream_gen = self.shared.tts_next_gen();
+            let (stx, srx) = channel::<String>();
+            let shared_c = self.shared.clone();
+            let audio_c = self.audio.clone();
+            let cfg_c = cfg.clone();
+            let files_c = self.files_dir.clone();
+            tts_handle = Some(thread::spawn(move || {
+                run_sentence_tts_worker(srx, stream_gen, shared_c, audio_c, cfg_c, files_c)
+            }));
+            tts_tx = Some(stx);
+        }
+
         let mut final_reply = String::new();
         let mut any_end_conv = false;
-        let mut streamed_started = false;
-        let mut stream_fallback_err: Option<String> = None;
 
         for round in 0..MAX_TOOL_ROUNDS {
             if self.shared.interrupt.load(Ordering::SeqCst) {
+                drop(tts_tx);
+                self.shared.tts_clear();
                 return;
             }
-            // 刷新 Thinking 看门狗，避免多轮工具调用被 12s 看门狗误中断
             {
                 let mut a = self.audio.lock().unwrap();
                 a.thinking_since_ms = now_ms();
             }
 
-            // 为本轮对话启动按句流式 TTS 合成线程（只在流式引擎启用时启动）
-            let mut splitter = SentenceSplitter::new();
-            let mut tts_tx: Option<Sender<String>> = None;
-            let mut tts_handle: Option<JoinHandle<(bool, Option<String>)>> = None;
-            if use_stream_tts {
-                let (stx, srx) = channel::<String>();
-                let shared_c = self.shared.clone();
-                let audio_c = self.audio.clone();
-                let cfg_c = cfg.clone();
-                let files_c = self.files_dir.clone();
-                tts_handle = Some(thread::spawn(move || {
-                    run_sentence_tts_worker(srx, shared_c, audio_c, cfg_c, files_c)
-                }));
-                tts_tx = Some(stx);
-            }
-
             let shared = self.shared.clone();
+            let audio_ref = self.audio.clone();
             let mut sink = |delta: &str| -> bool {
                 if shared.interrupt.load(Ordering::SeqCst) {
                     return false;
+                }
+                if let Ok(mut a) = audio_ref.try_lock() {
+                    if a.state == State::Thinking {
+                        a.thinking_since_ms = now_ms();
+                    }
                 }
                 shared.push_event(Event::ReplyDelta {
                     text: delta.to_string(),
@@ -2028,12 +2107,12 @@ impl Brain {
                 Ok(t) => t,
                 Err(e) => {
                     drop(tts_tx);
-                    if let Some(h) = tts_handle {
-                        let _ = h.join();
+                    if self.shared.interrupt.load(Ordering::SeqCst) {
+                        self.shared.tts_clear();
+                        return;
                     }
-                    if !self.shared.interrupt.load(Ordering::SeqCst) {
-                        self.shared.push_event(Event::error("llm", e));
-                    }
+                    self.shared.tts_clear();
+                    self.shared.push_event(Event::error("llm", e));
                     self.to_sleep();
                     return;
                 }
@@ -2041,28 +2120,14 @@ impl Brain {
 
             if self.shared.interrupt.load(Ordering::SeqCst) {
                 drop(tts_tx);
-                if let Some(h) = tts_handle {
-                    let _ = h.join();
-                }
                 self.shared.tts_clear();
                 return;
             }
 
-            // 收尾本轮残余半句
+            // 本轮结束先把残余半句送入同一条 TTS 通道（不关闭通道，等待后续工具回复轮次复用）
             if let Some(ref tx) = tts_tx {
                 if let Some(tail) = splitter.finish() {
                     let _ = tx.send(tail);
-                }
-            }
-            drop(tts_tx);
-            if let Some(h) = tts_handle {
-                if let Ok((started, err)) = h.join() {
-                    if started {
-                        streamed_started = true;
-                    }
-                    if err.is_some() && stream_fallback_err.is_none() {
-                        stream_fallback_err = err;
-                    }
                 }
             }
 
@@ -2085,6 +2150,8 @@ impl Brain {
             let capture = crate::xiaozhi::photo::photo_capture();
             for tc in &turn.tool_calls {
                 if self.shared.interrupt.load(Ordering::SeqCst) {
+                    drop(tts_tx);
+                    self.shared.tts_clear();
                     return;
                 }
                 {
@@ -2100,6 +2167,8 @@ impl Brain {
                 );
                 if exec.ends_conversation {
                     any_end_conv = true;
+                    // 提前写入 end_after_playback，避免极短语音在 join 返回前就触发 on_playback_end 竞态
+                    self.audio.lock().unwrap().end_after_playback = true;
                 }
                 let result_str = serde_json::to_string(&exec.content).unwrap_or_else(|_| "{}".into());
                 messages.push(llm::ChatMessage::tool_result(tc.id.clone(), result_str));
@@ -2110,7 +2179,24 @@ impl Brain {
             }
         }
 
+        // 关闭唯一 TTS 通道；若已被打断，立即清缓冲并返回，绝不 join 阻塞 Brain 线程
+        drop(tts_tx);
         if self.shared.interrupt.load(Ordering::SeqCst) {
+            self.shared.tts_clear();
+            return;
+        }
+
+        let mut streamed_started = false;
+        let mut stream_fallback_err: Option<String> = None;
+        if let Some(h) = tts_handle {
+            if let Ok((started, err)) = h.join() {
+                streamed_started = started;
+                stream_fallback_err = err;
+            }
+        }
+
+        if self.shared.interrupt.load(Ordering::SeqCst) {
+            self.shared.tts_clear();
             return;
         }
 
@@ -2320,9 +2406,10 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                     api_key: cfg.llm.api_key.clone(),
                     model: cfg.llm.model.clone(),
                     system_prompt: "你是小智，用一句话回答。".into(),
-                    max_tokens: 64,
+                    max_tokens: cfg.llm.max_tokens.max(512),
                     temperature: 0.6,
                     reasoning_effort: cfg.llm.reasoning_effort.clone(),
+                    enable_native_search: false,
                     timeout_ms: 30_000,
                 };
                 let mut sink = |_d: &str| true;
@@ -3110,6 +3197,7 @@ impl Engine {
         let wake_dir = files_dir.join("wake");
         let _ = fs::create_dir_all(&wake_dir);
         let shared = Arc::new(Shared::new());
+        *shared.files_dir.lock().unwrap() = files_dir.clone();
         *shared.holidays.lock().unwrap() = Holidays::new(holiday::dir_of(&files_dir));
         let audio = Arc::new(Mutex::new(AudioPath::new(cfg.clone(), wake_dir)));
         let xz = Arc::new(XzSession::spawn(shared.clone(), audio.clone()));
@@ -3751,6 +3839,33 @@ impl Engine {
                 Ok(()) => json!({ "ok": true, "loggedIn": false }).to_string(),
                 Err(e) => json!({ "ok": false, "msg": e }).to_string(),
             },
+            "memory_list" => {
+                let items = memory::list(&self.files_dir);
+                json!({ "ok": true, "items": items }).to_string()
+            }
+            "memory_add" => {
+                let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                let category = v.get("category").and_then(|x| x.as_str()).unwrap_or("other");
+                match memory::save(&self.files_dir, content, category) {
+                    Ok(item) => json!({ "ok": true, "item": item }).to_string(),
+                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+                }
+            }
+            "memory_delete" => {
+                let key = v
+                    .get("id")
+                    .or_else(|| v.get("keyword"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                match memory::delete(&self.files_dir, key) {
+                    Ok(deleted) => json!({ "ok": true, "deleted": deleted }).to_string(),
+                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+                }
+            }
+            "memory_clear" => match memory::clear(&self.files_dir) {
+                Ok(()) => json!({ "ok": true }).to_string(),
+                Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+            },
             "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "test_asr"
             | "list_llm_models" | "doubao_tts_qr_start" | "doubao_tts_qr_poll"
             | "music_search" | "music_resolve" | "music_play_query" | "music_source_test"
@@ -3870,6 +3985,7 @@ impl SentenceSplitter {
 /// 返回 `(是否已通过流式 TTS 开始播报, 首句失败时的错误原因)`。
 fn run_sentence_tts_worker(
     rx: Receiver<String>,
+    gen: u64,
     shared: Arc<Shared>,
     audio: Arc<Mutex<AudioPath>>,
     cfg: Config,
@@ -3879,8 +3995,10 @@ fn run_sentence_tts_worker(
     let mut base_rate: u32 = 24_000;
     let mut first_err: Option<String> = None;
 
+    let is_alive = || gen == shared.tts_current_gen() && !shared.interrupt.load(Ordering::SeqCst);
+
     for sentence in rx {
-        if shared.interrupt.load(Ordering::SeqCst) {
+        if !is_alive() {
             break;
         }
         let s = sentence.trim();
@@ -3909,7 +4027,7 @@ fn run_sentence_tts_worker(
             )
         };
 
-        if shared.interrupt.load(Ordering::SeqCst) {
+        if !is_alive() {
             break;
         }
 
@@ -3917,8 +4035,15 @@ fn run_sentence_tts_worker(
             Ok(out) if !out.pcm.is_empty() => {
                 if !started {
                     base_rate = out.sample_rate.max(8_000);
-                    shared.tts_begin_stream(base_rate);
-                    shared.tts_push(&out.pcm, base_rate);
+                    if !shared.tts_begin_stream_gen(gen, base_rate) {
+                        break;
+                    }
+                    if !shared.tts_push_gen(gen, &out.pcm, base_rate) {
+                        break;
+                    }
+                    if !is_alive() {
+                        break;
+                    }
                     shared.push_event(Event::SpeakStart {
                         engine: "cloud".into(),
                         sample_rate: base_rate,
@@ -3937,12 +4062,16 @@ fn run_sentence_tts_worker(
                     });
                     started = true;
                 } else if out.sample_rate == base_rate {
-                    shared.tts_push(&out.pcm, base_rate);
+                    if !shared.tts_push_gen(gen, &out.pcm, base_rate) {
+                        break;
+                    }
                 } else {
                     let f = resample::to_f32(&out.pcm);
                     let r = resample::resample_linear(&f, out.sample_rate, base_rate);
                     let aligned = resample::to_i16(&r);
-                    shared.tts_push(&aligned, base_rate);
+                    if !shared.tts_push_gen(gen, &aligned, base_rate) {
+                        break;
+                    }
                 }
             }
             Ok(_) => {}
@@ -3950,15 +4079,14 @@ fn run_sentence_tts_worker(
                 if !started {
                     first_err = Some(e);
                     break;
-                } else {
+                } else if is_alive() {
                     shared.push_event(Event::error("tts", format!("后续分句合成失败：{}", e)));
                 }
             }
         }
     }
 
-    if started {
-        shared.tts_finish_stream();
+    if started && is_alive() && shared.tts_finish_stream_gen(gen) {
         shared.push_event(Event::SpeakStreamEnd);
     }
     (started, first_err)
@@ -4305,7 +4433,12 @@ mod barge_tests {
         let dir = std::env::temp_dir().join(format!("xz-doubao-route-test-{}", n));
         std::fs::create_dir_all(&dir).unwrap();
         let mut a = AudioPath::new_for_test(cfg, dir.clone());
-        assert!(!a.use_cloud_asr(), "豆包识别时不应走小智云端 stt");
+        // 小智模式固定走小智云端识别，不受 asr.provider 干扰
+        assert!(a.use_cloud_asr(), "小智模式应固定走小智云端 stt");
+
+        // 切入直连模式后走本地豆包 ASR
+        a.cfg.xiaozhi.enabled = false;
+        assert!(!a.use_cloud_asr(), "直连模式应走本地豆包/自定义 ASR");
 
         let shared = Shared::new();
         let (tx, rx) = channel();
@@ -4314,7 +4447,7 @@ mod barge_tests {
         a.finalize_utterance(&shared, &tx, 5000);
         assert!(
             matches!(rx.try_recv(), Ok(Job::Utterance(_))),
-            "应交给 Rust 识别线程走豆包 ASR"
+            "直连模式应交给 Rust 识别线程走豆包 ASR"
         );
         assert!(a.pending_utterance.is_none(), "不应走 sherpa 端侧回调路径");
         let _ = std::fs::remove_dir_all(dir);
@@ -4586,6 +4719,31 @@ mod barge_tests {
 
         // 标记结束 → 返回 -1
         shared.tts_finish_stream();
+        assert_eq!(shared.tts_read(&mut buf), -1);
+    }
+
+    #[test]
+    fn shared_tts_gen_isolates_stale_worker_after_clear() {
+        let shared = Shared::new();
+        let g1 = shared.tts_next_gen();
+        assert!(shared.tts_begin_stream_gen(g1, 24_000));
+        assert!(shared.tts_push_gen(g1, &[10, 20], 24_000));
+
+        // 打断清空：递增 tts_gen，旧代次失效
+        shared.tts_clear();
+        let g2 = shared.tts_next_gen();
+        assert!(g2 > g1);
+        assert!(shared.tts_begin_stream_gen(g2, 24_000));
+
+        // 旧代次迟到写入与收口全部被拒绝，不能污染新回合
+        assert!(!shared.tts_push_gen(g1, &[99, 99], 24_000));
+        assert!(!shared.tts_finish_stream_gen(g1));
+
+        let mut buf = [0u8; 32];
+        assert_eq!(shared.tts_read(&mut buf), 0, "旧代次不能提前置位新回合的 tts_eos");
+        assert!(shared.tts_push_gen(g2, &[42], 24_000));
+        assert_eq!(shared.tts_read(&mut buf), 2);
+        assert!(shared.tts_finish_stream_gen(g2));
         assert_eq!(shared.tts_read(&mut buf), -1);
     }
 }

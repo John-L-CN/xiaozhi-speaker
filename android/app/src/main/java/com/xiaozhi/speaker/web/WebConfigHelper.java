@@ -169,6 +169,33 @@ public final class WebConfigHelper {
                 }
                 llm.put("reasoningEffort", re);
             }
+            if (llm.has("memoryEnabled")) {
+                llm.put("memoryEnabled", llm.optBoolean("memoryEnabled", true));
+            }
+            if (llm.has("webSearchEnabled")) {
+                llm.put("webSearchEnabled", llm.optBoolean("webSearchEnabled", true));
+            }
+            if (llm.has("webSearchMode")) {
+                String sm = llm.optString("webSearchMode", "auto").trim().toLowerCase(Locale.ROOT);
+                if (!"auto".equals(sm) && !"native".equals(sm) && !"tool".equals(sm)) {
+                    sm = "auto";
+                }
+                llm.put("webSearchMode", sm);
+            }
+            if (llm.has("searchProvider")) {
+                String sp = llm.optString("searchProvider", "builtin").trim().toLowerCase(Locale.ROOT);
+                if (!"builtin".equals(sp) && !"bocha".equals(sp)
+                        && !"tavily".equals(sp) && !"searxng".equals(sp)) {
+                    sp = "builtin";
+                }
+                llm.put("searchProvider", sp);
+            }
+            if (llm.has("searchEndpoint")) {
+                llm.put("searchEndpoint", llm.optString("searchEndpoint", "").trim());
+            }
+            if (llm.has("searchApiKey")) {
+                llm.put("searchApiKey", llm.optString("searchApiKey", "").trim());
+            }
         }
 
         JSONObject tts = p.optJSONObject("tts");
@@ -457,7 +484,7 @@ public final class WebConfigHelper {
 
     private static final String[] SECRET_KEYS = {
             "apikey", "api_key", "token", "secret", "password", "pin", "accesskey", "accesstoken",
-            "cookie", "sessionid", "sidtt", "visionapikey"
+            "cookie", "sessionid", "sidtt", "visionapikey", "searchapikey"
     };
 
     /**

@@ -13,6 +13,7 @@ pub mod dsp;
 pub mod engine;
 pub mod event;
 pub mod jni_api;
+pub mod memory;
 pub mod music;
 pub mod net;
 pub mod skills;

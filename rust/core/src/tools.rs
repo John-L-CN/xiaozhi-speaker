@@ -25,10 +25,13 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use crate::book::{self, BookPlayRequest};
+use crate::config::LlmCfg;
 use crate::engine::{AudioPath, Shared};
 use crate::event::Event;
+use crate::memory;
 use crate::music::{self, is_valid_http_url, Track};
 use crate::net::llm::{self, LlmConfig};
+use crate::net::search::{self, SearchConfig};
 use crate::xiaozhi::photo::{self, PhotoCapture, VisionConfig};
 
 /// 一次工具调用的结构化结果。
@@ -90,7 +93,35 @@ const CANONICAL_TOOL_NAMES: &[&str] = &[
     "self.book.play",
     "self.book.list",
     "self.camera.take_photo",
+    "self.memory.save",
+    "self.memory.delete",
+    "self.web.search",
 ];
+
+/// 判断直连模式是否应对大模型请求透传原生 `enable_search: true`（如通义千问 DashScope）。
+pub fn should_use_native_search(llm: &LlmCfg) -> bool {
+    if !llm.web_search_enabled {
+        return false;
+    }
+    let mode = llm.web_search_mode.trim().to_ascii_lowercase();
+    if mode == "native" {
+        return true;
+    }
+    if mode == "tool" {
+        return false;
+    }
+    // auto：通义千问 DashScope 且未单独配置第三方搜索源时走原生搜索
+    let is_dashscope = llm.provider.eq_ignore_ascii_case("qwen")
+        || llm.endpoint.to_ascii_lowercase().contains("dashscope");
+    let custom_search_src = !llm.search_provider.trim().is_empty()
+        && !llm.search_provider.eq_ignore_ascii_case("builtin");
+    is_dashscope && !custom_search_src
+}
+
+/// 判断直连模式是否应挂载 `self.web.search` 搜索工具。
+pub fn should_mount_search_tool(llm: &LlmCfg) -> bool {
+    llm.web_search_enabled && !should_use_native_search(llm)
+}
 
 /// 把 `self.music.play` 转成 OpenAI 兼容函数名 `self_music_play`。
 pub fn to_openai_tool_name(canonical: &str) -> String {
@@ -415,12 +446,55 @@ fn photo_tool_spec() -> Value {
 }
 
 /// 返回供 OpenAI Function Calling 使用的 `tools` 数组（函数名中的 `.` 已替换为 `_`）。
+/// 直连模式按开关额外挂载长期记忆与联网搜索工具（不暴露给小智官方 MCP）。
 pub fn openai_tools_schema(audio: &Arc<Mutex<AudioPath>>) -> Vec<Value> {
+    let llm_cfg = { audio.lock().unwrap().cfg.llm.clone() };
     let list = mcp_tools_list(audio);
-    let Some(arr) = list.as_array() else {
-        return Vec::new();
-    };
-    arr.iter()
+    let mut specs: Vec<Value> = list.as_array().cloned().unwrap_or_default();
+
+    if llm_cfg.memory_enabled {
+        specs.push(json!({
+            "name": "self.memory.save",
+            "description": "保存一条关于用户的长期记忆（例如喜好、家庭成员、日常习惯、重要事实），以后跨对话都会记住。内容请写成简洁的一句陈述。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "要记住的简洁事实，例如：用户喜欢喝美式咖啡" },
+                    "category": { "type": "string", "enum": ["preference", "fact", "family", "habit", "other"], "description": "记忆分类，默认 other" }
+                },
+                "required": ["content"]
+            }
+        }));
+        specs.push(json!({
+            "name": "self.memory.delete",
+            "description": "删除/遗忘一条之前记住的长期记忆。当用户说「忘掉某件事」或信息已过时时调用。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "可选，记忆 ID" },
+                    "keyword": { "type": "string", "description": "可选，要遗忘内容的关键词" }
+                }
+            }
+        }));
+    }
+
+    if should_mount_search_tool(&llm_cfg) {
+        specs.push(json!({
+            "name": "self.web.search",
+            "description": "联网搜索最新信息（新闻、实时价格、赛事结果、近期事件、百科事实等）。遇到不确定或需要实时数据时主动调用。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "简洁准确的中文搜索关键词" },
+                    "count": { "type": "integer", "minimum": 1, "maximum": 6, "description": "返回结果条数，默认 5" }
+                },
+                "required": ["query"]
+            }
+        }));
+    }
+
+    specs
+        .iter()
         .filter_map(|item| {
             let name = item.get("name")?.as_str()?;
             let desc = item.get("description").and_then(|d| d.as_str()).unwrap_or("");
@@ -1093,6 +1167,7 @@ pub fn execute_tool(
                         max_tokens: cfg.llm.max_tokens.max(300),
                         temperature: 0.3,
                         reasoning_effort: "default".to_string(),
+                        enable_native_search: false,
                         timeout_ms: 45_000,
                     };
                     match llm::describe_image(&v_cfg, &jpeg, &question) {
@@ -1281,6 +1356,63 @@ pub fn execute_tool(
                 false,
             )
         }
+        "self.memory.save" => {
+            let content = pick_str(args, &["content", "memory", "text", "fact"]);
+            let category = pick_str(args, &["category", "type"]);
+            let dir = shared.files_dir();
+            match memory::save(&dir, &content, &category) {
+                Ok(item) => ToolExecResult::ok(
+                    json!({
+                        "ok": true,
+                        "id": item.id,
+                        "content": item.content,
+                        "category": item.category,
+                        "message": format!("已记住：{}", item.content)
+                    }),
+                    false,
+                ),
+                Err(e) => ToolExecResult::err(json!({ "ok": false, "error": e })),
+            }
+        }
+        "self.memory.delete" => {
+            let key = pick_str(args, &["id", "keyword", "content", "query"]);
+            let dir = shared.files_dir();
+            match memory::delete(&dir, &key) {
+                Ok(n) => ToolExecResult::ok(
+                    json!({
+                        "ok": true,
+                        "deleted": n,
+                        "message": if n > 0 { format!("已删除 {} 条相关记忆", n) } else { "未找到匹配的记忆".to_string() }
+                    }),
+                    false,
+                ),
+                Err(e) => ToolExecResult::err(json!({ "ok": false, "error": e })),
+            }
+        }
+        "self.web.search" => {
+            let query = pick_str(args, &["query", "q", "keyword"]);
+            let count = args.get("count").and_then(|x| x.as_u64()).unwrap_or(5).clamp(1, 6) as usize;
+            let llm_cfg = { audio.lock().unwrap().cfg.llm.clone() };
+            let scfg = SearchConfig {
+                provider: llm_cfg.search_provider,
+                endpoint: llm_cfg.search_endpoint,
+                api_key: llm_cfg.search_api_key,
+                timeout_ms: 12_000,
+            };
+            log_info(shared, &format!("直连模式联网搜索：{}", short_text(&query)));
+            match search::web_search(&scfg, &query, count) {
+                Ok(hits) => ToolExecResult::ok(
+                    json!({
+                        "ok": true,
+                        "query": query,
+                        "count": hits.len(),
+                        "results": hits
+                    }),
+                    false,
+                ),
+                Err(e) => ToolExecResult::err(json!({ "ok": false, "error": e })),
+            }
+        }
         other => ToolExecResult::err(json!({ "ok": false, "error": format!("unknown tool: {}", other) })),
     }
 }
@@ -1299,7 +1431,7 @@ mod tests {
 
     #[test]
     fn name_mapping_roundtrips_all_17_tools() {
-        assert_eq!(CANONICAL_TOOL_NAMES.len(), 17);
+        assert_eq!(CANONICAL_TOOL_NAMES.len(), 20);
         for &name in CANONICAL_TOOL_NAMES {
             let oa = to_openai_tool_name(name);
             assert!(!oa.contains('.'), "OpenAI tool name should not contain dot: {}", oa);
@@ -1315,8 +1447,13 @@ mod tests {
         cfg.book.enabled = true;
         cfg.book.base_url = "http://127.0.0.1:3002".into();
         let (_shared, audio) = test_ctx(cfg);
+        // 小智 MCP 工具列表保持 17 项，不含直连专属的记忆与搜索工具
+        let mcp = mcp_tools_list(&audio);
+        assert_eq!(mcp.as_array().unwrap().len(), 17);
+
+        // 直连模式（默认 DeepSeek + 开启记忆与搜索）：17 + 2 记忆 + 1 搜索 = 20 项
         let tools = openai_tools_schema(&audio);
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 20);
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
@@ -1324,6 +1461,18 @@ mod tests {
         assert!(names.contains(&"self_music_play"));
         assert!(names.contains(&"self_camera_take_photo"));
         assert!(names.contains(&"self_book_play"));
+        assert!(names.contains(&"self_memory_save"));
+        assert!(names.contains(&"self_memory_delete"));
+        assert!(names.contains(&"self_web_search"));
+
+        // 通义千问 auto 走原生搜索，不挂 self_web_search 工具
+        {
+            let mut a = audio.lock().unwrap();
+            a.cfg.llm.provider = "qwen".into();
+            a.cfg.llm.endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
+        }
+        assert!(should_use_native_search(&audio.lock().unwrap().cfg.llm));
+        assert!(!should_mount_search_tool(&audio.lock().unwrap().cfg.llm));
     }
 
     #[test]

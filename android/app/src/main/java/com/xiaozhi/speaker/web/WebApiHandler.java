@@ -265,6 +265,48 @@ public final class WebApiHandler implements HttpServer.Handler {
                 ensureCoreNonMic();
                 return ok(new JSONObject(CoreBridge.request("{\"cmd\":\"doubao_tts_voices\"}")));
             }
+            if ("/api/memory/list".equals(path) && isGet(req)) {
+                ensureCoreNonMic();
+                return ok(new JSONObject(CoreBridge.request("{\"cmd\":\"memory_list\"}")));
+            }
+            if ("/api/memory/add".equals(path) && isPost(req)) {
+                JSONObject b = bodyJson(req);
+                String content = b.optString("content", "").trim();
+                if (content.isEmpty()) {
+                    return error(400, "记忆内容不能为空");
+                }
+                ensureCoreNonMic();
+                JSONObject cmd = new JSONObject()
+                        .put("cmd", "memory_add")
+                        .put("content", content)
+                        .put("category", b.optString("category", "other"));
+                JSONObject res = new JSONObject(CoreBridge.request(cmd.toString()));
+                if (!res.optBoolean("ok", false)) {
+                    return error(400, res.optString("msg", "保存记忆失败"));
+                }
+                return ok(res);
+            }
+            if ("/api/memory/delete".equals(path) && isPost(req)) {
+                JSONObject b = bodyJson(req);
+                String id = b.optString("id", "").trim();
+                String kw = b.optString("keyword", "").trim();
+                if (id.isEmpty() && kw.isEmpty()) {
+                    return error(400, "请提供记忆 id 或关键词");
+                }
+                ensureCoreNonMic();
+                JSONObject cmd = new JSONObject().put("cmd", "memory_delete");
+                if (!id.isEmpty()) cmd.put("id", id);
+                if (!kw.isEmpty()) cmd.put("keyword", kw);
+                JSONObject res = new JSONObject(CoreBridge.request(cmd.toString()));
+                if (!res.optBoolean("ok", false)) {
+                    return error(400, res.optString("msg", "删除记忆失败"));
+                }
+                return ok(res);
+            }
+            if ("/api/memory/clear".equals(path) && isPost(req)) {
+                ensureCoreNonMic();
+                return ok(new JSONObject(CoreBridge.request("{\"cmd\":\"memory_clear\"}")));
+            }
             if ("/api/wake/templates".equals(path)) {
                 if (isGet(req)) {
                     return handleTemplatesList();

@@ -677,26 +677,43 @@ public class HomeActivity extends Activity {
         card.setPadding(Ui.dp(22f), Ui.dp(20f), Ui.dp(22f), Ui.dp(18f));
 
         LinearLayout col = Ui.column(this);
-        TextView title = Ui.text(this, "先启用小智 AI", Theme.T_HEAD, Theme.TEXT, Theme.medium());
-        TextView sub = Ui.text(this, "开启后即可用「小智小智 / 小智同学 / 你好小智 / 小智你好」语音对话或点歌。",
+        TextView title = Ui.text(this, "先配置 AI 对话服务", Theme.T_HEAD, Theme.TEXT, Theme.medium());
+        TextView sub = Ui.text(this, "你可以使用「直连模式」（填 DeepSeek 等大模型密钥），或切换回「小智 AI」官方云端。",
                 Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         LinearLayout.LayoutParams subLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         subLp.topMargin = Ui.dp(8f);
-        TextView btn = pillButton("去配置 →", Theme.ACCENT);
-        LinearLayout.LayoutParams btnLp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
+
+        LinearLayout btnRow = Ui.row(this);
+        LinearLayout.LayoutParams rowLp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        btnLp.topMargin = Ui.dp(16f);
-        Ui.clickable(btn, new Runnable() {
+        rowLp.topMargin = Ui.dp(16f);
+
+        TextView btnDirect = pillButton("配置直连 AI →", Theme.ACCENT);
+        Ui.clickable(btnDirect, new Runnable() {
             @Override
             public void run() {
-                open(XiaozhiSettingsActivity.class);
+                open(com.xiaozhi.speaker.ui.settings.DirectAiSettingsActivity.class);
             }
         });
+        btnRow.addView(btnDirect);
+
+        TextView btnXz = pillButton("使用小智 AI", Theme.TEXT_DIM);
+        LinearLayout.LayoutParams xzLp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        xzLp.leftMargin = Ui.dp(10f);
+        Ui.clickable(btnXz, new Runnable() {
+            @Override
+            public void run() {
+                Prefs.switchAiMode(HomeActivity.this, false);
+                updateOverlays();
+            }
+        });
+        btnRow.addView(btnXz, xzLp);
 
         col.addView(title);
         col.addView(sub, subLp);
-        col.addView(btn, btnLp);
+        col.addView(btnRow, rowLp);
         guideWebHint = Ui.text(this, "", Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
         LinearLayout.LayoutParams gwhLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -1053,7 +1070,21 @@ public class HomeActivity extends Activity {
     }
 
     private boolean isConfigured() {
-        return Prefs.getBool(this, "xiaozhi.enabled", true);
+        if (Prefs.getBool(this, "xiaozhi.enabled", true)) {
+            return true;
+        }
+        String ep = Prefs.getString(this, "llm.endpoint", "").trim();
+        if (ep.isEmpty()) {
+            return false;
+        }
+        String key = Prefs.getString(this, "llm.apiKey", "").trim();
+        if (!key.isEmpty()) {
+            return true;
+        }
+        // 本机或局域网自建大模型（如 Ollama / vLLM）可无需 API Key
+        String low = ep.toLowerCase(java.util.Locale.US);
+        return low.contains("://localhost") || low.contains("://127.")
+                || low.contains("://192.168.") || low.contains("://10.") || low.contains("://172.");
     }
 
     private void updateOverlays() {

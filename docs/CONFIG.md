@@ -74,7 +74,7 @@
 
 | 字段 | 取值 | 说明 |
 |---|---|---|
-| `asrMode` | `local`（默认）/ `cloud` | `local` = 端侧离线识别整句，只把文字发给云端；`cloud` = 麦克风 Opus 上行由小智转写 |
+| `asrMode` | `cloud`（保留兼容字段，界面已不暴露） | 小智模式固定走小智云端 Opus 识别；直连模式默认走内置豆包识别（或自定义 ASR），不再由 `asrMode` 切换 |
 | `mode` | `manual`（默认）/ `auto` / `realtime` | 实际下发：`auto`、空值统一按 `manual` 发送，句尾由设备本地 VAD 判定并在静音 1.6s 后发 `listen stop`，服务端不会在用户停顿处提前断句；`realtime` 原样透传（需服务端 AEC） |
 | `deviceMac` / `clientId` | MAC / UUID | OTA 认设备用；`clientId` 必须是 UUID，否则 400 `Invalid client ID` |
 | `wsUrl` / `token` | 空 = 走 OTA | 手填可跳过 OTA（调试/自建服务） |
@@ -98,9 +98,16 @@
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `llm.provider` | `"tokenrhythm"` | UI 预设标识：`tokenrhythm`（基元律动 `https://tokenrhythm.studio/v1`）/ `deepseek` / `qwen` / `siliconflow` / `ark` / `openai` / `custom` |
+| `llm.provider` | `"deepseek"` | UI 预设标识：`deepseek`（DeepSeek 推荐）/ `qwen` / `siliconflow` / `ark` / `tokenrhythm` / `openai` / `custom` |
+| `llm.endpoint` | `"https://api.deepseek.com/v1"` | OpenAI 兼容接口地址，默认带 DeepSeek 官方地址 |
+| `llm.model` | `"deepseek-chat"` | 默认对话模型 |
 | `llm.reasoningEffort` | `"default"` | 思考等级（OpenAI 兼容 `reasoning_effort`）：`"default"`（不传，按模型默认）/ `"none"`（关闭思考）/ `"low"` / `"medium"` / `"high"` |
 | `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置，任一项留空时自动复用主 `llm` 对应字段；在 `xiaozhi.allowPhoto = true` 时供直连拍照使用 |
+| `llm.memoryEnabled` | `true` | 直连模式长期记忆总开关；持久化保存在 `{files_dir}/direct_memory.json`（最多 60 条，单条 ≤ 200 字） |
+| `llm.webSearchEnabled` | `true` | 直连模式联网搜索总开关 |
+| `llm.webSearchMode` | `"auto"` | `"auto"`（通义千问自动透传 `enable_search`，DeepSeek 等其他接口自动挂载 `self.web.search` 工具）/ `"native"` / `"tool"` |
+| `llm.searchProvider` | `"builtin"` | `"builtin"`（内置免费搜索，免 Key）/ `"bocha"` / `"tavily"` / `"searxng"` |
+| `llm.searchEndpoint` / `llm.searchApiKey` | `""` | 仅自定义搜索源使用；`searchApiKey` 自动脱敏不外泄 |
 | `tts.engine` | `"system"`（切入直连默认 `"doubao"`） | `"doubao"`（逆向豆包 TTS）/ `"cloud"`（自定义 OpenAI `/audio/speech`）/ `"system"`（Android 系统 TTS）；云端或豆包异常时自动回退系统 TTS |
 | `tts.doubaoVoice` | `"zh_female_wenroutaozi_uranus_bigtts"` | 豆包 TTS 音色 StyleID |
 | `tts.doubaoSpeed` | `1.0` | 豆包 TTS 语速（0.5 ~ 2.0） |

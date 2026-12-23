@@ -5,6 +5,7 @@ pub mod doubao;
 pub mod doubao_tts;
 pub mod http;
 pub mod llm;
+pub mod search;
 pub mod sse;
 pub mod tts;
 pub mod wav;

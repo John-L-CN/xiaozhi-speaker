@@ -56,44 +56,44 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 直连 AI 模式设置页：
- * - 运行模式切换（小智 AI / 直连模式）
- * - ASR（豆包 ASR 默认 / 自定义 OpenAI 兼容 API）
- * - LLM（置顶基元律动 TokenRhythm 预设、拉取模型、测试对话、多模态拍照视觉模型）
- * - TTS（逆向豆包 TTS 扫码登录与 Cookie 输入 / 自定义 OpenAI 兼容 API / 系统 TTS）
- * - 连续对话与打断快捷入口
+ * 直连 AI 模式设置页（面向普通用户精简设计）：
+ * - 顶部模式切换：小智 AI / 直连模式；
+ * - 第 1 步 · 选择 AI 大模型（默认推荐 DeepSeek，填 API Key 即可用）；
+ * - 第 2 步 · 语音播报（默认豆包语音，支持扫码登录 / 粘贴 Cookie / 选声 / 试听）；
+ * - 常用功能：长期记忆（含查看与管理弹窗）、联网搜索、AI 拍照、打断与追问；
+ * - 高级设置（默认折叠）：语音识别方式、播报声音来源、接口地址、思考深度、人设、视觉模型、自定义搜索源。
  */
 public class DirectAiSettingsActivity extends Activity {
 
     private static final int REQ_CAMERA = 0x5850;
 
     private static final String[] PROVIDER_IDS = {
-            "tokenrhythm", "deepseek", "qwen", "siliconflow", "ark", "openai", "custom"
+            "deepseek", "qwen", "siliconflow", "ark", "tokenrhythm", "openai", "custom"
     };
     private static final String[] PROVIDER_LABELS = {
-            "基元律动 (TokenRhythm)",
-            "DeepSeek",
-            "通义千问 (DashScope)",
-            "硅基流动 (SiliconFlow)",
-            "火山方舟 (Ark)",
+            "DeepSeek（推荐）",
+            "通义千问（阿里云）",
+            "硅基流动（SiliconFlow）",
+            "火山方舟（字节跳动）",
+            "基元律动（TokenRhythm）",
             "OpenAI",
-            "自定义"
+            "其他 / 自定义地址"
     };
     private static final String[] PROVIDER_ENDPOINTS = {
-            "https://tokenrhythm.studio/v1",
             "https://api.deepseek.com/v1",
             "https://dashscope.aliyuncs.com/compatible-mode/v1",
             "https://api.siliconflow.cn/v1",
             "https://ark.cn-beijing.volces.com/api/v3",
+            "https://tokenrhythm.studio/v1",
             "https://api.openai.com/v1",
             ""
     };
     private static final String[] PROVIDER_MODELS = {
-            "gpt-4o-mini",
             "deepseek-chat",
             "qwen-plus",
             "Qwen/Qwen2.5-7B-Instruct",
             "",
+            "gpt-4o-mini",
             "gpt-4o-mini",
             ""
     };
@@ -102,11 +102,26 @@ public class DirectAiSettingsActivity extends Activity {
             "default", "none", "low", "medium", "high"
     };
     private static final String[] EFFORT_LABELS = {
-            "默认（不传，按模型默认）",
-            "关闭思考（none，语音响应最快）",
-            "低（low）",
-            "中（medium）",
-            "高（high）"
+            "默认（按模型自带设置）",
+            "关闭思考（回复最快，推荐语音）",
+            "轻度思考（low）",
+            "中等思考（medium）",
+            "深度思考（high）"
+    };
+
+    private static final String[] SEARCH_MODE_IDS = {"auto", "native", "tool"};
+    private static final String[] SEARCH_MODE_LABELS = {
+            "自动选择（推荐）",
+            "仅使用模型自带联网",
+            "仅使用内置搜索工具"
+    };
+
+    private static final String[] SEARCH_PROV_IDS = {"builtin", "bocha", "tavily", "searxng"};
+    private static final String[] SEARCH_PROV_LABELS = {
+            "内置免配置（推荐）",
+            "博查搜索（Bocha）",
+            "Tavily 搜索",
+            "自建 SearXNG"
     };
 
     private SettingsPage page;
@@ -116,23 +131,13 @@ public class DirectAiSettingsActivity extends Activity {
 
     private BroadcastReceiver evReceiver;
 
-    // ASR 动态显示容器
-    private View asrDoubaoBox;
-    private View asrCustomBox;
-    private TextView asrTestResult;
-
-    // LLM 输入与状态
+    // Step 1: LLM
     private SettingsRow providerRow;
-    private SettingsRow effortRow;
-    private EditText llmEndpointEdit;
     private EditText llmApiKeyEdit;
     private EditText llmModelEdit;
     private TextView llmTestResult;
-    private IOSSwitch photoSwitch;
-    private boolean syncingPhoto;
-    private boolean photoPermPending;
 
-    // TTS 动态显示容器与豆包状态
+    // Step 2: TTS
     private View ttsDoubaoBox;
     private View ttsCloudBox;
     private View ttsSystemBox;
@@ -140,7 +145,26 @@ public class DirectAiSettingsActivity extends Activity {
     private SettingsRow doubaoVoiceRow;
     private TextView ttsTestResult;
 
-    // 扫码弹窗状态
+    // Step 3: 常用功能
+    private SettingsRow memoryManageRow;
+    private IOSSwitch photoSwitch;
+    private boolean syncingPhoto;
+    private boolean photoPermPending;
+
+    // 高级设置（默认折叠）
+    private View advancedBox;
+    private SettingsRow advancedToggleRow;
+    private boolean advancedOpen;
+    private View asrDoubaoBox;
+    private View asrCustomBox;
+    private TextView asrTestResult;
+    private EditText llmEndpointEdit;
+    private SettingsRow effortRow;
+    private SettingsRow searchModeRow;
+    private SettingsRow searchProvRow;
+    private View searchCustomBox;
+
+    // 扫码弹窗
     private AlertDialog qrDialog;
     private ImageView qrImageView;
     private TextView qrStatusText;
@@ -152,7 +176,7 @@ public class DirectAiSettingsActivity extends Activity {
             if (!qrPolling || activeQrToken.isEmpty()) {
                 return;
             }
-            sendCmdAsync("doubao_tts_qr_poll", "{\"cmd\":\"doubao_tts_qr_poll\",\"token\":"
+            sendCmdAsync("{\"cmd\":\"doubao_tts_qr_poll\",\"token\":"
                     + JSONObject.quote(activeQrToken) + "}");
         }
     };
@@ -163,18 +187,31 @@ public class DirectAiSettingsActivity extends Activity {
         Theme.apply(this);
         Theme.applySystemBars(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        page = new SettingsPage(this, "直连 AI 模式");
+        page = new SettingsPage(this, "AI 对话服务");
         setContentView(page);
 
+        ensureDefaultEndpoint();
         buildModeSection();
-        buildAsrSection();
         buildLlmSection();
         buildTtsSection();
-        buildDialogSection();
+        buildCommonFeaturesSection();
+        buildAdvancedSection();
 
-        page.note("直连模式不依赖小智官方云端：默认使用内置豆包 ASR 与逆向豆包 TTS，配合你自己的 OpenAI 兼容大模型，全部 17 项本机控制（音乐/歌单/闹钟/音量/亮度/应用/绘本/拍照）通过 Function Calling 触发。");
+        page.note("使用指南：只需在第 1 步选一家大模型填好 API 密钥，再在第 2 步给豆包语音扫码登录，即可直接语音对话、联网查新闻、记住你的偏好、播歌和设闹钟。");
         registerEvents();
         refreshDoubaoStatusAsync();
+        refreshMemoryCountAsync();
+    }
+
+    private void ensureDefaultEndpoint() {
+        String ep = Prefs.getString(this, "llm.endpoint", "").trim();
+        if (ep.isEmpty()) {
+            String prov = Prefs.getString(this, "llm.provider", "deepseek");
+            String preset = Prefs.presetEndpointForProvider(prov);
+            if (!preset.isEmpty()) {
+                Prefs.setString(this, "llm.endpoint", preset);
+            }
+        }
     }
 
     @Override
@@ -198,107 +235,30 @@ public class DirectAiSettingsActivity extends Activity {
         super.onDestroy();
     }
 
-    // ---------------------------------------------------------------- 1. 运行模式
+    // ---------------------------------------------------------------- 模式切换
 
     private void buildModeSection() {
-        SettingsSection sec = page.section("运行模式");
-        boolean direct = !Prefs.getBool(this, "xiaozhi.enabled", true);
-        sec.segmentRow(IconDraw.WAVE, "对话模式", new String[]{"小智 AI", "直连模式"},
-                direct ? 1 : 0, new SegmentedControl.OnSelect() {
+        SettingsSection sec = page.section("AI 对话模式");
+        sec.segmentRow(IconDraw.WAVE, "当前模式", new String[]{"小智 AI", "直连模式"},
+                1, new SegmentedControl.OnSelect() {
                     @Override
                     public void onSelect(int idx) {
-                        boolean toDirect = (idx == 1);
-                        Prefs.switchAiMode(DirectAiSettingsActivity.this, toDirect);
-                        Toast2.show(DirectAiSettingsActivity.this,
-                                toDirect ? "已切换为直连模式（已断开小智云端）" : "已切换回小智 AI 模式");
-                        if (toDirect) {
-                            refreshAsrVisibility();
-                            refreshTtsVisibility();
-                            refreshDoubaoStatusAsync();
+                        if (idx == 0) {
+                            Prefs.switchAiMode(DirectAiSettingsActivity.this, false);
+                            Toast2.show(DirectAiSettingsActivity.this, "已切换回小智 AI 模式");
+                            startActivity(new Intent(DirectAiSettingsActivity.this, XiaozhiSettingsActivity.class));
+                            finish();
                         }
                     }
-                }).subtitle("切入直连模式会自动断开小智 WS");
-
-        SettingsRow xzLink = sec.row(IconDraw.INFO, "小智 AI 设置", "查看激活码、连接状态与小智设备参数", true);
-        Ui.clickable(xzLink, new Runnable() {
-            @Override
-            public void run() {
-                startActivity(new Intent(DirectAiSettingsActivity.this, XiaozhiSettingsActivity.class));
-            }
-        });
+                }).subtitle("直连模式不依赖小智云端，自配大模型即可对话");
     }
 
-    // ---------------------------------------------------------------- 2. ASR
-
-    private void buildAsrSection() {
-        SettingsSection sec = page.section("语音识别（ASR）");
-        String prov = Prefs.getString(this, "asr.provider", "doubao");
-        boolean isDoubao = !"openai".equalsIgnoreCase(prov);
-
-        sec.segmentRow(IconDraw.MIC, "识别引擎", new String[]{"豆包 ASR", "自定义 API"},
-                isDoubao ? 0 : 1, new SegmentedControl.OnSelect() {
-                    @Override
-                    public void onSelect(int idx) {
-                        Prefs.setString(DirectAiSettingsActivity.this, "asr.provider", idx == 0 ? "doubao" : "openai");
-                        refreshAsrVisibility();
-                    }
-                }).subtitle("默认使用内置逆向豆包输入法 ASR（免配置）");
-
-        // 豆包 ASR 项
-        LinearLayout dbCol = Ui.column(this);
-        IOSSwitch orgSw = new IOSSwitch(this);
-        orgSw.setChecked(Prefs.getBool(this, "asr.doubaoOrganize", true), false);
-        orgSw.setOnCheckedChange(new IOSSwitch.OnCheckedChange() {
-            @Override
-            public void onChanged(boolean checked) {
-                Prefs.setBool(DirectAiSettingsActivity.this, "asr.doubaoOrganize", checked);
-            }
-        });
-        SettingsRow orgRow = new SettingsRow(this, IconDraw.INFO, "智能文字整理", "识别后自动纠错与补全标点", false);
-        orgRow.right(orgSw);
-        dbCol.addView(orgRow);
-        asrDoubaoBox = dbCol;
-        sec.addFull(dbCol);
-
-        // 自定义 OpenAI ASR 项
-        LinearLayout cusCol = Ui.column(this);
-        addInput(cusCol, "ASR API 地址", "asr.endpoint", "https://api.openai.com/v1", false);
-        addInput(cusCol, "ASR API Key", "asr.apiKey", "sk-...", true);
-        addInput(cusCol, "识别模型", "asr.model", "whisper-1", false);
-        addInput(cusCol, "语言代码", "asr.language", "zh", false);
-        asrCustomBox = cusCol;
-        sec.addFull(cusCol);
-
-        // 测试识别
-        asrTestResult = buildActionRow(sec, "测试语音识别", new Runnable() {
-            @Override
-            public void run() {
-                flushWrites();
-                asrTestResult.setText("正在测试 ASR 连通性…");
-                asrTestResult.setTextColor(Theme.TEXT_DIM);
-                sendCmdAsync("test_asr", "{\"cmd\":\"test_asr\"}");
-            }
-        });
-
-        refreshAsrVisibility();
-    }
-
-    private void refreshAsrVisibility() {
-        boolean isDoubao = !"openai".equalsIgnoreCase(Prefs.getString(this, "asr.provider", "doubao"));
-        if (asrDoubaoBox != null) {
-            asrDoubaoBox.setVisibility(isDoubao ? View.VISIBLE : View.GONE);
-        }
-        if (asrCustomBox != null) {
-            asrCustomBox.setVisibility(isDoubao ? View.GONE : View.VISIBLE);
-        }
-    }
-
-    // ---------------------------------------------------------------- 3. LLM
+    // ---------------------------------------------------------------- 第 1 步：AI 大模型
 
     private void buildLlmSection() {
-        SettingsSection sec = page.section("大模型（LLM）");
-        String curProv = Prefs.getString(this, "llm.provider", "tokenrhythm");
-        providerRow = sec.row(IconDraw.WAVE, "服务商预设", providerLabelOf(curProv), true);
+        SettingsSection sec = page.section("第 1 步 · 选择 AI 大模型（回答你的问题）");
+        String curProv = Prefs.getString(this, "llm.provider", "deepseek");
+        providerRow = sec.row(IconDraw.WAVE, "选择服务商", providerLabelOf(curProv), true);
         Ui.clickable(providerRow, new Runnable() {
             @Override
             public void run() {
@@ -306,61 +266,212 @@ public class DirectAiSettingsActivity extends Activity {
             }
         });
 
-        LinearLayout box = Ui.column(this);
-        llmEndpointEdit = addInput(box, "API 地址（Endpoint）", "llm.endpoint",
-                "https://tokenrhythm.studio/v1", false);
-        llmApiKeyEdit = addInput(box, "API Key", "llm.apiKey", "sk-...", true);
-        llmModelEdit = addInput(box, "模型名称（Model）", "llm.model", "gpt-4o-mini", false);
-        addInput(box, "系统提示词", "llm.systemPrompt", "你是小智，一台智能音箱…", false);
-        addNumberInput(box, "最大输出 Token", "llm.maxTokens", "300", true);
-        addNumberInput(box, "采样温度（0.0 ~ 2.0）", "llm.temperature", "0.6", false);
-        sec.addFull(box);
+        LinearLayout basicBox = Ui.column(this);
+        llmApiKeyEdit = addInput(basicBox, "API 密钥（必填）", "llm.apiKey", "粘贴从服务商官网复制的密钥（sk-...）", true);
+        llmModelEdit = addInput(basicBox, "对话模型", "llm.model", "deepseek-chat", false);
+        sec.addFull(basicBox);
 
-        String curEffort = Prefs.getString(this, "llm.reasoningEffort", "default");
-        effortRow = sec.row(IconDraw.INFO, "思考等级（reasoning_effort）", effortLabelOf(curEffort), true);
-        Ui.clickable(effortRow, new Runnable() {
-            @Override
-            public void run() {
-                showEffortPicker();
-            }
-        });
-
-        SettingsRow fetchRow = sec.row(IconDraw.INFO, "拉取可用模型列表", "请求 GET /models 并弹出列表选择", true);
+        SettingsRow fetchRow = sec.row(IconDraw.INFO, "自动获取可用模型", "填好密钥后点这里直接挑选模型，不用手打", true);
         Ui.clickable(fetchRow, new Runnable() {
             @Override
             public void run() {
                 flushWrites();
-                String ep = llmEndpointEdit.getText().toString().trim();
+                ensureDefaultEndpoint();
+                String ep = llmEndpointEdit != null
+                        ? llmEndpointEdit.getText().toString().trim()
+                        : Prefs.getString(DirectAiSettingsActivity.this, "llm.endpoint", "").trim();
                 String key = llmApiKeyEdit.getText().toString().trim();
                 if (ep.isEmpty()) {
-                    Toast2.show(DirectAiSettingsActivity.this, "请先填写 LLM API 地址");
+                    Toast2.show(DirectAiSettingsActivity.this, "请先在下方高级设置填写接口地址");
+                    advancedOpen = true;
+                    refreshAdvancedVisibility();
                     return;
                 }
-                llmTestResult.setText("正在拉取模型列表…");
+                llmTestResult.setText("正在获取模型列表…");
                 llmTestResult.setTextColor(Theme.TEXT_DIM);
                 try {
                     JSONObject cmd = new JSONObject();
                     cmd.put("cmd", "list_llm_models");
                     cmd.put("endpoint", ep);
                     cmd.put("apiKey", key);
-                    sendCmdAsync("list_llm_models", cmd.toString());
+                    sendCmdAsync(cmd.toString());
                 } catch (Throwable ignored) {
                 }
             }
         });
 
-        llmTestResult = buildActionRow(sec, "测试大模型对话", new Runnable() {
+        llmTestResult = buildActionRow(sec, "测试能否对话", new Runnable() {
             @Override
             public void run() {
                 flushWrites();
-                llmTestResult.setText("正在请求模型回复…");
+                ensureDefaultEndpoint();
+                llmTestResult.setText("正在发一句“你好”测试回复…");
                 llmTestResult.setTextColor(Theme.TEXT_DIM);
-                sendCmdAsync("test_llm", "{\"cmd\":\"test_llm\"}");
+                sendCmdAsync("{\"cmd\":\"test_llm\"}");
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- 第 2 步：语音播报
+
+    private void buildTtsSection() {
+        SettingsSection sec = page.section("第 2 步 · 语音播报（让音箱开口说话）");
+
+        // 豆包语音（默认）
+        LinearLayout dbCol = Ui.column(this);
+        doubaoStatusRow = new SettingsRow(this, IconDraw.INFO, "豆包账号状态", "查询中…", false);
+        dbCol.addView(doubaoStatusRow);
+
+        LinearLayout btnRow = Ui.row(this);
+        btnRow.setPadding(Ui.dp(14), Ui.dp(6), Ui.dp(14), Ui.dp(10));
+        TextView qrBtn = makePillButton("手机扫码登录", Theme.ACCENT);
+        Ui.clickable(qrBtn, new Runnable() {
+            @Override
+            public void run() {
+                openQrLoginDialog();
+            }
+        });
+        TextView cookieBtn = makePillButton("粘贴 Cookie", Theme.TEXT_DIM);
+        Ui.clickable(cookieBtn, new Runnable() {
+            @Override
+            public void run() {
+                openCookieInputDialog();
+            }
+        });
+        TextView logoutBtn = makePillButton("退出登录", Theme.RED);
+        Ui.clickable(logoutBtn, new Runnable() {
+            @Override
+            public void run() {
+                bg.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        CoreBridge.get().ensureInit(getApplicationContext());
+                        CoreBridge.request("{\"cmd\":\"doubao_tts_logout\"}");
+                        ui.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast2.show(DirectAiSettingsActivity.this, "已退出豆包账号");
+                                refreshDoubaoStatusAsync();
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f);
+        lp1.rightMargin = Ui.dp(8);
+        btnRow.addView(qrBtn, lp1);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp2.rightMargin = Ui.dp(8);
+        btnRow.addView(cookieBtn, lp2);
+        btnRow.addView(logoutBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f));
+        dbCol.addView(btnRow);
+
+        doubaoVoiceRow = new SettingsRow(this, IconDraw.SPEAKER, "选择播报声音",
+                Prefs.getString(this, "tts.doubaoVoice", "zh_female_wenroutaozi_uranus_bigtts"), true);
+        Ui.clickable(doubaoVoiceRow, new Runnable() {
+            @Override
+            public void run() {
+                showDoubaoVoicePicker();
+            }
+        });
+        dbCol.addView(doubaoVoiceRow);
+
+        float dbSpeed = Prefs.getFloat(this, "tts.doubaoSpeed", 1.0f);
+        final SettingsRow dbSpeedRow = new SettingsRow(this, IconDraw.SPEAKER, "说话语速",
+                String.format(Locale.US, "%.2fx", dbSpeed), false);
+        IOSSlider dbSlider = new IOSSlider(this);
+        dbSlider.setValue((dbSpeed - 0.5f) / 1.5f, false);
+        dbSlider.setOnValueChange(new IOSSlider.OnValueChange() {
+            @Override
+            public void onChanged(float progress, boolean fromUser) {
+                float v = 0.5f + progress * 1.5f;
+                v = Math.round(v * 20f) / 20f;
+                dbSpeedRow.subtitle(String.format(Locale.US, "%.2fx", v));
+                if (fromUser) {
+                    Prefs.setFloat(DirectAiSettingsActivity.this, "tts.doubaoSpeed", v);
+                }
+            }
+        });
+        dbSpeedRow.below(dbSlider);
+        dbCol.addView(dbSpeedRow);
+        ttsDoubaoBox = dbCol;
+        sec.addFull(dbCol);
+
+        // 自定义 TTS（仅高级设置切换后显示）
+        LinearLayout clCol = Ui.column(this);
+        addInput(clCol, "语音合成接口地址", "tts.endpoint", "https://api.openai.com/v1", false);
+        addInput(clCol, "接口密钥（API Key）", "tts.apiKey", "sk-...", true);
+        addInput(clCol, "合成模型", "tts.model", "tts-1", false);
+        addInput(clCol, "声音名称（Voice）", "tts.voice", "alloy", false);
+        addNumberInput(clCol, "语速（0.25 ~ 4.0）", "tts.speed", "1.0", false);
+        ttsCloudBox = clCol;
+        sec.addFull(clCol);
+
+        // 系统自带语音（仅高级设置切换后显示）
+        LinearLayout sysCol = Ui.column(this);
+        float sysRate = Prefs.getFloat(this, "tts.rate", 0.5f);
+        final SettingsRow sysRateRow = new SettingsRow(this, IconDraw.SPEAKER, "系统朗读语速",
+                String.format(Locale.US, "%.2f", sysRate), false);
+        IOSSlider sysSlider = new IOSSlider(this);
+        sysSlider.setValue(sysRate, false);
+        sysSlider.setOnValueChange(new IOSSlider.OnValueChange() {
+            @Override
+            public void onChanged(float progress, boolean fromUser) {
+                float v = Math.round(progress * 20f) / 20f;
+                sysRateRow.subtitle(String.format(Locale.US, "%.2f", v));
+                if (fromUser) {
+                    Prefs.setFloat(DirectAiSettingsActivity.this, "tts.rate", v);
+                }
+            }
+        });
+        sysRateRow.below(sysSlider);
+        sysCol.addView(sysRateRow);
+        ttsSystemBox = sysCol;
+        sec.addFull(sysCol);
+
+        ttsTestResult = buildActionRow(sec, "试听一下", new Runnable() {
+            @Override
+            public void run() {
+                flushWrites();
+                ttsTestResult.setText("正在合成试听语音…");
+                ttsTestResult.setTextColor(Theme.TEXT_DIM);
+                sendCmdAsync("{\"cmd\":\"test_tts\",\"text\":\"你好，我是直连模式的小智音箱，很高兴为你服务。\"}");
             }
         });
 
-        // 视觉 / 拍照子项
-        SettingsSection vis = page.section("视觉与 AI 拍照（直连多模态）");
+        refreshTtsVisibility();
+    }
+
+    // ---------------------------------------------------------------- 常用功能
+
+    private void buildCommonFeaturesSection() {
+        SettingsSection sec = page.section("常用功能");
+
+        sec.switchRow(IconDraw.INFO, "长期记忆", "记住你的偏好、习惯和常说的信息，保存在本机",
+                Prefs.getBool(this, "llm.memoryEnabled", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(DirectAiSettingsActivity.this, "llm.memoryEnabled", checked);
+                    }
+                });
+
+        memoryManageRow = sec.row(IconDraw.TEXT, "查看 / 管理音箱记住的内容", "读取中…", true);
+        Ui.clickable(memoryManageRow, new Runnable() {
+            @Override
+            public void run() {
+                openMemoryManagerDialog();
+            }
+        });
+
+        sec.switchRow(IconDraw.WIFI, "联网搜索", "回答新闻、价格等实时问题时自动上网查询",
+                Prefs.getBool(this, "llm.webSearchEnabled", true), new IOSSwitch.OnCheckedChange() {
+                    @Override
+                    public void onChanged(boolean checked) {
+                        Prefs.setBool(DirectAiSettingsActivity.this, "llm.webSearchEnabled", checked);
+                    }
+                });
+
         photoSwitch = new IOSSwitch(this);
         photoSwitch.setChecked(Prefs.getBool(this, "xiaozhi.allowPhoto", false), false);
         photoSwitch.setOnCheckedChange(new IOSSwitch.OnCheckedChange() {
@@ -381,240 +492,328 @@ public class DirectAiSettingsActivity extends Activity {
                 Prefs.setBool(DirectAiSettingsActivity.this, "xiaozhi.allowPhoto", checked);
             }
         });
-        vis.row(IconDraw.PHOTO, "允许 AI 拍照", "开启后大模型可调用摄像头识图（复用主模型或下方视觉模型）", false)
+        sec.row(IconDraw.PHOTO, "允许 AI 拍照看画面", "开启后可问「你看到了什么」，需相机权限", false)
                 .right(photoSwitch);
 
-        LinearLayout vBox = Ui.column(this);
-        addInput(vBox, "视觉模型地址（留空复用主 LLM）", "llm.visionEndpoint", "", false);
-        addInput(vBox, "视觉 API Key（留空复用主 LLM）", "llm.visionApiKey", "", true);
-        addInput(vBox, "视觉模型名（留空复用主 LLM）", "llm.visionModel", "gpt-4o", false);
-        vis.addFull(vBox);
-    }
-
-    private String effortLabelOf(String id) {
-        for (int i = 0; i < EFFORT_IDS.length; i++) {
-            if (EFFORT_IDS[i].equalsIgnoreCase(id)) {
-                return EFFORT_LABELS[i];
-            }
-        }
-        return EFFORT_LABELS[0];
-    }
-
-    private void showEffortPicker() {
-        new AlertDialog.Builder(this)
-                .setTitle("选择模型思考等级")
-                .setItems(EFFORT_LABELS, new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        if (which < 0 || which >= EFFORT_IDS.length) {
-                            return;
-                        }
-                        Prefs.setString(DirectAiSettingsActivity.this, "llm.reasoningEffort", EFFORT_IDS[which]);
-                        if (effortRow != null) {
-                            effortRow.subtitle(EFFORT_LABELS[which]);
-                        }
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    private String providerLabelOf(String id) {
-        for (int i = 0; i < PROVIDER_IDS.length; i++) {
-            if (PROVIDER_IDS[i].equalsIgnoreCase(id)) {
-                return PROVIDER_LABELS[i];
-            }
-        }
-        return "自定义";
-    }
-
-    private void showProviderPicker() {
-        new AlertDialog.Builder(this)
-                .setTitle("选择 LLM 服务商预设")
-                .setItems(PROVIDER_LABELS, new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        if (which < 0 || which >= PROVIDER_IDS.length) {
-                            return;
-                        }
-                        String id = PROVIDER_IDS[which];
-                        Prefs.setString(DirectAiSettingsActivity.this, "llm.provider", id);
-                        providerRow.subtitle(PROVIDER_LABELS[which]);
-                        if (!PROVIDER_ENDPOINTS[which].isEmpty()) {
-                            llmEndpointEdit.setText(PROVIDER_ENDPOINTS[which]);
-                            Prefs.setString(DirectAiSettingsActivity.this, "llm.endpoint", PROVIDER_ENDPOINTS[which]);
-                        }
-                        if (!PROVIDER_MODELS[which].isEmpty()) {
-                            llmModelEdit.setText(PROVIDER_MODELS[which]);
-                            Prefs.setString(DirectAiSettingsActivity.this, "llm.model", PROVIDER_MODELS[which]);
-                        }
-                        Toast2.show(DirectAiSettingsActivity.this, "已应用预设：" + PROVIDER_LABELS[which]);
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    // ---------------------------------------------------------------- 4. TTS
-
-    private void buildTtsSection() {
-        SettingsSection sec = page.section("语音合成（TTS）");
-        String eng = Prefs.getString(this, "tts.engine", "doubao");
-        int sel = "doubao".equalsIgnoreCase(eng) ? 0 : ("cloud".equalsIgnoreCase(eng) ? 1 : 2);
-
-        sec.segmentRow(IconDraw.SPEAKER, "合成引擎", new String[]{"豆包 TTS", "自定义 API", "系统 TTS"},
-                sel, new SegmentedControl.OnSelect() {
-                    @Override
-                    public void onSelect(int idx) {
-                        String e = idx == 0 ? "doubao" : (idx == 1 ? "cloud" : "system");
-                        Prefs.setString(DirectAiSettingsActivity.this, "tts.engine", e);
-                        refreshTtsVisibility();
-                    }
-                }).subtitle("默认逆向豆包 TTS，异常时自动回退系统 TTS");
-
-        // 豆包 TTS 区域
-        LinearLayout dbCol = Ui.column(this);
-        doubaoStatusRow = new SettingsRow(this, IconDraw.INFO, "豆包登录状态", "查询中…", false);
-        dbCol.addView(doubaoStatusRow);
-
-        LinearLayout btnRow = Ui.row(this);
-        btnRow.setPadding(Ui.dp(14), Ui.dp(6), Ui.dp(14), Ui.dp(10));
-        TextView qrBtn = makePillButton("扫码登录", Theme.ACCENT);
-        Ui.clickable(qrBtn, new Runnable() {
+        SettingsRow moreRow = sec.row(IconDraw.INTERRUPT, "打断与追问设置", "调节连续对话等待时长与说话打断方式", true);
+        Ui.clickable(moreRow, new Runnable() {
             @Override
             public void run() {
-                openQrLoginDialog();
+                startActivity(new Intent(DirectAiSettingsActivity.this, InterruptSettingsActivity.class));
             }
         });
-        TextView cookieBtn = makePillButton("输入 Cookie", Theme.TEXT_DIM);
-        Ui.clickable(cookieBtn, new Runnable() {
+    }
+
+    // ---------------------------------------------------------------- 高级设置（默认折叠）
+
+    private void buildAdvancedSection() {
+        SettingsSection sec = page.section("高级设置（一般无需修改）");
+        String curProv = Prefs.getString(this, "llm.provider", "deepseek");
+        advancedOpen = "custom".equalsIgnoreCase(curProv);
+
+        advancedToggleRow = sec.row(IconDraw.INFO, "展开 / 收起高级参数",
+                advancedOpen ? "点击收起进阶设置" : "语音识别、声音来源、接口地址、思考深度、人设与搜索源", true);
+        Ui.clickable(advancedToggleRow, new Runnable() {
             @Override
             public void run() {
-                openCookieInputDialog();
+                advancedOpen = !advancedOpen;
+                refreshAdvancedVisibility();
             }
         });
-        TextView logoutBtn = makePillButton("退出登录", Theme.RED);
-        Ui.clickable(logoutBtn, new Runnable() {
+
+        LinearLayout adv = Ui.column(this);
+
+        // 1. 语音识别方式
+        String asrProv = Prefs.getString(this, "asr.provider", "doubao");
+        boolean isDoubaoAsr = !"openai".equalsIgnoreCase(asrProv);
+        SegmentedControl asrSeg = new SegmentedControl(this);
+        asrSeg.setItems(new String[]{"豆包识别（免配置）", "自定义接口"}, isDoubaoAsr ? 0 : 1);
+        asrSeg.setOnSelect(new SegmentedControl.OnSelect() {
+            @Override
+            public void onSelect(int idx) {
+                Prefs.setString(DirectAiSettingsActivity.this, "asr.provider", idx == 0 ? "doubao" : "openai");
+                refreshAsrVisibility();
+            }
+        });
+        SettingsRow asrModeRow = new SettingsRow(this, IconDraw.MIC, "语音识别方式", "默认内置豆包识别，开箱即用", false);
+        asrModeRow.below(asrSeg);
+        adv.addView(asrModeRow);
+
+        LinearLayout dbAsrCol = Ui.column(this);
+        IOSSwitch orgSw = new IOSSwitch(this);
+        orgSw.setChecked(Prefs.getBool(this, "asr.doubaoOrganize", true), false);
+        orgSw.setOnCheckedChange(new IOSSwitch.OnCheckedChange() {
+            @Override
+            public void onChanged(boolean checked) {
+                Prefs.setBool(DirectAiSettingsActivity.this, "asr.doubaoOrganize", checked);
+            }
+        });
+        SettingsRow orgRow = new SettingsRow(this, IconDraw.INFO, "识别自动纠错加标点", "修正同音错字，建议保持开启", false);
+        orgRow.right(orgSw);
+        dbAsrCol.addView(orgRow);
+        asrDoubaoBox = dbAsrCol;
+        adv.addView(dbAsrCol);
+
+        LinearLayout cusAsrCol = Ui.column(this);
+        addInput(cusAsrCol, "自定义语音识别地址", "asr.endpoint", "https://api.openai.com/v1", false);
+        addInput(cusAsrCol, "识别 API Key", "asr.apiKey", "sk-...", true);
+        addInput(cusAsrCol, "识别模型", "asr.model", "whisper-1", false);
+        addInput(cusAsrCol, "识别语言", "asr.language", "zh", false);
+        asrCustomBox = cusAsrCol;
+        adv.addView(cusAsrCol);
+
+        LinearLayout asrTestWrap = Ui.column(this);
+        asrTestWrap.setPadding(Ui.dp(14), Ui.dp(6), Ui.dp(14), Ui.dp(10));
+        TextView asrTestBtn = makePillButton("测试语音识别", Theme.TEXT_DIM);
+        Ui.clickable(asrTestBtn, new Runnable() {
             @Override
             public void run() {
-                bg.execute(new Runnable() {
+                flushWrites();
+                asrTestResult.setText("正在测试语音识别…");
+                asrTestResult.setTextColor(Theme.TEXT_DIM);
+                sendCmdAsync("{\"cmd\":\"test_asr\"}");
+            }
+        });
+        asrTestWrap.addView(asrTestBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        asrTestResult = Ui.text(this, "", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
+        asrTestWrap.addView(asrTestResult);
+        adv.addView(asrTestWrap);
+
+        // 2. 播报声音来源切换
+        String ttsEng = Prefs.getString(this, "tts.engine", "doubao");
+        int ttsSel = "doubao".equalsIgnoreCase(ttsEng) ? 0 : ("cloud".equalsIgnoreCase(ttsEng) ? 1 : 2);
+        SegmentedControl ttsSeg = new SegmentedControl(this);
+        ttsSeg.setItems(new String[]{"豆包语音", "自定义接口", "系统自带"}, ttsSel);
+        ttsSeg.setOnSelect(new SegmentedControl.OnSelect() {
+            @Override
+            public void onSelect(int idx) {
+                String e = idx == 0 ? "doubao" : (idx == 1 ? "cloud" : "system");
+                Prefs.setString(DirectAiSettingsActivity.this, "tts.engine", e);
+                refreshTtsVisibility();
+            }
+        });
+        SettingsRow ttsModeRow = new SettingsRow(this, IconDraw.SPEAKER, "播报声音来源", "默认豆包语音，异常自动回退系统自带", false);
+        ttsModeRow.below(ttsSeg);
+        adv.addView(ttsModeRow);
+
+        // 3. 大模型进阶参数
+        llmEndpointEdit = addInput(adv, "大模型接口地址（选服务商自动填写）", "llm.endpoint",
+                "https://api.deepseek.com/v1", false);
+        String curEffort = Prefs.getString(this, "llm.reasoningEffort", "default");
+        effortRow = new SettingsRow(this, IconDraw.INFO, "思考深度", effortLabelOf(curEffort), true);
+        Ui.clickable(effortRow, new Runnable() {
+            @Override
+            public void run() {
+                showEffortPicker();
+            }
+        });
+        adv.addView(effortRow);
+
+        addInput(adv, "助手人设提示词（System Prompt）", "llm.systemPrompt", "你是小智，一台智能音箱…", false);
+        addNumberInput(adv, "最大回复长度（Token）", "llm.maxTokens", "300", true);
+        addNumberInput(adv, "回复创意度（0.0 ~ 2.0）", "llm.temperature", "0.6", false);
+
+        // 4. 独立视觉模型
+        addInput(adv, "独立视觉识图地址（留空复用主模型）", "llm.visionEndpoint", "", false);
+        addInput(adv, "独立视觉识图密钥（留空复用主模型）", "llm.visionApiKey", "", true);
+        addInput(adv, "独立视觉识图模型（留空复用主模型）", "llm.visionModel", "gpt-4o", false);
+
+        // 5. 联网搜索进阶设置
+        String sMode = Prefs.getString(this, "llm.webSearchMode", "auto");
+        searchModeRow = new SettingsRow(this, IconDraw.WIFI, "联网搜索方式", labelOf(SEARCH_MODE_IDS, SEARCH_MODE_LABELS, sMode), true);
+        Ui.clickable(searchModeRow, new Runnable() {
+            @Override
+            public void run() {
+                showListPicker("选择联网搜索方式", SEARCH_MODE_IDS, SEARCH_MODE_LABELS, "llm.webSearchMode", searchModeRow, null);
+            }
+        });
+        adv.addView(searchModeRow);
+
+        String sProv = Prefs.getString(this, "llm.searchProvider", "builtin");
+        searchProvRow = new SettingsRow(this, IconDraw.WIFI, "搜索引擎来源", labelOf(SEARCH_PROV_IDS, SEARCH_PROV_LABELS, sProv), true);
+        Ui.clickable(searchProvRow, new Runnable() {
+            @Override
+            public void run() {
+                showListPicker("选择搜索引擎来源", SEARCH_PROV_IDS, SEARCH_PROV_LABELS, "llm.searchProvider", searchProvRow, new Runnable() {
                     @Override
                     public void run() {
-                        CoreBridge.request("{\"cmd\":\"doubao_tts_logout\"}");
-                        ui.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                Toast2.show(DirectAiSettingsActivity.this, "已清除豆包 TTS 登录凭据");
-                                refreshDoubaoStatusAsync();
-                            }
-                        });
+                        refreshSearchCustomVisibility();
                     }
                 });
             }
         });
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp1.rightMargin = Ui.dp(8);
-        btnRow.addView(qrBtn, lp1);
-        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp2.rightMargin = Ui.dp(8);
-        btnRow.addView(cookieBtn, lp2);
-        btnRow.addView(logoutBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        dbCol.addView(btnRow);
+        adv.addView(searchProvRow);
 
-        doubaoVoiceRow = new SettingsRow(this, IconDraw.SPEAKER, "豆包音色",
-                Prefs.getString(this, "tts.doubaoVoice", "zh_female_wenroutaozi_uranus_bigtts"), true);
-        Ui.clickable(doubaoVoiceRow, new Runnable() {
-            @Override
-            public void run() {
-                showDoubaoVoicePicker();
-            }
-        });
-        dbCol.addView(doubaoVoiceRow);
+        LinearLayout sCus = Ui.column(this);
+        addInput(sCus, "自定义搜索服务地址（博查/Tavily 可留空，SearXNG 必填）", "llm.searchEndpoint", "", false);
+        addInput(sCus, "搜索 API Key（博查 / Tavily 必填）", "llm.searchApiKey", "", true);
+        searchCustomBox = sCus;
+        adv.addView(sCus);
 
-        float dbSpeed = Prefs.getFloat(this, "tts.doubaoSpeed", 1.0f);
-        final SettingsRow dbSpeedRow = new SettingsRow(this, IconDraw.SPEAKER, "豆包语速",
-                String.format(Locale.US, "%.2fx", dbSpeed), false);
-        IOSSlider dbSlider = new IOSSlider(this);
-        dbSlider.setValue((dbSpeed - 0.5f) / 1.5f, false);
-        dbSlider.setOnValueChange(new IOSSlider.OnValueChange() {
-            @Override
-            public void onChanged(float progress, boolean fromUser) {
-                float v = 0.5f + progress * 1.5f;
-                v = Math.round(v * 20f) / 20f;
-                dbSpeedRow.subtitle(String.format(Locale.US, "%.2fx", v));
-                if (fromUser) {
-                    Prefs.setFloat(DirectAiSettingsActivity.this, "tts.doubaoSpeed", v);
-                }
-            }
-        });
-        dbSpeedRow.below(dbSlider);
-        dbCol.addView(dbSpeedRow);
+        advancedBox = adv;
+        sec.addFull(adv);
 
-        ttsDoubaoBox = dbCol;
-        sec.addFull(dbCol);
+        refreshAsrVisibility();
+        refreshSearchCustomVisibility();
+        refreshAdvancedVisibility();
+    }
 
-        // 自定义 OpenAI TTS 区域
-        LinearLayout clCol = Ui.column(this);
-        addInput(clCol, "TTS API 地址", "tts.endpoint", "https://api.openai.com/v1", false);
-        addInput(clCol, "TTS API Key", "tts.apiKey", "sk-...", true);
-        addInput(clCol, "模型（Model）", "tts.model", "tts-1", false);
-        addInput(clCol, "音色（Voice）", "tts.voice", "alloy", false);
-        addNumberInput(clCol, "语速（0.25 ~ 4.0）", "tts.speed", "1.0", false);
-        ttsCloudBox = clCol;
-        sec.addFull(clCol);
+    private void refreshAdvancedVisibility() {
+        if (advancedBox != null) {
+            advancedBox.setVisibility(advancedOpen ? View.VISIBLE : View.GONE);
+        }
+        if (advancedToggleRow != null) {
+            advancedToggleRow.subtitle(advancedOpen
+                    ? "点击收起进阶设置"
+                    : "语音识别、声音来源、接口地址、思考深度、人设与搜索源");
+        }
+    }
 
-        // 系统 TTS 区域
-        LinearLayout sysCol = Ui.column(this);
-        float sysRate = Prefs.getFloat(this, "tts.rate", 0.5f);
-        final SettingsRow sysRateRow = new SettingsRow(this, IconDraw.SPEAKER, "系统 TTS 语速",
-                String.format(Locale.US, "%.2f", sysRate), false);
-        IOSSlider sysSlider = new IOSSlider(this);
-        sysSlider.setValue(sysRate, false);
-        sysSlider.setOnValueChange(new IOSSlider.OnValueChange() {
-            @Override
-            public void onChanged(float progress, boolean fromUser) {
-                float v = Math.round(progress * 20f) / 20f;
-                sysRateRow.subtitle(String.format(Locale.US, "%.2f", v));
-                if (fromUser) {
-                    Prefs.setFloat(DirectAiSettingsActivity.this, "tts.rate", v);
-                }
-            }
-        });
-        sysRateRow.below(sysSlider);
-        sysCol.addView(sysRateRow);
-        ttsSystemBox = sysCol;
-        sec.addFull(sysCol);
-
-        ttsTestResult = buildActionRow(sec, "试听播报", new Runnable() {
-            @Override
-            public void run() {
-                flushWrites();
-                ttsTestResult.setText("正在合成试听语…");
-                ttsTestResult.setTextColor(Theme.TEXT_DIM);
-                sendCmdAsync("test_tts", "{\"cmd\":\"test_tts\",\"text\":\"你好，我是直连模式的小智音箱，很高兴为你服务。\"}");
-            }
-        });
-
-        refreshTtsVisibility();
+    private void refreshAsrVisibility() {
+        boolean isDoubao = !"openai".equalsIgnoreCase(Prefs.getString(this, "asr.provider", "doubao"));
+        if (asrDoubaoBox != null) asrDoubaoBox.setVisibility(isDoubao ? View.VISIBLE : View.GONE);
+        if (asrCustomBox != null) asrCustomBox.setVisibility(isDoubao ? View.GONE : View.VISIBLE);
     }
 
     private void refreshTtsVisibility() {
         String eng = Prefs.getString(this, "tts.engine", "doubao");
-        if (ttsDoubaoBox != null) {
-            ttsDoubaoBox.setVisibility("doubao".equalsIgnoreCase(eng) ? View.VISIBLE : View.GONE);
-        }
-        if (ttsCloudBox != null) {
-            ttsCloudBox.setVisibility("cloud".equalsIgnoreCase(eng) ? View.VISIBLE : View.GONE);
-        }
-        if (ttsSystemBox != null) {
-            ttsSystemBox.setVisibility("system".equalsIgnoreCase(eng) ? View.VISIBLE : View.GONE);
+        if (ttsDoubaoBox != null) ttsDoubaoBox.setVisibility("doubao".equalsIgnoreCase(eng) ? View.VISIBLE : View.GONE);
+        if (ttsCloudBox != null) ttsCloudBox.setVisibility("cloud".equalsIgnoreCase(eng) ? View.VISIBLE : View.GONE);
+        if (ttsSystemBox != null) ttsSystemBox.setVisibility("system".equalsIgnoreCase(eng) ? View.VISIBLE : View.GONE);
+    }
+
+    private void refreshSearchCustomVisibility() {
+        String sp = Prefs.getString(this, "llm.searchProvider", "builtin");
+        if (searchCustomBox != null) {
+            searchCustomBox.setVisibility("builtin".equalsIgnoreCase(sp) ? View.GONE : View.VISIBLE);
         }
     }
+
+    // ---------------------------------------------------------------- 长期记忆管理
+
+    private void refreshMemoryCountAsync() {
+        bg.execute(new Runnable() {
+            @Override
+            public void run() {
+                CoreBridge.get().ensureInit(getApplicationContext());
+                String raw = CoreBridge.request("{\"cmd\":\"memory_list\"}");
+                int cnt = 0;
+                try {
+                    JSONObject o = new JSONObject(raw);
+                    JSONArray arr = o.optJSONArray("items");
+                    cnt = arr == null ? 0 : arr.length();
+                } catch (Throwable ignored) {
+                }
+                final int n = cnt;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (memoryManageRow != null) {
+                            memoryManageRow.subtitle(n == 0 ? "暂无记录（对话时说“记住…”即可自动保存）" : ("已记住 " + n + " 条信息，点击查看或删除"));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void openMemoryManagerDialog() {
+        bg.execute(new Runnable() {
+            @Override
+            public void run() {
+                CoreBridge.get().ensureInit(getApplicationContext());
+                String raw = CoreBridge.request("{\"cmd\":\"memory_list\"}");
+                final List<String> ids = new ArrayList<>();
+                final List<String> contents = new ArrayList<>();
+                try {
+                    JSONObject o = new JSONObject(raw);
+                    JSONArray arr = o.optJSONArray("items");
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject it = arr.optJSONObject(i);
+                            if (it == null) continue;
+                            ids.add(it.optString("id", ""));
+                            contents.add(it.optString("content", ""));
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (contents.isEmpty()) {
+                            new AlertDialog.Builder(DirectAiSettingsActivity.this)
+                                    .setTitle("音箱记住的内容")
+                                    .setMessage("目前还没有长期记忆。平时聊天时可以直接说“记住我喜欢喝拿铁”，音箱会自动记下来。")
+                                    .setPositiveButton("知道了", null)
+                                    .show();
+                            return;
+                        }
+                        String[] display = new String[contents.size()];
+                        for (int i = 0; i < contents.size(); i++) {
+                            display[i] = (i + 1) + ". " + contents.get(i) + "（点按删除）";
+                        }
+                        new AlertDialog.Builder(DirectAiSettingsActivity.this)
+                                .setTitle("音箱记住的内容（共 " + contents.size() + " 条）")
+                                .setItems(display, new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface dialog, int which) {
+                                        final String targetId = ids.get(which);
+                                        bg.execute(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                try {
+                                                    JSONObject cmd = new JSONObject()
+                                                            .put("cmd", "memory_delete")
+                                                            .put("id", targetId);
+                                                    CoreBridge.request(cmd.toString());
+                                                } catch (Throwable ignored) {
+                                                }
+                                                ui.post(new Runnable() {
+                                                    @Override
+                                                    public void run() {
+                                                        Toast2.show(DirectAiSettingsActivity.this, "已删除该条记忆");
+                                                        refreshMemoryCountAsync();
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    }
+                                })
+                                .setNeutralButton("清空全部", new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface dialog, int which) {
+                                        bg.execute(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                CoreBridge.request("{\"cmd\":\"memory_clear\"}");
+                                                ui.post(new Runnable() {
+                                                    @Override
+                                                    public void run() {
+                                                        Toast2.show(DirectAiSettingsActivity.this, "已清空全部记忆");
+                                                        refreshMemoryCountAsync();
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    }
+                                })
+                                .setNegativeButton("关闭", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- 豆包 TTS 状态与登录
 
     private void refreshDoubaoStatusAsync() {
         bg.execute(new Runnable() {
             @Override
             public void run() {
+                CoreBridge.get().ensureInit(getApplicationContext());
                 String raw = CoreBridge.request("{\"cmd\":\"doubao_tts_status\"}");
                 boolean logged = false;
                 String hint = "";
@@ -631,8 +830,8 @@ public class DirectAiSettingsActivity extends Activity {
                     public void run() {
                         if (doubaoStatusRow != null) {
                             doubaoStatusRow.subtitle(fLogged
-                                    ? ("已登录 · " + (fHint.isEmpty() ? "凭据有效" : fHint))
-                                    : "未登录（请先扫码登录或输入 Cookie）");
+                                    ? ("已登录 · " + (fHint.isEmpty() ? "可正常播报" : fHint))
+                                    : "未登录（点下方「手机扫码登录」或「粘贴 Cookie」）");
                         }
                     }
                 });
@@ -660,12 +859,11 @@ public class DirectAiSettingsActivity extends Activity {
         root.addView(qrStatusText, tp);
 
         qrDialog = new AlertDialog.Builder(this)
-                .setTitle("豆包扫码登录")
+                .setTitle("手机扫码登录豆包")
                 .setView(root)
                 .setNeutralButton("刷新二维码", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        // 点击后重新弹窗刷新
                         ui.post(new Runnable() {
                             @Override
                             public void run() {
@@ -684,7 +882,7 @@ public class DirectAiSettingsActivity extends Activity {
         });
         qrDialog.show();
 
-        sendCmdAsync("doubao_tts_qr_start", "{\"cmd\":\"doubao_tts_qr_start\"}");
+        sendCmdAsync("{\"cmd\":\"doubao_tts_qr_start\"}");
     }
 
     private void stopQrPolling() {
@@ -714,7 +912,7 @@ public class DirectAiSettingsActivity extends Activity {
 
     private void openCookieInputDialog() {
         final EditText input = new EditText(this);
-        input.setHint("粘贴豆包网页版 Cookie（含 sessionid / sid_tt 等）");
+        input.setHint("粘贴豆包网页版 Cookie（含 sessionid 或 sid_tt）");
         input.setMinLines(4);
         input.setMaxLines(8);
         input.setGravity(Gravity.TOP | Gravity.START);
@@ -723,7 +921,7 @@ public class DirectAiSettingsActivity extends Activity {
         input.setPadding(pad, pad, pad, pad);
 
         new AlertDialog.Builder(this)
-                .setTitle("手动输入豆包 Cookie")
+                .setTitle("粘贴豆包 Cookie")
                 .setView(input)
                 .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                     @Override
@@ -737,6 +935,7 @@ public class DirectAiSettingsActivity extends Activity {
                             @Override
                             public void run() {
                                 try {
+                                    CoreBridge.get().ensureInit(getApplicationContext());
                                     JSONObject req = new JSONObject();
                                     req.put("cmd", "doubao_tts_set_cookie");
                                     req.put("cookie", raw);
@@ -744,7 +943,7 @@ public class DirectAiSettingsActivity extends Activity {
                                     final JSONObject o = new JSONObject(resp);
                                     final boolean ok = o.optBoolean("ok", false);
                                     final String msg = ok
-                                            ? "Cookie 已保存：" + o.optString("accountHint", "")
+                                            ? "保存成功：" + o.optString("accountHint", "")
                                             : o.optString("msg", "保存失败");
                                     ui.post(new Runnable() {
                                         @Override
@@ -775,6 +974,7 @@ public class DirectAiSettingsActivity extends Activity {
         bg.execute(new Runnable() {
             @Override
             public void run() {
+                CoreBridge.get().ensureInit(getApplicationContext());
                 String raw = CoreBridge.request("{\"cmd\":\"doubao_tts_voices\"}");
                 final List<String> labels = new ArrayList<>();
                 final List<String> styleIds = new ArrayList<>();
@@ -798,18 +998,18 @@ public class DirectAiSettingsActivity extends Activity {
                     @Override
                     public void run() {
                         if (labels.isEmpty()) {
-                            Toast2.show(DirectAiSettingsActivity.this, "无法读取音色列表");
+                            Toast2.show(DirectAiSettingsActivity.this, "无法读取声音列表");
                             return;
                         }
                         new AlertDialog.Builder(DirectAiSettingsActivity.this)
-                                .setTitle("选择豆包音色")
+                                .setTitle("选择豆包播报声音")
                                 .setItems(labels.toArray(new String[0]), new DialogInterface.OnClickListener() {
                                     @Override
                                     public void onClick(DialogInterface dialog, int which) {
                                         String sid = styleIds.get(which);
                                         Prefs.setString(DirectAiSettingsActivity.this, "tts.doubaoVoice", sid);
                                         if (doubaoVoiceRow != null) {
-                                            doubaoVoiceRow.subtitle(labels.get(which) + " · " + sid);
+                                            doubaoVoiceRow.subtitle(labels.get(which));
                                         }
                                     }
                                 })
@@ -821,25 +1021,76 @@ public class DirectAiSettingsActivity extends Activity {
         });
     }
 
-    // ---------------------------------------------------------------- 5. 连续对话与打断
+    // ---------------------------------------------------------------- 选择器辅助
 
-    private void buildDialogSection() {
-        SettingsSection sec = page.section("连续对话与打断");
-        sec.switchRow(IconDraw.INTERRUPT, "连续对话", "播报完自动等待追问，无需重复唤醒",
-                Prefs.getBool(this, "dialog.continuous", true), new IOSSwitch.OnCheckedChange() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        Prefs.setBool(DirectAiSettingsActivity.this, "dialog.continuous", checked);
-                    }
-                });
-
-        SettingsRow moreRow = sec.row(IconDraw.INTERRUPT, "更多打断与追问设置", "追问等待时长、打断模式与回声保护", true);
-        Ui.clickable(moreRow, new Runnable() {
-            @Override
-            public void run() {
-                startActivity(new Intent(DirectAiSettingsActivity.this, InterruptSettingsActivity.class));
+    private String labelOf(String[] ids, String[] labels, String cur) {
+        for (int i = 0; i < ids.length; i++) {
+            if (ids[i].equalsIgnoreCase(cur)) {
+                return labels[i];
             }
-        });
+        }
+        return labels[0];
+    }
+
+    private void showListPicker(String title, final String[] ids, final String[] labels,
+                                final String prefPath, final SettingsRow row, final Runnable onAfter) {
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (which < 0 || which >= ids.length) return;
+                        Prefs.setString(DirectAiSettingsActivity.this, prefPath, ids[which]);
+                        if (row != null) row.subtitle(labels[which]);
+                        if (onAfter != null) onAfter.run();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private String effortLabelOf(String id) {
+        return labelOf(EFFORT_IDS, EFFORT_LABELS, id);
+    }
+
+    private void showEffortPicker() {
+        showListPicker("选择 AI 思考深度", EFFORT_IDS, EFFORT_LABELS, "llm.reasoningEffort", effortRow, null);
+    }
+
+    private String providerLabelOf(String id) {
+        return labelOf(PROVIDER_IDS, PROVIDER_LABELS, id);
+    }
+
+    private void showProviderPicker() {
+        new AlertDialog.Builder(this)
+                .setTitle("选择 AI 大模型服务商")
+                .setItems(PROVIDER_LABELS, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (which < 0 || which >= PROVIDER_IDS.length) {
+                            return;
+                        }
+                        String id = PROVIDER_IDS[which];
+                        Prefs.setString(DirectAiSettingsActivity.this, "llm.provider", id);
+                        providerRow.subtitle(PROVIDER_LABELS[which]);
+                        if (!PROVIDER_ENDPOINTS[which].isEmpty()) {
+                            if (llmEndpointEdit != null) {
+                                llmEndpointEdit.setText(PROVIDER_ENDPOINTS[which]);
+                            }
+                            Prefs.setString(DirectAiSettingsActivity.this, "llm.endpoint", PROVIDER_ENDPOINTS[which]);
+                        } else {
+                            advancedOpen = true;
+                            refreshAdvancedVisibility();
+                        }
+                        if (!PROVIDER_MODELS[which].isEmpty()) {
+                            llmModelEdit.setText(PROVIDER_MODELS[which]);
+                            Prefs.setString(DirectAiSettingsActivity.this, "llm.model", PROVIDER_MODELS[which]);
+                        }
+                        Toast2.show(DirectAiSettingsActivity.this, "已选择：" + PROVIDER_LABELS[which]);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     // ---------------------------------------------------------------- UI 工具
@@ -981,13 +1232,8 @@ public class DirectAiSettingsActivity extends Activity {
         }
     }
 
-    private void sendCmdAsync(final String tag, final String jsonCmd) {
-        bg.execute(new Runnable() {
-            @Override
-            public void run() {
-                CoreBridge.request(jsonCmd);
-            }
-        });
+    private void sendCmdAsync(final String jsonCmd) {
+        SpeakerService.command(DirectAiSettingsActivity.this, jsonCmd);
     }
 
     // ---------------------------------------------------------------- 事件接收
@@ -1011,7 +1257,7 @@ public class DirectAiSettingsActivity extends Activity {
                     String cmd = o.optString("cmd", "");
                     boolean ok = o.optBoolean("ok", false);
                     JSONObject data = o.optJSONObject("data");
-                    if (data == null) data = new JSONObject();
+                    if (data == null) data = o;
                     handleCmdResult(cmd, ok, data);
                 } catch (Throwable ignored) {
                 }
@@ -1038,18 +1284,18 @@ public class DirectAiSettingsActivity extends Activity {
     private void handleCmdResult(String cmd, boolean ok, JSONObject data) {
         String reply = data.optString("reply", "");
         if ("test_asr".equals(cmd) && asrTestResult != null) {
-            asrTestResult.setText(reply.isEmpty() ? (ok ? "测试成功" : "测试失败") : reply);
+            asrTestResult.setText(reply.isEmpty() ? (ok ? "语音识别测试通过" : "语音识别测试失败") : reply);
             asrTestResult.setTextColor(ok ? Theme.GREEN : Theme.RED);
         } else if ("test_llm".equals(cmd) && llmTestResult != null) {
             llmTestResult.setText(reply.isEmpty() ? (ok ? "连接成功" : "连接失败") : reply);
             llmTestResult.setTextColor(ok ? Theme.GREEN : Theme.RED);
         } else if ("test_tts".equals(cmd) && ttsTestResult != null) {
-            ttsTestResult.setText(reply.isEmpty() ? (ok ? "播报已启动" : "合成失败") : reply);
+            ttsTestResult.setText(reply.isEmpty() ? (ok ? "试听播报已开始" : "合成失败") : reply);
             ttsTestResult.setTextColor(ok ? Theme.GREEN : Theme.RED);
         } else if ("list_llm_models".equals(cmd)) {
             if (!ok) {
                 if (llmTestResult != null) {
-                    llmTestResult.setText(reply.isEmpty() ? "拉取模型失败" : reply);
+                    llmTestResult.setText(reply.isEmpty() ? "获取模型列表失败" : reply);
                     llmTestResult.setTextColor(Theme.RED);
                 }
                 return;
@@ -1063,15 +1309,15 @@ public class DirectAiSettingsActivity extends Activity {
                 }
             }
             if (llmTestResult != null) {
-                llmTestResult.setText("共拉取 " + list.size() + " 个模型");
+                llmTestResult.setText("已获取 " + list.size() + " 个可用模型");
                 llmTestResult.setTextColor(Theme.GREEN);
             }
             if (list.isEmpty()) {
-                Toast2.show(this, "接口返回模型列表为空");
+                Toast2.show(this, "服务商返回的模型列表为空");
                 return;
             }
             new AlertDialog.Builder(this)
-                    .setTitle("选择模型（共 " + list.size() + " 个）")
+                    .setTitle("选择对话模型（共 " + list.size() + " 个）")
                     .setItems(list.toArray(new String[0]), new DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(DialogInterface dialog, int which) {
@@ -1095,7 +1341,7 @@ public class DirectAiSettingsActivity extends Activity {
             activeQrToken = data.optString("token", "");
             renderQrImage(data.optString("qrImage", ""));
             if (qrStatusText != null) {
-                qrStatusText.setText("请使用手机豆包或抖音 App 扫码登录");
+                qrStatusText.setText("请打开手机豆包或抖音 App 扫一扫");
                 qrStatusText.setTextColor(Theme.TEXT);
             }
             qrPolling = true;
@@ -1107,7 +1353,7 @@ public class DirectAiSettingsActivity extends Activity {
             }
             if (!ok) {
                 if (qrStatusText != null) {
-                    qrStatusText.setText(reply.isEmpty() ? "轮询失败，请重试" : reply);
+                    qrStatusText.setText(reply.isEmpty() ? "检查状态失败，正在重试…" : reply);
                     qrStatusText.setTextColor(Theme.RED);
                 }
                 ui.postDelayed(qrPollTick, 2500);
@@ -1124,7 +1370,7 @@ public class DirectAiSettingsActivity extends Activity {
                 refreshDoubaoStatusAsync();
             } else if ("scanned".equals(st)) {
                 if (qrStatusText != null) {
-                    qrStatusText.setText(msg.isEmpty() ? "已扫码，请在手机确认登录" : msg);
+                    qrStatusText.setText(msg.isEmpty() ? "已扫码，请在手机上点击确认登录" : msg);
                     qrStatusText.setTextColor(Theme.ACCENT);
                 }
                 ui.postDelayed(qrPollTick, 2000);
@@ -1140,7 +1386,7 @@ public class DirectAiSettingsActivity extends Activity {
             } else if ("expired".equals(st) || "failed".equals(st)) {
                 stopQrPolling();
                 if (qrStatusText != null) {
-                    qrStatusText.setText(msg.isEmpty() ? "二维码已失效，请刷新或改用输入 Cookie" : msg);
+                    qrStatusText.setText(msg.isEmpty() ? "二维码已失效，请点刷新或改用粘贴 Cookie" : msg);
                     qrStatusText.setTextColor(Theme.RED);
                 }
             } else {

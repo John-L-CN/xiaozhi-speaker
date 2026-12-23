@@ -191,6 +191,18 @@ pub struct LlmCfg {
     pub vision_endpoint: String,
     pub vision_api_key: String,
     pub vision_model: String,
+    /// 直连模式端侧长期记忆开关（默认开启）
+    pub memory_enabled: bool,
+    /// 直连模式联网搜索总开关（默认开启）
+    pub web_search_enabled: bool,
+    /// 联网搜索轨道："auto"（默认，通义千问走原生，其余走内置工具）| "native" | "tool"
+    pub web_search_mode: String,
+    /// 搜索工具后端："builtin"（默认免 Key）| "bocha" | "tavily" | "searxng"
+    pub search_provider: String,
+    /// 自定义搜索接口地址（bocha/tavily 可留空用官方地址，searxng 必填）
+    pub search_endpoint: String,
+    /// 博查 / Tavily 搜索 API Key（builtin/searxng 不需要）
+    pub search_api_key: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -401,10 +413,10 @@ impl Default for AsrCfg {
 impl Default for LlmCfg {
     fn default() -> Self {
         LlmCfg {
-            provider: "tokenrhythm".to_string(),
-            endpoint: String::new(),
+            provider: "deepseek".to_string(),
+            endpoint: "https://api.deepseek.com/v1".to_string(),
             api_key: String::new(),
-            model: "gpt-4o-mini".to_string(),
+            model: "deepseek-chat".to_string(),
             system_prompt:
                 "你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。"
                     .to_string(),
@@ -414,6 +426,12 @@ impl Default for LlmCfg {
             vision_endpoint: String::new(),
             vision_api_key: String::new(),
             vision_model: String::new(),
+            memory_enabled: true,
+            web_search_enabled: true,
+            web_search_mode: "auto".to_string(),
+            search_provider: "builtin".to_string(),
+            search_endpoint: String::new(),
+            search_api_key: String::new(),
         }
     }
 }
@@ -608,13 +626,17 @@ mod tests {
         assert_eq!(c.asr.provider, "openai");
         assert!(!c.skills.enabled);
         assert!(c.asr.doubao_organize);
-        // 默认 openai provider 需要 asr.endpoint + llm.endpoint
+        // 默认 llm.endpoint 已有 DeepSeek 官方地址，但 openai provider 仍需 asr.endpoint
+        assert!(!c.llm.endpoint.is_empty());
         assert!(!c.cloud_ready());
-        c.llm.endpoint = "https://api.x/v1".into();
-        assert!(!c.cloud_ready());
-        // 切到 doubao 后不需要 asr.endpoint，只要 llm.endpoint 配好就算就绪
+        // 切到 doubao 后不需要 asr.endpoint，默认 DeepSeek 地址下即可就绪
         c.apply_json(r#"{"asr":{"provider":"doubao"}}"#);
         assert_eq!(c.asr.provider, "doubao");
+        assert!(c.cloud_ready());
+        // 清空 llm.endpoint 后不再就绪
+        c.llm.endpoint.clear();
+        assert!(!c.cloud_ready());
+        c.llm.endpoint = "https://api.x/v1".into();
         assert!(c.cloud_ready());
         // 老配置无 provider 字段 → 默认 openai
         let c2 = Config::from_json(r#"{"asr":{"endpoint":"https://api.x/v1"}}"#);
@@ -682,7 +704,14 @@ mod tests {
     #[test]
     fn direct_mode_llm_and_tts_fields_roundtrip() {
         let mut c = Config::default();
-        assert_eq!(c.llm.provider, "tokenrhythm");
+        assert_eq!(c.llm.provider, "deepseek");
+        assert_eq!(c.llm.endpoint, "https://api.deepseek.com/v1");
+        assert_eq!(c.llm.model, "deepseek-chat");
+        assert_eq!(c.llm.reasoning_effort, "default");
+        assert!(c.llm.memory_enabled);
+        assert!(c.llm.web_search_enabled);
+        assert_eq!(c.llm.web_search_mode, "auto");
+        assert_eq!(c.llm.search_provider, "builtin");
         assert!(c.llm.vision_endpoint.is_empty());
         assert!(c.llm.vision_api_key.is_empty());
         assert!(c.llm.vision_model.is_empty());
