@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,6 +23,7 @@ use crate::book::{self, BookPlayRequest};
 use crate::civil;
 use crate::holiday::{self, Holidays};
 use crate::config::Config;
+use crate::dsp::dynamics::DynamicsProcessor;
 use crate::dsp::kws::{self, Kws, KwsConfig, Template};
 use crate::dsp::resample;
 use crate::dsp::vad::{Vad, VadConfig};
@@ -33,7 +34,6 @@ use crate::net::{asr, doubao, doubao_tts, llm, tts, weather};
 use crate::skills;
 use crate::state::{now_ms, BargeMode, EchoGate, Session, State};
 use crate::tools;
-use crate::xiaozhi::session::{Cmd as XzCmd, XzSession};
 
 const FRAME: usize = 320; // 20ms @16k
 const HOP: usize = 160; // 10ms @16k
@@ -46,7 +46,7 @@ const FOLLOWUP_GUARD_MS: u64 = 80;
 const MAX_UTTERANCE_MS: u32 = 60_000;
 /// 说完判定：连续静音超过 1.6s 才收尾。
 /// 1.1s 会把正常思考停顿（尤其说长句时的换气/想词）当成说完；
-/// 服务端监听统一走 manual（见 `XiaozhiCfg::listen_mode`），句尾只由这里的本地 VAD 决定。
+/// 句尾只由这里的本地 VAD 决定。
 const END_SILENCE_MS: u32 = 1600;
 const LISTEN_TIMEOUT_MS: u64 = 8000;
 /// 聆听中稳态噪声识别：观察窗口 1s（50 帧），满 0.8s 后若整段都高于原人声门槛
@@ -99,17 +99,13 @@ pub struct Shared {
     /// 工作线程需要尽快放弃当前回合
     interrupt: AtomicBool,
     pub playing: AtomicBool,
-    /// 小智下行 Opus 包（每个 Vec 是一个完整 60ms 包）
-    tts_opus: Mutex<VecDeque<Vec<u8>>>,
-    /// 小智下行采样率
-    down_rate: AtomicU32,
 }
 
 impl Shared {
     pub(crate) fn new() -> Shared {
         Shared {
-            files_dir: Mutex::new(std::env::temp_dir().join("xz-files-tmp")),
-            holidays: Mutex::new(Holidays::new(std::env::temp_dir().join("xz-holidays-tmp"))),
+            files_dir: Mutex::new(std::env::temp_dir().join("tangbao-files-tmp")),
+            holidays: Mutex::new(Holidays::new(std::env::temp_dir().join("tangbao-holidays-tmp"))),
             events: Mutex::new(VecDeque::new()),
             tts_pcm: Mutex::new(VecDeque::new()),
             tts_rate: Mutex::new(24000),
@@ -117,8 +113,6 @@ impl Shared {
             tts_gen: AtomicU64::new(0),
             interrupt: AtomicBool::new(false),
             playing: AtomicBool::new(false),
-            tts_opus: Mutex::new(VecDeque::new()),
-            down_rate: AtomicU32::new(24_000),
         }
     }
 
@@ -235,46 +229,6 @@ impl Shared {
         *self.tts_rate.lock().unwrap()
     }
 
-    // ---- 小智 Opus ----
-
-    pub fn push_tts_opus(&self, pkt: Vec<u8>) {
-        let mut q = self.tts_opus.lock().unwrap();
-        q.push_back(pkt);
-        // 60ms 一包，600 包 ≈ 36 秒，够长又不至于吃光内存
-        while q.len() > 600 {
-            q.pop_front();
-        }
-    }
-
-    /// 取一个完整 Opus 包到 dst；返回字节数（0 = 没有）。
-    pub fn tts_opus_next(&self, dst: &mut [u8]) -> usize {
-        let mut q = self.tts_opus.lock().unwrap();
-        match q.pop_front() {
-            Some(pkt) => {
-                let n = pkt.len().min(dst.len());
-                dst[..n].copy_from_slice(&pkt[..n]);
-                n
-            }
-            None => 0,
-        }
-    }
-
-    pub fn tts_opus_available(&self) -> usize {
-        self.tts_opus.lock().unwrap().len()
-    }
-
-    pub fn clear_tts_opus(&self) {
-        self.tts_opus.lock().unwrap().clear();
-    }
-
-    pub fn set_down_rate(&self, r: u32) {
-        self.down_rate.store(r.max(8000), Ordering::Relaxed);
-    }
-
-    pub fn down_rate(&self) -> u32 {
-        self.down_rate.load(Ordering::Relaxed)
-    }
-
     pub fn is_playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed)
     }
@@ -325,6 +279,10 @@ pub struct AudioPath {
     pub cfg: Config,
     vad: Vad,
     kws: Kws,
+    /// 远场动态范围处理器（线性域，输入 16 kHz PCM）。
+    dynamics: DynamicsProcessor,
+    /// 运行时自动增益开关（由配置与 Java 状态同步共同维护）。
+    auto_gain_on: bool,
     stream: Stream,
     pending: Vec<f32>,
     pub rec: Vec<f32>,
@@ -367,8 +325,8 @@ pub struct AudioPath {
     waked_deadline: u64,
     pub followup_deadline: u64,
     followup_guard_until_ms: u64,
-    /// 追问窗口内云端上行是否已提前打开（避免只在检测到说话后才开，漏掉句首）。
-    followup_uplink_started: bool,
+    /// 追问窗口内本轮录音缓存是否已初始化。
+    followup_recording_started: bool,
     last_wake_ms: u64,
     gate: EchoGate,
     pub(crate) state: State,
@@ -377,11 +335,6 @@ pub struct AudioPath {
     listen_guard_until_ms: u64,
     /// 本次打断发生在播报中：等 Java 回调 notify_playback(false) 后再延长屏蔽
     pending_barge_listen: bool,
-    /// 已向云端发 listen stop、正在等本轮 STT：Thinking 态下只有该标志为真才接收 stt，
-    /// 既支持 manual 模式收尾后才出识别结果，也避免迟到的上一轮 stt 污染新一轮。
-    awaiting_cloud_stt: bool,
-    /// 打断后 listen_start 推迟到屏蔽窗口结束才发（否则 Java 会把 TTS 尾音编码上行）
-    listen_start_pending: bool,
     /// 本次会话已因「无硬件 AEC」把实时打断降级为唤醒词打断
     force_keyword_barge: bool,
     /// 实时打断后的观察窗口：窗口内没有有效识别结果就记一次「疑似回声误打断」
@@ -395,8 +348,6 @@ pub struct AudioPath {
     pub end_after_playback: bool,
     level_db: f32,
     pub session: Session,
-    /// 小智会话（云端 ASR 模式下由音频线程直接控制 uplink）
-    pub xz: Option<Arc<XzSession>>,
     /// 端侧 ASR：本轮录音留在这里等 Java 取走识别
     pub pending_utterance: Option<(u64, Vec<f32>)>,
     /// 端侧 ASR 引擎是否可用（Java 上报）
@@ -428,10 +379,13 @@ impl AudioPath {
         let mut kws = Kws::new(kcfg);
         kws.set_templates(templates.clone());
         let gate = EchoGate::new(cfg.dialog.barge_ratio, cfg.dialog.barge_min_ms, cfg.dialog.barge_grace_ms);
+        let auto_gain_on = cfg.audio.auto_gain;
         AudioPath {
             stream: Stream::new(cfg.audio.sample_rate),
             vad: Vad::new(VadConfig::default()),
             kws,
+            dynamics: DynamicsProcessor::new(SR as f32),
+            auto_gain_on,
             cfg,
             pending: Vec::new(),
             rec: Vec::new(),
@@ -458,15 +412,13 @@ impl AudioPath {
             waked_deadline: 0,
             followup_deadline: 0,
             followup_guard_until_ms: 0,
-            followup_uplink_started: false,
+            followup_recording_started: false,
             last_wake_ms: 0,
             gate,
             state: State::Sleep,
             thinking_since_ms: 0,
             listen_guard_until_ms: 0,
             pending_barge_listen: false,
-            awaiting_cloud_stt: false,
-            listen_start_pending: false,
             force_keyword_barge: false,
             barge_suspect_until_ms: 0,
             false_barge_count: 0,
@@ -476,7 +428,6 @@ impl AudioPath {
             end_after_playback: false,
             level_db: -90.0,
             session: Session::default(),
-            xz: None,
             pending_utterance: None,
             asr_local_ready: false,
             kws_external: false,
@@ -528,7 +479,35 @@ impl AudioPath {
         if cfg.audio.sample_rate != self.stream.sr_in {
             self.stream = Stream::new(cfg.audio.sample_rate);
         }
+        if cfg.audio.auto_gain != self.auto_gain_on {
+            if !cfg.audio.auto_gain {
+                self.dynamics.reset();
+            }
+            self.auto_gain_on = cfg.audio.auto_gain;
+        }
         self.cfg = cfg;
+    }
+
+    /// 同步 Java 侧采集状态的动态增益开关/冻结/清零请求。
+    pub fn set_gain_state(&mut self, auto_gain_on: bool, frozen: bool, reset_gain: bool) {
+        if self.auto_gain_on != auto_gain_on {
+            if !auto_gain_on {
+                self.dynamics.reset();
+            }
+            self.auto_gain_on = auto_gain_on;
+        }
+        self.dynamics.set_frozen(frozen);
+        if reset_gain {
+            self.dynamics.reset_gain();
+        }
+    }
+
+    /// 原地处理一帧麦克风 PCM 后送入 VAD/KWS/录音流水线。
+    pub fn process_mic_frame(&mut self, pcm: &mut [i16], shared: &Shared, tx: &Sender<Job>) {
+        if self.auto_gain_on {
+            self.dynamics.process(pcm);
+        }
+        self.pcm_in_with_gain(pcm, 1.0, shared, tx);
     }
 
     fn pcm_in(&mut self, pcm: &[i16], shared: &Shared, tx: &Sender<Job>) {
@@ -625,12 +604,6 @@ impl AudioPath {
                     self.had_speech = false;
                     return;
                 }
-                if self.listen_start_pending {
-                    self.listen_start_pending = false;
-                    if let Some(xz) = &self.xz {
-                        xz.send(XzCmd::ListenStart);
-                    }
-                }
                 if self.listen_reanchor_frames > 0 {
                     self.listen_reanchor_frames -= 1;
                     self.listen_reanchor_sum_db += vf.rms_db;
@@ -682,11 +655,6 @@ impl AudioPath {
                     self.finalize_utterance(shared, tx, now);
                 } else if !self.had_speech && now > self.listen_deadline {
                     // 唤醒后没人说话
-                    if self.use_cloud_asr() {
-                        if let Some(xz) = &self.xz {
-                            xz.send(XzCmd::ListenStop);
-                        }
-                    }
                     shared.push_event(Event::Log {
                         level: "info".into(),
                         msg: "唤醒后未检测到语音，回到待机".into(),
@@ -702,8 +670,8 @@ impl AudioPath {
                     self.track_ambient(vf.rms_db, 0.25);
                     return;
                 }
-                if !self.followup_uplink_started {
-                    self.followup_uplink_started = true;
+                if !self.followup_recording_started {
+                    self.followup_recording_started = true;
                     self.vad.clear_speech();
                     self.voice_idle_ms = 0;
                     self.voice_run_ms = 0;
@@ -721,11 +689,6 @@ impl AudioPath {
                     self.listen_voiced_hist.clear();
                     self.ms_since_sustained_speech = 0;
                     self.last_listen_diag_ms = 0;
-                    if self.use_cloud_asr() {
-                        if let Some(xz) = &self.xz {
-                            xz.send(XzCmd::ListenStart);
-                        }
-                    }
                 }
                 if self.absorb_steady_noise(vf.rms_db, shared) {
                     return;
@@ -750,15 +713,10 @@ impl AudioPath {
                         self.finalize_utterance(shared, tx, now);
                     }
                 } else if now > self.followup_deadline {
-                    if self.use_cloud_asr() {
-                        if let Some(xz) = &self.xz {
-                            xz.send(XzCmd::ListenStop);
-                        }
-                    }
                     self.rec.clear();
                     self.had_speech = false;
                     self.vad.clear_speech();
-                    self.followup_uplink_started = false;
+                    self.followup_recording_started = false;
                     self.set_state(shared, State::Sleep);
                 }
             }
@@ -782,7 +740,6 @@ impl AudioPath {
                     {
                         // 弱网长时间无响应：兜底恢复到待机，防止 UI/状态机卡死在思考中
                         self.thinking_since_ms = 0;
-                        self.awaiting_cloud_stt = false;
                         shared.interrupt.store(true, Ordering::SeqCst);
                         shared.tts_clear();
                         shared.playing.store(false, Ordering::SeqCst);
@@ -996,11 +953,6 @@ impl AudioPath {
         }
     }
 
-    /// 小智 AI 官方云端通道已下线：语音始终走本地豆包输入法 / OpenAI 兼容 ASR。
-    fn use_cloud_asr(&self) -> bool {
-        false
-    }
-
     /// 播报期间的人声打断仲裁；返回 true 表示已触发打断。
     fn handle_barge_in(&mut self, frame: &[f32], vf: &crate::dsp::vad::VadFrame, now: u64, shared: &Shared) -> bool {
         let configured = BargeMode::parse(&self.cfg.dialog.barge_in);
@@ -1068,12 +1020,8 @@ impl AudioPath {
         let baseline = self.gate.baseline_db();
         let thr = self.gate.threshold_db();
         let was_speaking = self.state == State::Speaking;
-        if let Some(xz) = &self.xz {
-            xz.send(XzCmd::Abort);
-        }
         shared.interrupt.store(true, Ordering::SeqCst);
         shared.tts_clear();
-        shared.clear_tts_opus();
         shared.playing.store(false, Ordering::SeqCst);
         self.gate.end();
         shared.push_event(Event::Log {
@@ -1083,7 +1031,7 @@ impl AudioPath {
                 mode, self.level_db, baseline, thr
             ),
         });
-        // 先发 SpeakEnd 让 Java 停掉旧 TTS/Opus 音轨，再发 BargeIn 触发「我在」应答
+        // 先发 SpeakEnd 让 Java 停掉旧 TTS 音轨，再发 BargeIn 触发「我在」应答
         shared.push_event(Event::SpeakEnd { interrupted: true });
         shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
         if mode == "keyword" {
@@ -1093,7 +1041,7 @@ impl AudioPath {
         }
         // 关键：播放器的 flush 是异步的。先把接下来 250ms 的麦克风帧丢掉，
         // 等 Java 回调 notify_playback(false) 后再补 150ms，避免把 TTS 尾音录进新一轮；
-        // listen_start 也推迟到屏蔽结束，否则 uplink 一开，Java 就把尾音编码上去了。
+        // 录音也推迟到屏蔽结束。
         let guard = if was_speaking { BARGE_RESUME_GUARD_MS } else { 0 };
         self.begin_listen(shared, now, false, guard);
         self.pending_barge_listen = was_speaking;
@@ -1180,9 +1128,7 @@ impl AudioPath {
 
     fn enter_waked(&mut self, shared: &Shared, now: u64) {
         self.pending_barge_listen = false;
-        self.listen_start_pending = false;
-        self.followup_uplink_started = false;
-        self.awaiting_cloud_stt = false;
+        self.followup_recording_started = false;
         self.rec.clear();
         self.had_speech = false;
         self.vad.clear_speech();
@@ -1195,8 +1141,7 @@ impl AudioPath {
 
     fn begin_listen(&mut self, shared: &Shared, now: u64, from_wake: bool, guard_ms: u64) {
         self.waked_deadline = 0;
-        self.followup_uplink_started = false;
-        self.awaiting_cloud_stt = false;
+        self.followup_recording_started = false;
         self.rec.clear();
         self.had_speech = false;
         self.voice_idle_ms = 0;
@@ -1217,7 +1162,6 @@ impl AudioPath {
         self.vad.clear_speech();
         self.listen_deadline = now + LISTEN_TIMEOUT_MS;
         self.listen_guard_until_ms = now + guard_ms;
-        self.listen_start_pending = guard_ms > 0 && self.use_cloud_asr();
         self.barge_last_utterance_ms = 0;
         self.kws.reset();
         if from_wake {
@@ -1227,11 +1171,6 @@ impl AudioPath {
             self.flush_preroll();
         }
         self.set_state(shared, State::Listening);
-        if self.use_cloud_asr() && !self.listen_start_pending {
-            if let Some(xz) = &self.xz {
-                xz.send(XzCmd::ListenStart);
-            }
-        }
     }
 
     /// 只改内部状态（状态事件由调用方自行发送，避免重复）。
@@ -1278,25 +1217,6 @@ impl AudioPath {
             return;
         }
 
-        if self.use_cloud_asr() {
-            if self.cfg.xiaozhi.asr_mode != "cloud" && !self.asr_local_ready {
-                shared.push_event(Event::Log {
-                    level: "info".into(),
-                    msg: "端侧识别还没就绪，这一句改用云端识别".into(),
-                });
-            }
-            if let Some(xz) = &self.xz {
-                // 监听模式是 manual：发完 listen stop 服务端才会给出本轮 stt。
-                self.awaiting_cloud_stt = true;
-                xz.send(XzCmd::ListenStop);
-                self.set_state(shared, State::Thinking);
-                shared.push_event(Event::Log {
-                    level: "debug".into(),
-                    msg: format!("录音 {} ms 已上行，等小智识别", ms),
-                });
-                return;
-            }
-        }
         self.set_state(shared, State::Thinking);
         shared.push_event(Event::Log {
             level: "debug".into(),
@@ -1305,78 +1225,32 @@ impl AudioPath {
         let _ = tx.send(Job::Utterance(pcm));
     }
 
-    /// 当前收到的云端 stt 是否属于本轮：聆听/追问中（兼容服务端自行断句），
-    /// 或本地已发 listen stop 进入 Thinking 等待本轮结果。
-    /// 接受后清掉等待标志；打断/重开聆听/超时/退出对话都会复位它。
-    pub(crate) fn accept_cloud_stt(&mut self) -> bool {
-        let accepted = matches!(self.state, State::Listening | State::Followup)
-            || (self.state == State::Thinking && self.awaiting_cloud_stt);
-        if accepted {
-            self.awaiting_cloud_stt = false;
-        }
-        accepted
-    }
-
-    /// 清掉「等待云端 STT」状态（重连/异常收尾用）。
-    pub(crate) fn clear_cloud_stt_wait(&mut self) {
-        self.awaiting_cloud_stt = false;
-    }
-
     /// 本地媒体（音乐/绘本）开始播放：立即退出实时对话，回到待机。
     ///
     /// 绘本等媒体开始播放后，设备不应该再停留在聆听/追问/思考/播报态：
-    /// 既要把云端 listen 会话停掉（或中止进行中的回复），也要清掉连续对话的追问窗口，
+    /// 要中止进行中的回复并清掉连续对话的追问窗口，
     /// 否则外放的绘本语音会被 VAD 当成用户说话，反而又进入 Listening。
     pub fn exit_conversation(&mut self, shared: &Shared) {
         let prev = self.state;
         if prev == State::Sleep {
             return;
         }
-        match prev {
-            State::Waked | State::Listening => {
-                if self.use_cloud_asr() {
-                    if let Some(xz) = &self.xz {
-                        xz.send(XzCmd::ListenStop);
-                    }
-                }
-            }
-            State::Thinking | State::Speaking => {
-                shared.tts_clear();
-                shared.clear_tts_opus();
-                shared.playing.store(false, Ordering::SeqCst);
-            }
-            State::Followup | State::Sleep => {}
+        if matches!(prev, State::Thinking | State::Speaking) {
+            shared.tts_clear();
+            shared.playing.store(false, Ordering::SeqCst);
         }
         self.gate.end();
         self.rec.clear();
         self.had_speech = false;
         self.vad.clear_speech();
         self.pending_barge_listen = false;
-        self.listen_start_pending = false;
         self.server_ended_turn = false;
         self.end_after_playback = false;
         self.listen_deadline = 0;
         self.waked_deadline = 0;
         self.followup_deadline = 0;
-        self.followup_uplink_started = false;
-        self.awaiting_cloud_stt = false;
-        shared.push_event(Event::XiaozhiUplink { on: false });
+        self.followup_recording_started = false;
         self.set_state(shared, State::Sleep);
-    }
-
-    /// 服务端通知会话结束或关闭连接：若仍在播报告别语则等播完即回 Sleep，否则立刻回 Sleep。
-    pub fn on_server_session_end(&mut self, shared: &Shared) {
-        self.server_ended_turn = true;
-        if self.state == State::Speaking {
-            shared.push_event(Event::SpeakStreamEnd);
-        } else {
-            self.rec.clear();
-            self.had_speech = false;
-            self.vad.clear_speech();
-            self.awaiting_cloud_stt = false;
-            shared.push_event(Event::XiaozhiUplink { on: false });
-            self.set_state(shared, State::Sleep);
-        }
     }
 
     fn on_playback_start(&mut self) {
@@ -1392,13 +1266,6 @@ impl AudioPath {
             let now = now_ms();
             if now <= self.listen_guard_until_ms.saturating_add(100) {
                 self.listen_guard_until_ms = self.listen_guard_until_ms.max(now + 150);
-                // 如果 listen_start 已经发出去了，先停掉上行，等新的屏蔽窗口结束再开
-                if !self.listen_start_pending && self.use_cloud_asr() {
-                    if let Some(xz) = &self.xz {
-                        xz.send(XzCmd::ListenStop);
-                    }
-                    self.listen_start_pending = true;
-                }
             }
             return;
         }
@@ -1418,7 +1285,7 @@ impl AudioPath {
             self.vad.clear_speech();
             self.followup_guard_until_ms = now + FOLLOWUP_GUARD_MS;
             self.followup_deadline = now + FOLLOWUP_GUARD_MS + self.cfg.dialog.followup_ms as u64;
-            self.followup_uplink_started = false;
+            self.followup_recording_started = false;
             self.rec.clear();
             self.had_speech = false;
             self.set_state(shared, State::Followup);
@@ -1842,7 +1709,7 @@ impl Brain {
         }
     }
 
-    /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 小智 / 直连 LLM。
+    /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 端侧直连 LLM。
     fn handle_text(&self, text: String) {
         self.shared.interrupt.store(false, Ordering::SeqCst);
         let cfg = self.cfg();
@@ -1980,10 +1847,10 @@ impl Brain {
                 sys_prompt.push('\n');
                 sys_prompt.push_str(&mem_block);
             }
-            sys_prompt.push_str("\n如果用户明确让你记住某件事，或提到重要的长期偏好、家人信息、习惯，可调用 self_memory_save 保存；如果让你忘掉某件事，可调用 self_memory_delete。");
+            sys_prompt.push_str("\n如果用户明确让你记住某件事，或提到重要的长期偏好、家人信息、习惯，可调用 memory_save 保存；如果让你忘掉某件事，可调用 memory_delete。");
         }
         if tools::should_mount_search_tool(&cfg.llm) {
-            sys_prompt.push_str("\n遇到今天的新闻、实时价格、近期事件、赛事结果或你不确定的最新信息时，请主动调用 self_web_search 联网查询后再用简短口语回答。");
+            sys_prompt.push_str("\n遇到今天的新闻、实时价格、近期事件、赛事结果或你不确定的最新信息时，请主动调用 web_search 联网查询后再用简短口语回答。");
         }
 
         let mut messages: Vec<llm::ChatMessage> = Vec::with_capacity(history.len() + 6);
@@ -2115,7 +1982,7 @@ impl Brain {
                 turn.text.clone(),
                 turn.tool_calls.clone(),
             ));
-            let capture = crate::xiaozhi::photo::photo_capture();
+            let capture = crate::camera::photo_capture();
             for tc in &turn.tool_calls {
                 if self.shared.interrupt.load(Ordering::SeqCst) {
                     drop(tts_tx);
@@ -2320,7 +2187,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
             let now = now_ms();
             a.followup_guard_until_ms = now;
             a.followup_deadline = now + cfg.dialog.followup_ms as u64;
-            a.followup_uplink_started = false;
+            a.followup_recording_started = false;
             a.set_state(&shared, State::Followup);
         } else {
             a.set_state(&shared, State::Sleep);
@@ -2733,7 +2600,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                 let text = args
                     .get("text")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("你好，我是小智，当前语音合成工作正常。")
+                    .unwrap_or("你好，我是糖包音箱，当前语音合成工作正常。")
                     .to_string();
                 let eng = args
                     .get("engine")
@@ -3184,7 +3051,6 @@ pub struct Engine {
     running: bool,
     pub cfg: Config,
     files_dir: PathBuf,
-    pub xz: Arc<XzSession>,
 }
 
 impl Engine {
@@ -3195,8 +3061,6 @@ impl Engine {
         *shared.files_dir.lock().unwrap() = files_dir.clone();
         *shared.holidays.lock().unwrap() = Holidays::new(holiday::dir_of(&files_dir));
         let audio = Arc::new(Mutex::new(AudioPath::new(cfg.clone(), wake_dir)));
-        let xz = Arc::new(XzSession::spawn(shared.clone(), audio.clone()));
-        audio.lock().unwrap().xz = Some(xz.clone());
         let (tx, rx) = channel();
         let brain = Brain {
             shared: shared.clone(),
@@ -3204,10 +3068,10 @@ impl Engine {
             files_dir: files_dir.clone(),
         };
         let worker = thread::Builder::new()
-            .name("xz-brain".into())
+            .name("tangbao-brain".into())
             .spawn(move || worker_loop(rx, brain))
             .ok();
-        Engine { shared, audio, tx, worker, running: false, cfg, files_dir, xz }
+        Engine { shared, audio, tx, worker, running: false, cfg, files_dir }
     }
 
     pub fn start(&mut self) -> bool {
@@ -3248,6 +3112,27 @@ impl Engine {
         a.pcm_in(pcm, &self.shared, &self.tx);
     }
 
+    /// 供 Java `AudioInput` 调用：原地应用动态增益后立即送入语音流水线。
+    ///
+    /// 处理后的 PCM 会写回调用方数组，Java 随后喂给端侧 KWS，保证两者吃同一帧。
+    pub fn process_and_push_mic(&mut self, pcm: &mut [i16]) {
+        if !self.running {
+            return;
+        }
+        let shared = self.shared.clone();
+        let tx = self.tx.clone();
+        let mut a = self.audio.lock().unwrap();
+        a.process_mic_frame(pcm, &shared, &tx);
+    }
+
+    /// Java 在播报/背景音乐切换时同步动态增益的开关、冻结与清零。
+    pub fn set_mic_gain_state(&mut self, auto_gain_on: bool, frozen: bool, reset_gain: bool) {
+        self.audio
+            .lock()
+            .unwrap()
+            .set_gain_state(auto_gain_on, frozen, reset_gain);
+    }
+
     /// 供已由 Java `AudioInput` 施加过前端增益的 PCM 路径调用，避免 Java + Rust 双重乘法削波。
     pub fn push_pcm_pregained(&mut self, pcm: &[i16]) {
         if !self.running {
@@ -3269,14 +3154,6 @@ impl Engine {
         self.shared.tts_read(out)
     }
 
-    pub fn tts_opus_next(&self, dst: &mut [u8]) -> usize {
-        self.shared.tts_opus_next(dst)
-    }
-
-    pub fn tts_opus_available(&self) -> usize {
-        self.shared.tts_opus_available()
-    }
-
     /// Java 取走端侧识别的录音（i16）。返回实际采样数。
     pub fn take_utterance(&mut self, dst: &mut [i16]) -> usize {
         let a = self.audio.lock().unwrap();
@@ -3290,13 +3167,6 @@ impl Engine {
                 n
             }
             None => 0,
-        }
-    }
-
-    pub fn push_mic_opus(&mut self, pkt: &[u8]) {
-        let cloud = self.audio.lock().unwrap().use_cloud_asr();
-        if cloud {
-            self.xz.send(XzCmd::SendAudio(pkt.to_vec()));
         }
     }
 
@@ -3392,22 +3262,6 @@ impl Engine {
             })
             .to_string(),
             "holiday_status" => self.shared.holidays.lock().unwrap().status_json(),
-            "xz_connect" | "xz_connect_auto" | "xz_disconnect" => {
-                json!({ "ok": false, "msg": "小智 AI 官方云端通道已下线" }).to_string()
-            }
-            "xz_status" => json!({
-                "ok": true,
-                "enabled": false,
-                "connected": false,
-                "activation": "",
-                "msg": "小智 AI 官方云端通道已下线",
-                "wsUrl": "",
-                "asrMode": "",
-            })
-            .to_string(),
-            "xz_send_text" | "xz_listen" => {
-                json!({ "ok": false, "msg": "小智 AI 官方云端通道已下线" }).to_string()
-            }
             "wake_hit" => {
                 // 端侧唤醒词引擎命中（Java 的 sherpa-onnx KWS）
                 let word = v
@@ -3553,7 +3407,6 @@ impl Engine {
             "stop_speak" => {
                 self.shared.interrupt.store(true, Ordering::SeqCst);
                 self.shared.tts_clear();
-                self.shared.clear_tts_opus();
                 let shared = self.shared.clone();
                 let mut a = self.audio.lock().unwrap();
                 a.gate.end();
@@ -4086,9 +3939,8 @@ mod barge_tests {
         let mut cfg = Config::default();
         cfg.dialog.barge_in = "any".to_string();
         cfg.wake.enabled = false;
-        cfg.xiaozhi.enabled = false;
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("xz-barge-test-{}", n));
+        let dir = std::env::temp_dir().join(format!("tangbao-barge-test-{}", n));
         std::fs::create_dir_all(&dir).unwrap();
         let mut a = AudioPath::new_for_test(cfg, dir.clone());
         let shared = Shared::new();
@@ -4120,9 +3972,8 @@ mod barge_tests {
         let mut cfg = Config::default();
         cfg.dialog.barge_in = "any".to_string();
         cfg.wake.enabled = false;
-        cfg.xiaozhi.enabled = false;
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("xz-barge-aec-test-{}", n));
+        let dir = std::env::temp_dir().join(format!("tangbao-barge-aec-test-{}", n));
         std::fs::create_dir_all(&dir).unwrap();
         let mut a = AudioPath::new_for_test(cfg, dir.clone());
         // Java 上报：实际已走 VOICE_COMMUNICATION 的 HAL AEC（isAvailable() 可能是 false）
@@ -4150,9 +4001,8 @@ mod barge_tests {
     fn playback_started_exits_conversation_to_sleep() {
         let mut cfg = Config::default();
         cfg.wake.enabled = false;
-        cfg.xiaozhi.enabled = false;
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("xz-exit-test-{}", n));
+        let dir = std::env::temp_dir().join(format!("tangbao-exit-test-{}", n));
         std::fs::create_dir_all(&dir).unwrap();
         let mut a = AudioPath::new_for_test(cfg, dir.clone());
         let shared = Shared::new();
@@ -4168,13 +4018,11 @@ mod barge_tests {
             "应广播 sleep 状态"
         );
 
-        // 仍在聆听时开始播放：立刻回到待机并关闭上行
+        // 仍在聆听时开始播放：立刻回到待机
         a.set_state(&shared, State::Listening);
         let _ = collect(&shared);
         a.exit_conversation(&shared);
         assert_eq!(a.state, State::Sleep);
-        let ev = collect(&shared);
-        assert!(ev.iter().any(|e| matches!(e, Event::XiaozhiUplink { on: false })));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4195,11 +4043,10 @@ mod barge_tests {
     fn followup_keeps_audio_from_first_syllable() {
         let mut cfg = Config::default();
         cfg.wake.enabled = false;
-        cfg.xiaozhi.enabled = false;
         cfg.dialog.continuous = true;
         cfg.dialog.max_turns = 5;
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("xz-followup-test-{}", n));
+        let dir = std::env::temp_dir().join(format!("tangbao-followup-test-{}", n));
         std::fs::create_dir_all(&dir).unwrap();
         let mut a = AudioPath::new_for_test(cfg, dir.clone());
         let shared = Shared::new();
@@ -4232,10 +4079,9 @@ mod barge_tests {
     fn endpoint_audio_path(name: &str) -> AudioPath {
         let mut cfg = Config::default();
         cfg.wake.enabled = false;
-        cfg.xiaozhi.enabled = false;
         cfg.dialog.continuous = true;
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("xz-{}-{}", name, n));
+        let dir = std::env::temp_dir().join(format!("tangbao-{}-{}", name, n));
         std::fs::create_dir_all(&dir).unwrap();
         AudioPath::new_for_test(cfg, dir)
     }
@@ -4345,34 +4191,11 @@ mod barge_tests {
     }
 
     #[test]
-    fn cloud_stt_accepted_only_for_current_turn() {
-        let mut a = endpoint_audio_path("endpoint-stt");
-        let shared = Shared::new();
-        // Thinking 但没在等本轮结果：忽略（打断后迟到的上一轮 stt）
-        a.state = State::Thinking;
-        assert!(!a.accept_cloud_stt());
-        // 本地发完 listen stop 后在等本轮 stt：接受且只接受一次
-        a.awaiting_cloud_stt = true;
-        assert!(a.accept_cloud_stt());
-        assert!(!a.accept_cloud_stt());
-        // 聆听中仍兼容服务端自行断句
-        a.state = State::Listening;
-        assert!(a.accept_cloud_stt());
-        // 重新开始聆听会清掉等待标志
-        a.awaiting_cloud_stt = true;
-        a.begin_listen(&shared, 1000, true, 0);
-        assert!(!a.awaiting_cloud_stt);
-        a.clear_cloud_stt_wait();
-        assert!(!a.awaiting_cloud_stt);
-    }
-
-    #[test]
     fn playback_started_command_wired() {
         let mut cfg = Config::default();
         cfg.wake.enabled = false;
-        cfg.xiaozhi.enabled = false;
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("xz-exit-cmd-test-{}", n));
+        let dir = std::env::temp_dir().join(format!("tangbao-exit-cmd-test-{}", n));
         std::fs::create_dir_all(&dir).unwrap();
         let mut e = Engine::new(cfg, dir.clone());
         e.start();
@@ -4389,20 +4212,16 @@ mod barge_tests {
     }
 
     #[test]
-    fn xiaozhi_cloud_is_disabled_and_doubao_routes_local() {
+    fn doubao_asr_routes_through_local_worker() {
         let mut cfg = Config::default();
         cfg.wake.enabled = false;
-        // 即使旧配置里仍写着 enabled/cloud，也必须走本地识别，绝不再连小智云端。
-        cfg.xiaozhi.enabled = true;
-        cfg.xiaozhi.asr_mode = "cloud".to_string();
+        // 旧配置即使残留云端字段，也固定走本地豆包识别。
         cfg.asr.provider = "doubao".to_string();
 
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("xz-doubao-route-test-{}", n));
+        let dir = std::env::temp_dir().join(format!("tangbao-doubao-route-test-{}", n));
         std::fs::create_dir_all(&dir).unwrap();
         let mut a = AudioPath::new_for_test(cfg, dir.clone());
-        assert!(!a.use_cloud_asr(), "小智 AI 官方云端通道已下线");
-
         let shared = Shared::new();
         let (tx, rx) = channel();
         a.rec = vec![0.0f32; 16_000 * 2]; // 2 s 录音
@@ -4484,9 +4303,8 @@ mod barge_tests {
     fn audio_source_switch_recalibrates_ambient_without_60s_hang() {
         let mut cfg = Config::default();
         cfg.wake.enabled = false;
-        cfg.xiaozhi.enabled = false;
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("xz-src-switch-test-{}", n));
+        let dir = std::env::temp_dir().join(format!("tangbao-src-switch-test-{}", n));
         std::fs::create_dir_all(&dir).unwrap();
         let mut e = Engine::new(cfg, dir.clone());
         e.start();
@@ -4593,7 +4411,7 @@ mod barge_tests {
         let shared = Shared::new();
         let (tx, _rx) = channel();
         let now = 1000u64;
-        a.external_wake(&shared, "小智小智", 1.0);
+        a.external_wake(&shared, "糖包糖包", 1.0);
         assert_eq!(a.state, State::Waked, "唤醒后应先进入 Waked 播报「我在」");
         assert!(a.waked_deadline > 0);
         // 播报「我在」期间的大声帧不应被当成用户说话
@@ -4617,7 +4435,7 @@ mod barge_tests {
         a.cfg.wake.enabled = true;
         let shared = Shared::new();
         let (tx, _rx) = channel();
-        a.external_wake(&shared, "小智小智", 1.0);
+        a.external_wake(&shared, "糖包糖包", 1.0);
         assert_eq!(a.state, State::Waked);
         let deadline = a.waked_deadline;
         a.on_frame(&frame(-50.0), deadline - 1, &shared, &tx);
@@ -4633,7 +4451,7 @@ mod barge_tests {
         a.set_state(&shared, State::Speaking);
         // Drain state event
         while shared.poll_event().is_some() {}
-        a.external_wake(&shared, "小智小智", 1.0);
+        a.external_wake(&shared, "糖包糖包", 1.0);
         assert_eq!(a.state, State::Waked, "唤醒词打断应先进入 Waked 播报「我在」");
         let mut types = Vec::new();
         while let Some(e) = shared.poll_event() {

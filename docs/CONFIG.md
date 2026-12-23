@@ -1,6 +1,6 @@
 # 配置模型（Java 与 Rust 共享，唯一真相）
 
-存储：`SharedPreferences("xiaozhi")` 里键 `config_json` 保存整份 JSON；Rust 通过
+存储：`SharedPreferences("tangbao")` 里键 `config_json` 保存整份 JSON；Rust 通过
 `nativeSetConfig(json)` 拿到同一份内容。**任何新增字段必须同时改 Java 默认值与 Rust 结构体**。
 
 ```json
@@ -51,15 +51,7 @@
     "urlPath": "/url?id={id}", "directUrl": "", "timeoutMs": 15000, "limit": 8
   },
   "skills": { "enabled": true, "announceTrack": true },
-  "xiaozhi": {
-    "enabled": false,
-    "otaUrl": "https://api.tenclass.net/xiaozhi/ota/",
-    "wsUrl": "", "token": "",
-    "deviceMac": "02:xx:xx:xx:xx:xx", "clientId": "<uuid>",
-    "mode": "manual",
-    "asrMode": "cloud",
-    "allowPhoto": false
-  },
+  "camera": { "allowPhoto": false },
   "update": { "enabled": true },
   "web": {
     "enabled": true,
@@ -70,23 +62,19 @@
 }
 ```
 
-### 小智（`xiaozhi`）
+### 摄像头（`camera`）
 
 | 字段 | 取值 | 说明 |
 |---|---|---|
-| `asrMode` | `cloud`（保留兼容字段，界面已不暴露） | 小智 AI 官方云端通道已下线，运行时不再读取该字段 |
-| `mode` | `manual`（默认）/ `auto` / `realtime` | 实际下发：`auto`、空值统一按 `manual` 发送，句尾由设备本地 VAD 判定并在静音 1.6s 后发 `listen stop`，服务端不会在用户停顿处提前断句；`realtime` 原样透传（需服务端 AEC） |
-| `deviceMac` / `clientId` | MAC / UUID | OTA 认设备用；`clientId` 必须是 UUID，否则 400 `Invalid client ID` |
-| `wsUrl` / `token` | 空 = 走 OTA | 手填可跳过 OTA（调试/自建服务） |
-| `allowPhoto` | `false`（默认）/ `true` | 允许小智在对话中调用 `self.camera.take_photo` 拍照；需同时授予系统相机权限，关闭时工具不会出现在 `tools/list` 中 |
+| `allowPhoto` | `false`（默认）/ `true` | 允许直连多模态模型在对话中调用 `camera_describe` 拍照；需同时授予系统相机权限，关闭时工具不会挂载。 |
 
-**迁移**：`mig_version < 17` 会把 `xiaozhi.enabled` 强制写为 `false`；`xz_*` 命令与 `/api/xiaozhi/*` 接口返回已下线。`mig_version < 18` 时，仍在使用旧品牌默认唤醒词（小智四词）的配置会迁移为糖包三词，自定义唤醒词保持不变。`deviceMac` / `clientId` 等字段只用于旧配置兼容和身份保留。
+旧配置若仍带 `xiaozhi.allowPhoto`，启动迁移时会一次性搬到 `camera.allowPhoto` 并删除旧 `xiaozhi` 节点。
 
 ### 语音识别（`asr`）
 
 | 字段 | 取值 | 说明 |
 |---|---|---|
-| `provider` | `doubao`（默认）/ `openai` | `doubao` = 豆包输入法 ASR：匿名注册设备（凭据存 `files/doubao_asr_credentials.json`，不入库），16 kHz 单声道 i16 PCM 直传；识别文本直接进入本地 LLM。`openai` = OpenAI 兼容 ASR。不再存在小智云端 Opus/STT 路径。 |
+| `provider` | `doubao`（默认）/ `openai` | `doubao` = 豆包输入法 ASR：匿名注册设备（凭据存 `files/doubao_asr_credentials.json`，不入库），16 kHz 单声道 i16 PCM 直传；识别文本直接进入本地 LLM。`openai` = OpenAI 兼容 ASR。识别链路完全在端侧直连流程内完成。 |
 | `doubaoOrganize` | `true`（默认）/ `false` | 仅 `provider=doubao`：ASR 定稿后再调豆包「智能文字整理 / 智能纠错」（`/api/v2/ai/text_organization`，scene=6），纠错、补标点、去口头语。失败或不改写时沿用原始识别文本。 |
 | `endpoint` / `apiKey` / `model` / `language` | — | 仅 `provider=openai` 使用：OpenAI 兼容 `POST {endpoint}/audio/transcriptions`（multipart WAV）。`provider=doubao` 时可留空。 |
 
@@ -94,7 +82,7 @@
 
 ### 直连模式大模型与视觉（`llm`）与语音合成（`tts`）
 
-当前固定为直连模式（`xiaozhi.enabled` 恒 `false`）：`asr` 默认 `doubao`，`tts` 默认 `doubao`（逆向豆包 TTS，详见 `docs/DOUBAO_TTS.md`），`llm` 默认 `deepseek_web`（逆向 DeepSeek 网页版，详见 `docs/WEB_LLM.md`），同时支持任意 OpenAI 兼容 API：
+当前固定为端侧直连模式：`asr` 默认 `doubao`，`tts` 默认 `doubao`（逆向豆包 TTS，详见 `docs/DOUBAO_TTS.md`），`llm` 默认 `deepseek_web`（逆向 DeepSeek 网页版，详见 `docs/WEB_LLM.md`），同时支持任意 OpenAI 兼容 API：
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
@@ -106,7 +94,7 @@
 | `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置；官方 API 模式留空时复用主 `llm`，逆向网页通道需单独填写 OpenAI 兼容视觉接口；由「允许 AI 拍照」开关控制 |
 | `llm.memoryEnabled` | `true` | 直连模式长期记忆总开关；持久化保存在 `{files_dir}/direct_memory.json`（最多 60 条，单条 ≤ 200 字） |
 | `llm.webSearchEnabled` | `true` | 直连模式联网搜索总开关 |
-| `llm.webSearchMode` | `"auto"` | `"auto"`（通义千问自动透传 `enable_search`，DeepSeek 等其他接口自动挂载 `self.web.search` 工具）/ `"native"` / `"tool"` |
+| `llm.webSearchMode` | `"auto"` | `"auto"`（通义千问自动透传 `enable_search`，DeepSeek 等其他接口自动挂载 `web_search` 工具）/ `"native"` / `"tool"` |
 | `llm.searchProvider` | `"builtin"` | `"builtin"`（内置免费搜索，免 Key）/ `"bocha"` / `"tavily"` / `"searxng"` |
 | `llm.searchEndpoint` / `llm.searchApiKey` | `""` | 仅自定义搜索源使用；`searchApiKey` 自动脱敏不外泄 |
 | `tts.engine` | `"doubao"` | `"doubao"`（默认，逆向豆包 TTS）/ `"cloud"`（自定义 OpenAI `/audio/speech`）/ `"system"`（Android 系统 TTS）；云端或豆包异常时自动回退系统 TTS |
@@ -129,7 +117,7 @@
 - 写入 `wake.level` 时同时把 `sensitivity` / `threshold` / `kwsThreshold` / `kwsScore` 派生落盘，
   不会再出现「灵敏度一动就把手调门限清零」这类互相覆盖。
 - **旧配置兼容**：`wake.level` 为空串（默认）时完全沿用旧行为——手调 `kwsThreshold`（>0）优先，
-  否则按旧灵敏度公式 `50-50*s`；`kwsScore` 原样生效；DTW 仍用 `0.74-0.22*s`。
+  否则按 `levelOf(sensitivity)` 落到三档后取对应门限；`kwsScore` 原样生效；DTW 仍用 `0.74-0.22*s`。
   旧用户改过一次档位后，旧门限/加权由档位统一接管。
 - `wake.kwsThreshold` / `wake.kwsScore` / `wake.sensitivity` 保留为兼容字段，界面不再暴露；
   设置页原本的三个滑块（唤醒灵敏度、唤醒门限、关键词增益）合并为这一个档位分段控件。
@@ -138,10 +126,10 @@
 
 | 写法 | 例子 | 说明 |
 |---|---|---|
-| 内置名 | `糖包糖包`、`你好糖包`、`糖包你好` | 免录音，直接生效；旧版小智默认词保留为兼容预设，自定义词仍按拼音自动转音素 |
+| 内置名 | `糖包糖包`、`你好糖包`、`糖包你好` | 免录音，直接生效；自定义词仍按拼音自动转音素 |
 | 中文自定义 | `小爱同学` | 2~10 个汉字，自动转成拼音音素（pinyin4j）；设置页「自定义唤醒词」与 Web 后台均可填写 |
-| 自定义音素 | `x iǎo zh ì @小智` | 空格分隔声母/带调韵母，`@` 后是显示名；未知音素会被跳过并回退默认 |
-| 自定义带调参 | `x iǎo zh ì :3.0 #0.12 @小智` | 自带 `:` 加权 / `#` 门限，此时不再被全局配置覆盖 |
+| 自定义音素 | `t áng b āo @糖包` | 空格分隔声母/带调韵母，`@` 后是显示名；未知音素会被跳过并回退默认 |
+| 自定义带调参 | `t áng b āo :3.0 #0.12 @糖包` | 自带 `:` 加权 / `#` 门限，此时不再被全局配置覆盖 |
 
 端侧唤醒跑的是 sherpa-onnx KWS（keywords.txt）。
 
@@ -207,8 +195,8 @@
   恒小于 9dB，滑块实际不起作用，由算法内部统一管理。
 - `bargeMinMs` / `bargeGraceMs` / `bargeAutoFallback`：已由算法内部自适应管理，从 App/Web 界面移除，
   仅保留 JSON 字段兼容旧配置。
-- `audio.autoGain` / `audio.inputGain` / `audio.aec`：已由自动音频管线统一管理，从 App/Web 界面移除
-  （仅保留诊断工具中的只读采集状态与电平监测）。`autoGain` 开启时忽略手动 `inputGain`，避免双重放大削波。
+- `audio.dynamicsOn` / `audio.inputGain` / `audio.aec`：由端侧动态音频管线统一管理，从 App/Web 界面移除
+  （仅保留诊断工具中的只读采集状态与电平监测）。`dynamicsOn` 开启时由 Rust 线性域动态增益处理器接管，忽略手动 `inputGain`，避免双重放大削波。
 - `ui.clockScale`：时钟大小 0.6~1.8（1.0 = 自适应基准字号），主屏与 Web 后台共用。
 - `ui.clockAlign`：时钟水平位置 `left` / `center` / `right`。
 - `ui.clockOffsetY`：时钟上下偏移 -60~60（dp，正数向下）。

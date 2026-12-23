@@ -3,9 +3,16 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
-export ANDROID_HOME=/home/AIcode/android-sdk
-export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
-export PATH="$ANDROID_HOME/platform-tools:/home/AIcode/tools/gradle-8.9/bin:$PATH"
+if [ -z "${ANDROID_HOME:-}" ]; then
+  for d in "$HOME/Android/Sdk" "$HOME/AppData/Local/Android/Sdk" "/home/AIcode/android-sdk"; do
+    if [ -d "$d" ]; then export ANDROID_HOME="$d"; break; fi
+  done
+fi
+if [ -z "${JAVA_HOME:-}" ] && command -v java >/dev/null 2>&1; then
+  export JAVA_HOME=$(dirname $(dirname $(readlink -f $(command -v java))))
+fi
+GRADLE_CMD="${GRADLE_CMD:-gradle}"
+export PATH="$ANDROID_HOME/platform-tools:$PATH"
 fail=0
 
 echo "== 1/5 Rust 单元测试 =="
@@ -15,7 +22,7 @@ echo "== 2/5 Rust 交叉编译（32/64 位全 ABI）=="
 bash "$ROOT/scripts/build-rust.sh" >/dev/null 2>&1 && echo "ok" || { echo "FAIL"; fail=1; }
 
 echo "== 3/5 Gradle 单测与 APK 构建 =="
-(cd "$ROOT/android" && gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease 2>&1 | tail -20) || fail=1
+(cd "$ROOT/android" && "$GRADLE_CMD" --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease 2>&1 | tail -20) || fail=1
 
 echo "== 4/5 多架构 Release APK 检查 =="
 REL_DIR="$ROOT/android/app/build/outputs/apk/release"
@@ -33,10 +40,13 @@ done
 echo "== 5/5 R8 保留规则检查 =="
 CHECK_APK="$REL_DIR/app-armeabi-v7a-release.apk"
 if [ -f "$CHECK_APK" ]; then
-  "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "$CHECK_APK" | head -3
+  BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -1)"
+  AAPT2="$(find "$BUILD_TOOLS" -maxdepth 1 -iname 'aapt2*' | head -1)"
+  DEXDUMP="$(find "$BUILD_TOOLS" -maxdepth 1 -iname 'dexdump*' | head -1)"
+  "$AAPT2" dump badging "$CHECK_APK" | head -3
   unzip -p "$CHECK_APK" classes.dex > /tmp/v.dex
-  "$ANDROID_HOME/build-tools/34.0.0/dexdump" /tmp/v.dex > /tmp/v.dump 2>/dev/null || true
-  if grep -q "Lcom/xiaozhi/speaker/core/CoreBridge;" /tmp/v.dump \
+  "$DEXDUMP" /tmp/v.dex > /tmp/v.dump 2>/dev/null || true
+  if grep -q "Lcom/tangbao/speaker/core/CoreBridge;" /tmp/v.dump \
     && grep -q "Lcom/k2fsa/sherpa/onnx/KeywordSpotter;" /tmp/v.dump; then
     echo "JNI 与 KWS 类未被混淆: ok"
   else

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成小智音箱的启动图标（无第三方素材，纯绘制）。"""
+"""生成糖包音箱的启动图标（无第三方素材，纯绘制）。"""
 from PIL import Image, ImageDraw
 import os, math
 

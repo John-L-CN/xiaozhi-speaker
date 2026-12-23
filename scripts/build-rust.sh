@@ -2,12 +2,21 @@
 # 交叉编译 Rust 核心到 4 个 Android ABI，产物直接落到 jniLibs。
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
-export ANDROID_NDK_HOME=/home/AIcode/android-sdk/ndk/27.2.12479018
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [ -z "${ANDROID_HOME:-}" ]; then
+  for d in "$HOME/Android/Sdk" "$HOME/AppData/Local/Android/Sdk" "/home/AIcode/android-sdk"; do
+    if [ -d "$d" ]; then export ANDROID_HOME="$d"; break; fi
+  done
+fi
+if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
+  ANDROID_NDK_HOME="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+  export ANDROID_NDK_HOME
+fi
 cd "$ROOT/rust/core"
 
-if [ ! -d "$ANDROID_NDK_HOME" ]; then
-  echo "找不到 NDK：$ANDROID_NDK_HOME" >&2
+if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "$ANDROID_NDK_HOME" ]; then
+  echo "找不到 NDK：请设置 ANDROID_NDK_HOME（当前=${ANDROID_NDK_HOME:-未设置}）" >&2
   exit 1
 fi
 
@@ -17,4 +26,4 @@ cargo ndk \
   build --release
 
 echo "--- 产物 ---"
-find "$ROOT/android/app/src/main/jniLibs" -name "libxiaozhi_core.so" -printf "%p  %k KB\n"
+find "$ROOT/android/app/src/main/jniLibs" -name "libtangbao_core.so" -printf "%p  %k KB\n"

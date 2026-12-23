@@ -447,14 +447,14 @@ mod tests {
         let cfg = KwsConfig::default();
         // 3 段 × 180 ms = 540 ms 语音，前后各 120 ms 静音
         let sig = synth_speech(&[320.0, 780.0, 1500.0], 180, 120, 120);
-        let tpl = extract_template("xiaozhi", &sig, &cfg).expect("模板提取失败");
+        let tpl = extract_template("tangbao", &sig, &cfg).expect("模板提取失败");
         println!(
             "模板帧数 {}，信号时长 {:.3}s",
             tpl.frames.len(),
             sig.len() as f32 / SR
         );
         assert!(tpl.frames.len() >= cfg.min_frames && tpl.frames.len() <= cfg.max_frames);
-        assert_eq!(tpl.name, "xiaozhi");
+        assert_eq!(tpl.name, "tangbao");
         assert!(tpl.frames.iter().all(|f| f.len() == 13 && f.iter().all(|v| v.is_finite())));
 
         // 太短（< 250 ms 语音）应返回 None
@@ -477,7 +477,7 @@ mod tests {
     fn end_to_end_hit_and_reject() {
         let cfg = KwsConfig::default();
         let clean = synth_speech(&[320.0, 780.0, 1500.0], 180, 120, 120);
-        let tpl = extract_template("xiaozhi", &clean, &cfg).expect("模板提取失败");
+        let tpl = extract_template("tangbao", &clean, &cfg).expect("模板提取失败");
         let tpl_frames = tpl.frames.len();
 
         // 1) 同信号 + SNR 10 dB 噪声
@@ -491,7 +491,7 @@ mod tests {
 
         // 2) 纯白噪
         let mut kws2 = Kws::new(cfg);
-        let clean_tpl = extract_template("xiaozhi", &clean, &cfg).expect("模板提取失败");
+        let clean_tpl = extract_template("tangbao", &clean, &cfg).expect("模板提取失败");
         kws2.set_templates(vec![clean_tpl]);
         let white: Vec<f32> = {
             let mut s = 99u32 | 1;
@@ -509,7 +509,7 @@ mod tests {
 
         // 3) 另一句（段顺序与频率都不同）
         let mut kws3 = Kws::new(cfg);
-        let tpl3 = extract_template("xiaozhi", &clean, &cfg).expect("模板提取失败");
+        let tpl3 = extract_template("tangbao", &clean, &cfg).expect("模板提取失败");
         kws3.set_templates(vec![tpl3]);
         let other = synth_speech(&[1500.0, 320.0, 2600.0], 170, 120, 120);
         let (hit_o, best_o) = feed(&mut kws3, &other);
@@ -528,7 +528,7 @@ mod tests {
     fn cooldown_suppresses_repeat_hits() {
         let cfg = KwsConfig::default();
         let clean = synth_speech(&[320.0, 780.0, 1500.0], 180, 120, 120);
-        let tpl = extract_template("xiaozhi", &clean, &cfg).expect("模板提取失败");
+        let tpl = extract_template("tangbao", &clean, &cfg).expect("模板提取失败");
         let mut kws = Kws::new(cfg);
         kws.set_templates(vec![tpl]);
 
@@ -550,7 +550,7 @@ mod tests {
     fn silence_and_quiet_floor_reject() {
         let cfg = KwsConfig::default();
         let clean = synth_speech(&[320.0, 780.0, 1500.0], 180, 120, 120);
-        let tpl = extract_template("xiaozhi", &clean, &cfg).expect("模板提取失败");
+        let tpl = extract_template("tangbao", &clean, &cfg).expect("模板提取失败");
         let mut kws = Kws::new(cfg);
         kws.set_templates(vec![tpl]);
 
@@ -563,7 +563,7 @@ mod tests {
 
         // -70 dBFS 底噪同样不得命中
         let mut kws2 = Kws::new(cfg);
-        let tpl2 = extract_template("xiaozhi", &clean, &cfg).expect("模板提取失败");
+        let tpl2 = extract_template("tangbao", &clean, &cfg).expect("模板提取失败");
         kws2.set_templates(vec![tpl2]);
         let mut s = 4242u32 | 1;
         let quiet: Vec<f32> = (0..clean.len())
@@ -584,7 +584,7 @@ mod tests {
     fn calibration_positive_negative_separated() {
         let cfg = KwsConfig::default();
         let clean = synth_speech(&[320.0, 780.0, 1500.0], 180, 120, 120);
-        let tpl = extract_template("xiaozhi", &clean, &cfg).expect("模板提取失败");
+        let tpl = extract_template("tangbao", &clean, &cfg).expect("模板提取失败");
 
         // 正样本：清录重复 → 必须几乎满分
         let mut k = Kws::new(cfg);

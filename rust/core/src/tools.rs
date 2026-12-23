@@ -1,23 +1,7 @@
-//! 共享本机控制工具层：同时服务「小智 MCP (`xiaozhi/mcp.rs`)」与「直连模式 OpenAI Function Calling」。
+//! 端侧直连工具层：数据驱动的设备控制与内容服务注册表。
 //!
-//! 包含全部 17 个 `self.*` 工具定义与执行逻辑：
-//! 1. `self.get_device_status`
-//! 2. `self.audio_speaker.set_volume`
-//! 3. `self.audio_speaker.adjust_volume`
-//! 4. `self.device.set_brightness`
-//! 5. `self.device.adjust_brightness`
-//! 6. `self.device.screen`
-//! 7. `self.device.open_app`
-//! 8. `self.device.close_app`
-//! 9. `self.music.play`
-//! 10. `self.music.search_playlists`
-//! 11. `self.music.play_playlist`
-//! 12. `self.music.control`
-//! 13. `self.alarm.set`
-//! 14. `self.audio.play_url`
-//! 15. `self.book.play`
-//! 16. `self.book.list`
-//! 17. `self.camera.take_photo`（当 `allow_photo == true` 时暴露）
+//! 所有工具使用扁平、标准的 OpenAI Function Calling 命名（动词-名词风格），
+//! 由 [`TOOL_DEFS`] 统一描述并按当前配置动态决定是否挂载。
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -25,6 +9,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use crate::book::{self, BookPlayRequest};
+use crate::camera::{self, PhotoCapture};
 use crate::config::LlmCfg;
 use crate::engine::{AudioPath, Shared};
 use crate::event::Event;
@@ -32,7 +17,6 @@ use crate::memory;
 use crate::music::{self, is_valid_http_url, Track};
 use crate::net::llm::{self, LlmConfig};
 use crate::net::search::{self, SearchConfig};
-use crate::xiaozhi::photo::{self, PhotoCapture, VisionConfig};
 
 /// 一次工具调用的结构化结果。
 #[derive(Clone, Debug)]
@@ -58,45 +42,521 @@ impl ToolExecResult {
             ends_conversation: false,
         }
     }
+}
 
-    pub fn into_mcp_json(self) -> Value {
-        let text = serde_json::to_string(&self.content).unwrap_or_else(|_| "{}".into());
+/// 工具挂载条件：静态注册表根据配置决定是否暴露某项能力。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mount {
+    Always,
+    Photo,
+    Book,
+    Memory,
+    Search,
+}
+
+/// 一条工具定义：名称、说明、参数 Schema 生成器与挂载条件。
+struct ToolDef {
+    name: &'static str,
+    description: &'static str,
+    schema: fn() -> Value,
+    mount: Mount,
+}
+
+fn object_schema(properties: Value, required: &[&str]) -> Value {
+    let mut schema = json!({
+        "type": "object",
+        "properties": properties,
+    });
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    schema
+}
+
+fn schema_device_status() -> Value {
+    object_schema(json!({}), &[])
+}
+
+fn schema_speaker_set_volume() -> Value {
+    object_schema(
         json!({
-            "content": [{ "type": "text", "text": text }],
-            "isError": self.is_error
-        })
+            "volume": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "目标音量百分比，0 为静音，100 为最大"
+            }
+        }),
+        &["volume"],
+    )
+}
+
+fn schema_speaker_adjust_volume() -> Value {
+    object_schema(
+        json!({
+            "direction": {
+                "type": "string",
+                "enum": ["up", "down", "mute", "unmute"],
+                "description": "调整方向：up 调高、down 调低、mute 静音、unmute 取消静音"
+            }
+        }),
+        &["direction"],
+    )
+}
+
+fn schema_screen_set_brightness() -> Value {
+    object_schema(
+        json!({
+            "brightness": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "目标亮度百分比，0 最暗，100 最亮"
+            }
+        }),
+        &["brightness"],
+    )
+}
+
+fn schema_screen_adjust_brightness() -> Value {
+    object_schema(
+        json!({
+            "direction": {
+                "type": "string",
+                "enum": ["up", "down"],
+                "description": "调整方向：up 调亮、down 调暗"
+            }
+        }),
+        &["direction"],
+    )
+}
+
+fn schema_screen_power() -> Value {
+    object_schema(
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["on", "off"],
+                "description": "屏幕开关动作：on 亮屏、off 熄屏"
+            }
+        }),
+        &["action"],
+    )
+}
+
+fn schema_app_launch() -> Value {
+    object_schema(
+        json!({
+            "name": {
+                "type": "string",
+                "description": "应用名称（中文名或包名），例如：设置、相机、微信"
+            }
+        }),
+        &["name"],
+    )
+}
+
+fn schema_app_close() -> Value {
+    object_schema(
+        json!({
+            "name": {
+                "type": "string",
+                "description": "可选，要关闭的应用名称或包名；留空则回到桌面"
+            }
+        }),
+        &[],
+    )
+}
+
+fn schema_music_play() -> Value {
+    object_schema(
+        json!({
+            "keyword": {
+                "type": "string",
+                "description": "要搜索播放的歌曲名或关键词，例如：晴天 周杰伦"
+            },
+            "artist": {
+                "type": "string",
+                "description": "可选歌手名"
+            },
+            "play_mode": {
+                "type": "string",
+                "enum": ["order", "single", "shuffle"],
+                "description": "播放模式：order 顺序播放，single 单曲循环，shuffle 随机播放"
+            }
+        }),
+        &["keyword"],
+    )
+}
+
+fn schema_music_search_playlists() -> Value {
+    object_schema(
+        json!({
+            "query": {
+                "type": "string",
+                "description": "歌单主题、场景、心情或关键词，例如：睡前、助眠、开车、老歌"
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10,
+                "description": "返回歌单数量，默认 5"
+            },
+            "source": {
+                "type": "string",
+                "enum": ["all", "tx", "wy", "kw", "kg"],
+                "description": "可选指定平台，默认 all 多平台聚合模糊匹配"
+            }
+        }),
+        &["query"],
+    )
+}
+
+fn schema_music_play_playlist() -> Value {
+    object_schema(
+        json!({
+            "index": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10,
+                "description": "最近一次 music_search_playlists 返回的歌单序号（从 1 开始）"
+            },
+            "playlist_id": {
+                "type": "string",
+                "description": "可选歌单 ID（需搭配 source）"
+            },
+            "source": {
+                "type": "string",
+                "enum": ["tx", "wy", "kw", "kg"],
+                "description": "可选歌单所属平台"
+            },
+            "keyword": {
+                "type": "string",
+                "description": "可选歌单名称或主题模糊关键词"
+            },
+            "play_mode": {
+                "type": "string",
+                "enum": ["order", "shuffle", "single"],
+                "description": "播放模式：order 顺序播放（默认），shuffle 随机播放，single 单曲循环"
+            }
+        }),
+        &[],
+    )
+}
+
+fn schema_music_control() -> Value {
+    object_schema(
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["pause", "resume", "prev", "next", "stop", "loop_single", "loop_order", "shuffle"],
+                "description": "控制动作或播放模式"
+            }
+        }),
+        &["action"],
+    )
+}
+
+fn schema_audio_play_url() -> Value {
+    object_schema(
+        json!({
+            "url": {
+                "type": "string",
+                "description": "完整的 http:// 或 https:// 音频流直链 URL"
+            },
+            "title": {
+                "type": "string",
+                "description": "可选曲目/章节标题"
+            },
+            "album": {
+                "type": "string",
+                "description": "可选专辑/绘本名称"
+            }
+        }),
+        &["url"],
+    )
+}
+
+fn schema_alarm_create() -> Value {
+    object_schema(
+        json!({
+            "hour": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 23,
+                "description": "小时（24 小时制）"
+            },
+            "minute": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 59,
+                "description": "分钟"
+            },
+            "label": {
+                "type": "string",
+                "description": "闹钟备注标题"
+            },
+            "tomorrow": {
+                "type": "boolean",
+                "description": "是否指定为明天"
+            }
+        }),
+        &["hour", "minute"],
+    )
+}
+
+fn schema_book_play() -> Value {
+    object_schema(
+        json!({
+            "query": {
+                "type": "string",
+                "description": "绘本或故事关键词，例如：小猪佩奇 下雪了"
+            },
+            "album": {
+                "type": "string",
+                "description": "可选绘本专辑名"
+            },
+            "chapter": {
+                "type": "string",
+                "description": "可选具体章节或故事名"
+            },
+            "index": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "可选集数（从 1 开始）"
+            },
+            "random": {
+                "type": "boolean",
+                "description": "是否随机播放一本绘本"
+            },
+            "resume": {
+                "type": "boolean",
+                "description": "是否从上次进度继续播放"
+            }
+        }),
+        &[],
+    )
+}
+
+fn schema_book_list() -> Value {
+    object_schema(
+        json!({
+            "keyword": {
+                "type": "string",
+                "description": "可选筛选关键词"
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50,
+                "description": "返回数量上限"
+            }
+        }),
+        &[],
+    )
+}
+
+fn schema_camera_describe() -> Value {
+    object_schema(
+        json!({
+            "question": {
+                "type": "string",
+                "description": "想让视觉模型回答的关于画面问题，例如「桌上有什么」「我手里拿着什么」"
+            },
+            "camera": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "摄像头编号，默认 0；0 通常后置，1 通常前置"
+            }
+        }),
+        &["question"],
+    )
+}
+
+fn schema_memory_save() -> Value {
+    object_schema(
+        json!({
+            "content": {
+                "type": "string",
+                "description": "要记住的简洁事实，例如：用户喜欢喝美式咖啡"
+            },
+            "category": {
+                "type": "string",
+                "enum": ["preference", "fact", "family", "habit", "other"],
+                "description": "记忆分类，默认 other"
+            }
+        }),
+        &["content"],
+    )
+}
+
+fn schema_memory_delete() -> Value {
+    object_schema(
+        json!({
+            "id": {
+                "type": "string",
+                "description": "可选，记忆 ID"
+            },
+            "keyword": {
+                "type": "string",
+                "description": "可选，要遗忘内容的关键词"
+            }
+        }),
+        &[],
+    )
+}
+
+fn schema_web_search() -> Value {
+    object_schema(
+        json!({
+            "query": {
+                "type": "string",
+                "description": "简洁准确的中文搜索关键词"
+            },
+            "count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 6,
+                "description": "返回结果条数，默认 5"
+            }
+        }),
+        &["query"],
+    )
+}
+
+/// 工具注册表：顺序即暴露给模型的顺序。
+const TOOL_DEFS: &[ToolDef] = &[
+    ToolDef {
+        name: "device_status",
+        description: "获取糖包音箱当前设备状态（版本号、对话状态、界面主题、音乐源配置、绘本服务、摄像头与连接模式）",
+        schema: schema_device_status,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "speaker_set_volume",
+        description: "设置音箱媒体播放音量（0 到 100 的整数百分比）",
+        schema: schema_speaker_set_volume,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "speaker_adjust_volume",
+        description: "相对调整音箱媒体音量：up 调高、down 调低、mute 静音、unmute 取消静音",
+        schema: schema_speaker_adjust_volume,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "screen_set_brightness",
+        description: "设置音箱屏幕亮度（0 到 100 的整数百分比）",
+        schema: schema_screen_set_brightness,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "screen_adjust_brightness",
+        description: "相对调整屏幕亮度：up 调亮一点，down 调暗一点",
+        schema: schema_screen_adjust_brightness,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "screen_power",
+        description: "打开或关闭音箱屏幕（应用层亮屏/熄屏）",
+        schema: schema_screen_power,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "app_launch",
+        description: "在音箱所在设备上打开一个已安装的应用（如设置、相机、浏览器、微信等），name 填应用中文名或包名",
+        schema: schema_app_launch,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "app_close",
+        description: "关闭设备上的应用并回到桌面；name 省略或为空表示回到桌面/关闭当前应用",
+        schema: schema_app_close,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "music_play",
+        description: "通过洛雪音乐接口搜索并播放歌曲。可传歌名、歌手名与播放模式；拿到结果后请简洁播报歌名和歌手",
+        schema: schema_music_play,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "music_search_playlists",
+        description: "按关键词模糊搜索音乐歌单，返回最多 5 个编号歌单并缓存在本地；请播报编号与名称并询问想播放哪一个",
+        schema: schema_music_search_playlists,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "music_play_playlist",
+        description: "播放指定歌单内的歌曲，支持 index、playlist_id + source 或 keyword 模糊匹配",
+        schema: schema_music_play_playlist,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "music_control",
+        description: "控制当前音乐/歌单/绘本播放：暂停、继续、上一首、下一首、停止，或切换播放模式",
+        schema: schema_music_control,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "audio_play_url",
+        description: "让音箱直接播放指定的 HTTP/HTTPS 音频直链 URL（例如绘本、故事或播客音频）",
+        schema: schema_audio_play_url,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "alarm_create",
+        description: "在音箱上新建一个闹钟",
+        schema: schema_alarm_create,
+        mount: Mount::Always,
+    },
+    ToolDef {
+        name: "book_play",
+        description: "从家庭绘本馆直接搜索并播放绘本或故事 MP3 音频，支持连播下一集",
+        schema: schema_book_play,
+        mount: Mount::Book,
+    },
+    ToolDef {
+        name: "book_list",
+        description: "列出家庭绘本馆已有的绘本专辑列表，可按关键词筛选",
+        schema: schema_book_list,
+        mount: Mount::Book,
+    },
+    ToolDef {
+        name: "camera_describe",
+        description: "用本机摄像头拍一张当前画面并返回画面的文字描述；适合回答「你看到了什么」「我手上拿的是什么」这类问题",
+        schema: schema_camera_describe,
+        mount: Mount::Photo,
+    },
+    ToolDef {
+        name: "memory_save",
+        description: "保存一条关于用户的长期记忆（喜好、家庭成员、日常习惯、重要事实），以后跨对话都会记住",
+        schema: schema_memory_save,
+        mount: Mount::Memory,
+    },
+    ToolDef {
+        name: "memory_delete",
+        description: "删除/遗忘一条之前记住的长期记忆；用户说「忘掉某件事」或信息已过时时调用",
+        schema: schema_memory_delete,
+        mount: Mount::Memory,
+    },
+    ToolDef {
+        name: "web_search",
+        description: "联网搜索最新信息（新闻、实时价格、赛事结果、近期事件、百科事实等）",
+        schema: schema_web_search,
+        mount: Mount::Search,
+    },
+];
+
+fn mount_enabled(mount: Mount, book_ready: bool, allow_photo: bool, llm: &LlmCfg) -> bool {
+    match mount {
+        Mount::Always => true,
+        Mount::Photo => allow_photo,
+        Mount::Book => book_ready,
+        Mount::Memory => llm.memory_enabled,
+        Mount::Search => should_mount_search_tool(llm),
     }
 }
-
-/// 拍照工具的执行通道：小智模式走网关 `VisionConfig`，直连模式走多模态 LLM。
-pub enum PhotoBackend<'a> {
-    XiaozhiVision(&'a Mutex<VisionConfig>),
-    DirectLlm,
-}
-
-/// OpenAI 规范名（用下划线替换 `.`）↔ 规范工具名映射表。
-const CANONICAL_TOOL_NAMES: &[&str] = &[
-    "self.get_device_status",
-    "self.audio_speaker.set_volume",
-    "self.audio_speaker.adjust_volume",
-    "self.device.set_brightness",
-    "self.device.adjust_brightness",
-    "self.device.screen",
-    "self.device.open_app",
-    "self.device.close_app",
-    "self.music.play",
-    "self.music.search_playlists",
-    "self.music.play_playlist",
-    "self.music.control",
-    "self.alarm.set",
-    "self.audio.play_url",
-    "self.book.play",
-    "self.book.list",
-    "self.camera.take_photo",
-    "self.memory.save",
-    "self.memory.delete",
-    "self.web.search",
-];
 
 /// 判断直连模式是否应对大模型请求透传原生 `enable_search: true`（如通义千问 DashScope）。
 pub fn should_use_native_search(llm: &LlmCfg) -> bool {
@@ -118,398 +578,30 @@ pub fn should_use_native_search(llm: &LlmCfg) -> bool {
     is_dashscope && !custom_search_src
 }
 
-/// 判断直连模式是否应挂载 `self.web.search` 搜索工具。
+/// 判断直连模式是否应挂载 `web_search` 搜索工具。
 pub fn should_mount_search_tool(llm: &LlmCfg) -> bool {
     llm.web_search_enabled && !should_use_native_search(llm)
 }
 
-/// 把 `self.music.play` 转成 OpenAI 兼容函数名 `self_music_play`。
-pub fn to_openai_tool_name(canonical: &str) -> String {
-    canonical.replace('.', "_")
-}
-
-/// 把 OpenAI 函数名（如 `self_music_play`）或原始名还原为规范名（如 `self.music.play`）。
-pub fn normalize_tool_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if CANONICAL_TOOL_NAMES.contains(&trimmed) {
-        return trimmed.to_string();
-    }
-    for &c in CANONICAL_TOOL_NAMES {
-        if to_openai_tool_name(c) == trimmed {
-            return c.to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
-/// 返回供小智 MCP `tools/list` 使用的工具描述数组。
-pub fn mcp_tools_list(audio: &Arc<Mutex<AudioPath>>) -> Value {
-    let (book_ready, allow_photo) = {
-        let a = audio.lock().unwrap();
-        (a.cfg.book.ready(), a.cfg.xiaozhi.allow_photo)
-    };
-    mcp_tools_list_flags(book_ready, allow_photo)
-}
-
-pub fn mcp_tools_list_flags(book_ready: bool, allow_photo: bool) -> Value {
-    let mut tools = vec![
-        json!({
-            "name": "self.get_device_status",
-            "description": "获取糖包音箱当前设备状态（版本号、对话状态、界面主题、音乐源配置、绘本服务与连接模式）",
-            "inputSchema": {
-                "type": "object",
-                "properties": {}
-            }
-        }),
-        json!({
-            "name": "self.audio_speaker.set_volume",
-            "description": "设置音箱媒体播放音量（0 到 100 的整数百分比）",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "volume": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 100,
-                        "description": "目标音量百分比，0 为静音，100 为最大"
-                    }
-                },
-                "required": ["volume"]
-            }
-        }),
-        json!({
-            "name": "self.audio_speaker.adjust_volume",
-            "description": "相对调整音箱媒体音量：direction 为 up（大一点/调高）、down（小一点/调低）、mute（静音）或 unmute（取消静音）。用户要求音量调大/调小时优先调用本工具。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "direction": {
-                        "type": "string",
-                        "enum": ["up", "down", "mute", "unmute"],
-                        "description": "调整方向"
-                    }
-                },
-                "required": ["direction"]
-            }
-        }),
-        json!({
-            "name": "self.device.set_brightness",
-            "description": "设置音箱屏幕亮度（0 到 100 的整数百分比）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "brightness": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 100,
-                        "description": "目标亮度百分比，0 最暗，100 最亮"
-                    }
-                },
-                "required": ["brightness"]
-            }
-        }),
-        json!({
-            "name": "self.device.adjust_brightness",
-            "description": "相对调整屏幕亮度：direction 为 up（调亮一点）或 down（调暗一点）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "direction": {
-                        "type": "string",
-                        "enum": ["up", "down"],
-                        "description": "调整方向"
-                    }
-                },
-                "required": ["direction"]
-            }
-        }),
-        json!({
-            "name": "self.device.screen",
-            "description": "打开或关闭音箱屏幕（应用层亮屏/黑屏）。action 为 on（打开屏幕/亮屏）或 off（关闭屏幕/熄屏）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["on", "off"],
-                        "description": "屏幕开关动作"
-                    }
-                },
-                "required": ["action"]
-            }
-        }),
-        json!({
-            "name": "self.device.open_app",
-            "description": "在音箱所在设备上打开一个已安装的应用（如设置、相机、浏览器、微信、哔哩哔哩等）。name 填应用中文名或包名。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "应用名称（中文名或包名），例如：设置、微信、哔哩哔哩"
-                    }
-                },
-                "required": ["name"]
-            }
-        }),
-        json!({
-            "name": "self.device.close_app",
-            "description": "关闭设备上的应用并回到桌面；name 省略或为空表示回到桌面/关闭当前应用。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "可选，要关闭的应用名称或包名；留空则回到桌面"
-                    }
-                }
-            }
-        }),
-        json!({
-            "name": "self.music.play",
-            "description": "通过洛雪音乐接口搜索并播放歌曲。可传歌名、歌手名，以及 play_mode（如需单曲循环/循环播放某首歌请传 single）。拿到结果后，请简洁向用户播报「现在为你播放」及歌名和歌手。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "keyword": {
-                        "type": "string",
-                        "description": "要搜索播放的歌曲名或关键词，例如：晴天 周杰伦"
-                    },
-                    "artist": {
-                        "type": "string",
-                        "description": "可选歌手名"
-                    },
-                    "play_mode": {
-                        "type": "string",
-                        "enum": ["order", "single", "shuffle"],
-                        "description": "播放模式：order 顺序播放，single 单曲循环（循环播放某首歌时必传），shuffle 随机播放"
-                    }
-                },
-                "required": ["keyword"]
-            }
-        }),
-        json!({
-            "name": "self.music.search_playlists",
-            "description": "按关键词模糊搜索音乐歌单（如睡前、助眠、放松、跑步、开车、学习、经典老歌等），返回最多 5 个编号歌单并缓存在音箱本地。拿到结果后，请向用户简洁播报这些歌单的编号与名称，并询问用户想播放哪一个；等用户选择后再调用 self.music.play_playlist。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "歌单主题、场景、心情或关键词，支持模糊搜索，例如：睡前、助眠、开车、老歌"
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 10,
-                        "description": "返回歌单数量，默认 5"
-                    },
-                    "source": {
-                        "type": "string",
-                        "enum": ["all", "tx", "wy", "kw", "kg"],
-                        "description": "可选指定平台，默认 all 多平台聚合模糊匹配"
-                    }
-                },
-                "required": ["query"]
-            }
-        }),
-        json!({
-            "name": "self.music.play_playlist",
-            "description": "播放指定歌单内的歌曲，支持顺序播放（order）或随机播放（shuffle）。可传 index（最近一次 search_playlists 返回的 1~5 编号）、playlist_id + source，或直接传 keyword 模糊匹配并播放。拿到结果后，请简洁向用户播报「现在为你播放歌单」及歌单名称。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "index": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 10,
-                        "description": "最近一次 search_playlists 返回的歌单序号（从 1 开始）"
-                    },
-                    "playlist_id": {
-                        "type": "string",
-                        "description": "可选歌单 ID（需搭配 source）"
-                    },
-                    "source": {
-                        "type": "string",
-                        "enum": ["tx", "wy", "kw", "kg"],
-                        "description": "可选歌单所属平台"
-                    },
-                    "keyword": {
-                        "type": "string",
-                        "description": "可选歌单名称或主题模糊关键词"
-                    },
-                    "play_mode": {
-                        "type": "string",
-                        "enum": ["order", "shuffle", "single"],
-                        "description": "播放模式：order 顺序播放（默认），shuffle 随机播放，single 单曲循环"
-                    }
-                }
-            }
-        }),
-        json!({
-            "name": "self.music.control",
-            "description": "控制音箱当前音乐/歌单/绘本播放：暂停、继续、上一首/上一集、下一首/下一集、停止，或切换播放模式（loop_single 单曲循环、loop_order 顺序播放/取消循环、shuffle 随机播放）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["pause", "resume", "prev", "next", "stop", "loop_single", "loop_order", "shuffle"],
-                        "description": "控制动作或播放模式"
-                    }
-                },
-                "required": ["action"]
-            }
-        }),
-        json!({
-            "name": "self.alarm.set",
-            "description": "在音箱上新建一个闹钟",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "hour": { "type": "integer", "minimum": 0, "maximum": 23, "description": "小时（24小时制）" },
-                    "minute": { "type": "integer", "minimum": 0, "maximum": 59, "description": "分钟" },
-                    "label": { "type": "string", "description": "闹钟备注标题" },
-                    "tomorrow": { "type": "boolean", "description": "是否指定为明天" }
-                },
-                "required": ["hour", "minute"]
-            }
-        }),
-        json!({
-            "name": "self.audio.play_url",
-            "description": "让音箱直接播放指定的 HTTP/HTTPS 音频直链 URL（例如由外部绘本、故事或播客 MCP 返回的 MP3 播放地址）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string", "description": "完整的 http:// 或 https:// 音频流直链 URL" },
-                    "title": { "type": "string", "description": "可选曲目/章节标题" },
-                    "album": { "type": "string", "description": "可选专辑/绘本名称" }
-                },
-                "required": ["url"]
-            }
-        }),
-    ];
-    if allow_photo {
-        tools.push(photo_tool_spec());
-    }
-    if book_ready {
-        tools.push(json!({
-            "name": "self.book.play",
-            "description": "从家庭绘本馆直接搜索并播放绘本或故事 MP3 音频。只要用户想听绘本或故事，必须调用本工具，音箱会自动开始播放并支持连播下一集。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "绘本或故事关键词，例如：小猪佩奇 下雪了" },
-                    "album": { "type": "string", "description": "可选绘本专辑名" },
-                    "chapter": { "type": "string", "description": "可选具体章节或故事名" },
-                    "index": { "type": "integer", "minimum": 1, "description": "可选集数（从 1 开始）" },
-                    "random": { "type": "boolean", "description": "是否随机播放一本绘本" },
-                    "resume": { "type": "boolean", "description": "是否从上次进度继续播放" }
-                }
-            }
-        }));
-        tools.push(json!({
-            "name": "self.book.list",
-            "description": "列出家庭绘本馆已有的绘本专辑列表，可按关键词筛选。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "keyword": { "type": "string", "description": "可选筛选关键词" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "返回数量上限" }
-                }
-            }
-        }));
-    }
-    Value::Array(tools)
-}
-
-fn photo_tool_spec() -> Value {
-    json!({
-        "name": "self.camera.take_photo",
-        "description": "用本机摄像头拍一张当前画面，并返回画面的文字描述。用户问「你看到了什么」「我手上拿的是什么」「前面有人吗」这类需要看画面的问题时调用。把具体问题放进 question；camera 默认 0（通常后置），用户说「看看我」时可试 1（通常前置）。每次只拍一张，不要用这个工具拍视频或反复连拍。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "question": {
-                    "type": "string",
-                    "description": "想让视觉服务回答的关于画面问题，例如「桌上有什么」「我手里拿着什么」"
-                },
-                "camera": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "摄像头编号，默认 0；0 通常后置，1 通常前置"
-                }
-            },
-            "required": ["question"]
-        }
-    })
-}
-
-/// 返回供 OpenAI Function Calling 使用的 `tools` 数组（函数名中的 `.` 已替换为 `_`）。
-/// 直连模式按开关额外挂载长期记忆与联网搜索工具（不暴露给小智官方 MCP）。
+/// 返回供 OpenAI Function Calling 使用的 `tools` 数组。
 pub fn openai_tools_schema(audio: &Arc<Mutex<AudioPath>>) -> Vec<Value> {
-    let llm_cfg = { audio.lock().unwrap().cfg.llm.clone() };
-    let list = mcp_tools_list(audio);
-    let mut specs: Vec<Value> = list.as_array().cloned().unwrap_or_default();
-
-    if llm_cfg.memory_enabled {
-        specs.push(json!({
-            "name": "self.memory.save",
-            "description": "保存一条关于用户的长期记忆（例如喜好、家庭成员、日常习惯、重要事实），以后跨对话都会记住。内容请写成简洁的一句陈述。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "content": { "type": "string", "description": "要记住的简洁事实，例如：用户喜欢喝美式咖啡" },
-                    "category": { "type": "string", "enum": ["preference", "fact", "family", "habit", "other"], "description": "记忆分类，默认 other" }
-                },
-                "required": ["content"]
-            }
-        }));
-        specs.push(json!({
-            "name": "self.memory.delete",
-            "description": "删除/遗忘一条之前记住的长期记忆。当用户说「忘掉某件事」或信息已过时时调用。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "可选，记忆 ID" },
-                    "keyword": { "type": "string", "description": "可选，要遗忘内容的关键词" }
-                }
-            }
-        }));
-    }
-
-    if should_mount_search_tool(&llm_cfg) {
-        specs.push(json!({
-            "name": "self.web.search",
-            "description": "联网搜索最新信息（新闻、实时价格、赛事结果、近期事件、百科事实等）。遇到不确定或需要实时数据时主动调用。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "简洁准确的中文搜索关键词" },
-                    "count": { "type": "integer", "minimum": 1, "maximum": 6, "description": "返回结果条数，默认 5" }
-                },
-                "required": ["query"]
-            }
-        }));
-    }
-
-    specs
+    let (cfg, book_ready) = {
+        let a = audio.lock().unwrap();
+        (a.cfg.clone(), a.cfg.book.ready())
+    };
+    let allow_photo = cfg.camera.allow_photo;
+    TOOL_DEFS
         .iter()
-        .filter_map(|item| {
-            let name = item.get("name")?.as_str()?;
-            let desc = item.get("description").and_then(|d| d.as_str()).unwrap_or("");
-            let schema = item
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            Some(json!({
+        .filter(|def| mount_enabled(def.mount, book_ready, allow_photo, &cfg.llm))
+        .map(|def| {
+            json!({
                 "type": "function",
                 "function": {
-                    "name": to_openai_tool_name(name),
-                    "description": desc,
-                    "parameters": schema
+                    "name": def.name,
+                    "description": def.description,
+                    "parameters": (def.schema)(),
                 }
-            }))
+            })
         })
         .collect()
 }
@@ -557,39 +649,6 @@ fn pick_i32(v: &Value, keys: &[&str], default: i32) -> i32 {
     default
 }
 
-fn parse_args_from_params(params: &Value) -> Value {
-    match params.get("arguments") {
-        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
-        Some(v) if v.is_object() => v.clone(),
-        _ => json!({}),
-    }
-}
-
-/// 供小智 MCP 委托调用的入口。
-pub fn call_tool_for_mcp(
-    shared: &Arc<Shared>,
-    audio: &Arc<Mutex<AudioPath>>,
-    params: &Value,
-    vision: &Mutex<VisionConfig>,
-    capture: Option<PhotoCapture>,
-) -> Value {
-    let name = params
-        .get("name")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .trim();
-    let args = parse_args_from_params(params);
-    execute_tool(
-        shared,
-        audio,
-        name,
-        &args,
-        PhotoBackend::XiaozhiVision(vision),
-        capture,
-    )
-    .into_mcp_json()
-}
-
 /// 供直连模式 LLM Function Calling 调用的入口。
 pub fn call_tool_for_direct(
     shared: &Arc<Shared>,
@@ -598,16 +657,9 @@ pub fn call_tool_for_direct(
     raw_arguments: &str,
     capture: Option<PhotoCapture>,
 ) -> ToolExecResult {
-    let canonical = normalize_tool_name(raw_name);
+    let name = raw_name.trim();
     let args: Value = serde_json::from_str(raw_arguments).unwrap_or_else(|_| json!({}));
-    execute_tool(
-        shared,
-        audio,
-        &canonical,
-        &args,
-        PhotoBackend::DirectLlm,
-        capture,
-    )
+    execute_tool(shared, audio, name, &args, capture)
 }
 
 /// 统一工具执行内核。
@@ -616,11 +668,10 @@ pub fn execute_tool(
     audio: &Arc<Mutex<AudioPath>>,
     name: &str,
     args: &Value,
-    photo_backend: PhotoBackend<'_>,
     capture: Option<PhotoCapture>,
 ) -> ToolExecResult {
     match name {
-        "self.get_device_status" => {
+        "device_status" => {
             let (cfg, state_str) = {
                 let a = audio.lock().unwrap();
                 (a.cfg.clone(), a.state.as_str())
@@ -643,15 +694,14 @@ pub fn execute_tool(
                         "enabled": cfg.book.enabled,
                         "ready": cfg.book.ready()
                     },
-                    "xiaozhi": {
-                        "enabled": cfg.xiaozhi.enabled,
-                        "asrMode": cfg.xiaozhi.asr_mode
+                    "camera": {
+                        "allowPhoto": cfg.camera.allow_photo
                     }
                 }),
                 false,
             )
         }
-        "self.audio_speaker.adjust_volume" => {
+        "speaker_adjust_volume" => {
             let dir = pick_str(args, &["direction", "action", "how"]).to_lowercase();
             let intent = match dir.as_str() {
                 "up" | "raise" | "increase" | "higher" | "调高" | "大" | "大一点" => "volumeUp",
@@ -689,7 +739,7 @@ pub fn execute_tool(
                 true,
             )
         }
-        "self.device.set_brightness" => {
+        "screen_set_brightness" => {
             let raw = args
                 .get("brightness")
                 .or_else(|| args.get("percent"))
@@ -712,7 +762,7 @@ pub fn execute_tool(
                 false,
             )
         }
-        "self.device.adjust_brightness" => {
+        "screen_adjust_brightness" => {
             let dir = pick_str(args, &["direction", "action", "how"]).to_lowercase();
             let intent = match dir.as_str() {
                 "up" | "raise" | "increase" | "brighter" | "调亮" | "亮" => "brightnessUp",
@@ -735,7 +785,7 @@ pub fn execute_tool(
                 false,
             )
         }
-        "self.device.screen" => {
+        "screen_power" => {
             let action = pick_str(args, &["action", "state", "on"]).to_lowercase();
             let intent = match action.as_str() {
                 "on" | "open" | "wake" | "true" | "打开" | "亮屏" => "screenOn",
@@ -758,7 +808,7 @@ pub fn execute_tool(
                 false,
             )
         }
-        "self.device.open_app" => {
+        "app_launch" => {
             let name = pick_str(args, &["name", "app", "package", "package_name", "label"]);
             if name.is_empty() {
                 return ToolExecResult::err(json!({ "ok": false, "error": "请提供要打开的应用名称" }));
@@ -775,7 +825,7 @@ pub fn execute_tool(
                 false,
             )
         }
-        "self.device.close_app" => {
+        "app_close" => {
             let name = pick_str(args, &["name", "app", "package", "package_name", "label"]);
             shared.push_event(Event::Skill {
                 intent: json!({ "intent": "appClose", "name": name, "silent": true }),
@@ -793,7 +843,7 @@ pub fn execute_tool(
                 false,
             )
         }
-        "self.audio_speaker.set_volume" => {
+        "speaker_set_volume" => {
             let raw_vol = args
                 .get("volume")
                 .and_then(|x| x.as_i64())
@@ -809,7 +859,7 @@ pub fn execute_tool(
             });
             ToolExecResult::ok(json!({ "ok": true, "volume": raw_vol }), true)
         }
-        "self.music.play" => {
+        "music_play" => {
             let kw = pick_str(args, &["keyword", "song", "song_name", "query", "name", "title"]);
             let artist = pick_str(args, &["artist", "singer"]);
             let query = if kw.is_empty() {
@@ -906,7 +956,7 @@ pub fn execute_tool(
                 }
             }
         }
-        "self.music.search_playlists" => {
+        "music_search_playlists" => {
             let query = pick_str(args, &["query", "keyword", "q", "tag", "topic"]);
             let limit = args.get("limit").and_then(|x| x.as_u64()).unwrap_or(5).clamp(1, 10) as usize;
             let mut music_cfg = { audio.lock().unwrap().cfg.music.clone() };
@@ -944,7 +994,7 @@ pub fn execute_tool(
                             "query": query,
                             "count": numbered.len(),
                             "playlists": numbered,
-                            "hint": "请向用户简洁播报以上歌单的编号（第1个到第N个）和名称，并询问想播放哪一个，等用户回答后调用 self.music.play_playlist"
+                            "hint": "请向用户简洁播报以上歌单的编号（第1个到第N个）和名称，并询问想播放哪一个，等用户回答后调用 music_play_playlist"
                         }),
                         false,
                     )
@@ -955,7 +1005,7 @@ pub fn execute_tool(
                 }
             }
         }
-        "self.music.play_playlist" => {
+        "music_play_playlist" => {
             let (music_cfg, cache) = {
                 let a = audio.lock().unwrap();
                 (a.cfg.music.clone(), a.last_playlists.clone())
@@ -998,7 +1048,7 @@ pub fn execute_tool(
                 Ok(found)
             } else if let Some(n) = idx {
                 Err(if cache.is_empty() {
-                    "当前还没有搜索过歌单，请先调用 self.music.search_playlists 搜索歌单".into()
+                    "当前还没有搜索过歌单，请先调用 music_search_playlists 搜索歌单".into()
                 } else {
                     format!("上次搜索共 {} 个歌单，没有第 {} 个", cache.len(), n)
                 })
@@ -1078,9 +1128,9 @@ pub fn execute_tool(
                 }
             }
         }
-        "self.camera.take_photo" => {
+        "camera_describe" => {
             let cfg = { audio.lock().unwrap().cfg.clone() };
-            if !cfg.xiaozhi.allow_photo {
+            if !cfg.camera.allow_photo {
                 let msg = "用户还没有开启「允许 AI 拍照」，请先到设置中打开";
                 shared.push_event(Event::error("camera", msg));
                 return ToolExecResult::err(json!({ "ok": false, "error": msg }));
@@ -1095,97 +1145,62 @@ pub fn execute_tool(
             };
             let question = pick_str(args, &["question", "query", "prompt"]);
             let camera = pick_i32(args, &["camera", "camera_index", "cameraId"], 0);
-
-            match photo_backend {
-                PhotoBackend::XiaozhiVision(vision) => {
-                    let target = vision.lock().unwrap().clone();
-                    if !target.is_ready() {
-                        let msg = "视觉服务尚未就绪：小智网关还没有下发视觉上传地址";
-                        shared.push_event(Event::error("xiaozhi", msg));
-                        return ToolExecResult::err(json!({ "ok": false, "error": msg }));
-                    }
-                    log_info(
-                        shared,
-                        &format!("小智调用拍照工具：camera={} question={}", camera, short_text(&question)),
-                    );
-                    let info = crate::xiaozhi::session::device_info(&cfg);
-                    match photo::take_photo(
-                        &question,
-                        camera,
-                        &target,
-                        &info.mac,
-                        &info.client_id,
-                        capture,
-                    ) {
-                        Ok(description) => ToolExecResult::ok(
-                            json!({ "ok": true, "description": description }),
-                            false,
-                        ),
-                        Err(e) => {
-                            shared.push_event(Event::error("xiaozhi", &e));
-                            ToolExecResult::err(json!({ "ok": false, "error": e }))
-                        }
-                    }
+            let v_ep = if cfg.llm.vision_endpoint.trim().is_empty() {
+                cfg.llm.endpoint.clone()
+            } else {
+                cfg.llm.vision_endpoint.clone()
+            };
+            let v_key = if cfg.llm.vision_api_key.trim().is_empty() {
+                cfg.llm.api_key.clone()
+            } else {
+                cfg.llm.vision_api_key.clone()
+            };
+            let v_model = if cfg.llm.vision_model.trim().is_empty() {
+                cfg.llm.model.clone()
+            } else {
+                cfg.llm.vision_model.clone()
+            };
+            if v_ep.trim().is_empty() {
+                let msg = "未配置多模态视觉模型地址，请在直连设置中填写 LLM 或视觉模型地址";
+                shared.push_event(Event::error("camera", msg));
+                return ToolExecResult::err(json!({ "ok": false, "error": msg }));
+            }
+            log_info(
+                shared,
+                &format!("直连模式调用拍照工具：camera={} question={}", camera, short_text(&question)),
+            );
+            let jpeg = match camera::capture_jpeg(camera, capture) {
+                Ok(b) => b,
+                Err(e) => {
+                    shared.push_event(Event::error("camera", &e));
+                    return ToolExecResult::err(json!({ "ok": false, "error": e }));
                 }
-                PhotoBackend::DirectLlm => {
-                    let v_ep = if cfg.llm.vision_endpoint.trim().is_empty() {
-                        cfg.llm.endpoint.clone()
-                    } else {
-                        cfg.llm.vision_endpoint.clone()
-                    };
-                    let v_key = if cfg.llm.vision_api_key.trim().is_empty() {
-                        cfg.llm.api_key.clone()
-                    } else {
-                        cfg.llm.vision_api_key.clone()
-                    };
-                    let v_model = if cfg.llm.vision_model.trim().is_empty() {
-                        cfg.llm.model.clone()
-                    } else {
-                        cfg.llm.vision_model.clone()
-                    };
-                    if v_ep.trim().is_empty() {
-                        let msg = "未配置多模态视觉模型地址，请在直连设置中填写 LLM 或视觉模型地址";
-                        shared.push_event(Event::error("camera", msg));
-                        return ToolExecResult::err(json!({ "ok": false, "error": msg }));
-                    }
-                    log_info(
-                        shared,
-                        &format!("直连模式调用拍照工具：camera={} question={}", camera, short_text(&question)),
-                    );
-                    let jpeg = match photo::capture_jpeg(camera, capture) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            shared.push_event(Event::error("camera", &e));
-                            return ToolExecResult::err(json!({ "ok": false, "error": e }));
-                        }
-                    };
-                    let v_cfg = LlmConfig {
-                        provider: "custom".to_string(),
-                        files_dir: std::path::PathBuf::new(),
-                        endpoint: v_ep,
-                        api_key: v_key,
-                        model: v_model,
-                        system_prompt: String::new(),
-                        max_tokens: cfg.llm.max_tokens.max(300),
-                        temperature: 0.3,
-                        reasoning_effort: "default".to_string(),
-                        enable_native_search: false,
-                        timeout_ms: 45_000,
-                    };
-                    match llm::describe_image(&v_cfg, &jpeg, &question) {
-                        Ok(description) => ToolExecResult::ok(
-                            json!({ "ok": true, "description": description }),
-                            false,
-                        ),
-                        Err(e) => {
-                            shared.push_event(Event::error("camera", &e));
-                            ToolExecResult::err(json!({ "ok": false, "error": e }))
-                        }
-                    }
+            };
+            let v_cfg = LlmConfig {
+                provider: "custom".to_string(),
+                files_dir: std::path::PathBuf::new(),
+                endpoint: v_ep,
+                api_key: v_key,
+                model: v_model,
+                system_prompt: String::new(),
+                max_tokens: cfg.llm.max_tokens.max(300),
+                temperature: 0.3,
+                reasoning_effort: "default".to_string(),
+                enable_native_search: false,
+                timeout_ms: 45_000,
+            };
+            match llm::describe_image(&v_cfg, &jpeg, &question) {
+                Ok(description) => ToolExecResult::ok(
+                    json!({ "ok": true, "description": description }),
+                    false,
+                ),
+                Err(e) => {
+                    shared.push_event(Event::error("camera", &e));
+                    ToolExecResult::err(json!({ "ok": false, "error": e }))
                 }
             }
         }
-        "self.audio.play_url" => {
+        "audio_play_url" => {
             let url = pick_str(args, &["url", "play_url", "audio_url", "stream_url"]);
             if !is_valid_http_url(&url) {
                 return ToolExecResult::err(
@@ -1223,7 +1238,7 @@ pub fn execute_tool(
                 true,
             )
         }
-        "self.book.play" => {
+        "book_play" => {
             let book_cfg = { audio.lock().unwrap().cfg.book.clone() };
             if !book_cfg.ready() {
                 shared.push_event(Event::error("book", "尚未配置并启用家庭绘本馆服务"));
@@ -1278,7 +1293,7 @@ pub fn execute_tool(
                 }
             }
         }
-        "self.book.list" => {
+        "book_list" => {
             let book_cfg = { audio.lock().unwrap().cfg.book.clone() };
             if !book_cfg.ready() {
                 return ToolExecResult::err(
@@ -1299,7 +1314,7 @@ pub fn execute_tool(
                 Err(e) => ToolExecResult::err(json!({ "ok": false, "error": e })),
             }
         }
-        "self.music.control" => {
+        "music_control" => {
             let action = pick_str(args, &["action"]);
             let skill_payload = match action.as_str() {
                 "pause" => json!({ "intent": "musicPause", "silent": true }),
@@ -1327,7 +1342,7 @@ pub fn execute_tool(
             });
             ToolExecResult::ok(json!({ "ok": true, "action": action }), false)
         }
-        "self.alarm.set" => {
+        "alarm_create" => {
             let hour = args.get("hour").and_then(|x| x.as_i64()).unwrap_or(-1);
             let minute = args.get("minute").and_then(|x| x.as_i64()).unwrap_or(0);
             if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
@@ -1358,7 +1373,7 @@ pub fn execute_tool(
                 false,
             )
         }
-        "self.memory.save" => {
+        "memory_save" => {
             let content = pick_str(args, &["content", "memory", "text", "fact"]);
             let category = pick_str(args, &["category", "type"]);
             let dir = shared.files_dir();
@@ -1376,7 +1391,7 @@ pub fn execute_tool(
                 Err(e) => ToolExecResult::err(json!({ "ok": false, "error": e })),
             }
         }
-        "self.memory.delete" => {
+        "memory_delete" => {
             let key = pick_str(args, &["id", "keyword", "content", "query"]);
             let dir = shared.files_dir();
             match memory::delete(&dir, &key) {
@@ -1391,7 +1406,7 @@ pub fn execute_tool(
                 Err(e) => ToolExecResult::err(json!({ "ok": false, "error": e })),
             }
         }
-        "self.web.search" => {
+        "web_search" => {
             let query = pick_str(args, &["query", "q", "keyword"]);
             let count = args.get("count").and_then(|x| x.as_u64()).unwrap_or(5).clamp(1, 6) as usize;
             let llm_cfg = { audio.lock().unwrap().cfg.llm.clone() };
@@ -1426,48 +1441,74 @@ mod tests {
 
     fn test_ctx(cfg: Config) -> (Arc<Shared>, Arc<Mutex<AudioPath>>) {
         let shared = Arc::new(Shared::new());
-        let dir = std::env::temp_dir().join("xz-tools-test");
+        let dir = std::env::temp_dir().join("tangbao-tools-test");
         let audio = Arc::new(Mutex::new(AudioPath::new_for_test(cfg, dir)));
         (shared, audio)
     }
 
     #[test]
-    fn name_mapping_roundtrips_all_17_tools() {
-        assert_eq!(CANONICAL_TOOL_NAMES.len(), 20);
-        for &name in CANONICAL_TOOL_NAMES {
-            let oa = to_openai_tool_name(name);
-            assert!(!oa.contains('.'), "OpenAI tool name should not contain dot: {}", oa);
-            assert_eq!(normalize_tool_name(&oa), name);
-            assert_eq!(normalize_tool_name(name), name);
+    fn registry_names_are_flat_and_match_schemas() {
+        let expected = [
+            "device_status",
+            "speaker_set_volume",
+            "speaker_adjust_volume",
+            "screen_set_brightness",
+            "screen_adjust_brightness",
+            "screen_power",
+            "app_launch",
+            "app_close",
+            "music_play",
+            "music_search_playlists",
+            "music_play_playlist",
+            "music_control",
+            "audio_play_url",
+            "alarm_create",
+            "book_play",
+            "book_list",
+            "camera_describe",
+            "memory_save",
+            "memory_delete",
+            "web_search",
+        ];
+        assert_eq!(TOOL_DEFS.len(), expected.len());
+        for (def, name) in TOOL_DEFS.iter().zip(expected) {
+            assert_eq!(def.name, name);
+            assert!(!def.name.contains('.'));
+            let schema = (def.schema)();
+            assert_eq!(schema["type"], "object");
+            assert!(schema.get("properties").is_some());
+            assert!(!def.description.is_empty());
         }
     }
 
     #[test]
-    fn openai_schema_exposes_expected_tools() {
+    fn openai_schema_respects_mount_gates() {
         let mut cfg = Config::default();
-        cfg.xiaozhi.allow_photo = true;
+        cfg.camera.allow_photo = true;
         cfg.book.enabled = true;
         cfg.book.base_url = "http://127.0.0.1:3002".into();
         let (_shared, audio) = test_ctx(cfg);
-        // 小智 MCP 工具列表保持 17 项，不含直连专属的记忆与搜索工具
-        let mcp = mcp_tools_list(&audio);
-        assert_eq!(mcp.as_array().unwrap().len(), 17);
 
-        // 直连模式（默认 DeepSeek + 开启记忆与搜索）：17 + 2 记忆 + 1 搜索 = 20 项
         let tools = openai_tools_schema(&audio);
-        assert_eq!(tools.len(), 20);
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
-        assert!(names.contains(&"self_music_play"));
-        assert!(names.contains(&"self_camera_take_photo"));
-        assert!(names.contains(&"self_book_play"));
-        assert!(names.contains(&"self_memory_save"));
-        assert!(names.contains(&"self_memory_delete"));
-        assert!(names.contains(&"self_web_search"));
+        // 默认挂载：14 个基础工具 + 绘本 2 + 拍照 1 + 记忆 2 + 搜索 1
+        assert_eq!(tools.len(), 20, "names={:?}", names);
+        for name in [
+            "music_play",
+            "camera_describe",
+            "book_play",
+            "memory_save",
+            "memory_delete",
+            "web_search",
+        ] {
+            assert!(names.contains(&name), "missing {} in {:?}", name, names);
+        }
+        assert!(tools.iter().all(|t| t["type"] == "function"));
 
-        // 通义千问 auto 走原生搜索，不挂 self_web_search 工具
+        // 通义千问 auto 走原生搜索，不挂 web_search 工具
         {
             let mut a = audio.lock().unwrap();
             a.cfg.llm.provider = "qwen".into();
@@ -1475,19 +1516,42 @@ mod tests {
         }
         assert!(should_use_native_search(&audio.lock().unwrap().cfg.llm));
         assert!(!should_mount_search_tool(&audio.lock().unwrap().cfg.llm));
+        let names: Vec<String> = openai_tools_schema(&audio)
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(!names.iter().any(|n| n == "web_search"));
+
+        // 关闭摄像头/绘本/记忆后对应工具全部下线
+        {
+            let mut a = audio.lock().unwrap();
+            a.cfg.camera.allow_photo = false;
+            a.cfg.book.enabled = false;
+            a.cfg.llm.memory_enabled = false;
+            a.cfg.llm.web_search_enabled = false;
+        }
+        let names: Vec<String> = openai_tools_schema(&audio)
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(names.len(), 14, "names={:?}", names);
+        assert!(!names.iter().any(|n| n == "camera_describe"));
     }
 
     #[test]
     fn direct_tool_call_dispatches_device_and_alarm() {
         let (shared, audio) = test_ctx(Config::default());
-        let r1 = call_tool_for_direct(&shared, &audio, "self_audio_speaker_set_volume", r#"{"volume":70}"#, None);
+        let r1 = call_tool_for_direct(&shared, &audio, "speaker_set_volume", r#"{"volume":70}"#, None);
         assert!(!r1.is_error);
         assert!(r1.ends_conversation);
         assert_eq!(r1.content["volume"], 70);
 
-        let r2 = call_tool_for_direct(&shared, &audio, "self_alarm_set", r#"{"hour":7,"minute":30,"label":"起床"}"#, None);
+        let r2 = call_tool_for_direct(&shared, &audio, "alarm_create", r#"{"hour":7,"minute":30,"label":"起床"}"#, None);
         assert!(!r2.is_error);
         assert_eq!(r2.content["hour"], 7);
+
+        let bad = call_tool_for_direct(&shared, &audio, "no_such_tool", "{}", None);
+        assert!(bad.is_error);
     }
 
     #[test]
@@ -1524,7 +1588,7 @@ mod tests {
         });
 
         let mut cfg = Config::default();
-        cfg.xiaozhi.allow_photo = true;
+        cfg.camera.allow_photo = true;
         cfg.llm.endpoint = format!("http://{}/v1", addr);
         cfg.llm.model = "gpt-4o-mini".into();
         let (shared, audio) = test_ctx(cfg);
@@ -1532,7 +1596,7 @@ mod tests {
         let res = call_tool_for_direct(
             &shared,
             &audio,
-            "self_camera_take_photo",
+            "camera_describe",
             r#"{"question":"看到了什么","camera":0}"#,
             Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
         );

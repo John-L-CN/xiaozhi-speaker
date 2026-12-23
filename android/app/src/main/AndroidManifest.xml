@@ -55,7 +55,7 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
     <application
-        android:name=".XiaozhiApp"
+        android:name=".TangbaoApp"
         android:allowBackup="true"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
@@ -206,7 +206,7 @@
 
         <!-- 语音「关闭屏幕」：设备管理员仅申请 force-lock，用于 lockNow() 真正熄屏 -->
         <receiver
-            android:name=".service.XiaozhiDeviceAdmin"
+            android:name=".service.ScreenLockAdmin"
             android:exported="true"
             android:permission="android.permission.BIND_DEVICE_ADMIN">
             <meta-data

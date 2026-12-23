@@ -2,12 +2,12 @@
 //!
 //! 用法：
 //!   DOUBAO_LIVE_WAV=/path/to/16k-mono-pcm16.wav \
-//!     cargo test -p xiaozhi_core --test live_doubao -- --ignored --nocapture
+//!     cargo test -p tangbao_core --test live_doubao -- --ignored --nocapture
 //!
 //! 验证：匿名设备注册 / token → WebSocket(proto v2) → StartTask → StartSession
 //! → `format=pcm` 的 20 ms 音频帧 → FinishSession → SessionFinished → 文本。
 
-use xiaozhi_core::net::{doubao, wav};
+use tangbao_core::net::{doubao, wav};
 
 #[test]
 #[ignore]

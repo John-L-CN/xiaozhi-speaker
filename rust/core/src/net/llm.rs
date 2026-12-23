@@ -689,7 +689,7 @@ mod tests {
         LlmConfig {
             endpoint: "https://api.x.com/v1".to_string(),
             api_key: "sk-test".to_string(),
-            system_prompt: "你是小智".to_string(),
+            system_prompt: "你是糖包音箱".to_string(),
             ..Default::default()
         }
     }
@@ -752,7 +752,7 @@ mod tests {
         let msgs = v["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 5);
         assert_eq!(msgs[0]["role"], "system");
-        assert_eq!(msgs[0]["content"], "你是小智");
+        assert_eq!(msgs[0]["content"], "你是糖包音箱");
         assert_eq!(msgs[1]["role"], "user");
         assert_eq!(msgs[1]["content"], "今天天气");
         assert_eq!(msgs[2]["role"], "assistant");

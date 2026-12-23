@@ -1,7 +1,7 @@
--keep class com.xiaozhi.speaker.core.CoreBridge { *; }
--keep class com.xiaozhi.speaker.service.LxScriptEngine { *; }
+-keep class com.tangbao.speaker.core.CoreBridge { *; }
+-keep class com.tangbao.speaker.service.LxScriptEngine { *; }
 -keep class com.whl.quickjs.** { *; }
--keep class com.xiaozhi.speaker.update.UpdateFileProvider { *; }
+-keep class com.tangbao.speaker.update.UpdateFileProvider { *; }
 -keepclasseswithmembernames class * {
     @android.webkit.JavascriptInterface <methods>;
 }

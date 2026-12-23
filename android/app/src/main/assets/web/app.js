@@ -28,7 +28,7 @@
 
   const TAB_TITLES = {
     overview: "总览与遥控",
-    xiaozhi: "AI 对话服务",
+    ai: "AI 对话服务",
     wake: "唤醒与音频",
     dialog: "打断与对话",
     music: "音乐与技能",
@@ -117,12 +117,12 @@
 
   // ─── 主题 & 导航 ───
   function initWebTheme() {
-    const saved = localStorage.getItem("xz_web_theme") || "light";
+    const saved = localStorage.getItem("tangbao_web_theme") || "light";
     document.documentElement.setAttribute("data-theme", saved);
     $("#btn-theme-web").addEventListener("click", () => {
       const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
       document.documentElement.setAttribute("data-theme", next);
-      localStorage.setItem("xz_web_theme", next);
+      localStorage.setItem("tangbao_web_theme", next);
     });
   }
 
@@ -138,7 +138,7 @@
       loadAlbumPhotos().catch(() => {});
     } else if (tab === "wake") {
       loadTemplates().catch(() => {});
-    } else if (tab === "xiaozhi") {
+    } else if (tab === "ai") {
       if (typeof window.loadMemories === "function") window.loadMemories();
     }
     if (tab === "logs") {
@@ -287,7 +287,7 @@
     } else if (b.baseUrl) {
       el.textContent = "已保存地址（尚未启用语音开关），可点「测试连接」";
     } else {
-      el.textContent = "填好 ListenBook 地址即可让小智直接播放家庭绘本 MP3";
+      el.textContent = "填好 ListenBook 地址即可让糖包音箱直接播放家庭绘本 MP3";
     }
   }
 
@@ -468,7 +468,7 @@
     $("#side-model").textContent = dev.model || "Web 后台管理";
     $("#side-url").textContent = web.primaryUrl || "";
 
-    // 顶栏状态胶囊：小智云端已下线，显示本地服务是否在运行
+    // 顶栏状态胶囊：糖包音箱云端已下线，显示本地服务是否在运行
     const vs = svc.voiceState || "sleep";
     $("#pill-voice-text").textContent = VOICE_LABELS[vs] || vs;
     $("#pill-voice-dot").className = "dot " + (vs === "sleep" ? "ok" : "live");
@@ -487,7 +487,7 @@
         (state.cfg && getPath(state.cfg, "llm.provider", "deepseek_web")) || "deepseek_web"
       ] || "自定义大模型";
       $("#ov-xz-state").textContent = "直连 AI";
-      $("#ov-xz-sub").textContent = provName + " · 小智 AI 云端已下线";
+      $("#ov-xz-sub").textContent = provName + " · 端侧直连大模型";
     }
 
     $("#ov-vol-val").textContent = (vol.percent || 0) + "%" + (vol.muted ? "（静音）" : "");
@@ -527,7 +527,7 @@
       $("#ov-m-dur").textContent = durMs > 0 ? fmtMediaMs(durMs) : "--:--";
     }
 
-    // 小智 AI 官方云端已下线（相关 DOM 与操作已移除）
+    // 糖包音箱 AI 官方云端已下线（相关 DOM 与操作已移除）
 
     // 引擎状态
     $("#wake-engine-sub").textContent = eng.kwsReady
@@ -549,10 +549,10 @@
     const capBox = $("#ov-captions");
     const lines = [];
     (st.captions || []).forEach((c) => {
-      lines.push(`<div class="cap-item"><span class="cap-role ${esc(c.role)}">${c.role === "user" ? "我" : "小智"}</span><span>${esc(c.text)}</span></div>`);
+      lines.push(`<div class="cap-item"><span class="cap-role ${esc(c.role)}">${c.role === "user" ? "我" : "糖包音箱"}</span><span>${esc(c.text)}</span></div>`);
     });
     if (st.partialUser) lines.push(`<div class="cap-item"><span class="cap-role user">我…</span><span>${esc(st.partialUser)}</span></div>`);
-    if (st.partialReply) lines.push(`<div class="cap-item"><span class="cap-role assistant">小智…</span><span>${esc(st.partialReply)}</span></div>`);
+    if (st.partialReply) lines.push(`<div class="cap-item"><span class="cap-role assistant">糖包音箱…</span><span>${esc(st.partialReply)}</span></div>`);
     capBox.innerHTML = lines.length ? lines.join("") : '<div class="stat-sub">暂无对话记录</div>';
     capBox.scrollTop = capBox.scrollHeight;
 
@@ -777,8 +777,8 @@
         }
       });
     }
-    if ($("#btn-save-xiaozhi")) {
-      $("#btn-save-xiaozhi").addEventListener("click", () => saveSectionFields("xiaozhi"));
+    if ($("#btn-save-ai")) {
+      $("#btn-save-ai").addEventListener("click", () => saveSectionFields("ai"));
     }
 
     // 长期记忆列表加载、删除、清空
@@ -852,7 +852,7 @@
     }
     if ($("#btn-test-asr")) {
       $("#btn-test-asr").addEventListener("click", async () => {
-        await saveSectionFields("xiaozhi");
+        await saveSectionFields("ai");
         toast("正在测试 ASR 连通性…");
         api("/api/direct/test-asr", { method: "POST", json: {} })
           .then((r) => toast(r.reply || "ASR 连通正常"))
@@ -861,15 +861,15 @@
     }
     $("#btn-test-llm").addEventListener("click", async () => {
       ensureLlmEndpointPreset();
-      await saveSectionFields("xiaozhi");
+      await saveSectionFields("ai");
       toast("正在测试 LLM…");
       api("/api/direct/test-llm", { method: "POST" })
         .then((r) => toast("LLM 回复：" + (r.reply || "ok")))
         .catch((e) => toast(e.message));
     });
     $("#btn-test-tts").addEventListener("click", async () => {
-      await saveSectionFields("xiaozhi");
-      api("/api/direct/test-tts", { method: "POST", json: { text: "你好，我是小智，语音合成正常。" } })
+      await saveSectionFields("ai");
+      api("/api/direct/test-tts", { method: "POST", json: { text: "你好，我是糖包音箱，语音合成正常。" } })
         .then(() => toast("已发起测试播报"))
         .catch((e) => toast(e.message));
     });
@@ -1392,7 +1392,7 @@
   }
 
   async function saveSectionFields(tabPaneName) {
-    if (tabPaneName === "xiaozhi" && typeof window.ensureLlmEndpointPreset === "function") {
+    if (tabPaneName === "ai" && typeof window.ensureLlmEndpointPreset === "function") {
       window.ensureLlmEndpointPreset();
     }
     const pane = $(`.tab-pane[data-pane="${tabPaneName}"]`);
@@ -1828,7 +1828,7 @@
       }
       const blob = await resp.blob();
       const d = new Date();
-      const name = "xiaozhi-log-" + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate())
+      const name = "tangbao-log-" + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate())
         + "-" + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds())
         + "." + (format === "zip" ? "zip" : "txt");
       const url = URL.createObjectURL(blob);

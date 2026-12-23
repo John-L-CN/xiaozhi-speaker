@@ -190,7 +190,7 @@ fn to_json(year: &i32, y: &Year) -> serde_json::Value {
 impl Holidays {
     pub fn from_json_str(text: &str) -> Option<Holidays> {
         let (year, y) = parse_year(text)?;
-        let mut h = Holidays { years: HashMap::new(), dir: PathBuf::from("/tmp/xz-holidays") };
+        let mut h = Holidays { years: HashMap::new(), dir: PathBuf::from("/tmp/tangbao-holidays") };
         h.years.insert(year, y);
         Some(h)
     }
@@ -220,7 +220,7 @@ mod tests {
     }"#;
 
     fn holidays() -> Holidays {
-        let mut h = Holidays { years: HashMap::new(), dir: PathBuf::from("/tmp/xz-holiday-test") };
+        let mut h = Holidays { years: HashMap::new(), dir: PathBuf::from("/tmp/tangbao-holiday-test") };
         let (y, parsed) = from_json_text(SAMPLE).unwrap();
         h.years.insert(y, parsed);
         h
@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn no_data_falls_back_to_weekday() {
-        let h = Holidays { years: HashMap::new(), dir: PathBuf::from("/tmp/xz-holiday-test2") };
+        let h = Holidays { years: HashMap::new(), dir: PathBuf::from("/tmp/tangbao-holiday-test2") };
         assert!(h.is_workday(Date::new(2030, 5, 6))); // 周三
         assert!(!h.is_workday(Date::new(2030, 5, 5))); // 周日
         assert!(h.status_json().contains("\"stale\":true"));

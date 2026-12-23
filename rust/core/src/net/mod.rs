@@ -13,3 +13,4 @@ pub mod sse;
 pub mod tts;
 pub mod wav;
 pub mod weather;
+pub mod ws;

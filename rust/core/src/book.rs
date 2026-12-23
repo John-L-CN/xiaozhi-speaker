@@ -48,6 +48,7 @@ impl BookConfig {
         } else {
             vec![
                 ("Authorization", format!("Bearer {}", tok)),
+                // ListenBook 外部服务端约定的自定义鉴权头，保留该协议名。
                 ("X-MCP-Token", tok.to_string()),
             ]
         }

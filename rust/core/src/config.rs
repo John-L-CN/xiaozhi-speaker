@@ -1,4 +1,4 @@
-//! 配置模型：与 Java `SharedPreferences("xiaozhi")/config_json` 完全同构。
+//! 配置模型：与 Android `SharedPreferences("tangbao")/config_json` 完全同构。
 //! 字段语义见 docs/CONFIG.md。
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ pub struct Config {
     pub music: MusicConfig,
     pub book: BookConfig,
     pub skills: SkillsCfg,
-    pub xiaozhi: XiaozhiCfg,
+    pub camera: CameraCfg,
     /// Android 端自动更新开关（由 Java UpdateManager 读取；Rust 只负责保留字段）
     pub update: UpdateCfg,
     pub web: WebCfg,
@@ -43,22 +43,18 @@ pub struct WebCfg {
     pub show_hint: bool,
 }
 
-/// 小智 AI 云端（官方 OTA + WebSocket 协议）。
+/// 摄像头能力开关：直连多模态模型拍照时使用。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct XiaozhiCfg {
-    pub enabled: bool,
-    pub ota_url: String,
-    pub ws_url: String,
-    pub token: String,
-    pub device_mac: String,
-    pub client_id: String,
-    /// auto / manual / realtime（`listen_mode()` 决定实际下发行的值）
-    pub mode: String,
-    /// "local"（端侧 ASR 出文本后 detect）| "cloud"（上行 Opus 由云端识别）
-    pub asr_mode: String,
-    /// 是否允许小智调用本机相机拍照并把照片上传到视觉服务（默认关闭）
+pub struct CameraCfg {
+    /// 是否允许 AI 调用本机相机拍照并交给多模态模型理解（默认关闭）。
     pub allow_photo: bool,
+}
+
+impl Default for CameraCfg {
+    fn default() -> Self {
+        CameraCfg { allow_photo: false }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,6 +152,7 @@ pub struct DialogCfg {
 #[serde(default, rename_all = "camelCase")]
 pub struct AudioCfg {
     pub input_gain: f32,
+    #[serde(rename = "dynamicsOn")]
     pub auto_gain: bool,
     pub aec: bool,
     pub sample_rate: u32,
@@ -271,40 +268,6 @@ pub struct AlbumCfg {
     pub dim: f32,
 }
 
-impl XiaozhiCfg {
-    /// 实际发给服务端的 `listen` mode。
-    ///
-    /// 设备端始终自己跑 VAD 并在收尾时发 `listen stop`：`auto` 会让服务端用它的 VAD
-    /// 在用户句间停顿时提前出 STT（表现为「话还没说完、稍微一停顿助手就抢答」），
-    /// 所以 `auto`/空值统一按 `manual` 下发；显式 `realtime` 原样透传（需服务端支持）。
-    pub fn listen_mode(&self) -> &'static str {
-        if self.mode.trim() == "realtime" {
-            "realtime"
-        } else {
-            "manual"
-        }
-    }
-}
-
-impl Default for XiaozhiCfg {
-    fn default() -> Self {
-        XiaozhiCfg {
-            // 小智 AI 官方云端通道已下线，仅保留字段兼容旧配置的读取。
-            enabled: false,
-            ota_url: "https://api.tenclass.net/xiaozhi/ota/".into(),
-            ws_url: String::new(),
-            token: String::new(),
-            device_mac: String::new(),
-            client_id: String::new(),
-            // 默认 manual：本地 VAD 决定句尾，服务端不在停顿处抢先断句
-            mode: "manual".into(),
-            // 默认小智云端识别（上行 Opus）；端侧引擎负责内置 4 组唤醒词与自定义词
-            asr_mode: "cloud".into(),
-            allow_photo: false,
-        }
-    }
-}
-
 impl Default for SkillsCfg {
     fn default() -> Self {
         SkillsCfg {
@@ -346,7 +309,7 @@ impl Default for Config {
             music: MusicConfig::default(),
             book: BookConfig::default(),
             skills: SkillsCfg::default(),
-            xiaozhi: XiaozhiCfg::default(),
+            camera: CameraCfg::default(),
             update: UpdateCfg::default(),
             web: WebCfg::default(),
         }
@@ -590,6 +553,7 @@ mod tests {
         assert!(c2.web.pin.is_empty());
         assert!(c2.web.show_hint);
         assert!(c2.update.enabled);
+        assert!(!c2.camera.allow_photo);
     }
 
     #[test]
@@ -616,20 +580,6 @@ mod tests {
         // 老配置没有这两个字段时不能被清成 0
         c.apply_json(r#"{"wake":{"enabled":false}}"#);
         assert!((c.wake.kws_threshold - 0.12).abs() < 1e-6);
-    }
-
-    #[test]
-    fn xiaozhi_listen_mode_is_manual() {
-        let mut x = XiaozhiCfg::default();
-        assert_eq!(x.mode, "manual");
-        assert_eq!(x.listen_mode(), "manual");
-        // 老配置里仍是 auto：实际下发强制 manual，避免服务端 VAD 抢答
-        x.mode = "auto".into();
-        assert_eq!(x.listen_mode(), "manual");
-        x.mode = String::new();
-        assert_eq!(x.listen_mode(), "manual");
-        x.mode = "realtime".into();
-        assert_eq!(x.listen_mode(), "realtime");
     }
 
     #[test]
@@ -722,7 +672,7 @@ mod tests {
         assert_eq!(c.llm.model, "deepseek-web");
         assert_eq!(c.llm.reasoning_effort, "none");
         assert_eq!(c.tts.engine, "doubao");
-        assert!(!c.xiaozhi.enabled);
+        assert!(!c.camera.allow_photo);
         assert!(c.llm.memory_enabled);
         assert!(c.llm.web_search_enabled);
         assert_eq!(c.llm.web_search_mode, "auto");
@@ -735,7 +685,7 @@ mod tests {
 
         c.apply_json(
             r#"{
-                "xiaozhi":{"enabled":false},
+                "camera":{"allowPhoto":true},
                 "asr":{"provider":"doubao"},
                 "llm":{
                     "provider":"tokenrhythm",
@@ -750,7 +700,7 @@ mod tests {
                 }
             }"#,
         );
-        assert!(!c.xiaozhi.enabled);
+        assert!(c.camera.allow_photo);
         assert!(c.cloud_ready());
         assert_eq!(c.llm.provider, "tokenrhythm");
         assert_eq!(c.llm.vision_model, "gpt-4o");

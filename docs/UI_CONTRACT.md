@@ -1,6 +1,6 @@
 # 糖包音箱 · Java 层契约（唯一真相）
 
-包名 `com.xiaozhi.speaker`，**纯 Android framework，零第三方依赖**，minSdk 19 / targetSdk 34。
+包名 `com.tangbao.speaker`，**纯 Android framework，零第三方依赖**，minSdk 19 / targetSdk 34。
 所有 UI 用代码构建（不用 layout XML，除 `activity_home.xml` 允许），视觉令牌只允许来自 `ui.kit.Theme`。
 
 ## 0. 文件归属（严禁跨文件写）
@@ -47,7 +47,7 @@
 
 ```json
 {"type":"state","state":"sleep|waked|listening|thinking|speaking|followup","since_ms":123}
-{"type":"wake","word":"小智小智","score":0.71}
+{"type":"wake","word":"糖包糖包","score":0.71}
 {"type":"asr_partial","text":"今天"}
 {"type":"asr_final","text":"今天天气怎么样"}
 {"type":"reply_delta","text":"北京"}
@@ -55,7 +55,7 @@
 {"type":"speak_start","engine":"cloud|system","sample_rate":24000,"text":"北京今天晴…","rate":0.5}
 {"type":"speak_end","interrupted":false}
 {"type":"barge_in","mode":"keyword|any","score":0.66}
-{"type":"enroll","stage":"start|sampling|ok|fail","ok":true,"msg":"请说 小智小智"}
+{"type":"enroll","stage":"start|sampling|ok|fail","ok":true,"msg":"请说 糖包糖包"}
 {"type":"weather","city":"北京","temp":12.0,"code":1,"high":22.0,"low":12.0,"desc":"大部晴朗"}
 {"type":"error","code":"asr","msg":"网络连接失败"}
 {"type":"log","level":"info","msg":"..."}
@@ -67,11 +67,11 @@
 ## 3. Rust 同步命令（`CoreBridge.request(json) -> json`）
 
 ```json
-{"cmd":"enroll_start","name":"小智小智"}   -> {"ok":true}
+{"cmd":"enroll_start","name":"糖包糖包"}   -> {"ok":true}
 {"cmd":"enroll_stop"}                      -> {"ok":true,"saved":true}
 {"cmd":"enroll_cancel"}                    -> {"ok":true}
-{"cmd":"templates"}                        -> {"ok":true,"words":["小智小智"],"ready":true}
-{"cmd":"delete_template","name":"小智小智"} -> {"ok":true}
+{"cmd":"templates"}                        -> {"ok":true,"words":["糖包糖包"],"ready":true}
+{"cmd":"delete_template","name":"糖包糖包"} -> {"ok":true}
 {"cmd":"alarm_next","alarm":{...},"nowMs":123,"weekday":1} -> {"ok":true,"nextAtMs":123}
 {"cmd":"weather_refresh"}                  -> {"ok":true}
 {"cmd":"stop_speak"}                       -> {"ok":true}
@@ -107,9 +107,9 @@ public final class Prefs {
 
 ```java
 public class SpeakerService extends Service {
-    public static final String ACTION_EVENT = "com.xiaozhi.speaker.EVENT";     // extras: "type","json"
-    public static final String ACTION_STATE = "com.xiaozhi.speaker.STATE";     // extras: "state"
-    public static final String ACTION_DIAG  = "com.xiaozhi.speaker.DIAG";      // extras: "json"
+    public static final String ACTION_EVENT = "com.tangbao.speaker.EVENT";     // extras: "type","json"
+    public static final String ACTION_STATE = "com.tangbao.speaker.STATE";     // extras: "state"
+    public static final String ACTION_DIAG  = "com.tangbao.speaker.DIAG";      // extras: "json"
     public static void start(Context c);      // 若已开则忽略；内部 startForeground
     public static void stop(Context c);
     public static boolean isRunning();
@@ -119,7 +119,7 @@ public class SpeakerService extends Service {
 要求：
 - 前台通知（26+ 建 channel），文案「糖包音箱 · 正在聆听」，带「停止」action。
 - AudioRecord：待机优先 `VOICE_RECOGNITION`（远场增益/降噪），失败回退 `MIC`；播放/对话会话优先 `VOICE_COMMUNICATION`（HAL AEC/NS）并切 `MODE_IN_COMMUNICATION`，16k/单声道/16bit；buffer 320 采样（20ms）。
-- 采集线程：增益 → 先喂 `LocalKws`（聆听态也不静音，保证唤醒词打断流连续）→ `CoreBridge.pushPcm` → 小智上行；非 `VOICE_COMMUNICATION` 链路且 `AcousticEchoCanceler` 成功 `setEnabled(true)` 时 attach。链路打开后向核心上报实际 `aec` 状态。
+- 采集线程：手动增益（仅关闭自动增益时）→ `CoreBridge.processAndPushPcm`（Rust 原地动态增益并送入 VAD/回声门/录音，同时写回 Java 帧）→ `LocalKws.feedAndDispatch` 吃同一帧处理结果；非 `VOICE_COMMUNICATION` 链路且 `AcousticEchoCanceler` 成功 `setEnabled(true)` 时 attach。链路打开后向核心上报实际 `aec` 状态。
 - 播放线程：`speak_start(engine=cloud)` 后每 20ms 拉 PCM 写 AudioTrack（STREAM_MUSIC，采样率来自事件）；`speak_end` 或 `stop_speak` 时 flush 并停。
 - 系统 TTS：`TextToSpeech` 初始化一次，`speak_start(engine=system)` 时播报；`QUEUE_FLUSH`。
 - 全部 Rust 事件转发成 `ACTION_EVENT` 广播；`state` 事件额外发 `ACTION_STATE`。
@@ -222,7 +222,7 @@ public final class Perms {
 ASR / LLM / TTS 三段：endpoint、apiKey（密码输入框）、model、语言/音色/语速；「测试连接」按钮：
 - ASR：`{"cmd":"diag"}` + 提示需实际说话；
 - LLM：直接 `request({"cmd":"test_llm"})`（Rust 侧发一句 "你好" 并返回前 40 字）；
-- TTS：`{"cmd":"test_tts","text":"你好，我是小智"}`。
+- TTS：`{"cmd":"test_tts","text":"你好，我是糖包音箱"}`。
 底部「保存并应用」→ `Prefs.patch`。
 
 ### AboutActivity（E）

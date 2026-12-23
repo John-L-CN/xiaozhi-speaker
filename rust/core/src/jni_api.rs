@@ -1,4 +1,4 @@
-//! JNI 出口。函数名必须与 Java `com.xiaozhi.speaker.core.CoreBridge` 严格对应。
+//! JNI 出口。函数名必须与 Java `com.tangbao.speaker.core.CoreBridge` 严格对应。
 
 use base64::Engine as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -147,7 +147,7 @@ fn jni_capture_photo(camera_index: i32) -> Result<Vec<u8>, String> {
 
     let call_res = env.call_method(
         bridge.as_obj(),
-        "xiaozhiCapturePhoto",
+        "captureCameraPhoto",
         "(I)Ljava/lang/String;",
         &[JValue::Int(camera_index)],
     );
@@ -202,7 +202,7 @@ fn jstr(env: &mut JNIEnv, s: String) -> jstring {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeInit(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeInit(
     mut env: JNIEnv,
     // 注意：CoreBridge 的 native 方法全是**实例方法**，所以 JNI 的第二个参数是
     // `this`（jobject），不是 jclass。1.9.0 误把它当 jclass 去 GetStaticFieldID，
@@ -223,7 +223,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeInit(
         }
     }
     crate::music::set_script_resolver(jni_resolve_lx_script);
-    crate::xiaozhi::photo::set_photo_capture(jni_capture_photo);
+    crate::camera::set_photo_capture(jni_capture_photo);
     let dir: String = env.get_string(&files_dir).map(|s| s.into()).unwrap_or_default();
     let json: String = env.get_string(&config_json).map(|s| s.into()).unwrap_or_default();
     let cfg = Config::from_json(&json);
@@ -234,7 +234,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeInit(
     match guard.as_mut() {
         Some(e) => e.set_config(cfg),
         None => {
-            let path = if dir.is_empty() { PathBuf::from("/tmp/xiaozhi") } else { PathBuf::from(dir) };
+            let path = if dir.is_empty() { PathBuf::from("/tmp/tangbao") } else { PathBuf::from(dir) };
             *guard = Some(Engine::new(cfg, path));
         }
     }
@@ -242,7 +242,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeInit(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeStart(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeStart(
     _env: JNIEnv,
     _this: JObject,
 ) -> jboolean {
@@ -253,7 +253,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeStart(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeStop(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeStop(
     _env: JNIEnv,
     _this: JObject,
 ) {
@@ -261,7 +261,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeStop(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativePushPcm(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativePushPcm(
     env: JNIEnv,
     _this: JObject,
     buf: JShortArray,
@@ -279,8 +279,55 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativePushPcm(
     let _ = guard(None, || with_engine(|e| e.push_pcm_pregained(&tmp)));
 }
 
+/// 单次 JNI 完成：动态增益原地处理 → 写回 Java 数组 → 送入 VAD/录音流水线。
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeSetConfig(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeProcessAndPushPcm(
+    env: JNIEnv,
+    _this: JObject,
+    buf: JShortArray,
+    len: jint,
+) {
+    let n = len.max(0) as usize;
+    if n == 0 {
+        return;
+    }
+    let cap = env.get_array_length(&buf).unwrap_or(0) as usize;
+    let n = n.min(cap);
+    if n == 0 {
+        return;
+    }
+    let mut tmp = vec![0i16; n];
+    if env.get_short_array_region(&buf, 0, &mut tmp).is_err() {
+        return;
+    }
+    let processed = guard(false, || {
+        with_engine(|e| {
+            e.process_and_push_mic(&mut tmp);
+            true
+        })
+        .unwrap_or(false)
+    });
+    if processed {
+        let _ = env.set_short_array_region(&buf, 0, &tmp);
+    }
+}
+
+/// Java 同步动态增益状态：dynamicsOn / frozen / resetGain。
+#[no_mangle]
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeSetMicGainState(
+    _env: JNIEnv,
+    _this: JObject,
+    auto_gain_on: jboolean,
+    frozen: jboolean,
+    reset_gain: jboolean,
+) {
+    let _ = with_engine(|e| {
+        e.set_mic_gain_state(auto_gain_on != 0, frozen != 0, reset_gain != 0)
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeSetConfig(
     mut env: JNIEnv,
     _this: JObject,
     json: JString,
@@ -294,7 +341,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeSetConfig(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeRequest(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeRequest(
     mut env: JNIEnv,
     _this: JObject,
     cmd: JString,
@@ -313,7 +360,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeRequest(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativePollEvent(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativePollEvent(
     mut env: JNIEnv,
     _this: JObject,
 ) -> jstring {
@@ -325,7 +372,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativePollEvent(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTtsPcmRead(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeTtsPcmRead(
     env: JNIEnv,
     _this: JObject,
     dst: JByteArray,
@@ -349,7 +396,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTtsPcmRead
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTtsPcmAvailable(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeTtsPcmAvailable(
     _env: JNIEnv,
     _this: JObject,
 ) -> jint {
@@ -357,7 +404,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTtsPcmAvai
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTtsPcmClear(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeTtsPcmClear(
     _env: JNIEnv,
     _this: JObject,
 ) {
@@ -366,7 +413,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTtsPcmClea
 
 /// 端侧 ASR：Java 把这一轮录音取走（16k 单声道 i16），返回采样数。
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTakeUtterance(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeTakeUtterance(
     env: JNIEnv,
     _this: JObject,
     dst: JShortArray,
@@ -385,67 +432,7 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTakeUttera
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTtsOpusNext(
-    env: JNIEnv,
-    _this: JObject,
-    dst: JByteArray,
-) -> jint {
-    let cap = env.get_array_length(&dst).unwrap_or(0) as usize;
-    if cap == 0 {
-        return 0;
-    }
-    let mut tmp = vec![0u8; cap];
-    let n = with_engine(|e| e.tts_opus_next(&mut tmp)).unwrap_or(0);
-    if n == 0 {
-        return 0;
-    }
-    let signed: Vec<i8> = tmp[..n].iter().map(|b| *b as i8).collect();
-    let _ = env.set_byte_array_region(&dst, 0, &signed);
-    n as jint
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTtsOpusAvailable(
-    _env: JNIEnv,
-    _this: JObject,
-) -> jint {
-    with_engine(|e| e.tts_opus_available()).unwrap_or(0) as jint
-}
-
-/// Java 把 60ms 麦克风音频编码成 Opus 后塞进来，由核心转发到小智。
-#[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativePushMicOpus(
-    env: JNIEnv,
-    _this: JObject,
-    src: JByteArray,
-    len: jint,
-) {
-    let n = len.max(0) as usize;
-    if n == 0 {
-        return;
-    }
-    let cap = env.get_array_length(&src).unwrap_or(0) as usize;
-    let n = n.min(cap);
-    let mut tmp = vec![0i8; n];
-    if env.get_byte_array_region(&src, 0, &mut tmp).is_err() {
-        return;
-    }
-    let bytes: Vec<u8> = tmp.iter().map(|b| *b as u8).collect();
-    let _ = with_engine(|e| e.push_mic_opus(&bytes));
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeXzStatus(
-    mut env: JNIEnv,
-    _this: JObject,
-) -> jstring {
-    let out = with_engine(|e| e.request("{\"cmd\":\"xz_status\"}"))
-        .unwrap_or_else(|| "{\"ok\":false}".to_string());
-    jstr(&mut env, out)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeNotifyPlayback(
+pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeNotifyPlayback(
     _env: JNIEnv,
     _this: JObject,
     playing: jboolean,
