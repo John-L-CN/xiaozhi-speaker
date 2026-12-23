@@ -9,6 +9,7 @@ import android.view.WindowManager;
 
 import com.tangbao.speaker.data.Prefs;
 import com.tangbao.speaker.service.DeviceControl;
+import com.tangbao.speaker.ui.kit.AppDialog;
 import com.tangbao.speaker.ui.kit.IOSSlider;
 import com.tangbao.speaker.ui.kit.IOSSwitch;
 import com.tangbao.speaker.ui.kit.IconDraw;
@@ -256,12 +257,12 @@ public class DisplaySettingsActivity extends Activity {
             @Override
             public void run() {
                 if (DeviceControl.isAdminActive(DisplaySettingsActivity.this)) {
-                    new android.app.AlertDialog.Builder(DisplaySettingsActivity.this)
-                            .setTitle("设备管理员权限")
-                            .setMessage("已开启，可以对糖包音箱说「关闭屏幕」立即真实熄屏。要关闭该权限吗？")
-                            .setNegativeButton("关闭权限", new android.content.DialogInterface.OnClickListener() {
+                    AppDialog.confirm(DisplaySettingsActivity.this, "设备管理员权限",
+                            "已开启，可以对糖包音箱说「关闭屏幕」立即真实熄屏。要关闭该权限吗？",
+                            "保留", null,
+                            "关闭权限", new Runnable() {
                                 @Override
-                                public void onClick(android.content.DialogInterface d, int w) {
+                                public void run() {
                                     try {
                                         android.app.admin.DevicePolicyManager dpm =
                                                 (android.app.admin.DevicePolicyManager) getSystemService(
@@ -274,9 +275,7 @@ public class DisplaySettingsActivity extends Activity {
                                     }
                                     refreshAdminRow();
                                 }
-                            })
-                            .setPositiveButton("保留", null)
-                            .show();
+                            });
                 } else {
                     if (!DeviceControl.requestAdmin(DisplaySettingsActivity.this)) {
                         Toast2.show(DisplaySettingsActivity.this, "无法打开设备管理员授权页");

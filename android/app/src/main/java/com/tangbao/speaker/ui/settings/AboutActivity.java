@@ -7,10 +7,12 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputType;
 import android.widget.TextView;
 
 import com.tangbao.speaker.core.CoreBridge;
 import com.tangbao.speaker.data.Prefs;
+import com.tangbao.speaker.ui.kit.AppDialog;
 import com.tangbao.speaker.ui.kit.IconDraw;
 import com.tangbao.speaker.ui.kit.IOSSwitch;
 import com.tangbao.speaker.ui.kit.SettingsPage;
@@ -114,22 +116,14 @@ public class AboutActivity extends Activity {
 
     /** 旧版自由输入（保留给键盘环境）。 */
     private void showTextCommand() {
-        final android.widget.EditText input = new android.widget.EditText(this);
-        input.setHint("例如：倒计时十分钟");
-        input.setTextColor(Theme.TEXT);
-        input.setHintTextColor(Theme.TEXT_FAINT);
-        input.setSingleLine(true);
-        int pad = Ui.dp(18);
-        input.setPadding(pad, pad, pad, pad);
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("文字指令")
-                .setView(input)
-                .setPositiveButton("发送", new android.content.DialogInterface.OnClickListener() {
+        AppDialog.input(this, "文字指令", null, "例如：倒计时十分钟",
+                InputType.TYPE_CLASS_TEXT, 0, false, "发送",
+                new AppDialog.OnSubmit() {
                     @Override
-                    public void onClick(android.content.DialogInterface d, int w) {
-                        final String text = input.getText().toString().trim();
+                    public boolean onSubmit(String raw) {
+                        final String text = raw.trim();
                         if (text.isEmpty()) {
-                            return;
+                            return false;
                         }
                         bg.execute(new Runnable() {
                             @Override
@@ -150,10 +144,9 @@ public class AboutActivity extends Activity {
                                 }
                             }
                         });
+                        return true;
                     }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                });
     }
 
     @Override

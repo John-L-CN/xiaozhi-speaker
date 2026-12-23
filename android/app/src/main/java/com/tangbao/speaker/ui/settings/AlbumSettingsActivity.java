@@ -1,10 +1,8 @@
 package com.tangbao.speaker.ui.settings;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.Context;
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -23,7 +21,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -32,6 +29,7 @@ import android.widget.TextView;
 
 import com.tangbao.speaker.data.PhotoStore;
 import com.tangbao.speaker.data.Prefs;
+import com.tangbao.speaker.ui.kit.AppDialog;
 import com.tangbao.speaker.ui.kit.IOSSlider;
 import com.tangbao.speaker.ui.kit.IOSSwitch;
 import com.tangbao.speaker.ui.kit.IconDraw;
@@ -295,72 +293,62 @@ public class AlbumSettingsActivity extends Activity {
     private void showChoiceDialog(String title, final String[] codes, final String[] labels,
                                   String curCode, final Runnable onPicked, final String prefField) {
         int curIdx = indexOf(codes, curCode);
-        new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setSingleChoiceItems(labels, curIdx, new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        String code = codes[which];
-                        try {
-                            JSONObject alb = new JSONObject().put(prefField, code);
-                            if ("motion".equals(prefField)) {
-                                alb.put("kenBurns", !"none".equals(code));
-                            }
-                            Prefs.patch(AlbumSettingsActivity.this, new JSONObject().put("album", alb));
-                        } catch (Throwable ignored) {
-                        }
-                        if (onPicked != null) {
-                            onPicked.run();
-                        }
-                        dialog.dismiss();
+        AppDialog.pick(this, title, labels, curIdx, new AppDialog.OnPick() {
+            @Override
+            public void onPick(int which) {
+                if (which < 0 || which >= codes.length) {
+                    return;
+                }
+                String code = codes[which];
+                try {
+                    JSONObject alb = new JSONObject().put(prefField, code);
+                    if ("motion".equals(prefField)) {
+                        alb.put("kenBurns", !"none".equals(code));
                     }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                    Prefs.patch(AlbumSettingsActivity.this, new JSONObject().put("album", alb));
+                } catch (Throwable ignored) {
+                }
+                if (onPicked != null) {
+                    onPicked.run();
+                }
+            }
+        });
     }
 
     private void showQuickSourceMenu() {
         final String[] opts = {"系统相册选择（文件夹，支持 SD 卡）", "选择单个文件（HTML / 视频 / 图片）",
                 "输入网络网页或视频链接", "恢复默认动态壁纸"};
-        new AlertDialog.Builder(this)
-                .setTitle("更换背景壁纸来源")
-                .setItems(opts, new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        if (which == 0) {
-                            openSystemFolderPicker();
-                        } else if (which == 1) {
-                            openSingleFilePicker();
-                        } else if (which == 2) {
-                            showUrlDialog();
-                        } else {
-                            Prefs.patch(AlbumSettingsActivity.this,
-                                    "{\"album\":{\"enabled\":true,\"mode\":\"video\",\"videoSource\":\"builtin://default_loop\",\"folder\":\"\"}}");
-                            refreshLabels();
-                            loadPreview();
-                            Toast2.show(AlbumSettingsActivity.this, "已恢复默认动态壁纸");
-                        }
-                    }
-                })
-                .setNegativeButton("关闭", null)
-                .show();
+        AppDialog.pick(this, "更换背景壁纸来源", opts, -1, new AppDialog.OnPick() {
+            @Override
+            public void onPick(int which) {
+                if (which == 0) {
+                    openSystemFolderPicker();
+                } else if (which == 1) {
+                    openSingleFilePicker();
+                } else if (which == 2) {
+                    showUrlDialog();
+                } else {
+                    Prefs.patch(AlbumSettingsActivity.this,
+                            "{\"album\":{\"enabled\":true,\"mode\":\"video\",\"videoSource\":\"builtin://default_loop\",\"folder\":\"\"}}");
+                    refreshLabels();
+                    loadPreview();
+                    Toast2.show(AlbumSettingsActivity.this, "已恢复默认动态壁纸");
+                }
+            }
+        });
     }
 
     private void showUrlDialog() {
-        final EditText et = new EditText(this);
-        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        et.setSingleLine(true);
-        et.setHint("https://...（支持网页地址或 .mp4 视频直链）");
-        new AlertDialog.Builder(this)
-                .setTitle("设置网络网页 / 视频地址")
-                .setView(et)
-                .setPositiveButton("应用", new DialogInterface.OnClickListener() {
+        AppDialog.input(this, "设置网络网页 / 视频地址", null,
+                "https://...（支持网页地址或 .mp4 视频直链）",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI,
+                0, false, "应用", new AppDialog.OnSubmit() {
                     @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        String val = et.getText() == null ? "" : et.getText().toString().trim();
+                    public boolean onSubmit(String raw) {
+                        final String val = raw.trim();
                         if (!Prefs.isValidHttpUrl(val)) {
                             Toast2.show(AlbumSettingsActivity.this, "请输入完整的 http:// 或 https:// 地址");
-                            return;
+                            return false;
                         }
                         int kind = PhotoStore.classify(val, null);
                         String mode = (kind == PhotoStore.KIND_VIDEO) ? "video" : "html";
@@ -379,10 +367,9 @@ public class AlbumSettingsActivity extends Activity {
                             Toast2.show(AlbumSettingsActivity.this, "已应用在线背景");
                         } catch (Throwable ignored) {
                         }
+                        return true;
                     }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                });
     }
 
     private void openSystemFolderPicker() {

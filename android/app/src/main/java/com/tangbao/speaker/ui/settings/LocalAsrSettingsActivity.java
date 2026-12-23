@@ -15,6 +15,7 @@ import android.widget.TextView;
 
 import com.tangbao.speaker.service.AsrModelManager;
 import com.tangbao.speaker.service.LocalAsr;
+import com.tangbao.speaker.ui.kit.AppDialog;
 import com.tangbao.speaker.ui.kit.IconDraw;
 import com.tangbao.speaker.ui.kit.SettingsPage;
 import com.tangbao.speaker.ui.kit.SettingsRow;
@@ -355,34 +356,17 @@ public class LocalAsrSettingsActivity extends Activity {
             Toast2.show(this, "还没有下载过模型");
             return;
         }
-        try {
-            android.app.AlertDialog d = new android.app.AlertDialog.Builder(this)
-                    .setTitle("删除端侧模型？")
-                    .setMessage("将释放约 " + AsrModelManager.sizeText(bytes)
-                            + "，之后端侧识别不可用，语音识别将使用设置里选择的豆包输入法或自定义 ASR。")
-                    .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
-                        @Override
-                        public void onClick(android.content.DialogInterface dialog, int which) {
-                            mgr.deleteAll();
-                            Toast2.show(LocalAsrSettingsActivity.this, "模型已删除");
-                            refresh();
-                        }
-                    })
-                    .setNegativeButton("取消", null)
-                    .create();
-            d.show();
-            if (d.getButton(android.app.AlertDialog.BUTTON_POSITIVE) != null) {
-                d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setTextColor(Theme.RED);
-            }
-            if (d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE) != null) {
-                d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).setTextColor(Theme.TEXT_DIM);
-            }
-        } catch (Throwable t) {
-            // 极旧 ROM 的 Dialog 主题问题：退化成直接删
-            Logs.w(TAG, "dialog failed, delete directly", t);
-            mgr.deleteAll();
-            refresh();
-        }
+        AppDialog.confirmDanger(this, "删除端侧模型？",
+                "将释放约 " + AsrModelManager.sizeText(bytes)
+                        + "，之后端侧识别不可用，语音识别将使用设置里选择的豆包输入法或自定义 ASR。",
+                "删除", new Runnable() {
+                    @Override
+                    public void run() {
+                        mgr.deleteAll();
+                        Toast2.show(LocalAsrSettingsActivity.this, "模型已删除");
+                        refresh();
+                    }
+                });
     }
 
     /** 细进度条（自绘，跟随主题色；不用 framework ProgressBar，深浅色一致）。 */

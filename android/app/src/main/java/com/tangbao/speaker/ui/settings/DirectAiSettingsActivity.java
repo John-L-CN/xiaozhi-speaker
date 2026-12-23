@@ -2,7 +2,7 @@ package com.tangbao.speaker.ui.settings;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.DialogInterface;
@@ -32,6 +32,7 @@ import android.widget.TextView;
 import com.tangbao.speaker.core.CoreBridge;
 import com.tangbao.speaker.data.Prefs;
 import com.tangbao.speaker.service.SpeakerService;
+import com.tangbao.speaker.ui.kit.AppDialog;
 import com.tangbao.speaker.ui.kit.IOSSlider;
 import com.tangbao.speaker.ui.kit.IOSSwitch;
 import com.tangbao.speaker.ui.kit.IconDraw;
@@ -171,7 +172,7 @@ public class DirectAiSettingsActivity extends Activity {
     private View searchCustomBox;
 
     // 扫码弹窗
-    private AlertDialog qrDialog;
+    private Dialog qrDialog;
     private ImageView qrImageView;
     private TextView qrStatusText;
     private String activeQrToken = "";
@@ -771,22 +772,20 @@ public class DirectAiSettingsActivity extends Activity {
                     @Override
                     public void run() {
                         if (contents.isEmpty()) {
-                            new AlertDialog.Builder(DirectAiSettingsActivity.this)
-                                    .setTitle("音箱记住的内容")
-                                    .setMessage("目前还没有长期记忆。平时聊天时可以直接说“记住我喜欢喝拿铁”，音箱会自动记下来。")
-                                    .setPositiveButton("知道了", null)
-                                    .show();
+                            AppDialog.message(DirectAiSettingsActivity.this, "音箱记住的内容",
+                                    "目前还没有长期记忆。平时聊天时可以直接说“记住我喜欢喝拿铁”，音箱会自动记下来。",
+                                    "知道了", null);
                             return;
                         }
-                        String[] display = new String[contents.size()];
+                        final List<String> display = new ArrayList<>();
                         for (int i = 0; i < contents.size(); i++) {
-                            display[i] = (i + 1) + ". " + contents.get(i) + "（点按删除）";
+                            display.add((i + 1) + ". " + contents.get(i) + "（点按删除）");
                         }
-                        new AlertDialog.Builder(DirectAiSettingsActivity.this)
-                                .setTitle("音箱记住的内容（共 " + contents.size() + " 条）")
-                                .setItems(display, new DialogInterface.OnClickListener() {
+                        AppDialog.pick(DirectAiSettingsActivity.this,
+                                "音箱记住的内容（共 " + contents.size() + " 条）",
+                                display, -1, new AppDialog.OnPick() {
                                     @Override
-                                    public void onClick(DialogInterface dialog, int which) {
+                                    public void onPick(int which) {
                                         final String targetId = ids.get(which);
                                         bg.execute(new Runnable() {
                                             @Override
@@ -808,10 +807,9 @@ public class DirectAiSettingsActivity extends Activity {
                                             }
                                         });
                                     }
-                                })
-                                .setNeutralButton("清空全部", new DialogInterface.OnClickListener() {
+                                }, "清空全部", new Runnable() {
                                     @Override
-                                    public void onClick(DialogInterface dialog, int which) {
+                                    public void run() {
                                         bg.execute(new Runnable() {
                                             @Override
                                             public void run() {
@@ -826,9 +824,7 @@ public class DirectAiSettingsActivity extends Activity {
                                             }
                                         });
                                     }
-                                })
-                                .setNegativeButton("关闭", null)
-                                .show();
+                                });
                     }
                 });
             }
@@ -871,7 +867,6 @@ public class DirectAiSettingsActivity extends Activity {
         stopQrPolling();
         LinearLayout root = Ui.column(this);
         root.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.setPadding(Ui.dp(20), Ui.dp(16), Ui.dp(20), Ui.dp(10));
 
         qrImageView = new ImageView(this);
         qrImageView.setBackgroundColor(Color.WHITE);
@@ -886,12 +881,11 @@ public class DirectAiSettingsActivity extends Activity {
         tp.topMargin = Ui.dp(12);
         root.addView(qrStatusText, tp);
 
-        qrDialog = new AlertDialog.Builder(this)
-                .setTitle("手机扫码登录豆包")
-                .setView(root)
-                .setNeutralButton("刷新二维码", new DialogInterface.OnClickListener() {
+        qrDialog = AppDialog.panel(this, "手机扫码登录豆包", root,
+                "关闭", null,
+                "刷新二维码", new Runnable() {
                     @Override
-                    public void onClick(DialogInterface dialog, int which) {
+                    public void run() {
                         ui.post(new Runnable() {
                             @Override
                             public void run() {
@@ -899,16 +893,15 @@ public class DirectAiSettingsActivity extends Activity {
                             }
                         });
                     }
-                })
-                .setNegativeButton("关闭", null)
-                .create();
-        qrDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            @Override
-            public void onDismiss(DialogInterface dialog) {
-                stopQrPolling();
-            }
-        });
-        qrDialog.show();
+                });
+        if (qrDialog != null) {
+            qrDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                @Override
+                public void onDismiss(DialogInterface dialog) {
+                    stopQrPolling();
+                }
+            });
+        }
 
         sendCmdAsync("{\"cmd\":\"doubao_tts_qr_start\"}");
     }
@@ -939,25 +932,17 @@ public class DirectAiSettingsActivity extends Activity {
     }
 
     private void openCookieInputDialog() {
-        final EditText input = new EditText(this);
-        input.setHint("粘贴豆包网页版 Cookie（含 sessionid 或 sid_tt）");
-        input.setMinLines(4);
-        input.setMaxLines(8);
-        input.setGravity(Gravity.TOP | Gravity.START);
-        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        int pad = Ui.dp(14);
-        input.setPadding(pad, pad, pad, pad);
-
-        new AlertDialog.Builder(this)
-                .setTitle("粘贴豆包 Cookie")
-                .setView(input)
-                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+        AppDialog.input(this, "粘贴豆包 Cookie",
+                "在浏览器登录豆包网页版后，从开发者工具复制完整 Cookie（含 sessionid 或 sid_tt）",
+                "粘贴豆包网页版 Cookie（含 sessionid 或 sid_tt）",
+                InputType.TYPE_CLASS_TEXT, 4, false, "保存",
+                new AppDialog.OnSubmit() {
                     @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        final String raw = input.getText().toString().trim();
+                    public boolean onSubmit(String rawText) {
+                        final String raw = rawText.trim();
                         if (raw.isEmpty()) {
                             Toast2.show(DirectAiSettingsActivity.this, "Cookie 不能为空");
-                            return;
+                            return false;
                         }
                         bg.execute(new Runnable() {
                             @Override
@@ -992,10 +977,9 @@ public class DirectAiSettingsActivity extends Activity {
                                 }
                             }
                         });
+                        return true;
                     }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                });
     }
 
     private void showDoubaoVoicePicker() {
@@ -1029,20 +1013,20 @@ public class DirectAiSettingsActivity extends Activity {
                             Toast2.show(DirectAiSettingsActivity.this, "无法读取声音列表");
                             return;
                         }
-                        new AlertDialog.Builder(DirectAiSettingsActivity.this)
-                                .setTitle("选择豆包播报声音")
-                                .setItems(labels.toArray(new String[0]), new DialogInterface.OnClickListener() {
+                        int cur = styleIds.indexOf(
+                                Prefs.getString(DirectAiSettingsActivity.this, "tts.doubaoVoice",
+                                        "zh_female_wenroutaozi_uranus_bigtts"));
+                        AppDialog.pick(DirectAiSettingsActivity.this, "选择豆包播报声音",
+                                labels, cur, new AppDialog.OnPick() {
                                     @Override
-                                    public void onClick(DialogInterface dialog, int which) {
+                                    public void onPick(int which) {
                                         String sid = styleIds.get(which);
                                         Prefs.setString(DirectAiSettingsActivity.this, "tts.doubaoVoice", sid);
                                         if (doubaoVoiceRow != null) {
                                             doubaoVoiceRow.subtitle(labels.get(which));
                                         }
                                     }
-                                })
-                                .setNegativeButton("取消", null)
-                                .show();
+                                });
                     }
                 });
             }
@@ -1060,21 +1044,30 @@ public class DirectAiSettingsActivity extends Activity {
         return labels[0];
     }
 
+    private int indexOf(String[] ids, String cur) {
+        if (ids == null || cur == null) {
+            return -1;
+        }
+        for (int i = 0; i < ids.length; i++) {
+            if (ids[i].equalsIgnoreCase(cur)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     private void showListPicker(String title, final String[] ids, final String[] labels,
                                 final String prefPath, final SettingsRow row, final Runnable onAfter) {
-        new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setItems(labels, new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        if (which < 0 || which >= ids.length) return;
-                        Prefs.setString(DirectAiSettingsActivity.this, prefPath, ids[which]);
-                        if (row != null) row.subtitle(labels[which]);
-                        if (onAfter != null) onAfter.run();
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        String cur = Prefs.getString(this, prefPath, "");
+        AppDialog.pick(this, title, labels, indexOf(ids, cur), new AppDialog.OnPick() {
+            @Override
+            public void onPick(int which) {
+                if (which < 0 || which >= ids.length) return;
+                Prefs.setString(DirectAiSettingsActivity.this, prefPath, ids[which]);
+                if (row != null) row.subtitle(labels[which]);
+                if (onAfter != null) onAfter.run();
+            }
+        });
     }
 
     private String effortLabelOf(String id) {
@@ -1090,11 +1083,11 @@ public class DirectAiSettingsActivity extends Activity {
     }
 
     private void showProviderPicker() {
-        new AlertDialog.Builder(this)
-                .setTitle("选择 AI 大模型服务商")
-                .setItems(PROVIDER_LABELS, new DialogInterface.OnClickListener() {
+        String curProv = Prefs.getString(this, "llm.provider", "doubao_web");
+        AppDialog.pick(this, "选择 AI 大模型服务商", PROVIDER_LABELS, indexOf(PROVIDER_IDS, curProv),
+                new AppDialog.OnPick() {
                     @Override
-                    public void onClick(DialogInterface dialog, int which) {
+                    public void onPick(int which) {
                         if (which < 0 || which >= PROVIDER_IDS.length) {
                             return;
                         }
@@ -1122,9 +1115,7 @@ public class DirectAiSettingsActivity extends Activity {
                         }
                         Toast2.show(DirectAiSettingsActivity.this, "已选择：" + PROVIDER_LABELS[which]);
                     }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                });
     }
 
     // ---------------------------------------------------------------- UI 工具
@@ -1350,20 +1341,19 @@ public class DirectAiSettingsActivity extends Activity {
                 Toast2.show(this, "服务商返回的模型列表为空");
                 return;
             }
-            new AlertDialog.Builder(this)
-                    .setTitle("选择对话模型（共 " + list.size() + " 个）")
-                    .setItems(list.toArray(new String[0]), new DialogInterface.OnClickListener() {
+            int curModel = indexOf(list.toArray(new String[0]),
+                    Prefs.getString(this, "llm.model", ""));
+            AppDialog.pick(this, "选择对话模型（共 " + list.size() + " 个）", list, curModel,
+                    new AppDialog.OnPick() {
                         @Override
-                        public void onClick(DialogInterface dialog, int which) {
+                        public void onPick(int which) {
                             String chosen = list.get(which);
                             if (llmModelEdit != null) {
                                 llmModelEdit.setText(chosen);
                             }
                             Prefs.setString(DirectAiSettingsActivity.this, "llm.model", chosen);
                         }
-                    })
-                    .setNegativeButton("取消", null)
-                    .show();
+                    });
         } else if ("doubao_tts_qr_start".equals(cmd)) {
             if (!ok) {
                 if (qrStatusText != null) {

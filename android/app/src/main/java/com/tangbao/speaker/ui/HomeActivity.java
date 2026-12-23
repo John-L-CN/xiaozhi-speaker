@@ -1,7 +1,7 @@
 package com.tangbao.speaker.ui;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.DialogInterface;
@@ -36,6 +36,7 @@ import com.tangbao.speaker.service.MusicPlayer;
 import com.tangbao.speaker.service.SkillRouter;
 import com.tangbao.speaker.service.SpeakerService;
 import com.tangbao.speaker.ui.alarm.AlarmListActivity;
+import com.tangbao.speaker.ui.kit.AppDialog;
 import com.tangbao.speaker.ui.kit.SoftCard;
 import com.tangbao.speaker.ui.kit.Theme;
 import com.tangbao.speaker.ui.kit.Toast2;
@@ -177,7 +178,7 @@ public class HomeActivity extends Activity {
 
     private FrameLayout overlay;
     private View guideCard;
-    private AlertDialog updateDialog;
+    private Dialog updateDialog;
     private String dismissedUpdateVersion = "";
     private final UpdateManager.Listener updateListener = new UpdateManager.Listener() {
         @Override
@@ -1698,34 +1699,34 @@ public class HomeActivity extends Activity {
         if (updateDialog != null && updateDialog.isShowing()) {
             return;
         }
-        updateDialog = new AlertDialog.Builder(this)
-                .setTitle("发现新版本 v" + version)
-                .setMessage("更新包已下载完成并通过校验，是否立即安装？")
-                .setPositiveButton("立即安装", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        dismissedUpdateVersion = version;
-                        String msg = UpdateManager.get(HomeActivity.this).installDownloaded(HomeActivity.this);
-                        if (msg != null) {
-                            Toast2.show(HomeActivity.this, msg);
+        try {
+            updateDialog = AppDialog.confirm(this,
+                    "发现新版本 v" + version,
+                    "更新包已下载完成并通过校验，是否立即安装？",
+                    "立即安装", new Runnable() {
+                        @Override
+                        public void run() {
+                            dismissedUpdateVersion = version;
+                            String msg = UpdateManager.get(HomeActivity.this).installDownloaded(HomeActivity.this);
+                            if (msg != null) {
+                                Toast2.show(HomeActivity.this, msg);
+                            }
                         }
-                    }
-                })
-                .setNegativeButton("稍后", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        dismissedUpdateVersion = version;
-                    }
-                })
-                .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                    },
+                    "稍后", new Runnable() {
+                        @Override
+                        public void run() {
+                            dismissedUpdateVersion = version;
+                        }
+                    });
+            if (updateDialog != null) {
+                updateDialog.setOnCancelListener(new DialogInterface.OnCancelListener() {
                     @Override
                     public void onCancel(DialogInterface dialog) {
                         dismissedUpdateVersion = version;
                     }
-                })
-                .create();
-        try {
-            updateDialog.show();
+                });
+            }
         } catch (Throwable t) {
             updateDialog = null;
             Logs.w("XZHome", "弹出更新安装确认框失败", t);
