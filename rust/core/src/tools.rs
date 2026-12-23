@@ -1092,6 +1092,7 @@ pub fn execute_tool(
                         system_prompt: String::new(),
                         max_tokens: cfg.llm.max_tokens.max(300),
                         temperature: 0.3,
+                        reasoning_effort: "default".to_string(),
                         timeout_ms: 45_000,
                     };
                     match llm::describe_image(&v_cfg, &jpeg, &question) {
@@ -1347,8 +1348,18 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
             let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf);
+            let mut req = Vec::new();
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() > 200 {
+                    break;
+                }
+            }
             let body = r#"{"choices":[{"message":{"content":"画面里有一台智能音箱"}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1356,6 +1367,9 @@ mod tests {
                 body
             );
             let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            std::thread::sleep(std::time::Duration::from_millis(50));
         });
 
         let mut cfg = Config::default();

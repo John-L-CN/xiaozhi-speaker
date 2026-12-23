@@ -1805,8 +1805,9 @@ impl Brain {
         }
     }
 
-    /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 小智。
+    /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 小智 / 直连 LLM。
     fn handle_text(&self, text: String) {
+        self.shared.interrupt.store(false, Ordering::SeqCst);
         let cfg = self.cfg();
         self.shared.push_event(Event::AsrFinal { text: text.clone() });
 
@@ -1969,6 +1970,7 @@ impl Brain {
             system_prompt: String::new(),
             max_tokens: cfg.llm.max_tokens,
             temperature: cfg.llm.temperature,
+            reasoning_effort: cfg.llm.reasoning_effort.clone(),
             timeout_ms: 60_000,
         };
 
@@ -2320,6 +2322,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                     system_prompt: "你是小智，用一句话回答。".into(),
                     max_tokens: 64,
                     temperature: 0.6,
+                    reasoning_effort: cfg.llm.reasoning_effort.clone(),
                     timeout_ms: 30_000,
                 };
                 let mut sink = |_d: &str| true;
@@ -3570,11 +3573,16 @@ impl Engine {
                     _ => {}
                 }
                 if !handled_local {
-                    self.shared.push_event(Event::AsrFinal { text: text.clone() });
                     self.shared.push_event(Event::Log {
                         level: "info".into(),
-                        msg: format!("非本地技能，交给云端：{}", text),
+                        msg: format!("非本地技能，交给对话引擎：{}", text),
                     });
+                    {
+                        let shared = self.shared.clone();
+                        let mut a = self.audio.lock().unwrap();
+                        a.set_state(&shared, State::Thinking);
+                    }
+                    let _ = self.tx.send(Job::AsrText(text));
                 }
                 json!({ "ok": true, "local": handled_local }).to_string()
             }

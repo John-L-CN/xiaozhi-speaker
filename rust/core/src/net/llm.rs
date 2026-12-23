@@ -28,6 +28,8 @@ pub struct LlmConfig {
     pub system_prompt: String,
     pub max_tokens: u32,
     pub temperature: f32,
+    /// 思考等级："default"（不传）| "none" | "low" | "medium" | "high"
+    pub reasoning_effort: String,
     pub timeout_ms: u64,
 }
 
@@ -40,6 +42,7 @@ impl Default for LlmConfig {
             system_prompt: String::new(),
             max_tokens: 300,
             temperature: 0.6,
+            reasoning_effort: "default".to_string(),
             timeout_ms: 60_000,
         }
     }
@@ -255,6 +258,10 @@ fn build_messages_body(
         "max_tokens": cfg.max_tokens,
         "temperature": cfg.temperature,
     });
+    let effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
+    if matches!(effort.as_str(), "none" | "minimal" | "low" | "medium" | "high") {
+        body["reasoning_effort"] = Value::String(effort);
+    }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
         body["tool_choice"] = Value::String("auto".to_string());

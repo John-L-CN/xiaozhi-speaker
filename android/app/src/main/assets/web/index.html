@@ -280,6 +280,15 @@
                   <input type="number" step="0.1" min="0" max="2" data-cfg="llm.temperature" style="width:110px;">
                 </div>
               </div>
+              <div class="field"><div class="field-label">思考等级（reasoning_effort）</div>
+                <select data-cfg="llm.reasoningEffort">
+                  <option value="default">默认（不传，按模型默认）</option>
+                  <option value="none">关闭思考（none，语音最快）</option>
+                  <option value="low">低（low）</option>
+                  <option value="medium">中（medium）</option>
+                  <option value="high">高（high）</option>
+                </select>
+              </div>
             </div>
             <div class="field"><div class="field-label">System Prompt</div><textarea data-cfg="llm.systemPrompt"></textarea></div>
             <details style="margin-top:10px;">

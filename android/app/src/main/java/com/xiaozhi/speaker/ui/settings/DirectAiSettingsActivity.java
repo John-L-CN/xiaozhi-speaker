@@ -98,6 +98,17 @@ public class DirectAiSettingsActivity extends Activity {
             ""
     };
 
+    private static final String[] EFFORT_IDS = {
+            "default", "none", "low", "medium", "high"
+    };
+    private static final String[] EFFORT_LABELS = {
+            "默认（不传，按模型默认）",
+            "关闭思考（none，语音响应最快）",
+            "低（low）",
+            "中（medium）",
+            "高（high）"
+    };
+
     private SettingsPage page;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService bg = Executors.newSingleThreadExecutor();
@@ -112,6 +123,7 @@ public class DirectAiSettingsActivity extends Activity {
 
     // LLM 输入与状态
     private SettingsRow providerRow;
+    private SettingsRow effortRow;
     private EditText llmEndpointEdit;
     private EditText llmApiKeyEdit;
     private EditText llmModelEdit;
@@ -304,6 +316,15 @@ public class DirectAiSettingsActivity extends Activity {
         addNumberInput(box, "采样温度（0.0 ~ 2.0）", "llm.temperature", "0.6", false);
         sec.addFull(box);
 
+        String curEffort = Prefs.getString(this, "llm.reasoningEffort", "default");
+        effortRow = sec.row(IconDraw.INFO, "思考等级（reasoning_effort）", effortLabelOf(curEffort), true);
+        Ui.clickable(effortRow, new Runnable() {
+            @Override
+            public void run() {
+                showEffortPicker();
+            }
+        });
+
         SettingsRow fetchRow = sec.row(IconDraw.INFO, "拉取可用模型列表", "请求 GET /models 并弹出列表选择", true);
         Ui.clickable(fetchRow, new Runnable() {
             @Override
@@ -368,6 +389,34 @@ public class DirectAiSettingsActivity extends Activity {
         addInput(vBox, "视觉 API Key（留空复用主 LLM）", "llm.visionApiKey", "", true);
         addInput(vBox, "视觉模型名（留空复用主 LLM）", "llm.visionModel", "gpt-4o", false);
         vis.addFull(vBox);
+    }
+
+    private String effortLabelOf(String id) {
+        for (int i = 0; i < EFFORT_IDS.length; i++) {
+            if (EFFORT_IDS[i].equalsIgnoreCase(id)) {
+                return EFFORT_LABELS[i];
+            }
+        }
+        return EFFORT_LABELS[0];
+    }
+
+    private void showEffortPicker() {
+        new AlertDialog.Builder(this)
+                .setTitle("选择模型思考等级")
+                .setItems(EFFORT_LABELS, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (which < 0 || which >= EFFORT_IDS.length) {
+                            return;
+                        }
+                        Prefs.setString(DirectAiSettingsActivity.this, "llm.reasoningEffort", EFFORT_IDS[which]);
+                        if (effortRow != null) {
+                            effortRow.subtitle(EFFORT_LABELS[which]);
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private String providerLabelOf(String id) {

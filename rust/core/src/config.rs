@@ -185,6 +185,8 @@ pub struct LlmCfg {
     pub system_prompt: String,
     pub max_tokens: u32,
     pub temperature: f32,
+    /// 思考等级（OpenAI 兼容 `reasoning_effort`）："default"（不传）| "none" | "low" | "medium" | "high"
+    pub reasoning_effort: String,
     /// 可选多模态视觉模型配置（任一项留空时对应回退主 LLM）
     pub vision_endpoint: String,
     pub vision_api_key: String,
@@ -408,6 +410,7 @@ impl Default for LlmCfg {
                     .to_string(),
             max_tokens: 300,
             temperature: 0.6,
+            reasoning_effort: "default".to_string(),
             vision_endpoint: String::new(),
             vision_api_key: String::new(),
             vision_model: String::new(),

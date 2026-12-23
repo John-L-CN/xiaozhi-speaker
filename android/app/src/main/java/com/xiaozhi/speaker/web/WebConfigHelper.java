@@ -161,6 +161,14 @@ public final class WebConfigHelper {
             if (llm.has("temperature")) {
                 llm.put("temperature", round(clamp(llm.optDouble("temperature", 0.6), 0.0, 2.0), 2));
             }
+            if (llm.has("reasoningEffort")) {
+                String re = llm.optString("reasoningEffort", "default").trim().toLowerCase(Locale.ROOT);
+                if (!"default".equals(re) && !"none".equals(re) && !"minimal".equals(re)
+                        && !"low".equals(re) && !"medium".equals(re) && !"high".equals(re)) {
+                    re = "default";
+                }
+                llm.put("reasoningEffort", re);
+            }
         }
 
         JSONObject tts = p.optJSONObject("tts");

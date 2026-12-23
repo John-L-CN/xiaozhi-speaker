@@ -37,7 +37,7 @@ public final class Prefs {
             + "\"asr\":{\"provider\":\"openai\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
             + "\"llm\":{\"provider\":\"tokenrhythm\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"gpt-4o-mini\","
             + "\"systemPrompt\":\"你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
-            + "\"maxTokens\":300,\"temperature\":0.6,"
+            + "\"maxTokens\":300,\"temperature\":0.6,\"reasoningEffort\":\"default\","
             + "\"visionEndpoint\":\"\",\"visionApiKey\":\"\",\"visionModel\":\"\"},"
             + "\"tts\":{\"engine\":\"system\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"tts-1\","
             + "\"voice\":\"alloy\",\"speed\":1.0,\"rate\":0.5,"
@@ -497,6 +497,9 @@ public final class Prefs {
                 }
                 if (!llm14.has("provider") || llm14.optString("provider", "").trim().isEmpty()) {
                     llm14.put("provider", "tokenrhythm");
+                }
+                if (!llm14.has("reasoningEffort") || llm14.optString("reasoningEffort", "").trim().isEmpty()) {
+                    llm14.put("reasoningEffort", "default");
                 }
                 if (!llm14.has("visionEndpoint")) {
                     llm14.put("visionEndpoint", "");

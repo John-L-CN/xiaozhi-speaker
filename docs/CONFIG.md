@@ -99,6 +99,7 @@
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `llm.provider` | `"tokenrhythm"` | UI 预设标识：`tokenrhythm`（基元律动 `https://tokenrhythm.studio/v1`）/ `deepseek` / `qwen` / `siliconflow` / `ark` / `openai` / `custom` |
+| `llm.reasoningEffort` | `"default"` | 思考等级（OpenAI 兼容 `reasoning_effort`）：`"default"`（不传，按模型默认）/ `"none"`（关闭思考）/ `"low"` / `"medium"` / `"high"` |
 | `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置，任一项留空时自动复用主 `llm` 对应字段；在 `xiaozhi.allowPhoto = true` 时供直连拍照使用 |
 | `tts.engine` | `"system"`（切入直连默认 `"doubao"`） | `"doubao"`（逆向豆包 TTS）/ `"cloud"`（自定义 OpenAI `/audio/speech`）/ `"system"`（Android 系统 TTS）；云端或豆包异常时自动回退系统 TTS |
 | `tts.doubaoVoice` | `"zh_female_wenroutaozi_uranus_bigtts"` | 豆包 TTS 音色 StyleID |
