@@ -129,8 +129,8 @@ public final class WebConfigHelper {
         JSONObject llm = p.optJSONObject("llm");
         if (llm != null) {
             if (llm.has("provider")) {
-                String lp = llm.optString("provider", "deepseek_web").trim().toLowerCase(Locale.ROOT);
-                if (!"deepseek_web".equals(lp) && !"doubao_web".equals(lp)
+                String lp = llm.optString("provider", "doubao_web").trim().toLowerCase(Locale.ROOT);
+                if (!"doubao_web".equals(lp) && !"deepseek_web".equals(lp)
                         && !"tokenrhythm".equals(lp) && !"deepseek".equals(lp) && !"qwen".equals(lp)
                         && !"siliconflow".equals(lp) && !"ark".equals(lp)
                         && !"openai".equals(lp) && !"custom".equals(lp)) {

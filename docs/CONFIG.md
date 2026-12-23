@@ -30,7 +30,7 @@
   },
   "asr": { "provider": "doubao", "doubaoOrganize": true, "endpoint": "", "apiKey": "", "model": "whisper-1", "language": "zh" },
   "llm": {
-    "provider": "deepseek_web", "endpoint": "", "apiKey": "", "model": "deepseek-web",
+    "provider": "doubao_web", "endpoint": "", "apiKey": "", "model": "doubao-fast",
     "systemPrompt": "你是这台智能音箱的语音助手。回答口语化、简洁，控制在两句以内，不要使用 Markdown。",
     "maxTokens": 300, "temperature": 0.6, "reasoningEffort": "none"
   },
@@ -82,14 +82,14 @@
 
 ### 直连模式大模型与视觉（`llm`）与语音合成（`tts`）
 
-当前固定为端侧直连模式：`asr` 默认 `doubao`，`tts` 默认 `doubao`（逆向豆包 TTS，详见 `docs/DOUBAO_TTS.md`），`llm` 默认 `deepseek_web`（逆向 DeepSeek 网页版，详见 `docs/WEB_LLM.md`），同时支持任意 OpenAI 兼容 API：
+当前固定为端侧直连模式：`asr` 默认 `doubao`，`tts` 默认 `doubao`（逆向豆包 TTS，详见 `docs/DOUBAO_TTS.md`），`llm` 默认 `doubao_web`（逆向豆包网页版，与豆包 TTS 共用登录 Cookie，详见 `docs/WEB_LLM.md`），第二排序为 `deepseek_web`（逆向 DeepSeek 网页版），同时支持任意 OpenAI 兼容 API：
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `llm.provider` | `"deepseek_web"` | `deepseek_web`（默认，逆向 DeepSeek 网页，免 API Key）/ `doubao_web`（逆向豆包网页，与 TTS 共用 Cookie）/ `deepseek` / `qwen` / `siliconflow` / `ark` / `tokenrhythm` / `openai` / `custom` |
+| `llm.provider` | `"doubao_web"` | `doubao_web`（默认，逆向豆包网页，与 TTS 共用 Cookie）/ `deepseek_web`（第二排序，逆向 DeepSeek 网页，免 API Key，需网页 Token）/ `deepseek` / `qwen` / `siliconflow` / `ark` / `tokenrhythm` / `openai` / `custom` |
 | `llm.endpoint` | `""` | OpenAI 兼容接口地址；逆向网页 provider 不使用 |
-| `llm.apiKey` | `""` | 官方 API Key；`provider=deepseek_web` 时保存 DeepSeek 网页 `localStorage.userToken` 的 `.value` |
-| `llm.model` | `"deepseek-web"` | 默认 LLM 的模型标识；`doubao_web` 可选 `doubao-fast` / `doubao-turbo` / `doubao-pro` / `doubao-lite` / `doubao-auto` / `doubao-think` |
+| `llm.apiKey` | `""` | 官方 API Key；`provider=deepseek_web` 时保存 DeepSeek 网页 `localStorage.userToken` 的 `.value`（`doubao_web` 不使用，走豆包共享 Cookie） |
+| `llm.model` | `"doubao-fast"` | 默认 LLM 的模型标识；`doubao_web` 可选 `doubao-fast` / `doubao-turbo` / `doubao-pro` / `doubao-lite` / `doubao-auto` / `doubao-think`；`deepseek_web` 为 `deepseek-web` |
 | `llm.reasoningEffort` | `"none"` | 思考等级（OpenAI 兼容 `reasoning_effort`）：`"none"`（默认关闭思考，语音最快）/ `"default"`（不传，按模型默认）/ `"minimal"` / `"low"` / `"medium"` / `"high"` |
 | `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置；官方 API 模式留空时复用主 `llm`，逆向网页通道需单独填写 OpenAI 兼容视觉接口；由「允许 AI 拍照」开关控制 |
 | `llm.memoryEnabled` | `true` | 直连模式长期记忆总开关；持久化保存在 `{files_dir}/direct_memory.json`（最多 60 条，单条 ≤ 200 字） |

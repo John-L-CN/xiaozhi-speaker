@@ -57,8 +57,7 @@ import java.util.concurrent.Executors;
 
 /**
  * 直连 AI 模式设置页（面向普通用户精简设计）：
- * - 第 1 步 · 选择 AI 大模型（默认逆向 DeepSeek 网页，可切逆向豆包网页 / 官方 API）；
- * - 第 1 步 · 选择 AI 大模型（默认逆向 DeepSeek 网页版，也可切逆向豆包网页版 / 官方 API）；
+ * - 第 1 步 · 选择 AI 大模型（默认逆向豆包网页，第二选项为逆向 DeepSeek 网页，也可选官方 API）；
  * - 第 2 步 · 语音播报（默认豆包语音，支持扫码登录 / 粘贴 Cookie / 选声 / 试听）；
  * - 常用功能：长期记忆（含查看与管理弹窗）、联网搜索、AI 拍照、打断与追问；
  * - 高级设置（默认折叠）：语音识别方式、播报声音来源、接口地址、思考深度、人设、视觉模型、自定义搜索源。
@@ -68,11 +67,11 @@ public class DirectAiSettingsActivity extends Activity {
     private static final int REQ_CAMERA = 0x5850;
 
     private static final String[] PROVIDER_IDS = {
-            "deepseek_web", "doubao_web", "deepseek", "qwen", "siliconflow", "ark", "tokenrhythm", "openai", "custom"
+            "doubao_web", "deepseek_web", "deepseek", "qwen", "siliconflow", "ark", "tokenrhythm", "openai", "custom"
     };
     private static final String[] PROVIDER_LABELS = {
-            "DeepSeek 网页版（逆向 · 默认，免 API Key）",
-            "豆包网页版（逆向 · 与语音共用登录）",
+            "豆包网页版（逆向 · 默认，与语音共用登录）",
+            "DeepSeek 网页版（逆向 · 免 API Key，需网页 Token）",
             "DeepSeek 官方 API",
             "通义千问（阿里云）",
             "硅基流动（SiliconFlow）",
@@ -93,8 +92,8 @@ public class DirectAiSettingsActivity extends Activity {
             ""
     };
     private static final String[] PROVIDER_MODELS = {
-            "deepseek-web",
             "doubao-fast",
+            "deepseek-web",
             "deepseek-chat",
             "qwen-plus",
             "Qwen/Qwen2.5-7B-Instruct",
@@ -202,14 +201,14 @@ public class DirectAiSettingsActivity extends Activity {
         buildCommonFeaturesSection();
         buildAdvancedSection();
 
-        page.note("使用指南：第 1 步默认用 DeepSeek 网页版（登录 chat.deepseek.com 后复制 localStorage.userToken 的 value）；也可切豆包网页版。第 2 步给豆包扫码登录后，豆包对话与语音共用同一份 Cookie。");
+        page.note("使用指南：第 1 步默认用豆包网页版（第 2 步给豆包扫码登录后，豆包对话与语音共用同一份 Cookie）；也可切 DeepSeek 网页版（登录 chat.deepseek.com 后复制 localStorage.userToken 的 value）。");
         registerEvents();
         refreshDoubaoStatusAsync();
         refreshMemoryCountAsync();
     }
 
     private void ensureDefaultEndpoint() {
-        String prov = Prefs.getString(this, "llm.provider", "deepseek_web");
+        String prov = Prefs.getString(this, "llm.provider", "doubao_web");
         if ("deepseek_web".equalsIgnoreCase(prov) || "doubao_web".equalsIgnoreCase(prov)) {
             return;
         }
@@ -247,7 +246,7 @@ public class DirectAiSettingsActivity extends Activity {
 
     private void buildLlmSection() {
         SettingsSection sec = page.section("第 1 步 · 选择 AI 大模型（回答你的问题）");
-        String curProv = Prefs.getString(this, "llm.provider", "deepseek_web");
+        String curProv = Prefs.getString(this, "llm.provider", "doubao_web");
         providerRow = sec.row(IconDraw.WAVE, "选择服务商", providerLabelOf(curProv), true);
         Ui.clickable(providerRow, new Runnable() {
             @Override
@@ -257,9 +256,9 @@ public class DirectAiSettingsActivity extends Activity {
         });
 
         LinearLayout basicBox = Ui.column(this);
-        llmApiKeyEdit = addInput(basicBox, "API Key / DeepSeek 登录 Token（按服务商填写）", "llm.apiKey",
-                "官方 API 填 sk-...；DeepSeek 网页版填 localStorage.userToken 的 value", true);
-        llmModelEdit = addInput(basicBox, "对话模型", "llm.model", "deepseek-web", false);
+        llmApiKeyEdit = addInput(basicBox, "API Key / 登录 Token（按服务商填写）", "llm.apiKey",
+                "官方 API 填 sk-...；DeepSeek 网页版填 localStorage.userToken 的 value（豆包网页版共用第 2 步登录）", true);
+        llmModelEdit = addInput(basicBox, "对话模型", "llm.model", "doubao-fast", false);
         sec.addFull(basicBox);
 
         SettingsRow fetchRow = sec.row(IconDraw.INFO, "自动获取可用模型", "填好密钥后点这里直接挑选模型，不用手打", true);
@@ -499,7 +498,7 @@ public class DirectAiSettingsActivity extends Activity {
 
     private void buildAdvancedSection() {
         SettingsSection sec = page.section("高级设置（一般无需修改）");
-        String curProv = Prefs.getString(this, "llm.provider", "deepseek_web");
+        String curProv = Prefs.getString(this, "llm.provider", "doubao_web");
         advancedOpen = "custom".equalsIgnoreCase(curProv);
 
         advancedToggleRow = sec.row(IconDraw.INFO, "展开 / 收起高级参数",

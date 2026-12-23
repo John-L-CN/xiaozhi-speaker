@@ -209,7 +209,7 @@
       if (path === "llm.reasoningEffort" && !String(val || "").trim()) {
         val = "none";
       } else if (path === "llm.provider" && !String(val || "").trim()) {
-        val = "deepseek_web";
+        val = "doubao_web";
       } else if (path === "llm.webSearchMode" && !String(val || "").trim()) {
         val = "auto";
       } else if (path === "llm.searchProvider" && !String(val || "").trim()) {
@@ -483,8 +483,8 @@
     $("#ov-svc-sub").textContent = "录音权限：" + (svc.micPermission ? "已授予" : "未授予") + " · 相册权限：" + (svc.imagesPermission ? "已授予" : "未授予");
 
     if ($("#ov-xz-state")) {
-      const provName = { deepseek_web: "DeepSeek 网页版", doubao_web: "豆包网页版", deepseek: "DeepSeek 官方" }[
-        (state.cfg && getPath(state.cfg, "llm.provider", "deepseek_web")) || "deepseek_web"
+      const provName = { doubao_web: "豆包网页版", deepseek_web: "DeepSeek 网页版", deepseek: "DeepSeek 官方" }[
+        (state.cfg && getPath(state.cfg, "llm.provider", "doubao_web")) || "doubao_web"
       ] || "自定义大模型";
       $("#ov-xz-state").textContent = "直连 AI";
       $("#ov-xz-sub").textContent = provName + " · 端侧直连大模型";
@@ -702,10 +702,10 @@
       });
     }
 
-    // 直连模式：LLM 预设（默认逆向 DeepSeek）与模型拉取、豆包 TTS 扫码/Cookie
+    // 直连模式：LLM 预设（默认逆向豆包，第二选项逆向 DeepSeek）与模型拉取、豆包 TTS 扫码/Cookie
     const LLM_PRESETS = {
-      deepseek_web: { endpoint: "", model: "deepseek-web" },
       doubao_web: { endpoint: "", model: "doubao-fast" },
+      deepseek_web: { endpoint: "", model: "deepseek-web" },
       deepseek: { endpoint: "https://api.deepseek.com/v1", model: "deepseek-chat" },
       qwen: { endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
       siliconflow: { endpoint: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
@@ -718,7 +718,7 @@
       const presetSel = $("#llm-provider-preset");
       const epEl = $('[data-cfg="llm.endpoint"]');
       const mEl = $('[data-cfg="llm.model"]');
-      const prov = (presetSel && presetSel.value) || getPath(state.cfg, "llm.provider", "deepseek_web") || "deepseek_web";
+      const prov = (presetSel && presetSel.value) || getPath(state.cfg, "llm.provider", "doubao_web") || "doubao_web";
       const p = LLM_PRESETS[prov];
       if (!p) return;
       if (epEl && !epEl.value.trim() && p.endpoint) {

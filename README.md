@@ -15,7 +15,7 @@
 | 离线唤醒 | sherpa-onnx KWS 模型随 APK 内置，约 13 MB；默认三组糖包唤醒词，支持中文自动转拼音音素 |
 | 连续对话 | 播报结束后进入追问窗口（默认 6 秒、最多 12 轮），可选实时打断或唤醒词打断，带回声门与无 AEC 自动降级 |
 | 字幕与界面 | 流式字幕、横屏时钟、天气、相册背景、苹果风设置页与动画组件 |
-| 直连 AI | 默认逆向 DeepSeek 网页版（免 API Key，填网页 Token）；可选逆向豆包网页版与 DeepSeek / 通义千问 / 硅基流动 / 火山方舟 / TokenRhythm / OpenAI / 自定义兼容接口 |
+| 直连 AI | 默认逆向豆包网页版（与豆包语音共用登录 Cookie，扫码即用），第二选项为逆向 DeepSeek 网页版（免 API Key，填网页 Token）；另有 DeepSeek / 通义千问 / 硅基流动 / 火山方舟 / TokenRhythm / OpenAI / 自定义兼容接口 |
 | 语音识别 | 默认豆包输入法 ASR（免配置、16 kHz PCM 直传、可选纠错加标点）；可切换 OpenAI 兼容 ASR |
 | 语音合成 | 默认豆包 TTS（与豆包网页 LLM 共用登录 Cookie），支持自定义云端 TTS 与系统 TTS 回退 |
 | 端侧工具 | 数据驱动注册表：设备状态、音量、亮度、屏幕、应用启停、音乐、音频直链、闹钟、绘本、拍照、长期记忆、联网搜索 |
@@ -43,7 +43,7 @@ gradle --no-daemon :app:assembleDebug
 # 产物：android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-首次使用：说「糖包糖包」唤醒 → 在 App 的「AI 对话服务」里选择大模型并填写凭据（DeepSeek 网页版需填写 `localStorage.userToken` 的 `.value`）→ 扫码登录豆包语音 → 保存。协议、字段与排障说明见 [`docs/WEB_LLM.md`](docs/WEB_LLM.md)、[`docs/CONFIG.md`](docs/CONFIG.md)、[`docs/BUILD.md`](docs/BUILD.md)。
+首次使用：说「糖包糖包」唤醒 → 在 App 的「AI 对话服务」里选择大模型并填写凭据（默认逆向豆包网页版，第 2 步扫码登录豆包语音后对话与语音共用 Cookie；切到逆向 DeepSeek 网页版需填写 `localStorage.userToken` 的 `.value`）→ 保存。协议、字段与排障说明见 [`docs/WEB_LLM.md`](docs/WEB_LLM.md)、[`docs/CONFIG.md`](docs/CONFIG.md)、[`docs/BUILD.md`](docs/BUILD.md)。
 
 一键自检（Linux / Git Bash）：
 

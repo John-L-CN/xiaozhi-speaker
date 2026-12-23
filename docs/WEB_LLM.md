@@ -15,15 +15,15 @@
         → 豆包 TTS（默认）或自定义云端 TTS / 系统 TTS
 ```
 
-LLM 默认使用 **逆向 DeepSeek 网页版**，同时保留 **逆向豆包网页版** 与官方 API 兼容通道：
+LLM 默认使用 **逆向豆包网页版**（与豆包 TTS 共用登录 Cookie），第二排序为 **逆向 DeepSeek 网页版**，同时保留官方 API 兼容通道：
 
 | provider | 说明 | 凭证 |
 |---|---|---|
-| `deepseek_web`（默认） | 逆向 `chat.deepseek.com` 网页对话，走 PoW + SSE | `llm.apiKey` 字段保存 DeepSeek 网页 `localStorage.userToken` 的 `.value` |
-| `doubao_web` | 逆向 `www.doubao.com` 网页对话 | 与豆包 TTS 共用 `{files_dir}/doubao_credentials.json` 里的 Cookie |
+| `doubao_web`（默认） | 逆向 `www.doubao.com` 网页对话 | 与豆包 TTS 共用 `{files_dir}/doubao_credentials.json` 里的 Cookie |
+| `deepseek_web`（第二排序） | 逆向 `chat.deepseek.com` 网页对话，走 PoW + SSE | `llm.apiKey` 字段保存 DeepSeek 网页 `localStorage.userToken` 的 `.value` |
 | `deepseek` / `qwen` / `siliconflow` / `ark` / `tokenrhythm` / `openai` / `custom` | 原有 OpenAI 兼容 API 通道 | `llm.apiKey` |
 
-设置页的「第 2 步」只需要给豆包扫码/粘贴一次 Cookie，豆包语音与豆包网页 LLM 即刻同时可用。
+设置页的「第 2 步」只需要给豆包扫码/粘贴一次 Cookie，默认的豆包网页 LLM 与豆包语音即刻同时可用。
 
 ## 2. 豆包网页 LLM
 

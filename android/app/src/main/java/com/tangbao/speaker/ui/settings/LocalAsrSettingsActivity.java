@@ -67,7 +67,7 @@ public class LocalAsrSettingsActivity extends Activity {
 
         long total = AsrModelManager.get(this).totalBytes();
         page.note("隐私：端侧识别在你自己的手机上跑（sherpa-onnx + ONNX Runtime），"
-                + "录音不会离开设备；只有识别出来的文字会发给你配置的 AI 服务（默认逆向 DeepSeek 网页版）去做回答。");
+                + "录音不会离开设备；只有识别出来的文字会发给你配置的 AI 服务（默认逆向豆包网页版）去做回答。");
         page.note("模型随 APK 内置（构建期打好包），首次启动自动拷到应用目录，"
                 + "不需要联网下载；下面只在内置资源缺失或想重装时才用。");
         page.note("模型：" + AsrModelManager.MODEL_NAME + "（离线中文 zipformer，约 "

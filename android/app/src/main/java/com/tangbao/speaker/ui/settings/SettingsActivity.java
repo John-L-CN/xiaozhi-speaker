@@ -264,12 +264,12 @@ public class SettingsActivity extends Activity {
         micValue.setTextColor(mic ? Theme.GREEN : Theme.ORANGE);
 
         // AI 服务状态：显示直连 AI 状态。
-        String prov = Prefs.getString(this, "llm.provider", "deepseek_web");
+        String prov = Prefs.getString(this, "llm.provider", "doubao_web");
         String llmEp = Prefs.getString(this, "llm.endpoint", "").trim();
         String llmKey = Prefs.getString(this, "llm.apiKey", "").trim();
         String llmModel = Prefs.getString(this, "llm.model", "").trim();
-        String provName = "deepseek_web".equalsIgnoreCase(prov) ? "DeepSeek 网页版"
-                : ("doubao_web".equalsIgnoreCase(prov) ? "豆包网页版"
+        String provName = "doubao_web".equalsIgnoreCase(prov) ? "豆包网页版"
+                : ("deepseek_web".equalsIgnoreCase(prov) ? "DeepSeek 网页版"
                 : ("deepseek".equalsIgnoreCase(prov) ? "DeepSeek 官方"
                 : ("qwen".equalsIgnoreCase(prov) ? "通义千问"
                 : ("siliconflow".equalsIgnoreCase(prov) ? "硅基流动"
@@ -293,7 +293,9 @@ public class SettingsActivity extends Activity {
         }
         String modelTag = llmModel.isEmpty() ? provName : (provName + " · " + llmModel);
         String aiSummary = "直连 · " + modelTag;
-        cloudValue.setText(ready ? aiSummary : (reverse ? aiSummary + " · 待填写 Token" : "直连 · 待填写密钥"));
+        cloudValue.setText(ready ? aiSummary : (reverse
+                ? aiSummary + ("doubao_web".equalsIgnoreCase(prov) ? " · 待完成豆包登录" : " · 待填写 Token")
+                : "直连 · 待填写密钥"));
         cloudValue.setTextColor(ready ? Theme.GREEN : Theme.ORANGE);
         if (aiRow != null) {
             aiRow.subtitle("当前：" + aiSummary);

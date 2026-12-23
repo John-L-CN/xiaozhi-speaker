@@ -677,7 +677,7 @@ public class HomeActivity extends Activity {
 
         LinearLayout col = Ui.column(this);
         TextView title = Ui.text(this, "先配置 AI 对话服务", Theme.T_HEAD, Theme.TEXT, Theme.medium());
-        TextView sub = Ui.text(this, "默认使用逆向 DeepSeek 网页版（登录 Token 免 API Key）；也可切换逆向豆包网页版或官方接口。",
+        TextView sub = Ui.text(this, "默认使用逆向豆包网页版（与豆包语音共用扫码登录）；也可切换逆向 DeepSeek 网页版（登录 Token 免 API Key）或官方接口。",
                 Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         LinearLayout.LayoutParams subLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -1056,7 +1056,7 @@ public class HomeActivity extends Activity {
     }
 
     private boolean isConfigured() {
-        String prov = Prefs.getString(this, "llm.provider", "deepseek_web").trim().toLowerCase(java.util.Locale.US);
+        String prov = Prefs.getString(this, "llm.provider", "doubao_web").trim().toLowerCase(java.util.Locale.US);
         if ("deepseek_web".equals(prov)) {
             return !Prefs.getString(this, "llm.apiKey", "").trim().isEmpty();
         }

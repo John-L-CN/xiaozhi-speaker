@@ -35,7 +35,7 @@ public final class Prefs {
             + "\"bargeRatio\":1.55,\"bargeMinMs\":200,\"bargeGraceMs\":350,\"bargeAutoFallback\":true},"
             + "\"audio\":{\"inputGain\":2.2,\"dynamicsOn\":true,\"aec\":true,\"sampleRate\":16000},"
             + "\"asr\":{\"provider\":\"doubao\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
-            + "\"llm\":{\"provider\":\"deepseek_web\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"deepseek-web\","
+            + "\"llm\":{\"provider\":\"doubao_web\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"doubao-fast\","
             + "\"systemPrompt\":\"你是这台智能音箱的语音助手。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
             + "\"maxTokens\":300,\"temperature\":0.6,\"reasoningEffort\":\"none\","
             + "\"visionEndpoint\":\"\",\"visionApiKey\":\"\",\"visionModel\":\"\","
@@ -78,8 +78,9 @@ public final class Prefs {
      * 12 = 默认启用豆包输入法 ASR（未自定义 OpenAI 兼容端点的旧配置自动切换为 doubao）
      * 15 = 补全 llm.reasoningEffort 默认值
      * 16 = 补全 DeepSeek 默认地址与长期记忆/联网搜索默认字段
+     * 20 = 默认 LLM 改为逆向豆包网页版（第二选项为逆向 DeepSeek 网页版）；旧默认且未填 DeepSeek Token 的配置随之切换
      */
-    private static final int MIG_VERSION = 19;
+    private static final int MIG_VERSION = 20;
 
     private Prefs() {
     }
@@ -473,9 +474,9 @@ public final class Prefs {
                         && ("https://api.deepseek.com/v1".equals(ep17) || ep17.isEmpty())
                         && (model17.isEmpty() || "deepseek-chat".equals(model17) || "deepseek-web".equals(model17)));
                 if (prov17.isEmpty() || defaultOfficial) {
-                    llm17.put("provider", "deepseek_web");
+                    llm17.put("provider", "doubao_web");
                     llm17.put("endpoint", "");
-                    llm17.put("model", "deepseek-web");
+                    llm17.put("model", "doubao-fast");
                 }
                 if (llm17.optString("systemPrompt", "").trim().isEmpty()) {
                     llm17.put("systemPrompt", "你是这台智能音箱的语音助手。回答口语化、简洁，控制在两句以内，不要使用 Markdown。");
@@ -486,6 +487,23 @@ public final class Prefs {
                     String tep17 = tts17.optString("endpoint", "").trim();
                     if (eng17.isEmpty() || ("system".equals(eng17) && tep17.isEmpty())) {
                         tts17.put("engine", "doubao");
+                    }
+                }
+            }
+            if (mig < 20) {
+                // 默认 LLM 改为逆向豆包网页版：旧默认 deepseek_web 且未填网页 Token 的配置自动切换；
+                // 已填 DeepSeek Token 的用户保持原选择。
+                JSONObject llm20 = cfg.optJSONObject("llm");
+                if (llm20 != null) {
+                    String prov20 = llm20.optString("provider", "").trim().toLowerCase(java.util.Locale.US);
+                    String key20 = llm20.optString("apiKey", "").trim();
+                    String model20 = llm20.optString("model", "").trim();
+                    if ("deepseek_web".equals(prov20) && key20.isEmpty()) {
+                        llm20.put("provider", "doubao_web");
+                        llm20.put("endpoint", "");
+                        if (model20.isEmpty() || "deepseek-web".equals(model20)) {
+                            llm20.put("model", "doubao-fast");
+                        }
                     }
                 }
             }

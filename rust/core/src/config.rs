@@ -174,7 +174,7 @@ pub struct AsrCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LlmCfg {
-    /// 服务商标识："deepseek_web"（默认，逆向 DeepSeek 网页）| "doubao_web"（逆向豆包网页，Cookie 与 TTS 共用）
+    /// 服务商标识："doubao_web"（默认，逆向豆包网页，Cookie 与 TTS 共用）| "deepseek_web"（逆向 DeepSeek 网页）
     /// | "tokenrhythm" | "deepseek" | "qwen" | "siliconflow" | "ark" | "openai" | "custom"
     pub provider: String,
     pub endpoint: String,
@@ -377,12 +377,12 @@ impl Default for AsrCfg {
 impl Default for LlmCfg {
     fn default() -> Self {
         LlmCfg {
-            // 默认走逆向 DeepSeek 网页通道（无需 API Key / endpoint）；
-            // 官方 DeepSeek、豆包网页等其余 provider 全部保留，可在设置里切换。
-            provider: "deepseek_web".to_string(),
+            // 默认走逆向豆包网页通道（与豆包 TTS 共用登录 Cookie，无需 API Key / endpoint）；
+            // 第二选项为逆向 DeepSeek 网页，官方 API 等其余 provider 全部保留，可在设置里切换。
+            provider: "doubao_web".to_string(),
             endpoint: String::new(),
             api_key: String::new(),
-            model: "deepseek-web".to_string(),
+            model: "doubao-fast".to_string(),
             system_prompt:
                 "你是这台智能音箱的语音助手。回答口语化、简洁，控制在两句以内，不要使用 Markdown。"
                     .to_string(),
@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(c.asr.provider, "doubao");
         assert!(!c.skills.enabled);
         assert!(c.asr.doubao_organize);
-        // 默认 LLM 是逆向 DeepSeek 网页通道：无需 endpoint/API Key 即视为就绪
+        // 默认 LLM 是逆向豆包网页通道：无需 endpoint/API Key 即视为就绪
         assert!(c.llm.endpoint.is_empty());
         assert!(c.llm_is_reverse());
         assert!(c.cloud_ready());
@@ -667,9 +667,9 @@ mod tests {
     #[test]
     fn direct_mode_llm_and_tts_fields_roundtrip() {
         let mut c = Config::default();
-        assert_eq!(c.llm.provider, "deepseek_web");
+        assert_eq!(c.llm.provider, "doubao_web");
         assert!(c.llm.endpoint.is_empty());
-        assert_eq!(c.llm.model, "deepseek-web");
+        assert_eq!(c.llm.model, "doubao-fast");
         assert_eq!(c.llm.reasoning_effort, "none");
         assert_eq!(c.tts.engine, "doubao");
         assert!(!c.camera.allow_photo);
