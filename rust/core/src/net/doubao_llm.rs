@@ -5,6 +5,10 @@
 //!   `client_meta` / `content_block` / SSE 事件字段；
 //! - `SeiShonagon520/doubao2api`（Apache-2.0，仅协议对照）：`CHUNK_DELTA`、
 //!   `patch_op`、思考块 10040 与正文块 10000 的事件形态。
+//! - `Chsw-CC/dsh-connect-doubao-plus`（MIT，仅协议对照）：2026-12 桌面客户端
+//!   身份参数、`SamanthaDoubao` UA 与 `chrome://doubao-chat/` Referer 约定。
+//! - `sanshidi/doubao-web-mcp`（Apache-2.0，仅协议对照）：新 `/chat/completion`
+//!   参数与「不携带失效 X-Bogus 签名」的结论。
 //!
 //! 登录态由 [`super::doubao_tts::cookie_header`] 读取，因此用户在 TTS 设置里
 //! 扫码一次，LLM 与 TTS 同时可用。网页接口本身不提供 OpenAI 工具调用协议，
@@ -23,10 +27,13 @@ use crate::net::http;
 
 const BASE_URL: &str = "https://www.doubao.com";
 const BOT_ID: &str = "7338286299411103781";
-const AID: &str = "497858";
+// 豆包桌面客户端当前身份参数（2026-12 对齐，避免「网页 Cookie + 过期客户端伪装」触发 710022004）。
+const AID: &str = "582478";
 const VERSION_CODE: &str = "20800";
-const PC_VERSION: &str = "3.38.5";
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+const DOUBAO_VERSION: &str = "2.31.4";
+const RUNTIME_VERSION: &str = "3.39.0";
+const CHROMIUM_VERSION: &str = "147.0.7727.149";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.31.4";
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -86,133 +93,87 @@ fn cookie_value(cookie: &str, key: &str) -> String {
     String::new()
 }
 
-/// Cookie 缺失 `web_id` 时派生一个稳定的数字设备号，避免每次请求换指纹。
-fn stable_device_id(cookie: &str) -> String {
+fn fnv1a(data: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in cookie.bytes() {
-        hash ^= b as u64;
+    for b in data {
+        hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{}", 10_000_000_000_000_000_000u64 + hash % 9_000_000_000_000_000_000u64)
+    hash
+}
+
+/// Cookie 缺失 `web_id` 时派生稳定的 19 位网页 ID。
+fn stable_web_id(cookie: &str) -> String {
+    format!("{}", 7_000_000_000_000_000_000u64 + fnv1a(format!("web:{}", cookie).as_bytes()) % 2_000_000_000_000_000_000u64)
+}
+
+/// Cookie 缺失 `device_id` 时派生稳定的 16 位设备 ID（与 web_id 分开，不共用同一个值）。
+fn stable_device_id(cookie: &str) -> String {
+    format!("{}", 7_000_000_000_000_000u64 + fnv1a(format!("device:{}", cookie).as_bytes()) % 2_000_000_000_000_000u64)
 }
 
 struct ModelProfile {
     item_key: &'static str,
-    agent_mode: u8,
-    conversation_mode: u8,
-    reasoning_effort: u8,
-    total_window_size: Option<&'static str>,
+    deep_think: u8,
 }
 
-fn model_profile(model: &str) -> (ModelProfile, u8) {
+fn model_profile(model: &str) -> ModelProfile {
     let m = model.trim().to_ascii_lowercase();
-    let (profile, deep) = match m.as_str() {
-        "doubao-turbo" | "doubao-1.5-pro" => (
-            ModelProfile {
-                item_key: "3",
-                agent_mode: 2,
-                conversation_mode: 1,
-                reasoning_effort: 4,
-                total_window_size: None,
-            },
-            0,
-        ),
-        "doubao-pro" => (
-            ModelProfile {
-                item_key: "5",
-                agent_mode: 1,
-                conversation_mode: 1,
-                reasoning_effort: 5,
-                total_window_size: Some("256000"),
-            },
-            0,
-        ),
-        "doubao-auto" => (
-            ModelProfile {
-                item_key: "9",
-                agent_mode: 1,
-                conversation_mode: 1,
-                reasoning_effort: 5,
-                total_window_size: Some("256000"),
-            },
-            0,
-        ),
-        "doubao-lite" | "doubao-1.5-lite" => (
-            ModelProfile {
-                item_key: "seed-lite-7b",
-                agent_mode: 1,
-                conversation_mode: 1,
-                reasoning_effort: 5,
-                total_window_size: Some("256000"),
-            },
-            0,
-        ),
-        "doubao-think" => (
-            ModelProfile {
-                item_key: "0",
-                agent_mode: 2,
-                conversation_mode: 1,
-                reasoning_effort: 3,
-                total_window_size: None,
-            },
-            1,
-        ),
-        _ => (
-            ModelProfile {
-                item_key: "0",
-                agent_mode: 2,
-                conversation_mode: 1,
-                reasoning_effort: 3,
-                total_window_size: None,
-            },
-            0,
-        ),
-    };
-    (profile, deep)
+    match m.as_str() {
+        "doubao-turbo" | "doubao-1.5-pro" => ModelProfile { item_key: "3", deep_think: 0 },
+        "doubao-pro" => ModelProfile { item_key: "5", deep_think: 0 },
+        "doubao-auto" => ModelProfile { item_key: "9", deep_think: 0 },
+        "doubao-lite" | "doubao-1.5-lite" => ModelProfile { item_key: "seed-lite-7b", deep_think: 0 },
+        "doubao-think" => ModelProfile { item_key: "0", deep_think: 1 },
+        _ => ModelProfile { item_key: "0", deep_think: 0 },
+    }
 }
 
 fn completion_url(cookie: &str, tab_id: &str) -> String {
     let web_id = {
         let v = cookie_value(cookie, "web_id");
-        if v.is_empty() { stable_device_id(cookie) } else { v }
+        if v.is_empty() { stable_web_id(cookie) } else { v }
     };
     let device_id = {
         let v = cookie_value(cookie, "device_id");
-        if v.is_empty() { web_id.clone() } else { v }
+        if v.is_empty() { stable_device_id(cookie) } else { v }
     };
     let tea_uuid = {
         let v = cookie_value(cookie, "tea_uuid");
-        if v.is_empty() { web_id.clone() } else { v }
+        if v.is_empty() { device_id.clone() } else { v }
     };
-    let fp = cookie_value(cookie, "s_v_web_id");
+    let fp = {
+        let v = cookie_value(cookie, "s_v_web_id");
+        if v.is_empty() { format!("verify_{}", device_id) } else { v }
+    };
     let mut pairs: Vec<(&str, String)> = vec![
         ("aid", AID.to_string()),
-        ("device_id", device_id),
-        ("device_platform", "web".to_string()),
-        ("fp", fp),
-        ("language", "zh".to_string()),
-        ("pc_version", PC_VERSION.to_string()),
-        ("pkg_type", "release_version".to_string()),
         ("real_aid", AID.to_string()),
-        ("region", "CN".to_string()),
-        ("scene", "chatsse".to_string()),
-        ("samantha_web", "1".to_string()),
-        ("sys_region", "CN".to_string()),
-        ("tea_uuid", tea_uuid),
-        ("use-olympus-account", "1".to_string()),
         ("version_code", VERSION_CODE.to_string()),
-        ("web_id", web_id),
-        ("web_platform", "browser".to_string()),
-        ("web_tab_id", tab_id.to_string()),
+        ("pkg_type", "release_version".to_string()),
+        ("pc_version", DOUBAO_VERSION.to_string()),
+        ("chromium_version", CHROMIUM_VERSION.to_string()),
+        ("runtime_version", RUNTIME_VERSION.to_string()),
+        ("client_platform", "pc_client".to_string()),
+        ("device_platform", "web".to_string()),
+        ("doubao_device_platform", "desktop".to_string()),
+        ("web_platform", "desktop".to_string()),
+        ("channel", "win".to_string()),
+        ("language", "zh".to_string()),
+        ("region", "CN".to_string()),
+        ("sys_region", "CN".to_string()),
         ("tz_name", "Asia/Shanghai".to_string()),
+        ("samantha_web", "1".to_string()),
+        ("use-olympus-account", "1".to_string()),
+        ("device_id", device_id),
+        ("tea_uuid", tea_uuid),
+        ("web_id", web_id),
+        ("fp", fp),
+        ("web_tab_id", tab_id.to_string()),
     ];
     let ms_token = cookie_value(cookie, "msToken");
     if !ms_token.is_empty() {
         pairs.push(("msToken", ms_token));
-    }
-    let a_bogus = cookie_value(cookie, "a_bogus");
-    if !a_bogus.is_empty() {
-        pairs.push(("a_bogus", a_bogus));
     }
     let query = pairs
         .iter()
@@ -223,23 +184,17 @@ fn completion_url(cookie: &str, tab_id: &str) -> String {
 }
 
 fn build_request_body(prompt: &str, model: &str) -> Value {
-    let (profile, deep_think) = model_profile(model);
-    let local_conversation_id = format!("local_{}", uuid_v4().replace('-', ""));
+    let profile = model_profile(model);
+    let deep_think = profile.deep_think;
+    let effort_num = if deep_think > 0 { 3 } else { 0 };
+    let effort_str = effort_num.to_string();
+    let local_conversation_id = format!("local_{}", uuid_v4());
+    let unique_key = uuid_v4();
     let local_message_id = uuid_v4();
     let block_id = uuid_v4();
-    let mut extra_params = serde_json::Map::new();
-    if let Some(window) = profile.total_window_size {
-        extra_params.insert("total_window_size".into(), Value::String(window.into()));
-    }
+    let conversation_init_option = json!({ "need_ack_conversation": true });
+    let general_task_param = json!({ "server_do_compare": true });
     json!({
-        "client_meta": {
-            "local_conversation_id": local_conversation_id,
-            "conversation_id": "",
-            "bot_id": BOT_ID,
-            "last_section_id": "",
-            "last_message_index": 0,
-            "local_permissions": []
-        },
         "messages": [{
             "local_message_id": local_message_id,
             "content_block": [{
@@ -266,7 +221,7 @@ fn build_request_body(prompt: &str, model: &str) -> Value {
             "collect_id": "",
             "is_audio": false,
             "answer_with_suggest": false,
-            "agent_mode": profile.agent_mode,
+            "agent_mode": 2,
             "tts_switch": false,
             "need_deep_think": deep_think,
             "click_clear_context": false,
@@ -280,10 +235,15 @@ fn build_request_body(prompt: &str, model: &str) -> Value {
             "is_select_text": false,
             "resend_for_regen": false,
             "scene_type": 0,
-            "unique_key": local_conversation_id,
+            "unique_key": unique_key,
             "start_seq": 0,
             "need_create_conversation": true,
-            "conversation_init_ext": { "model_item_key": profile.item_key },
+            "conversation_init_option": conversation_init_option,
+            "conversation_init_ext": {
+                "model_item_key": profile.item_key,
+                "reasoning_effort": effort_str,
+                "mode_id": "1"
+            },
             "regen_query_id": [],
             "edit_query_id": [],
             "regen_instruction": "",
@@ -295,27 +255,51 @@ fn build_request_body(prompt: &str, model: &str) -> Value {
             "support_lazy_fetch_stream": true,
             "is_ai_playground": false,
             "is_old_user": true,
+            "general_task_param": general_task_param,
             "recovery_option": { "is_recovery": false, "req_create_time_sec": now_ms() / 1000, "append_sse_event_scene": 0 },
             "message_storage_type": 0,
             "related_deleted_message_ids": {},
             "connector_info_list": [],
             "model_config": {
                 "model_item_key": profile.item_key,
-                "model_extra_params": extra_params,
-                "reasoning_effort": profile.reasoning_effort
+                "model_extra_params": {},
+                "reasoning_effort": effort_num
             },
             "aggregate_params": {
-                "conversation_mode": profile.conversation_mode.to_string(),
-                "mode_id": "",
+                "mention_skill_list": "[]",
+                "mention_plugin_list": "[]",
+                "mention_ext": "[{}]",
+                "conversation_mode": if deep_think > 0 { "1" } else { "" },
+                "mode_id": "1",
                 "model_item_key": profile.item_key,
-                "agent_mode": profile.agent_mode.to_string(),
-                "reasoning_effort": "",
+                "agent_mode": "2",
+                "reasoning_effort": effort_str,
                 "provider_id": ""
-            },
-            "conversation_mode": profile.conversation_mode
+            }
+        },
+        "client_meta": {
+            "local_conversation_id": local_conversation_id,
+            "conversation_id": "",
+            "bot_id": BOT_ID,
+            "last_section_id": "",
+            "last_message_index": null,
+            "local_permissions": [
+                { "permission_name": "ACCESS_COARSE_LOCATION", "status": 1 },
+                { "permission_name": "ACCESS_FINE_LOCATION", "status": 1 },
+                { "permission_name": "ACCESS_BACKGROUND_LOCATION", "status": 1 }
+            ]
         },
         "user_context": [],
-        "ext": { "use_deep_think": deep_think.to_string(), "collection_id": "" }
+        "ext": {
+            "agent_mode": "2",
+            "use_deep_think": deep_think.to_string(),
+            "sub_conv_firstmet_type": "1",
+            "general_task_param": general_task_param.clone().to_string(),
+            "collection_id": "",
+            "is_finish": "1",
+            "conversation_init_option": conversation_init_option.clone().to_string(),
+            "commerce_credit_config_enable": "0"
+        }
     })
 }
 
@@ -582,20 +566,31 @@ pub fn chat(
     let url = completion_url(&cookie, &tab_id);
     let body = serde_json::to_vec(&build_request_body(prompt, model))
         .map_err(|e| format!("豆包请求体序列化失败：{}", e))?;
-    let csrf = cookie_value(&cookie, "passport_csrf_token");
-    let mut headers: Vec<(&str, String)> = vec![
+    let flow_trace = format!(
+        "{}{}-01",
+        uuid_v4().replace('-', ""),
+        uuid_v4().replace('-', "")
+    );
+    let headers: Vec<(&str, String)> = vec![
         ("Accept", "text/event-stream".to_string()),
         ("Accept-Language", "zh-CN,zh;q=0.9".to_string()),
         ("Content-Type", "application/json".to_string()),
-        ("Origin", BASE_URL.to_string()),
-        ("Referer", format!("{}/chat", BASE_URL)),
+        ("Cache-Control", "no-cache".to_string()),
+        // 当前豆包桌面客户端使用 chrome:// 方案作为 Referer，且不发送 https Origin；
+        // UA 必须带 SamanthaDoubao/<版本> 后缀，否则容易被判定为过期客户端。
+        ("Referer", "chrome://doubao-chat/".to_string()),
         ("User-Agent", USER_AGENT.to_string()),
+        ("sec-ch-ua", "\"Chromium\";v=\"147\", \"Not.A/Brand\";v=\"8\"".to_string()),
+        ("sec-ch-ua-mobile", "?0".to_string()),
+        ("sec-ch-ua-platform", "\"Windows\"".to_string()),
+        ("sec-fetch-dest", "empty".to_string()),
+        ("sec-fetch-mode", "cors".to_string()),
+        ("sec-fetch-site", "same-origin".to_string()),
         ("agw-js-conv", "str".to_string()),
+        ("x-flow-trace", flow_trace),
+        ("last-event-id", "undefined".to_string()),
         ("Cookie", cookie),
     ];
-    if !csrf.is_empty() {
-        headers.push(("x-tt-passport-csrf-token", csrf));
-    }
 
     let mut parser = DoubaoParser::default();
     let status = http::post_stream(

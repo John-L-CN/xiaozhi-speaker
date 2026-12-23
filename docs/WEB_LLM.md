@@ -33,15 +33,30 @@ LLM 默认使用 **逆向 DeepSeek 网页版**，同时保留 **逆向豆包网�
 - 登录态：`Cookie` 请求头；读取 `doubao_tts::cookie_header()`，与 TTS 同一个
   `{files_dir}/doubao_credentials.json`。旧文件名 `doubao_tts_credentials.json` 会在
   首次读取时自动迁移，然后删除旧文件。
-- 请求体：`client_meta`、`messages[].content_block`（`block_type=10000`）、
-  `option` 里的 `model_config` / `aggregate_params` / `sse_recv_event_options`。
-- 默认模型：`doubao-fast`（`model_item_key=0`）。可选：
+- 当前桌面客户端身份参数（2026-12 对齐）：`aid=582478`、`pc_version=2.31.4`、
+  `runtime_version=3.39.0`、`chromium_version=147.0.7727.149`、`client_platform=pc_client`、
+  `doubao_device_platform=desktop`、`web_platform=desktop`、`channel=win`；
+  UA 以 `SamanthaDoubao/2.31.4` 结尾，`Referer: chrome://doubao-chat/`，并发送
+  `sec-ch-ua: "Chromium";v="147", "Not.A/Brand";v="8"`。`device_id` / `web_id` / `fp`
+  优先取 Cookie 中的同名字段，缺失时按 Cookie 派生稳定的独立值（`fp` 缺省为
+  `verify_<device_id>`）；`msToken` 仅在 Cookie 确实存在时携带。
+- 请求体：`messages[].content_block`（`block_type=10000`）、`option` 中的
+  `conversation_init_option` / `conversation_init_ext` / `model_config` / `aggregate_params` /
+  `sse_recv_event_options`，`client_meta` 带 `local_conversation_id`、`bot_id` 与位置权限声明。
+- 默认模型：`doubao-fast`（普通对话，`agent_mode=2`）。可选：
   `doubao-fast` / `doubao-turbo` / `doubao-pro` / `doubao-lite` / `doubao-auto` / `doubao-think`。
 - SSE 事件：`STREAM_MSG_NOTIFY`（全量快照）、`STREAM_CHUNK`（`patch_op`）、
   `CHUNK_DELTA`（增量 `{"text":"..."}`）、`SSE_REPLY_END` / `STREAM_END`、`STREAM_ERROR`。
   解析器对快照与增量做前缀去重，忽略思考块（`block_type=10040`）。
 - 错误：HTTP 非 SSE JSON、`code` / `error_code` 非零、登录过期、频控、风控都会转成可读中文；
   401/403 或 `710012000` / `710012001` / `710020202` 提示重新扫码或更新 Cookie。
+  `710022004` 除了账号滑块验证外，也常由「网页 Cookie + 过期/桌面端身份伪装」触发；
+  本实现已对齐桌面客户端 UA / Referer / sec-ch-ua / aid / version 等字段。若仍触发，
+  需在豆包网页端完成一次人工验证，或重新扫码刷新 Cookie。
+
+> 真机验收（2026-12-23）：Android 7.0 / armeabi-v7a 设备升级安装后，豆包 Cookie 登录态保留
+> （`loggedIn: true`），临时切换到 `doubao_web` 执行「测试能否对话」成功返回正常中文回复，
+> 随后已把设备原 LLM provider 恢复为测试前的值。
 - 限制：不支持 OpenAI Function Calling；由 `reverse_llm.rs` 用统一的 JSON 工具调用约定适配。
   网页接口的模型参数（`max_tokens`、`temperature`、`reasoning_effort`）不保证生效，
   本实现不依赖这些参数。
@@ -128,9 +143,12 @@ Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码
 | [SeiShonagon520/doubao2api](https://github.com/SeiShonagon520/doubao2api) | Apache-2.0 | `/chat/completion`、CHUNK_DELTA、patch_op、10040/10000 block | `a33787d` (2026-10-24) |
 | [wangchuxiaoji-oss/doubao2api](https://github.com/wangchuxiaoji-oss/doubao2api) | Apache-2.0 | 豆包网页协议字段 | `95beb07` (2026-05-25) |
 | [Hu410/Doubao2api](https://github.com/Hu410/Doubao2api) | 无 LICENSE 文件 | 仅协议对照（client_meta / option / 模型 key） | `b8f108b` (2026-09-25) |
+| [Chsw-CC/dsh-connect-doubao-plus](https://github.com/Chsw-CC/dsh-connect-doubao-plus) | MIT | 2026-12 豆包桌面客户端身份参数、UA/Referer/sec-ch-ua 约定、`710022004` 触发原因 | `a1fa483` (2026-12-19) |
+| [sanshidi/doubao-web-mcp](https://github.com/sanshidi/doubao-web-mcp) | Apache-2.0 | `/chat/completion` 新端点参数与 `a_bogus` 失效结论 | `c8f2c15` (2026-12-14) |
 | [yeeqen00111/DS-Direct-Proxy](https://github.com/yeeqen00111/DS-Direct-Proxy) | MIT | DeepSeek 会话、PoW 头、completion 请求体、SSE 5 种形态 | `fcb32eb` (2026-09-07) |
 | [shaohuahuawww/deepseek-pow](https://github.com/shaohuahuawww/deepseek-pow) | MIT | DeepSeekHashV1 算法说明、自建测试向量 | 本地浅克隆 2026-12-23 |
 | [Fly143/deepseek-free-api](https://github.com/Fly143/deepseek-free-api) | 无 LICENSE 文件 | 仅错误码/字段对照，未复制代码 | `5219002` (2026-11-09) |
 
 协议可能随上游网页改版变化；如发现失效，应优先按实际情况重新抓包核对，而不是直接搬运
-无许可证仓库的代码。
+无许可证仓库的代码。豆包 LLM 的 2026-12 客户端身份对齐参考了上表 MIT/Apache 项目，但代码仍为
+本项目独立实现。
