@@ -36,10 +36,11 @@
 | 涉及功能 | 本项目文件 | 上游来源 | 性质 |
 |---|---|---|---|
 | 小智 WebSocket 协议 JSON 编解码（hello / listen / abort / 服务端事件解析） | `rust/core/src/xiaozhi/proto.rs` | [workdayAlarmClockGo `xiaozhi/core/proto.go`](https://github.com/zanjie1999/workdayAlarmClockGo/blob/main/xiaozhi/core/proto.go) | **翻译改写**：常量、函数、字段与兜底默认值一一对应，模块注释亦为原文转述（如“服务端改字段把会话搞崩”）；仅少量行为有改动（如默认 `mode`、新增 `TtsSentenceEnd`） |
-| 小智 MCP 协议（`server/discover`、`initialize`、`tools/list`、`tools/call`、cursor 分页、`ttlMs` / `cacheScope`） | `rust/core/src/xiaozhi/mcp.rs` 的协议部分 | [workdayAlarmClockGo `xiaozhi/core/mcp.go`](https://github.com/zanjie1999/workdayAlarmClockGo/blob/main/xiaozhi/core/mcp.go)、[`xiaozhi/core/session.go`](https://github.com/zanjie1999/workdayAlarmClockGo/blob/main/xiaozhi/core/session.go) | **翻译改写**：版本常量、`_meta` 键名、握手与分页流程、注释（“带 cursor 说明网关在翻页”）与上游对应；工具集扩充为本地工具 |
 | 小智 OTA（请求体 / 请求头、获取 WebSocket 地址、`/activate` 轮询与 200 / 202 处理） | `rust/core/src/xiaozhi/ota.rs` | [workdayAlarmClockGo `xiaozhi/core/ota.go`](https://github.com/zanjie1999/workdayAlarmClockGo/blob/main/xiaozhi/core/ota.go)、`xiaozhi/core/proto.go` 的 OTA 部分 | **改写**：流程、字段与提示语对应（如“激活请求体必须是 `{}`，带 code 会无条件回 200 假成功”），结构被重新组织 |
 | 语音门控自适应自动增益（AGC） | `android/app/src/main/java/com/xiaozhi/speaker/service/AutoGain.java` | [workdayAlarmClockAndroid `xiaozhi/AutoGain.kt`](https://github.com/zanjie1999/workdayAlarmClockAndroid/blob/master/app/src/main/java/com/zyyme/workdayalarmclock/xiaozhi/AutoGain.kt) | **改写 / 移植**：算法流水线与多数常量（目标电平、噪声底、语音门限、峰值钳制、软限幅）与上游一致，参数有调整并增加冻结 / 回落逻辑 |
 | 唤醒词音素数据与灵敏度约定（少量数据） | `android/app/src/main/java/com/xiaozhi/speaker/service/WakeWords.java` | workdayAlarmClockAndroid `wakeword-api/.../WakeWordDefaults.java` | **数据沿用**：旧默认 `你好小智`、`小智小智` 的 4 行 sherpa 音素关键词与上游逐字相同（现作为兼容预设保留；新默认词为糖包三组，另行编写）；灵敏度 0.5 → 25% 的约定亦沿用上游 |
+
+> **已独立重写（2026-12-23）**：`rust/core/src/xiaozhi/mcp.rs` 与 `rust/core/src/xiaozhi/mcp/` 下的 MCP 协议层已按 JSON-RPC 2.0 / MCP 线协议及本项目对外行为契约重新实现，不再引用或包含上游 `mcp.go` / `session.go` 的代码；本机工具目录与执行逻辑由项目自己的 `tools` 模块提供。该模块适用本项目 MIT 许可，已从上述上游来源表移除。
 
 ### 功能与规则基于工作咩闹钟重构
 
@@ -73,7 +74,7 @@
 
 ## 功能
 
-> ⚠️ 本表中的 **闹钟（规则体系与功能设计）**、**语音唤醒（音素数据 / 灵敏度约定）**、**本地技能（小智 MCP 协议）**、**语音服务（小智 OTA / WebSocket 协议、Opus 音频通路）**、**音乐 / 天气 / Web 后台（功能形态）** 等内容基于上游工作咩闹钟的代码或功能重构，详见文首《代码来源与署名声明》。
+> ⚠️ 本表中的 **闹钟（规则体系与功能设计）**、**语音唤醒（音素数据 / 灵敏度约定）**、**语音服务（小智 OTA / WebSocket 协议、Opus 音频通路）**、**音乐 / 天气 / Web 后台（功能形态）** 等内容基于上游工作咩闹钟的代码或功能重构，详见文首《代码来源与署名声明》。小智 MCP 协议层已独立重写，不在该声明范围内。
 
 | 能力 | 说明 |
 |---|---|
