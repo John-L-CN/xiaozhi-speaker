@@ -101,7 +101,7 @@
 | `llm.provider` | `"deepseek"` | UI 预设标识：`deepseek`（DeepSeek 推荐）/ `qwen` / `siliconflow` / `ark` / `tokenrhythm` / `openai` / `custom` |
 | `llm.endpoint` | `"https://api.deepseek.com/v1"` | OpenAI 兼容接口地址，默认带 DeepSeek 官方地址 |
 | `llm.model` | `"deepseek-chat"` | 默认对话模型 |
-| `llm.reasoningEffort` | `"default"` | 思考等级（OpenAI 兼容 `reasoning_effort`）：`"default"`（不传，按模型默认）/ `"none"`（关闭思考）/ `"low"` / `"medium"` / `"high"` |
+| `llm.reasoningEffort` | `"none"` | 思考等级（OpenAI 兼容 `reasoning_effort`）：`"none"`（默认关闭思考，语音最快）/ `"default"`（不传，按模型默认）/ `"minimal"` / `"low"` / `"medium"` / `"high"` |
 | `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置，任一项留空时自动复用主 `llm` 对应字段；在 `xiaozhi.allowPhoto = true` 时供直连拍照使用 |
 | `llm.memoryEnabled` | `true` | 直连模式长期记忆总开关；持久化保存在 `{files_dir}/direct_memory.json`（最多 60 条，单条 ≤ 200 字） |
 | `llm.webSearchEnabled` | `true` | 直连模式联网搜索总开关 |

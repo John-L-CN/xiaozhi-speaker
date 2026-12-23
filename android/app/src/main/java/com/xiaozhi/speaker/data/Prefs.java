@@ -37,7 +37,7 @@ public final class Prefs {
             + "\"asr\":{\"provider\":\"openai\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
             + "\"llm\":{\"provider\":\"deepseek\",\"endpoint\":\"https://api.deepseek.com/v1\",\"apiKey\":\"\",\"model\":\"deepseek-chat\","
             + "\"systemPrompt\":\"你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
-            + "\"maxTokens\":300,\"temperature\":0.6,\"reasoningEffort\":\"default\","
+            + "\"maxTokens\":300,\"temperature\":0.6,\"reasoningEffort\":\"none\","
             + "\"visionEndpoint\":\"\",\"visionApiKey\":\"\",\"visionModel\":\"\","
             + "\"memoryEnabled\":true,\"webSearchEnabled\":true,\"webSearchMode\":\"auto\","
             + "\"searchProvider\":\"builtin\",\"searchEndpoint\":\"\",\"searchApiKey\":\"\"},"
@@ -524,14 +524,14 @@ public final class Prefs {
                 }
             }
             if (mig < 15) {
-                // 补齐思考等级默认值（确保已处于 mig_version=14 的设备升级后也能拿到 default）
+                // 补齐思考等级默认值（默认关闭思考，保证升级后直连语音回复最快）
                 JSONObject llm15 = cfg.optJSONObject("llm");
                 if (llm15 == null) {
                     llm15 = new JSONObject();
                     cfg.put("llm", llm15);
                 }
                 if (!llm15.has("reasoningEffort") || llm15.optString("reasoningEffort", "").trim().isEmpty()) {
-                    llm15.put("reasoningEffort", "default");
+                    llm15.put("reasoningEffort", "none");
                 }
             }
             if (mig < 16) {

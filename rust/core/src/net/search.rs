@@ -126,6 +126,24 @@ pub fn decode_html_entities(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// 向下取整到最近的 UTF-8 字符边界（`idx` 越界时返回 `s.len()`）。
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// 向上取整到最近的 UTF-8 字符边界（`idx` 越界时返回 `s.len()`）。
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 /// 解析 Bing 中文网页搜索 HTML（`<li class="b_algo">` 块）。
 pub fn parse_bing_html(html: &str, limit: usize) -> Vec<SearchHit> {
     let mut hits = Vec::new();
@@ -137,9 +155,9 @@ pub fn parse_bing_html(html: &str, limit: usize) -> Vec<SearchHit> {
         let block_start = &rest[pos..];
         let end_idx = block_start
             .find("</li>")
-            .unwrap_or_else(|| block_start.len().min(6000));
+            .unwrap_or_else(|| floor_char_boundary(block_start, block_start.len().min(6000)));
         let block = &block_start[..end_idx];
-        rest = &block_start[end_idx.min(block_start.len())..];
+        rest = &block_start[end_idx..];
 
         // 找 <h2>...<a href="...">标题</a>...</h2>
         let h2_slice = block
@@ -168,7 +186,9 @@ pub fn parse_bing_html(html: &str, limit: usize) -> Vec<SearchHit> {
         let snippet = if let Some(p_start) = block.find("<p") {
             let ps = &block[p_start..];
             let p_body = ps.find('>').map(|i| &ps[i + 1..]).unwrap_or("");
-            let p_end = p_body.find("</p>").unwrap_or_else(|| p_body.len().min(1200));
+            let p_end = p_body
+                .find("</p>")
+                .unwrap_or_else(|| floor_char_boundary(p_body, p_body.len().min(1200)));
             truncate_chars(&strip_html_and_decode(&p_body[..p_end]), MAX_SNIPPET_CHARS)
         } else {
             String::new()
@@ -200,18 +220,22 @@ pub fn parse_ddg_html(html: &str, limit: usize) -> Vec<SearchHit> {
         let title = truncate_chars(&strip_html_and_decode(&after_gt[1.min(a_end)..a_end]), 100);
 
         // 往前少量字节提取 href
-        let back_start = pos.saturating_sub(260);
-        let url = extract_attr(&rest[back_start..pos + tag_start.min(slice.len())], "href")
-            .unwrap_or_default();
+        let back_start = ceil_char_boundary(rest, pos.saturating_sub(260));
+        let url_end = pos + tag_start.min(slice.len());
+        let url = extract_attr(&rest[back_start..url_end], "href").unwrap_or_default();
 
-        let next_chunk = &after_gt[a_end..after_gt.len().min(a_end + 1800)];
+        if a_end + 4 > after_gt.len() {
+            break;
+        }
+        let chunk_end = floor_char_boundary(after_gt, after_gt.len().min(a_end + 1800));
+        let next_chunk = &after_gt[a_end..chunk_end];
         let snippet = if let Some(sp) = next_chunk.find("result__snippet") {
             let ss = &next_chunk[sp..];
             let s_body = ss.find('>').map(|i| &ss[i + 1..]).unwrap_or("");
             let s_end = s_body
                 .find("</a>")
                 .or_else(|| s_body.find("</div>"))
-                .unwrap_or_else(|| s_body.len().min(800));
+                .unwrap_or_else(|| floor_char_boundary(s_body, s_body.len().min(800)));
             truncate_chars(&strip_html_and_decode(&s_body[..s_end]), MAX_SNIPPET_CHARS)
         } else {
             String::new()
@@ -499,6 +523,50 @@ mod tests {
         assert_eq!(d_hits.len(), 1);
         assert_eq!(d_hits[0].title, "天气预报");
         assert_eq!(d_hits[0].snippet, "北京明天晴转多云");
+    }
+
+    #[test]
+    fn html_slicing_on_cjk_boundaries_never_panics() {
+        // 超过 6000 字节的中文且缺少 </li> / </p>：固定字节偏移截断会落在汉字中间。
+        // 前缀长度循环 0..4，保证总有一种对齐方式让旧的字节切片落在多字节字符中间。
+        let long_cjk = "汉".repeat(2400);
+        for n in 0..4 {
+            let pad = "a".repeat(n);
+            let bing = format!(
+                "<li class=\"b_algo\"><h2><a href=\"https://example.com/cn\">中文标题</a></h2>\
+                 <p>{}{}",
+                pad, long_cjk
+            );
+            let b_hits = parse_bing_html(&bing, 5);
+            assert_eq!(b_hits.len(), 1, "bing pad={}", n);
+            assert_eq!(b_hits[0].title, "中文标题");
+            assert!(!b_hits[0].snippet.is_empty(), "bing snippet pad={}", n);
+        }
+
+        // 结果前有超长中文（回退起点落在汉字中）、标题后长中文、摘要缺少闭合标签。
+        let front = "前".repeat(120);
+        let title = "标".repeat(700);
+        let snippet = "摘".repeat(1000);
+        for n in 0..4 {
+            let pad = "x".repeat(n);
+            let ddg = format!(
+                "{}{}<a class=\"result__a\" href=\"https://example.org/b\">{}</a>\
+                 <a class=\"result__snippet\">{}",
+                front, pad, title, snippet
+            );
+            let d_hits = parse_ddg_html(&ddg, 5);
+            assert_eq!(d_hits.len(), 1, "ddg pad={}", n);
+            assert_eq!(d_hits[0].url, "https://example.org/b");
+            assert!(!d_hits[0].title.is_empty());
+        }
+
+        // 缺少 </a> 时停止解析，同样不能触发边界 panic。
+        let ddg_open = format!(
+            "{}<a class=\"result__a\">{}",
+            "前".repeat(120),
+            "标".repeat(700)
+        );
+        assert!(parse_ddg_html(&ddg_open, 5).is_empty());
     }
 
     #[test]

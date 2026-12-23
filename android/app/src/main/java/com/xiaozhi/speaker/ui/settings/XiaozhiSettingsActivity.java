@@ -25,10 +25,8 @@ import android.widget.TextView;
 
 import com.xiaozhi.speaker.core.CoreBridge;
 import com.xiaozhi.speaker.data.Prefs;
-import com.xiaozhi.speaker.service.LocalKws;
 import com.xiaozhi.speaker.service.SpeakerService;
 import com.xiaozhi.speaker.service.XiaozhiAudio;
-import com.xiaozhi.speaker.ui.kit.IOSSlider;
 import com.xiaozhi.speaker.ui.kit.IOSSwitch;
 import com.xiaozhi.speaker.ui.kit.IconDraw;
 import com.xiaozhi.speaker.ui.kit.SegmentedControl;
@@ -78,18 +76,11 @@ public class XiaozhiSettingsActivity extends Activity {
     private TextView statsText;
     private TextView testResult;
     private EditText testInput;
-    /** 连续对话等待时长行 / 打断开关行 / 语音识别行（配置变化时要改副标题或可见性）。 */
-    private SettingsRow followupRow;
-    private SettingsRow bargeWakeRow;
-    private SettingsRow asrProviderRow;
-    private SettingsRow doubaoOrganizeRow;
     /** 「允许 AI 拍照」开关与权限申请状态。 */
     private IOSSwitch photoSwitch;
     private boolean syncingPhoto;
     private boolean photoPermPending;
     private static final int REQ_CAMERA = 0x5843;
-    private boolean bargeRealtime;
-    private boolean bargeWake;
 
     /** 最近一次状态（"connecting"…"error"）与文案。 */
     private String state = "";
@@ -308,167 +299,6 @@ public class XiaozhiSettingsActivity extends Activity {
         }
     }
 
-    // ---------------------------------------------------------------- 语音识别（ASR）
-
-    /** 语音识别引擎：默认豆包输入法 ASR（内置免配置 + 智能二次纠错），也可切回小智云端/自定义。 */
-    private void buildAsr() {
-        SettingsSection sec = page.section("语音识别（ASR）");
-        String curProv = Prefs.getString(this, "asr.provider", "doubao");
-        boolean isDoubao = !"openai".equalsIgnoreCase(curProv);
-        asrProviderRow = sec.segmentRow(IconDraw.MIC, "识别引擎",
-                new String[]{"豆包输入法（默认）", "小智云端 / 自定义"}, isDoubao ? 0 : 1,
-                new SegmentedControl.OnSelect() {
-                    @Override
-                    public void onSelect(int index) {
-                        boolean useDoubao = (index == 0);
-                        String next = useDoubao ? "doubao" : "openai";
-                        Prefs.setString(XiaozhiSettingsActivity.this, "asr.provider", next);
-                        updateAsrUi(useDoubao);
-                        Toast2.show(XiaozhiSettingsActivity.this,
-                                useDoubao ? "已切换为豆包输入法 ASR" : "已切换为小智云端 / 自定义 ASR");
-                    }
-                });
-
-        doubaoOrganizeRow = sec.switchRow(IconDraw.TEXT, "豆包二次整理（智能纠错）",
-                "识别定稿后再用豆包大模型纠错、补标点、去口头语（失败自动沿用原文本）",
-                Prefs.getBool(this, "asr.doubaoOrganize", true),
-                new IOSSwitch.OnCheckedChange() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        Prefs.setBool(XiaozhiSettingsActivity.this, "asr.doubaoOrganize", checked);
-                        Toast2.show(XiaozhiSettingsActivity.this,
-                                checked ? "已开启豆包二次纠错" : "已关闭豆包二次纠错");
-                    }
-                });
-        updateAsrUi(isDoubao);
-    }
-
-    private void updateAsrUi(boolean isDoubao) {
-        if (asrProviderRow != null) {
-            asrProviderRow.subtitle(isDoubao
-                    ? "内置豆包 ASR，免配置；转成文字后再发给小智"
-                    : "小智启用时走云端 Opus / 端侧模型；停用小智时走自定义端点");
-        }
-        if (doubaoOrganizeRow != null) {
-            doubaoOrganizeRow.setVisibility(isDoubao ? View.VISIBLE : View.GONE);
-        }
-    }
-
-    // ---------------------------------------------------------------- 对话 / 打断
-
-    /** 连续对话：回答结束后继续等你追问，不用每次喊唤醒词。 */
-    private void buildDialog() {
-        SettingsSection sec = page.section("对话");
-        final SettingsSection dialogSec = sec;
-        dialogSec.switchRow(IconDraw.INTERRUPT, "实时对话",
-                "开启：回答结束进入聆听等你说；关闭：回答结束退出聆听，需再次唤醒",
-                Prefs.getBool(this, "dialog.continuous", true), new IOSSwitch.OnCheckedChange() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        Prefs.setBool(XiaozhiSettingsActivity.this, "dialog.continuous", checked);
-                        Toast2.show(XiaozhiSettingsActivity.this,
-                                checked ? "实时对话已开启" : "实时对话已关闭");
-                    }
-                });
-
-        int ms = Prefs.getInt(this, "dialog.followupMs", 6000);
-        ms = Math.max(2000, Math.min(12000, ms));
-        followupRow = sec.sliderRow(IconDraw.CLOCK, "追问等待时长", (ms - 2000) / 10000f,
-                new IOSSlider.OnValueChange() {
-                    @Override
-                    public void onChanged(final float value, boolean fromUser) {
-                        final int v = 2000 + Math.round(value * 10000f / 250f) * 250;
-                        followupRow.subtitle(secs(v) + "内可以接着问");
-                        schedulePatch("dialog.followupMs", v);
-                    }
-                });
-        followupRow.subtitle(secs(ms) + "内可以接着问");
-    }
-
-    /**
-     * 打断：一个「实时打断」总开关，后面跟「唤醒词打断」。
-     *
-     * <p>映射：实时打断开 → {@code bargeIn=any}；实时打断关、唤醒词打断开 →
-     * {@code bargeIn=keyword}；两个都关 → {@code off}（播报期间不响应人声）。
-     */
-    private void buildBarge() {
-        SettingsSection sec = page.section("打断");
-        String mode = Prefs.getString(this, "dialog.bargeIn", "keyword");
-        bargeRealtime = "any".equals(mode);
-        bargeWake = "keyword".equals(mode) || bargeRealtime;
-
-        sec.switchRow(IconDraw.BOLT, "实时打断", "播报中直接开口就打断（全双工，内置回声门防自激）",
-                bargeRealtime, new IOSSwitch.OnCheckedChange() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        bargeRealtime = checked;
-                        applyBarge();
-                    }
-                });
-        bargeWakeRow = sec.switchRow(IconDraw.WAVE, "唤醒词打断",
-                bargeWakeSubtitle(), bargeWake, new IOSSwitch.OnCheckedChange() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        bargeWake = checked;
-                        applyBarge();
-                    }
-                });
-
-        page.note("实时打断 = 播报时任何说话都会打断；唤醒词打断 = 只有喊「小智小智」才打断，"
-                + "外放音量大的设备建议用后者。");
-    }
-
-    private String bargeWakeSubtitle() {
-        if (bargeRealtime) {
-            return "已包含在实时打断里（播报中任何说话都会打断）";
-        }
-        String words = LocalKws.get().activeWords();
-        if (words.length() == 0) {
-            words = "小智小智";
-        }
-        return "播报中喊「" + words + "」才打断（防外放自激）";
-    }
-
-    private void applyBarge() {
-        String v = bargeRealtime ? "any" : (bargeWake ? "keyword" : "off");
-        Prefs.setString(this, "dialog.bargeIn", v);
-        if (bargeWakeRow != null) {
-            bargeWakeRow.subtitle(bargeWakeSubtitle());
-        }
-        Toast2.show(this, "off".equals(v) ? "打断已关闭"
-                : ("keyword".equals(v) ? "打断：唤醒词打断" : "打断：实时打断"));
-    }
-
-    /** 拖动/拨动开关时的低优先级写入：合并成一次 patch，别每帧都落盘。 */
-    private void schedulePatch(final String path, final int value) {
-        final String key = "patch:" + path;
-        Runnable prev = pendingWrites.remove(key);
-        if (prev != null) {
-            ui.removeCallbacks(prev);
-        }
-        Runnable r = new Runnable() {
-            @Override
-            public void run() {
-                pendingWrites.remove(key);
-                try {
-                    JSONObject patch = new JSONObject();
-                    patch.put("dialog", new JSONObject().put(path.substring(path.indexOf('.') + 1), value));
-                    Prefs.patch(XiaozhiSettingsActivity.this, patch);
-                } catch (Throwable ignored) {
-                }
-            }
-        };
-        pendingWrites.put(key, r);
-        ui.postDelayed(r, 250);
-    }
-
-    private static String secs(int ms) {
-        if (ms % 1000 == 0) {
-            return (ms / 1000) + " 秒";
-        }
-        return String.format(Locale.US, "%.1f 秒", ms / 1000f);
-    }
-
     // ---------------------------------------------------------------- 视觉（拍照）
 
     /**
@@ -601,6 +431,27 @@ public class XiaozhiSettingsActivity extends Activity {
         bind(token, "xiaozhi.token");
         advCol.addView(field("手动 WebSocket 地址", ws, "留空走 OTA 自动获取"));
         advCol.addView(field("Token", token, "留空走 OTA / 激活流程"));
+
+        // 音频包统计：只在高级设置展开时可见，每秒刷新（onResume 启动 / onPause 停止）。
+        TextView statHead = Ui.text(this, "音频包统计", Theme.T_SUB, Theme.TEXT_FAINT,
+                Theme.regular());
+        statsText = Ui.text(this, "服务未运行", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
+        LinearLayout st = Ui.column(this);
+        st.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(14));
+        st.addView(statHead);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dp(4);
+        st.addView(statsText, slp);
+        TextView statNote = Ui.text(this,
+                "每秒刷新：上行 = 编码后推给小智的 Opus 包，下行 = 解码后写进 AudioTrack 的包（60 ms 一包）",
+                Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
+        statNote.setLineSpacing(Ui.dp(2), 1f);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        nlp.topMargin = Ui.dp(4);
+        st.addView(statNote, nlp);
+        advCol.addView(st);
         sec.addFull(advCol);
     }
 
@@ -643,27 +494,12 @@ public class XiaozhiSettingsActivity extends Activity {
         wrap.addView(testResult);
         sec.addFull(wrap);
 
-        TextView statHead = Ui.text(this, "音频包统计", Theme.T_SUB, Theme.TEXT_FAINT,
-                Theme.regular());
-        statsText = Ui.text(this, "服务未运行", Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
-        LinearLayout st = Ui.column(this);
-        st.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(14));
-        st.addView(statHead);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = Ui.dp(4);
-        st.addView(statsText, slp);
-        sec.addFull(st);
-
         Ui.clickable(send, new Runnable() {
             @Override
             public void run() {
                 sendTest();
             }
         });
-
-        page.note("包统计每秒刷新：上行 = 编码后推给小智的 Opus 包，下行 = 解码后写进 AudioTrack 的包；"
-                + "60 ms 一包，60 包约 3.6 秒音频。");
     }
 
     private void sendTest() {
