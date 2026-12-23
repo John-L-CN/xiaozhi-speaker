@@ -560,6 +560,42 @@ fn stream_loop(parser: &mut DeepseekParser, line: &str, sink: &mut dyn FnMut(&st
     parser.error.is_none() && !parser.finished
 }
 
+/// 规范化登录 Token：支持直接粘贴 value、整段 `{"value":"..."}` JSON、带引号字符串或 `Bearer ...`。
+fn normalize_token(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return String::new();
+    }
+    for _ in 0..3 {
+        if s.starts_with('"') {
+            if let Ok(Value::String(v)) = serde_json::from_str::<Value>(&s) {
+                s = v.trim().to_string();
+                continue;
+            }
+            break;
+        }
+        if s.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                if let Some(val) = v.get("value").and_then(|x| x.as_str()) {
+                    let val = val.trim().to_string();
+                    if !val.is_empty() {
+                        s = val;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        break;
+    }
+    let s = s.trim();
+    if s.len() > 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+        s[7..].trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 /// DeepSeek 网页版对话：`token` 为 `localStorage.userToken` 的 value。
 pub fn chat(
     token: &str,
@@ -569,15 +605,15 @@ pub fn chat(
     timeout_ms: u64,
     sink: &mut dyn FnMut(&str) -> bool,
 ) -> Result<String, String> {
-    let token = token.trim();
+    let token = normalize_token(token);
     if token.is_empty() {
-        return Err("未填写 DeepSeek 登录 Token：请登录 chat.deepseek.com 后复制 localStorage.userToken 的 value".to_string());
+        return Err("未填写 DeepSeek 登录 Token：可在设置页点「DeepSeek 网页版一键登录」，或登录 chat.deepseek.com 后复制 localStorage.userToken".to_string());
     }
     if prompt.trim().is_empty() {
         return Err("没有要说的话".to_string());
     }
-    let session_id = new_session(token, timeout_ms)?;
-    let challenge = new_pow_challenge(token, timeout_ms)?;
+    let session_id = new_session(&token, timeout_ms)?;
+    let challenge = new_pow_challenge(&token, timeout_ms)?;
     let pow = pow_header(&challenge, TARGET_PATH)?;
 
     let url = format!("{}{}", BASE_URL, TARGET_PATH);
@@ -594,7 +630,7 @@ pub fn chat(
     });
     let payload = serde_json::to_vec(&body).map_err(|e| format!("DeepSeek 请求序列化失败：{}", e))?;
     let h = headers(
-        token,
+        &token,
         &[
             ("Accept", "*/*".to_string()),
             ("Referer", format!("{}/a/chat/s/{}", BASE_URL, session_id)),
@@ -711,5 +747,15 @@ mod tests {
         let mut p = DeepseekParser::default();
         p.feed(r#"data: {"code":401,"msg":"unauthorized"}"#);
         assert!(p.error.unwrap().contains("重新粘贴 userToken"));
+    }
+
+    #[test]
+    fn normalizes_token_inputs() {
+        assert_eq!(normalize_token("  abc.def  "), "abc.def");
+        assert_eq!(normalize_token(r#"{"value":"tok123","__version":"0"}"#), "tok123");
+        assert_eq!(normalize_token(r#""tok123""#), "tok123");
+        assert_eq!(normalize_token("Bearer tok123"), "tok123");
+        assert_eq!(normalize_token("bearer  tok123 "), "tok123");
+        assert_eq!(normalize_token("   "), "");
     }
 }

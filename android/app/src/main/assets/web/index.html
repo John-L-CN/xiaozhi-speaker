@@ -153,11 +153,12 @@
             <div class="card">
               <div class="card-title">第 1 步 · 选择 AI 大模型（回答你的问题）</div>
               <div class="row-sub" style="margin-bottom:10px;">默认使用逆向豆包网页版（与第 2 步豆包语音共用登录 Cookie，扫码登录即可用）；第二选项为逆向 DeepSeek 网页版（免 API Key，需粘贴网页 Token）。官方 API 等其他服务商同样保留。</div>
+              <div class="row-sub" style="margin-bottom:10px;">DeepSeek 网页版：<a href="https://chat.deepseek.com/sign_in" target="_blank" rel="noopener">打开官方登录页</a>（手机号验证码 / 密码），登录后在浏览器控制台执行 <code>copy(localStorage.userToken)</code> 并粘贴到下方即可。</div>
               <div class="grid-2">
                 <div class="field"><div class="field-label">选择服务商</div>
                   <select id="llm-provider-preset" data-cfg="llm.provider">
                     <option value="doubao_web">豆包网页版（逆向 · 默认 · 共用语音登录）</option>
-                    <option value="deepseek_web">DeepSeek 网页版（逆向 · 需网页 Token）</option>
+                    <option value="deepseek_web">DeepSeek 网页版（逆向 · 一键登录自动获取）</option>
                     <option value="deepseek">DeepSeek 官方 API</option>
                     <option value="qwen">通义千问（阿里云）</option>
                     <option value="siliconflow">硅基流动（SiliconFlow）</option>
@@ -167,7 +168,7 @@
                     <option value="custom">其他 / 自定义地址</option>
                   </select>
                 </div>
-                <div class="field"><div class="field-label">API Key / 登录 Token（按服务商填写）</div><input type="password" data-cfg="llm.apiKey" autocomplete="new-password" placeholder="官方 API 填 sk-...；DeepSeek 网页版填 localStorage.userToken 的 value；豆包网页版共用第 2 步登录"></div>
+                <div class="field"><div class="field-label">API Key / 登录 Token（按服务商填写）</div><input type="password" data-cfg="llm.apiKey" autocomplete="new-password" placeholder="官方 API 填 sk-...；DeepSeek 网页版点 App 内一键登录，或填 userToken / copy(localStorage.userToken) 整段内容；豆包网页版共用第 2 步登录"></div>
                 <div class="field"><div class="field-label">对话模型</div>
                   <div class="btn-row">
                     <input type="text" data-cfg="llm.model" placeholder="deepseek-chat" style="flex:1;">

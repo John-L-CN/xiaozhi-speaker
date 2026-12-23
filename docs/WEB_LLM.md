@@ -20,7 +20,7 @@ LLM 默认使用 **逆向豆包网页版**（与豆包 TTS 共用登录 Cookie�
 | provider | 说明 | 凭证 |
 |---|---|---|
 | `doubao_web`（默认） | 逆向 `www.doubao.com` 网页对话 | 与豆包 TTS 共用 `{files_dir}/doubao_credentials.json` 里的 Cookie |
-| `deepseek_web`（第二排序） | 逆向 `chat.deepseek.com` 网页对话，走 PoW + SSE | `llm.apiKey` 字段保存 DeepSeek 网页 `localStorage.userToken` 的 `.value` |
+| `deepseek_web`（第二排序） | 逆向 `chat.deepseek.com` 网页对话，走 PoW + SSE | App「DeepSeek 网页版一键登录」自动写入；或 `llm.apiKey` 保存 `localStorage.userToken` 的 `.value` / 整段 JSON |
 | `deepseek` / `qwen` / `siliconflow` / `ark` / `tokenrhythm` / `openai` / `custom` | 原有 OpenAI 兼容 API 通道 | `llm.apiKey` |
 
 设置页的「第 2 步」只需要给豆包扫码/粘贴一次 Cookie，默认的豆包网页 LLM 与豆包语音即刻同时可用。
@@ -67,14 +67,16 @@ LLM 默认使用 **逆向豆包网页版**（与豆包 TTS 共用登录 Cookie�
 
 ### 3.1 凭证
 
-登录 `https://chat.deepseek.com`，在浏览器控制台执行：
+**推荐（App 一键登录）**：设置 → AI 对话服务 → 第 1 步点「DeepSeek 网页版一键登录」，在内置官方登录页用手机号验证码 / 密码 / 扫码登录，完成后自动读取 `localStorage.userToken` 写入 `llm.apiKey` 并切到 `deepseek_web`（实现：`android/.../ui/settings/DeepSeekLoginActivity.java`）。不自行实现 DeepSeek 短信/验证码接口，直接复用官方页面，降低普通用户门槛。
+
+**手动（Web 后台 / 备用）**：登录 `https://chat.deepseek.com`，在浏览器控制台执行：
 
 ```js
-JSON.parse(localStorage.getItem("userToken")).value
+copy(localStorage.userToken)
 ```
 
-把结果粘贴到 App「AI 对话服务 → 第 1 步」的「API Key / DeepSeek 登录 Token」输入框，
-或 Web 后台同一字段。该值以 Bearer Token 发送，**不是**官方开放平台 API Key。
+把复制内容粘贴到 App / Web 后台的「API Key / 登录 Token」输入框（整段 JSON 也可）。
+该值以 Bearer Token 发送，**不是**官方开放平台 API Key；Rust 端会自动提取 value 并去掉 `Bearer ` 前缀。
 Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码。
 
 ### 3.2 请求流程

@@ -65,13 +65,14 @@ import java.util.concurrent.Executors;
 public class DirectAiSettingsActivity extends Activity {
 
     private static final int REQ_CAMERA = 0x5850;
+    private static final int REQ_DEEPSEEK_LOGIN = 0x5851;
 
     private static final String[] PROVIDER_IDS = {
             "doubao_web", "deepseek_web", "deepseek", "qwen", "siliconflow", "ark", "tokenrhythm", "openai", "custom"
     };
     private static final String[] PROVIDER_LABELS = {
             "豆包网页版（逆向 · 默认，与语音共用登录）",
-            "DeepSeek 网页版（逆向 · 免 API Key，需网页 Token）",
+            "DeepSeek 网页版（逆向 · 一键登录自动获取）",
             "DeepSeek 官方 API",
             "通义千问（阿里云）",
             "硅基流动（SiliconFlow）",
@@ -201,7 +202,7 @@ public class DirectAiSettingsActivity extends Activity {
         buildCommonFeaturesSection();
         buildAdvancedSection();
 
-        page.note("使用指南：第 1 步默认用豆包网页版（第 2 步给豆包扫码登录后，豆包对话与语音共用同一份 Cookie）；也可切 DeepSeek 网页版（登录 chat.deepseek.com 后复制 localStorage.userToken 的 value）。");
+        page.note("使用指南：第 1 步默认用豆包网页版（第 2 步给豆包扫码登录后，豆包对话与语音共用同一份 Cookie）；切 DeepSeek 网页版可点「DeepSeek 网页版一键登录」，用手机号验证码、密码或扫码登录后自动填入 Token。");
         registerEvents();
         refreshDoubaoStatusAsync();
         refreshMemoryCountAsync();
@@ -242,6 +243,32 @@ public class DirectAiSettingsActivity extends Activity {
         super.onDestroy();
     }
 
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_DEEPSEEK_LOGIN || resultCode != RESULT_OK) {
+            return;
+        }
+        String token = Prefs.getString(this, "llm.apiKey", "").trim();
+        if (providerRow != null) {
+            providerRow.subtitle(providerLabelOf("deepseek_web"));
+        }
+        if (llmApiKeyEdit != null) {
+            llmApiKeyEdit.setText(token);
+        }
+        if (llmModelEdit != null) {
+            llmModelEdit.setText("deepseek-web");
+        }
+        if (llmEndpointEdit != null) {
+            llmEndpointEdit.setText("");
+        }
+        if (llmTestResult != null) {
+            llmTestResult.setText("已通过 DeepSeek 站内登录自动保存 Token，可点「测试能否对话」");
+            llmTestResult.setTextColor(Theme.GREEN);
+        }
+        Toast2.show(this, "DeepSeek 登录成功，已自动填入 Token");
+    }
+
     // ---------------------------------------------------------------- 第 1 步：AI 大模型
 
     private void buildLlmSection() {
@@ -257,9 +284,20 @@ public class DirectAiSettingsActivity extends Activity {
 
         LinearLayout basicBox = Ui.column(this);
         llmApiKeyEdit = addInput(basicBox, "API Key / 登录 Token（按服务商填写）", "llm.apiKey",
-                "官方 API 填 sk-...；DeepSeek 网页版填 localStorage.userToken 的 value（豆包网页版共用第 2 步登录）", true);
+                "官方 API 填 sk-...；DeepSeek 网页版点下方一键登录自动填，也支持粘贴 userToken 或 copy(localStorage.userToken) 的整段内容；豆包网页版共用第 2 步登录", true);
         llmModelEdit = addInput(basicBox, "对话模型", "llm.model", "doubao-fast", false);
         sec.addFull(basicBox);
+
+        SettingsRow dsLoginRow = sec.row(IconDraw.INFO, "DeepSeek 网页版一键登录",
+                "手机号验证码 / 密码 / 扫码登录，成功后自动填入 Token 并切到 DeepSeek 网页版", true);
+        Ui.clickable(dsLoginRow, new Runnable() {
+            @Override
+            public void run() {
+                flushWrites();
+                startActivityForResult(new Intent(DirectAiSettingsActivity.this, DeepSeekLoginActivity.class),
+                        REQ_DEEPSEEK_LOGIN);
+            }
+        });
 
         SettingsRow fetchRow = sec.row(IconDraw.INFO, "自动获取可用模型", "填好密钥后点这里直接挑选模型，不用手打", true);
         Ui.clickable(fetchRow, new Runnable() {

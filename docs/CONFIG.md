@@ -88,7 +88,7 @@
 |---|---|---|
 | `llm.provider` | `"doubao_web"` | `doubao_web`（默认，逆向豆包网页，与 TTS 共用 Cookie）/ `deepseek_web`（第二排序，逆向 DeepSeek 网页，免 API Key，需网页 Token）/ `deepseek` / `qwen` / `siliconflow` / `ark` / `tokenrhythm` / `openai` / `custom` |
 | `llm.endpoint` | `""` | OpenAI 兼容接口地址；逆向网页 provider 不使用 |
-| `llm.apiKey` | `""` | 官方 API Key；`provider=deepseek_web` 时保存 DeepSeek 网页 `localStorage.userToken` 的 `.value`（`doubao_web` 不使用，走豆包共享 Cookie） |
+| `llm.apiKey` | `""` | 官方 API Key；`provider=deepseek_web` 时保存 DeepSeek 网页 Token（App 一键登录自动写入；或粘贴 `localStorage.userToken` / 整段 JSON / `Bearer ...`，Rust 端自动规范化；`doubao_web` 不使用，走豆包共享 Cookie） |
 | `llm.model` | `"doubao-fast"` | 默认 LLM 的模型标识；`doubao_web` 可选 `doubao-fast` / `doubao-turbo` / `doubao-pro` / `doubao-lite` / `doubao-auto` / `doubao-think`；`deepseek_web` 为 `deepseek-web` |
 | `llm.reasoningEffort` | `"none"` | 思考等级（OpenAI 兼容 `reasoning_effort`）：`"none"`（默认关闭思考，语音最快）/ `"default"`（不传，按模型默认）/ `"minimal"` / `"low"` / `"medium"` / `"high"` |
 | `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置；官方 API 模式留空时复用主 `llm`，逆向网页通道需单独填写 OpenAI 兼容视觉接口；由「允许 AI 拍照」开关控制 |
