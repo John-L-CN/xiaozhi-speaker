@@ -67,7 +67,7 @@ public class LocalAsrSettingsActivity extends Activity {
 
         long total = AsrModelManager.get(this).totalBytes();
         page.note("隐私：端侧识别在你自己的手机上跑（sherpa-onnx + ONNX Runtime），"
-                + "录音不会离开设备；只有识别出来的文字会发给小智云端去做回答。");
+                + "录音不会离开设备；只有识别出来的文字会发给你配置的 AI 服务（默认逆向 DeepSeek 网页版）去做回答。");
         page.note("模型随 APK 内置（构建期打好包），首次启动自动拷到应用目录，"
                 + "不需要联网下载；下面只在内置资源缺失或想重装时才用。");
         page.note("模型：" + AsrModelManager.MODEL_NAME + "（离线中文 zipformer，约 "
@@ -359,7 +359,7 @@ public class LocalAsrSettingsActivity extends Activity {
             android.app.AlertDialog d = new android.app.AlertDialog.Builder(this)
                     .setTitle("删除端侧模型？")
                     .setMessage("将释放约 " + AsrModelManager.sizeText(bytes)
-                            + "，之后「端侧识别」会回落到小智云端识别。")
+                            + "，之后端侧识别不可用，语音识别将使用设置里选择的豆包输入法或自定义 ASR。")
                     .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(android.content.DialogInterface dialog, int which) {

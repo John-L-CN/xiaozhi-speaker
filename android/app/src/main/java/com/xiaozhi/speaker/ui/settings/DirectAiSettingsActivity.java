@@ -57,8 +57,8 @@ import java.util.concurrent.Executors;
 
 /**
  * 直连 AI 模式设置页（面向普通用户精简设计）：
- * - 顶部模式切换：小智 AI / 直连模式；
- * - 第 1 步 · 选择 AI 大模型（默认推荐 DeepSeek，填 API Key 即可用）；
+ * - 第 1 步 · 选择 AI 大模型（默认逆向 DeepSeek 网页，可切逆向豆包网页 / 官方 API）；
+ * - 第 1 步 · 选择 AI 大模型（默认逆向 DeepSeek 网页版，也可切逆向豆包网页版 / 官方 API）；
  * - 第 2 步 · 语音播报（默认豆包语音，支持扫码登录 / 粘贴 Cookie / 选声 / 试听）；
  * - 常用功能：长期记忆（含查看与管理弹窗）、联网搜索、AI 拍照、打断与追问；
  * - 高级设置（默认折叠）：语音识别方式、播报声音来源、接口地址、思考深度、人设、视觉模型、自定义搜索源。
@@ -68,10 +68,12 @@ public class DirectAiSettingsActivity extends Activity {
     private static final int REQ_CAMERA = 0x5850;
 
     private static final String[] PROVIDER_IDS = {
-            "deepseek", "qwen", "siliconflow", "ark", "tokenrhythm", "openai", "custom"
+            "deepseek_web", "doubao_web", "deepseek", "qwen", "siliconflow", "ark", "tokenrhythm", "openai", "custom"
     };
     private static final String[] PROVIDER_LABELS = {
-            "DeepSeek（推荐）",
+            "DeepSeek 网页版（逆向 · 默认，免 API Key）",
+            "豆包网页版（逆向 · 与语音共用登录）",
+            "DeepSeek 官方 API",
             "通义千问（阿里云）",
             "硅基流动（SiliconFlow）",
             "火山方舟（字节跳动）",
@@ -80,6 +82,8 @@ public class DirectAiSettingsActivity extends Activity {
             "其他 / 自定义地址"
     };
     private static final String[] PROVIDER_ENDPOINTS = {
+            "",
+            "",
             "https://api.deepseek.com/v1",
             "https://dashscope.aliyuncs.com/compatible-mode/v1",
             "https://api.siliconflow.cn/v1",
@@ -89,6 +93,8 @@ public class DirectAiSettingsActivity extends Activity {
             ""
     };
     private static final String[] PROVIDER_MODELS = {
+            "deepseek-web",
+            "doubao-fast",
             "deepseek-chat",
             "qwen-plus",
             "Qwen/Qwen2.5-7B-Instruct",
@@ -191,22 +197,24 @@ public class DirectAiSettingsActivity extends Activity {
         setContentView(page);
 
         ensureDefaultEndpoint();
-        buildModeSection();
         buildLlmSection();
         buildTtsSection();
         buildCommonFeaturesSection();
         buildAdvancedSection();
 
-        page.note("使用指南：只需在第 1 步选一家大模型填好 API 密钥，再在第 2 步给豆包语音扫码登录，即可直接语音对话、联网查新闻、记住你的偏好、播歌和设闹钟。");
+        page.note("使用指南：第 1 步默认用 DeepSeek 网页版（登录 chat.deepseek.com 后复制 localStorage.userToken 的 value）；也可切豆包网页版。第 2 步给豆包扫码登录后，豆包对话与语音共用同一份 Cookie。");
         registerEvents();
         refreshDoubaoStatusAsync();
         refreshMemoryCountAsync();
     }
 
     private void ensureDefaultEndpoint() {
+        String prov = Prefs.getString(this, "llm.provider", "deepseek_web");
+        if ("deepseek_web".equalsIgnoreCase(prov) || "doubao_web".equalsIgnoreCase(prov)) {
+            return;
+        }
         String ep = Prefs.getString(this, "llm.endpoint", "").trim();
         if (ep.isEmpty()) {
-            String prov = Prefs.getString(this, "llm.provider", "deepseek");
             String preset = Prefs.presetEndpointForProvider(prov);
             if (!preset.isEmpty()) {
                 Prefs.setString(this, "llm.endpoint", preset);
@@ -235,29 +243,11 @@ public class DirectAiSettingsActivity extends Activity {
         super.onDestroy();
     }
 
-    // ---------------------------------------------------------------- 模式切换
-
-    private void buildModeSection() {
-        SettingsSection sec = page.section("AI 对话模式");
-        sec.segmentRow(IconDraw.WAVE, "当前模式", new String[]{"小智 AI", "直连模式"},
-                1, new SegmentedControl.OnSelect() {
-                    @Override
-                    public void onSelect(int idx) {
-                        if (idx == 0) {
-                            Prefs.switchAiMode(DirectAiSettingsActivity.this, false);
-                            Toast2.show(DirectAiSettingsActivity.this, "已切换回小智 AI 模式");
-                            startActivity(new Intent(DirectAiSettingsActivity.this, XiaozhiSettingsActivity.class));
-                            finish();
-                        }
-                    }
-                }).subtitle("直连模式不依赖小智云端，自配大模型即可对话");
-    }
-
     // ---------------------------------------------------------------- 第 1 步：AI 大模型
 
     private void buildLlmSection() {
         SettingsSection sec = page.section("第 1 步 · 选择 AI 大模型（回答你的问题）");
-        String curProv = Prefs.getString(this, "llm.provider", "deepseek");
+        String curProv = Prefs.getString(this, "llm.provider", "deepseek_web");
         providerRow = sec.row(IconDraw.WAVE, "选择服务商", providerLabelOf(curProv), true);
         Ui.clickable(providerRow, new Runnable() {
             @Override
@@ -267,8 +257,9 @@ public class DirectAiSettingsActivity extends Activity {
         });
 
         LinearLayout basicBox = Ui.column(this);
-        llmApiKeyEdit = addInput(basicBox, "API 密钥（必填）", "llm.apiKey", "粘贴从服务商官网复制的密钥（sk-...）", true);
-        llmModelEdit = addInput(basicBox, "对话模型", "llm.model", "deepseek-chat", false);
+        llmApiKeyEdit = addInput(basicBox, "API Key / DeepSeek 登录 Token（按服务商填写）", "llm.apiKey",
+                "官方 API 填 sk-...；DeepSeek 网页版填 localStorage.userToken 的 value", true);
+        llmModelEdit = addInput(basicBox, "对话模型", "llm.model", "deepseek-web", false);
         sec.addFull(basicBox);
 
         SettingsRow fetchRow = sec.row(IconDraw.INFO, "自动获取可用模型", "填好密钥后点这里直接挑选模型，不用手打", true);
@@ -319,7 +310,7 @@ public class DirectAiSettingsActivity extends Activity {
 
         // 豆包语音（默认）
         LinearLayout dbCol = Ui.column(this);
-        doubaoStatusRow = new SettingsRow(this, IconDraw.INFO, "豆包账号状态", "查询中…", false);
+        doubaoStatusRow = new SettingsRow(this, IconDraw.INFO, "豆包账号状态（对话与语音共用）", "查询中…", false);
         dbCol.addView(doubaoStatusRow);
 
         LinearLayout btnRow = Ui.row(this);
@@ -436,7 +427,7 @@ public class DirectAiSettingsActivity extends Activity {
                 flushWrites();
                 ttsTestResult.setText("正在合成试听语音…");
                 ttsTestResult.setTextColor(Theme.TEXT_DIM);
-                sendCmdAsync("{\"cmd\":\"test_tts\",\"text\":\"你好，我是直连模式的小智音箱，很高兴为你服务。\"}");
+                sendCmdAsync("{\"cmd\":\"test_tts\",\"text\":\"你好，我是糖包音箱，很高兴为你服务。\"}");
             }
         });
 
@@ -508,7 +499,7 @@ public class DirectAiSettingsActivity extends Activity {
 
     private void buildAdvancedSection() {
         SettingsSection sec = page.section("高级设置（一般无需修改）");
-        String curProv = Prefs.getString(this, "llm.provider", "deepseek");
+        String curProv = Prefs.getString(this, "llm.provider", "deepseek_web");
         advancedOpen = "custom".equalsIgnoreCase(curProv);
 
         advancedToggleRow = sec.row(IconDraw.INFO, "展开 / 收起高级参数",
@@ -610,7 +601,7 @@ public class DirectAiSettingsActivity extends Activity {
         });
         adv.addView(effortRow);
 
-        addInput(adv, "助手人设提示词（System Prompt）", "llm.systemPrompt", "你是小智，一台智能音箱…", false);
+        addInput(adv, "助手人设提示词（System Prompt）", "llm.systemPrompt", "你是这台智能音箱的语音助手…", false);
         addNumberInput(adv, "最大回复长度（Token）", "llm.maxTokens", "300", true);
         addNumberInput(adv, "回复创意度（0.0 ~ 2.0）", "llm.temperature", "0.6", false);
 
@@ -1073,7 +1064,13 @@ public class DirectAiSettingsActivity extends Activity {
                         String id = PROVIDER_IDS[which];
                         Prefs.setString(DirectAiSettingsActivity.this, "llm.provider", id);
                         providerRow.subtitle(PROVIDER_LABELS[which]);
-                        if (!PROVIDER_ENDPOINTS[which].isEmpty()) {
+                        boolean reverse = "deepseek_web".equals(id) || "doubao_web".equals(id);
+                        if (reverse) {
+                            if (llmEndpointEdit != null) {
+                                llmEndpointEdit.setText("");
+                            }
+                            Prefs.setString(DirectAiSettingsActivity.this, "llm.endpoint", "");
+                        } else if (!PROVIDER_ENDPOINTS[which].isEmpty()) {
                             if (llmEndpointEdit != null) {
                                 llmEndpointEdit.setText(PROVIDER_ENDPOINTS[which]);
                             }

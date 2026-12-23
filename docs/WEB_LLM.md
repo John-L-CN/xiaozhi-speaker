@@ -1,0 +1,136 @@
+# 逆向网页 LLM 实验说明（DeepSeek / 豆包）
+
+> 实验分支：`experiment/doubao-llm-tts-shared-cookie`
+>
+> 本文件只记录协议与实现设计，不包含任何真实 Token、Cookie、账号或设备信息。
+> 运行时凭据全部保存在应用私有目录，不写入 `config_json`、日志或仓库。
+
+## 1. 当前形态
+
+小智 AI 官方云端（OTA / WebSocket / MCP）已从 App 用户入口和运行路径下线，语音链路固定为：
+
+```
+本地唤醒 → 豆包输入法 ASR（默认）或 OpenAI 兼容 ASR
+        → 本地工具/记忆/联网搜索 + LLM
+        → 豆包 TTS（默认）或自定义云端 TTS / 系统 TTS
+```
+
+LLM 默认使用 **逆向 DeepSeek 网页版**，同时保留 **逆向豆包网页版** 与官方 API 兼容通道：
+
+| provider | 说明 | 凭证 |
+|---|---|---|
+| `deepseek_web`（默认） | 逆向 `chat.deepseek.com` 网页对话，走 PoW + SSE | `llm.apiKey` 字段保存 DeepSeek 网页 `localStorage.userToken` 的 `.value` |
+| `doubao_web` | 逆向 `www.doubao.com` 网页对话 | 与豆包 TTS 共用 `{files_dir}/doubao_credentials.json` 里的 Cookie |
+| `deepseek` / `qwen` / `siliconflow` / `ark` / `tokenrhythm` / `openai` / `custom` | 原有 OpenAI 兼容 API 通道 | `llm.apiKey` |
+
+设置页的「第 2 步」只需要给豆包扫码/粘贴一次 Cookie，豆包语音与豆包网页 LLM 即刻同时可用。
+
+## 2. 豆包网页 LLM
+
+实现：`rust/core/src/net/doubao_llm.rs`（独立编写，未复制第三方源码）。
+
+- Endpoint：`POST https://www.doubao.com/chat/completion?<query>`
+- 登录态：`Cookie` 请求头；读取 `doubao_tts::cookie_header()`，与 TTS 同一个
+  `{files_dir}/doubao_credentials.json`。旧文件名 `doubao_tts_credentials.json` 会在
+  首次读取时自动迁移，然后删除旧文件。
+- 请求体：`client_meta`、`messages[].content_block`（`block_type=10000`）、
+  `option` 里的 `model_config` / `aggregate_params` / `sse_recv_event_options`。
+- 默认模型：`doubao-fast`（`model_item_key=0`）。可选：
+  `doubao-fast` / `doubao-turbo` / `doubao-pro` / `doubao-lite` / `doubao-auto` / `doubao-think`。
+- SSE 事件：`STREAM_MSG_NOTIFY`（全量快照）、`STREAM_CHUNK`（`patch_op`）、
+  `CHUNK_DELTA`（增量 `{"text":"..."}`）、`SSE_REPLY_END` / `STREAM_END`、`STREAM_ERROR`。
+  解析器对快照与增量做前缀去重，忽略思考块（`block_type=10040`）。
+- 错误：HTTP 非 SSE JSON、`code` / `error_code` 非零、登录过期、频控、风控都会转成可读中文；
+  401/403 或 `710012000` / `710012001` / `710020202` 提示重新扫码或更新 Cookie。
+- 限制：不支持 OpenAI Function Calling；由 `reverse_llm.rs` 用统一的 JSON 工具调用约定适配。
+  网页接口的模型参数（`max_tokens`、`temperature`、`reasoning_effort`）不保证生效，
+  本实现不依赖这些参数。
+
+## 3. DeepSeek 网页 LLM
+
+实现：`rust/core/src/net/deepseek_web.rs`（独立编写，未复制第三方源码）。
+
+### 3.1 凭证
+
+登录 `https://chat.deepseek.com`，在浏览器控制台执行：
+
+```js
+JSON.parse(localStorage.getItem("userToken")).value
+```
+
+把结果粘贴到 App「AI 对话服务 → 第 1 步」的「API Key / DeepSeek 登录 Token」输入框，
+或 Web 后台同一字段。该值以 Bearer Token 发送，**不是**官方开放平台 API Key。
+Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码。
+
+### 3.2 请求流程
+
+1. `POST /api/v0/chat_session/create`（body `{}`）→ `data.biz_data.chat_session.id`；
+2. `POST /api/v0/chat/create_pow_challenge`（body `{"target_path":"/api/v0/chat/completion"}`）；
+3. 本地解 PoW（见下），构造 `x-ds-pow-response` 请求头；
+4. `POST /api/v0/chat/completion`（SSE），请求体包含
+   `chat_session_id`、`prompt`、`thinking_enabled`、`search_enabled`、`model_type` 等；
+5. 解析 SSE 的 JSON-Patch 形态（全量状态块 / 增量 APPEND / BATCH / 旧版
+   `response/content`），忽略 `THINK` fragment，只把正式回复交给上层。
+
+### 3.3 DeepSeekHashV1（PoW）
+
+`DeepSeekHashV1` 是 SHA3-256 的变体：Keccak-f[1600] 跳过第 0 轮，只执行第 1..23 轮
+（共 23 轮）；其余参数与 SHA3-256 相同（rate=136、padding `0x06` + 末位 `0x80`、输出 32 字节）。
+
+- 前缀：`salt + "_" + expire_at + "_"`
+- 输入：`前缀 + decimal(nonce)`
+- 目标：`DeepSeekHashV1(input)` 等于 challenge 的 32 字节摘要
+- nonce 范围：`[0, difficulty)`；找到后把
+  `base64(JSON{algorithm,challenge,salt,answer,signature,target_path})` 放进
+  `x-ds-pow-response` 请求头。
+- 每个 challenge 一次性使用，约 300 秒过期；本实现每次请求重新申请 challenge。
+
+单测使用 MIT 许可的参考实现生成的自建向量（`abc` / `hello deepseek` 哈希与两组 PoW 答案），
+不依赖网络也能校验算法。
+
+### 3.4 限制
+
+- 该通道依赖网页版内部接口，DeepSeek 前端改版后可能需要同步调整；
+- 单次请求会创建一条网页会话，官方网页端侧栏可能出现会话记录；
+- 不提供官方 API 的稳定 SLA、审计或计费能力；
+- 需要用户自己在设置页填写 Token，程序不会、也无法自动登录账号。
+
+## 4. 逆向 provider 的工具调用适配
+
+实现：`rust/core/src/net/reverse_llm.rs`。
+
+调用网页模型前，把 system / 历史消息 / 工具结果扁平化成一个 prompt；
+若本轮挂载了本地工具，再附加工具清单与唯一允许的 JSON 输出格式：
+
+```json
+{"tool_calls":[{"name":"工具名","arguments":{}}]}
+```
+
+- 仅当工具名在本次挂载清单中、arguments 可解析时，才作为工具调用返回；
+- 非工具 JSON 或普通文本原样作为回复；
+- 工具调用轮缓冲整段输出（避免把 JSON 念出来），普通对话逐字流式；
+- 这是提示词层适配，稳定性低于官方 Function Calling；解析失败时会当普通文本回答。
+
+## 5. 与小智 AI 的关系
+
+- App 与 Web 后台不再提供小智 AI 模式入口；旧配置的 `xiaozhi.enabled` 在迁移时强制写为 `false`；
+- 语音识别不再等待小智云端 Opus/STT，`use_cloud_asr()` 恒为 `false`；
+- `xz_*` 命令与 `/api/xiaozhi/*` 接口返回「已下线」；
+- 项目历史协议代码与署名声明保留用于开源合规和后续审计，不再参与对话运行链路。
+
+## 6. 协议参考与许可
+
+以下仓库仅用于核对公开协议字段/算法说明，**本项目没有复制其源码**。若后续要复制代码，
+必须先确认许可证允许并保留对应 LICENSE / NOTICE。
+
+| 仓库 | 许可证 | 参考内容 | 核对时提交 |
+|---|---|---|---|
+| [SeiShonagon520/doubao2api](https://github.com/SeiShonagon520/doubao2api) | Apache-2.0 | `/chat/completion`、CHUNK_DELTA、patch_op、10040/10000 block | `a33787d` (2026-10-24) |
+| [wangchuxiaoji-oss/doubao2api](https://github.com/wangchuxiaoji-oss/doubao2api) | Apache-2.0 | 豆包网页协议字段 | `95beb07` (2026-05-25) |
+| [Hu410/Doubao2api](https://github.com/Hu410/Doubao2api) | 无 LICENSE 文件 | 仅协议对照（client_meta / option / 模型 key） | `b8f108b` (2026-09-25) |
+| [yeeqen00111/DS-Direct-Proxy](https://github.com/yeeqen00111/DS-Direct-Proxy) | MIT | DeepSeek 会话、PoW 头、completion 请求体、SSE 5 种形态 | `fcb32eb` (2026-09-07) |
+| [shaohuahuawww/deepseek-pow](https://github.com/shaohuahuawww/deepseek-pow) | MIT | DeepSeekHashV1 算法说明、自建测试向量 | 本地浅克隆 2026-12-23 |
+| [Fly143/deepseek-free-api](https://github.com/Fly143/deepseek-free-api) | 无 LICENSE 文件 | 仅错误码/字段对照，未复制代码 | `5219002` (2026-11-09) |
+
+协议可能随上游网页改版变化；如发现失效，应优先按实际情况重新抓包核对，而不是直接搬运
+无许可证仓库的代码。

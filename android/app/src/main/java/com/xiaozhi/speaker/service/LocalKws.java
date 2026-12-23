@@ -32,7 +32,7 @@ import java.util.concurrent.ArrayBlockingQueue;
  * 端侧唤醒词引擎（sherpa-onnx KWS，zipformer zh-en 3M，2025-12-20，fp32 权重约 13 MB）。
  *
  * <p>定位：<b>不需要录制</b>的唤醒词。模型只吃关键词的音素序列，
- * 内置「小智小智 / 小智同学 / 你好小智 / 小智你好」，并支持中文自定义词，
+ * 内置「糖包糖包 / 你好糖包 / 糖包你好」，并支持中文自定义词，
  * 自定义按 {@code x iǎo zh ì @小智} 的格式写拼音即可（{@link WakeWords}）。
  *
  * <p>线程模型：

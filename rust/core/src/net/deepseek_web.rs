@@ -1,0 +1,715 @@
+//! DeepSeek 网页版 LLM（逆向，实验性）。
+//!
+//! 独立实现，协议对照来源：
+//! - `yeeqen00111/DS-Direct-Proxy`（MIT）：会话创建、PoW 头、completion 请求体、
+//!   JSON-Patch 风格 SSE 的 5 种形态；
+//! - `shaohuahuawww/deepseek-pow`（MIT）：`DeepSeekHashV1` 算法说明与可验证哈希；
+//! - `Fly143/deepseek-free-api`（无 LICENSE，仅查看字段与错误形态，未复制代码）。
+//!
+//! 凭证是 DeepSeek 网页 `localStorage.userToken` 的 `.value`，作为 Bearer Token
+//! 使用；不依赖浏览器。PoW 每个 challenge 一次性使用，过期时间约 300 秒。
+//! 该通道与官方 API Key 通道互不影响，用户可在设置里自由切换。
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use crate::net::http;
+
+const BASE_URL: &str = "https://chat.deepseek.com";
+const TARGET_PATH: &str = "/api/v0/chat/completion";
+const CLIENT_VERSION: &str = "2.4.2";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+const DEEPSEEK_AUTH_INVALID: &str = "DeepSeek 登录 Token 已失效，请在设置里重新粘贴 userToken";
+
+// ───────────────────────── DeepSeekHashV1 ─────────────────────────
+// SHA3-256 变体：Keccak-f[1600] 跳过第 0 轮，只执行第 1..23 轮（共 23 轮）。
+// 其余参数与 SHA3-256 相同：rate=136、domain=0x06、末位补 0x80、输出 32 字节。
+
+const RC: [u64; 24] = [
+    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
+    0x0000_0000_0000_808b, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+    0x0000_0000_0000_008a, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000a,
+    0x0000_0000_8000_808b, 0x8000_0000_0000_008b, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800a, 0x8000_0000_8000_000a,
+    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+];
+
+/// 标准 Keccak rho 旋转量，下标为 x + 5*y。
+const RHO: [u32; 25] = [
+    0, 1, 62, 28, 27,
+    36, 44, 6, 55, 20,
+    3, 10, 43, 25, 39,
+    41, 45, 15, 21, 8,
+    18, 2, 61, 56, 14,
+];
+
+fn keccak_f23(a: &mut [u64; 25]) {
+    let mut b = [0u64; 25];
+    for round in 1..24 {
+        let mut c = [0u64; 5];
+        for x in 0..5 {
+            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+        }
+        let mut d = [0u64; 5];
+        for x in 0..5 {
+            d[x] = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+        }
+        for y in 0..5 {
+            for x in 0..5 {
+                a[x + 5 * y] ^= d[x];
+            }
+        }
+        // rho + pi：B[y, 2x+3y] = rot(A[x, y], rho[x, y])
+        for y in 0..5 {
+            for x in 0..5 {
+                let idx = x + 5 * y;
+                let nx = y;
+                let ny = (2 * x + 3 * y) % 5;
+                b[nx + 5 * ny] = a[idx].rotate_left(RHO[idx]);
+            }
+        }
+        // chi
+        for y in 0..5 {
+            for x in 0..5 {
+                a[x + 5 * y] = b[x + 5 * y]
+                    ^ ((!b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]);
+            }
+        }
+        a[0] ^= RC[round];
+    }
+}
+
+fn absorb_block(state: &mut [u64; 25], block: &[u8]) {
+    for i in 0..block.len() {
+        state[i / 8] ^= (block[i] as u64) << ((i % 8) * 8);
+    }
+}
+
+/// DeepSeekHashV1：用于网页版 PoW 的自定义哈希。
+pub fn deepseek_hash_v1(data: &[u8]) -> [u8; 32] {
+    const RATE: usize = 136;
+    let mut state = [0u64; 25];
+    let mut chunks = data.chunks_exact(RATE);
+    for block in &mut chunks {
+        absorb_block(&mut state, block);
+        keccak_f23(&mut state);
+    }
+    let rem = chunks.remainder();
+    let mut buf = [0u8; RATE];
+    buf[..rem.len()].copy_from_slice(rem);
+    buf[rem.len()] = 0x06;
+    buf[RATE - 1] |= 0x80;
+    absorb_block(&mut state, &buf);
+    keccak_f23(&mut state);
+
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&state[i].to_le_bytes());
+    }
+    out
+}
+
+fn hex_to_32(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// 求 nonce：`hash(prefix + decimal(nonce)) == challenge`。
+fn solve_pow(challenge_hex: &str, salt: &str, expire_at: i64, difficulty: u64) -> Result<u64, String> {
+    let target = hex_to_32(challenge_hex).ok_or_else(|| "DeepSeek PoW challenge 格式无效".to_string())?;
+    let limit = difficulty.min(10_000_000).max(1);
+    let prefix = format!("{}_{}_", salt.trim(), expire_at);
+    let mut input = Vec::with_capacity(prefix.len() + 20);
+    for nonce in 0..limit {
+        input.clear();
+        input.extend_from_slice(prefix.as_bytes());
+        input.extend_from_slice(nonce.to_string().as_bytes());
+        if deepseek_hash_v1(&input) == target {
+            return Ok(nonce);
+        }
+    }
+    Err("DeepSeek PoW 在限定次数内没有找到解".to_string())
+}
+
+fn pow_header(challenge: &Value, target_path: &str) -> Result<String, String> {
+    let algorithm = challenge.get("algorithm").and_then(|x| x.as_str()).unwrap_or("DeepSeekHashV1");
+    let challenge_hex = challenge.get("challenge").and_then(|x| x.as_str()).unwrap_or("");
+    let salt = challenge.get("salt").and_then(|x| x.as_str()).unwrap_or("");
+    let expire_at = challenge.get("expire_at").and_then(|x| x.as_i64()).unwrap_or(0);
+    let difficulty = challenge.get("difficulty").and_then(|x| x.as_u64()).unwrap_or(0);
+    let signature = challenge.get("signature").and_then(|x| x.as_str()).unwrap_or("");
+    if challenge_hex.is_empty() || salt.is_empty() || expire_at == 0 {
+        return Err("DeepSeek PoW challenge 缺字段（challenge/salt/expire_at）".to_string());
+    }
+    let answer = solve_pow(challenge_hex, salt, expire_at, difficulty)?;
+    let body = json!({
+        "algorithm": algorithm,
+        "challenge": challenge_hex,
+        "salt": salt,
+        "answer": answer,
+        "signature": signature,
+        "target_path": target_path
+    });
+    Ok(base64::engine::general_purpose::STANDARD.encode(body.to_string().as_bytes()))
+}
+
+// ───────────────────────── HTTP ─────────────────────────
+
+fn headers(token: &str, extra: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+    let mut h: Vec<(&'static str, String)> = vec![
+        ("Accept", "application/json".to_string()),
+        ("Content-Type", "application/json".to_string()),
+        ("Origin", BASE_URL.to_string()),
+        ("Referer", format!("{}/", BASE_URL)),
+        ("User-Agent", USER_AGENT.to_string()),
+        ("Authorization", format!("Bearer {}", token.trim())),
+        ("x-client-version", CLIENT_VERSION.to_string()),
+        ("x-client-platform", "web".to_string()),
+        ("x-client-locale", "zh_CN".to_string()),
+        ("x-client-timezone-offset", "28800".to_string()),
+        ("x-client-bundle-id", "com.deepseek.chat".to_string()),
+    ];
+    for (k, v) in extra {
+        if let Some(pos) = h.iter().position(|(hk, _)| hk.eq_ignore_ascii_case(k)) {
+            h[pos].1 = v.clone();
+        } else {
+            h.push((k, v.clone()));
+        }
+    }
+    h
+}
+
+fn post_json(path: &str, token: &str, body: &Value, timeout_ms: u64) -> Result<Value, String> {
+    let url = format!("{}{}", BASE_URL, path);
+    let payload = serde_json::to_vec(body).map_err(|e| format!("DeepSeek 请求序列化失败：{}", e))?;
+    let h = headers(token, &[]);
+    let resp = http::post_json(&url, &h, &payload, timeout_ms.max(15_000))?;
+    let text = resp.text();
+    if resp.status == 401 || resp.status == 403 {
+        return Err(DEEPSEEK_AUTH_INVALID.to_string());
+    }
+    if !(200..300).contains(&resp.status) {
+        let msg = shorten(&text);
+        return Err(format!("DeepSeek HTTP {}：{}", resp.status, msg));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|_| format!("DeepSeek 返回非 JSON：{}", shorten(&text)))?;
+    check_api_error(&v)?;
+    Ok(v)
+}
+
+fn check_api_error(v: &Value) -> Result<(), String> {
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
+    let data = v.get("data");
+    let biz_code = data.and_then(|d| d.get("biz_code")).and_then(|x| x.as_i64()).unwrap_or(0);
+    if code != 0 || biz_code != 0 {
+        let msg = v
+            .get("msg")
+            .and_then(|x| x.as_str())
+            .or_else(|| data.and_then(|d| d.get("biz_msg")).and_then(|x| x.as_str()))
+            .or_else(|| v.get("message").and_then(|x| x.as_str()))
+            .unwrap_or("接口错误");
+        if code == 40003 || code == 401 || code == 403 || code == 40301 || biz_code == 40301 {
+            return Err(DEEPSEEK_AUTH_INVALID.to_string());
+        }
+        return Err(format!("DeepSeek 接口错误（code={} biz_code={}）：{}", code, biz_code, msg));
+    }
+    Ok(())
+}
+
+fn biz_data(v: &Value) -> Option<&Value> {
+    v.pointer("/data/biz_data")
+}
+
+fn new_session(token: &str, timeout_ms: u64) -> Result<String, String> {
+    let v = post_json("/api/v0/chat_session/create", token, &json!({}), timeout_ms)?;
+    let biz = biz_data(&v).ok_or_else(|| "DeepSeek 创建会话响应缺少 biz_data".to_string())?;
+    let id = biz
+        .pointer("/chat_session/id")
+        .and_then(|x| x.as_str())
+        .or_else(|| biz.get("id").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .trim();
+    if id.is_empty() {
+        return Err("DeepSeek 创建会话没有返回 chat_session_id".to_string());
+    }
+    Ok(id.to_string())
+}
+
+fn new_pow_challenge(token: &str, timeout_ms: u64) -> Result<Value, String> {
+    let v = post_json(
+        "/api/v0/chat/create_pow_challenge",
+        token,
+        &json!({ "target_path": TARGET_PATH }),
+        timeout_ms,
+    )?;
+    biz_data(&v)
+        .and_then(|b| b.get("challenge"))
+        .cloned()
+        .ok_or_else(|| "DeepSeek PoW 响应缺少 challenge".to_string())
+}
+
+// ───────────────────────── SSE 解析 ─────────────────────────
+
+fn shorten(s: &str) -> String {
+    let t = s.trim().replace(['\r', '\n'], " ");
+    if t.chars().count() <= 180 {
+        return t;
+    }
+    t.chars().take(180).collect::<String>() + "…"
+}
+
+fn at_mut<'a>(root: &'a mut Value, path: &str) -> Option<&'a mut Value> {
+    let mut cur = root;
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        if let Ok(raw) = seg.parse::<isize>() {
+            let len = cur.as_array().map(|a| a.len()).unwrap_or(0) as isize;
+            let idx = if raw < 0 { len + raw } else { raw };
+            if idx < 0 {
+                return None;
+            }
+            cur = cur.as_array_mut()?.get_mut(idx as usize)?;
+        } else {
+            cur = cur.as_object_mut()?.get_mut(seg)?;
+        }
+    }
+    Some(cur)
+}
+
+fn apply_append_value(target: &mut Value, v: &Value) {
+    match v {
+        Value::String(add) => match target {
+            Value::String(s) => s.push_str(add),
+            Value::Null => *target = Value::String(add.clone()),
+            Value::Array(a) => a.push(Value::String(add.clone())),
+            _ => {}
+        },
+        Value::Array(add) => match target {
+            Value::Array(a) => a.extend(add.iter().cloned()),
+            Value::Null => *target = Value::Array(add.clone()),
+            _ => {}
+        },
+        other => {
+            if target.is_null() {
+                *target = other.clone();
+            } else if let Value::Array(a) = target {
+                a.push(other.clone());
+            }
+        }
+    }
+}
+
+fn apply_patch(state: &mut Value, path: &str, op: &str, v: &Value, root_path: Option<&str>) {
+    match op.to_ascii_uppercase().as_str() {
+        "APPEND" => {
+            if let Some(target) = at_mut(state, path) {
+                apply_append_value(target, v);
+            } else if path == "response/fragments" && v.is_array() {
+                // 极少见：状态里还没有 fragments 数组，直接补出来。
+                let arr = state
+                    .as_object_mut()
+                    .and_then(|o| o.get_mut("response"))
+                    .and_then(|r| r.as_object_mut());
+                if let Some(r) = arr {
+                    r.insert("fragments".into(), v.clone());
+                }
+            }
+        }
+        "SET" | "REPLACE" => {
+            if let Some(target) = at_mut(state, path) {
+                *target = v.clone();
+            }
+        }
+        "BATCH" => {
+            if let Some(items) = v.as_array() {
+                for item in items {
+                    let Some(p) = item.get("p").and_then(|x| x.as_str()) else { continue };
+                    let Some(iv) = item.get("v") else { continue };
+                    let iop = item.get("o").and_then(|x| x.as_str()).unwrap_or("APPEND");
+                    let full = if p.starts_with("response/") || p == "response" {
+                        p.to_string()
+                    } else if let Some(root) = root_path {
+                        format!("{}/{}", root.trim_end_matches('/'), p)
+                    } else {
+                        format!("response/{}", p)
+                    };
+                    apply_patch(state, &full, iop, iv, root_path);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct DeepseekParser {
+    state: Value,
+    has_state: bool,
+    emitted: String,
+    delta: String,
+    legacy_answer: String,
+    legacy_mode: String,
+    last_path: String,
+    event: String,
+    error: Option<String>,
+    finished: bool,
+    raw: String,
+}
+
+impl DeepseekParser {
+    fn current_text(&self) -> String {
+        if self.has_state {
+            if let Some(fragments) = self
+                .state
+                .pointer("/response/fragments")
+                .and_then(|x| x.as_array())
+            {
+                let mut out = String::new();
+                for f in fragments {
+                    let ty = f.get("type").and_then(|x| x.as_str()).unwrap_or("RESPONSE");
+                    let upper = ty.to_ascii_uppercase();
+                    if upper.contains("THINK") {
+                        continue;
+                    }
+                    if let Some(c) = f.get("content").and_then(|x| x.as_str()) {
+                        out.push_str(c);
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+            if let Some(c) = self
+                .state
+                .pointer("/response/content")
+                .and_then(|x| x.as_str())
+            {
+                if !c.is_empty() {
+                    return c.to_string();
+                }
+            }
+        }
+        self.legacy_answer.clone()
+    }
+
+    fn emit_if_new(&mut self) {
+        let cur = self.current_text();
+        if cur.is_empty() {
+            return;
+        }
+        if let Some(suffix) = cur.strip_prefix(self.emitted.as_str()) {
+            if !suffix.is_empty() {
+                self.delta.push_str(suffix);
+                self.emitted = cur;
+            }
+        } else if self.emitted.is_empty() {
+            self.emitted = cur;
+            self.delta.push_str(&self.emitted);
+        }
+    }
+
+    fn set_error(&mut self, msg: impl Into<String>) {
+        self.error = Some(msg.into());
+        self.finished = true;
+    }
+
+    fn handle_state_chunk(&mut self, obj: &Value) {
+        if let Some(v) = obj.get("v") {
+            if v.get("response").is_some() {
+                self.state = v.clone();
+                self.has_state = true;
+                self.emit_if_new();
+                return;
+            }
+        }
+        let path = obj.get("p").and_then(|x| x.as_str()).unwrap_or("");
+        let op = obj.get("o").and_then(|x| x.as_str()).unwrap_or("");
+        if !path.is_empty() {
+            self.last_path = path.to_string();
+        }
+        let Some(v) = obj.get("v") else { return };
+
+        // 旧协议：response/content 与 thinking_content；无 p 的续块归属上一次路径。
+        if !self.has_state {
+            if path == "response/content" || path == "response/thinking_content" {
+                self.legacy_mode = if path.ends_with("thinking_content") {
+                    "thinking".to_string()
+                } else {
+                    "content".to_string()
+                };
+                if self.legacy_mode == "content" {
+                    if let Some(s) = v.as_str() {
+                        self.legacy_answer.push_str(s);
+                        self.emit_if_new();
+                    }
+                }
+                return;
+            }
+            if path.is_empty() && op.eq_ignore_ascii_case("APPEND") {
+                if let Some(s) = v.as_str() {
+                    if self.legacy_mode == "content" {
+                        self.legacy_answer.push_str(s);
+                        self.emit_if_new();
+                    }
+                }
+                return;
+            }
+        }
+
+        let path = if path.is_empty() {
+            self.last_path.clone()
+        } else {
+            path.to_string()
+        };
+        if !path.is_empty() {
+            apply_patch(&mut self.state, &path, op, v, Some("response"));
+            self.emit_if_new();
+        }
+    }
+
+    fn feed(&mut self, line: &str) -> String {
+        self.delta.clear();
+        if line.is_empty() {
+            self.event.clear();
+            return String::new();
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            self.event = ev.trim().to_string();
+            return String::new();
+        }
+        let Some(data) = line.strip_prefix("data:") else {
+            return String::new();
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            if data == "[DONE]" {
+                self.finished = true;
+            }
+            return String::new();
+        }
+        if self.raw.len() < 4096 {
+            self.raw.push_str(data);
+            self.raw.push('\n');
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(data) else {
+            return String::new();
+        };
+        self.handle_value(&obj);
+        std::mem::take(&mut self.delta)
+    }
+
+    fn handle_value(&mut self, obj: &Value) {
+        if self.finished {
+            return;
+        }
+        let ev = self.event.to_ascii_lowercase();
+        if ev == "toast" {
+            let msg = obj
+                .get("msg")
+                .or_else(|| obj.get("message"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("DeepSeek 提示");
+            self.set_error(msg.to_string());
+            return;
+        }
+        if ev == "error" {
+            let msg = obj
+                .get("msg")
+                .or_else(|| obj.get("message"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("DeepSeek 返回错误事件");
+            self.set_error(msg.to_string());
+            return;
+        }
+        if let Err(e) = check_api_error(obj) {
+            self.set_error(e);
+            return;
+        }
+        if obj.get("p").and_then(|x| x.as_str()) == Some("response/status")
+            && obj.get("v").and_then(|x| x.as_str()) == Some("FINISHED")
+        {
+            self.finished = true;
+        }
+        if obj.get("p").and_then(|x| x.as_str()) == Some("response/quasi_status")
+            && obj.get("v").and_then(|x| x.as_str()) == Some("FINISHED")
+        {
+            self.finished = true;
+        }
+        // quick/放弃状态也可能是结束。
+        if obj.get("p").and_then(|x| x.as_str()) == Some("response/quasi_status")
+            && obj.get("v").and_then(|x| x.as_str()) == Some("ABORTED")
+        {
+            self.finished = true;
+            return;
+        }
+        self.handle_state_chunk(obj);
+    }
+}
+
+fn stream_loop(parser: &mut DeepseekParser, line: &str, sink: &mut dyn FnMut(&str) -> bool) -> bool {
+    let delta = parser.feed(line);
+    if !delta.is_empty() && !sink(&delta) {
+        return false;
+    }
+    parser.error.is_none() && !parser.finished
+}
+
+/// DeepSeek 网页版对话：`token` 为 `localStorage.userToken` 的 value。
+pub fn chat(
+    token: &str,
+    prompt: &str,
+    thinking: bool,
+    search: bool,
+    timeout_ms: u64,
+    sink: &mut dyn FnMut(&str) -> bool,
+) -> Result<String, String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("未填写 DeepSeek 登录 Token：请登录 chat.deepseek.com 后复制 localStorage.userToken 的 value".to_string());
+    }
+    if prompt.trim().is_empty() {
+        return Err("没有要说的话".to_string());
+    }
+    let session_id = new_session(token, timeout_ms)?;
+    let challenge = new_pow_challenge(token, timeout_ms)?;
+    let pow = pow_header(&challenge, TARGET_PATH)?;
+
+    let url = format!("{}{}", BASE_URL, TARGET_PATH);
+    let body = json!({
+        "chat_session_id": session_id,
+        "parent_message_id": null,
+        "model_type": "default",
+        "prompt": prompt,
+        "ref_file_ids": [],
+        "thinking_enabled": thinking,
+        "search_enabled": search,
+        "action": null,
+        "preempt": false
+    });
+    let payload = serde_json::to_vec(&body).map_err(|e| format!("DeepSeek 请求序列化失败：{}", e))?;
+    let h = headers(
+        token,
+        &[
+            ("Accept", "*/*".to_string()),
+            ("Referer", format!("{}/a/chat/s/{}", BASE_URL, session_id)),
+            ("x-ds-pow-response", pow),
+        ],
+    );
+    let mut parser = DeepseekParser::default();
+    let status = http::post_stream(
+        &url,
+        &h,
+        &payload,
+        timeout_ms.max(90_000),
+        &mut |line| stream_loop(&mut parser, line, sink),
+    )?;
+    if parser.error.is_none() && status == 401 {
+        parser.error = Some(DEEPSEEK_AUTH_INVALID.to_string());
+    }
+    if parser.error.is_none() && status >= 400 {
+        parser.error = Some(format!("DeepSeek completion HTTP {}：{}", status, shorten(parser.raw.trim())));
+    }
+    if parser.error.is_none() && parser.emitted.trim().is_empty() {
+        parser.error = Some(if parser.raw.trim().is_empty() {
+            "DeepSeek 没有返回内容".to_string()
+        } else {
+            format!("DeepSeek 没有返回正文：{}", shorten(parser.raw.trim()))
+        });
+    }
+    if let Some(e) = parser.error {
+        return Err(e);
+    }
+    Ok(parser.emitted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_hash_v1_matches_known_vectors() {
+        assert_eq!(
+            deepseek_hash_v1(b"abc"),
+            hex_to_32("f841106c601ce9be9bc38525e90d4178d47f21dd8eb9f238fc55ffaa4ca94506").unwrap()
+        );
+        assert_eq!(
+            deepseek_hash_v1(b"hello deepseek"),
+            hex_to_32("c5a9877fee809af8e713d4ad0d23337af6dbf46cf1bbe65336ef8ad38d3a1d29").unwrap()
+        );
+    }
+
+    #[test]
+    fn solves_known_pow_vectors() {
+        // 用 MIT 许可的 DeepSeekHashV1 参考实现生成本项目的自建测试向量。
+        let answer = solve_pow(
+            "54f0db7a246fef09c672274bc52951a8b8d87bf03f7bc3952ee824a5bdb0ecd0",
+            "zhi-audio-test-salt",
+            1785000000123,
+            500,
+        )
+        .unwrap();
+        assert_eq!(answer, 317);
+        let answer2 = solve_pow(
+            "e65728cd2ba01f6149ff6e158c62e3e34a7745ae9e6cc1f33317465924d762d9",
+            "zhi-audio-pow-vector",
+            1785000000999,
+            800,
+        )
+        .unwrap();
+        assert_eq!(answer2, 713);
+    }
+
+    #[test]
+    fn parses_fragment_snapshots_and_skips_thinking() {
+        let mut p = DeepseekParser::default();
+        assert_eq!(
+            p.feed(r#"data: {"v":{"response":{"fragments":[{"type":"THINK","content":"思考"},{"type":"RESPONSE","content":"答案"}]}}}"#),
+            "答案"
+        );
+        // 追加到最后一个 response fragment
+        assert_eq!(
+            p.feed(r#"data: {"p":"response/fragments/-1/content","o":"APPEND","v":"继续"}"#),
+            "继续"
+        );
+        assert_eq!(p.emitted, "答案继续");
+        p.feed(r#"data: {"p":"response/status","o":"SET","v":"FINISHED"}"#);
+        assert!(p.finished);
+    }
+
+    #[test]
+    fn parses_legacy_and_new_fragment_append() {
+        let mut p = DeepseekParser::default();
+        p.feed(r#"data: {"v":{"response":{"fragments":[]}}}"#);
+        assert_eq!(
+            p.feed(r#"data: {"p":"response/fragments","o":"APPEND","v":[{"type":"RESPONSE","content":"第一段"}]}"#),
+            "第一段"
+        );
+        assert_eq!(
+            p.feed(r#"data: {"p":"response/fragments/-1/content","o":"APPEND","v":"第二句"}"#),
+            "第二句"
+        );
+        assert_eq!(p.emitted, "第一段第二句");
+    }
+
+    #[test]
+    fn parses_old_content_protocol() {
+        let mut p = DeepseekParser::default();
+        assert_eq!(p.feed(r#"data: {"p":"response/thinking_content","v":"想一想"}"#), "");
+        assert_eq!(p.feed(r#"data: {"p":"response/content","o":"APPEND","v":"你好"}"#), "你好");
+        assert_eq!(p.feed(r#"data: {"o":"APPEND","v":"呀"}"#), "呀");
+        assert_eq!(p.emitted, "你好呀");
+    }
+
+    #[test]
+    fn maps_auth_error() {
+        let mut p = DeepseekParser::default();
+        p.feed(r#"data: {"code":401,"msg":"unauthorized"}"#);
+        assert!(p.error.unwrap().contains("重新粘贴 userToken"));
+    }
+}

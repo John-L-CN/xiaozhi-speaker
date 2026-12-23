@@ -32,7 +32,7 @@ impl Default for DeviceInfo {
             mac: "00:00:00:00:00:00".into(),
             client_id: String::new(),
             version: "1.0.0".into(),
-            board: "XiaoZhi Speaker".into(),
+            board: "Tangbao Speaker".into(),
             language: "zh-CN".into(),
         }
     }

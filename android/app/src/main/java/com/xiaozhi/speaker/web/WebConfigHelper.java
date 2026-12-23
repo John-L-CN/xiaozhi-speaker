@@ -129,8 +129,9 @@ public final class WebConfigHelper {
         JSONObject llm = p.optJSONObject("llm");
         if (llm != null) {
             if (llm.has("provider")) {
-                String lp = llm.optString("provider", "tokenrhythm").trim().toLowerCase(Locale.ROOT);
-                if (!"tokenrhythm".equals(lp) && !"deepseek".equals(lp) && !"qwen".equals(lp)
+                String lp = llm.optString("provider", "deepseek_web").trim().toLowerCase(Locale.ROOT);
+                if (!"deepseek_web".equals(lp) && !"doubao_web".equals(lp)
+                        && !"tokenrhythm".equals(lp) && !"deepseek".equals(lp) && !"qwen".equals(lp)
                         && !"siliconflow".equals(lp) && !"ark".equals(lp)
                         && !"openai".equals(lp) && !"custom".equals(lp)) {
                     lp = "custom";
@@ -201,7 +202,7 @@ public final class WebConfigHelper {
         JSONObject tts = p.optJSONObject("tts");
         if (tts != null) {
             if (tts.has("engine")) {
-                String eng = tts.optString("engine", "system").trim().toLowerCase(Locale.ROOT);
+                String eng = tts.optString("engine", "doubao").trim().toLowerCase(Locale.ROOT);
                 if (!"system".equals(eng) && !"cloud".equals(eng) && !"doubao".equals(eng)) {
                     eng = "system";
                 }

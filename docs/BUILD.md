@@ -72,12 +72,11 @@ Android 4.4 设备用 `adb install` 或直接把 APK 拷进设备点击安装（
 ## 4. 首次配置
 
 1. 允许麦克风权限（6.0+ 会弹窗；4.4 安装即授权）。
-2. 「设置 → 语音服务」填三样东西（OpenAI 兼容即可）：
-   - ASR：`https://api.openai.com/v1`、模型 `whisper-1`
-   - LLM：同上、模型 `gpt-4o-mini`
-   - TTS：`system`（离线，用系统语音）或 `cloud` + `tts-1`
-3. 「语音与唤醒 → 录制唤醒词」录 3 次「小智小智」（安静环境、正常语速）。
-4. 回主页，说「小智小智」→ 听到应答后直接说问题。
+2. 「设置 → AI 对话服务」完成两步：
+   - 第 1 步：默认「DeepSeek 网页版（逆向）」，登录 chat.deepseek.com 后把 `localStorage.userToken` 的 value 填进「API Key / DeepSeek 登录 Token」；也可切豆包网页版（与第 2 步豆包语音共用 Cookie）或官方 OpenAI 兼容 API
+   - 第 2 步：给豆包语音扫码登录（或粘贴 Cookie）；也可在高级设置改用系统 TTS / 自定义接口
+   - 识别默认豆包输入法 ASR，无需额外配置
+3. 回主页，说「糖包糖包」→ 听到应答后直接说问题（唤醒词可在「语音与唤醒」里自定义或改用内置离线 KWS）。
 
 ## 5. 单元测试（不需要设备）
 

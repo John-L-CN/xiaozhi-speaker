@@ -9,8 +9,10 @@
 
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 use crate::net::http;
+use crate::net::reverse_llm;
 use crate::net::sse;
 
 /// 流式响应里留存的原始文本上限（兜底解析用，防内存膨胀）。
@@ -22,6 +24,10 @@ const MAX_PENDING: usize = 64;
 /// LLM 配置（字段与 `docs/CONFIG.md` 的 `llm` 段一致）。
 #[derive(Clone, Debug)]
 pub struct LlmConfig {
+    /// 服务商标识；`doubao_web` / `deepseek_web` 走逆向网页通道，其余走 OpenAI 兼容接口。
+    pub provider: String,
+    /// 应用私有目录（逆向通道读取共享豆包 Cookie 凭据）。
+    pub files_dir: PathBuf,
     pub endpoint: String,
     pub api_key: String,
     pub model: String,
@@ -38,6 +44,8 @@ pub struct LlmConfig {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
+            provider: "custom".to_string(),
+            files_dir: PathBuf::new(),
             endpoint: String::new(),
             api_key: String::new(),
             model: "gpt-4o-mini".to_string(),
@@ -462,12 +470,15 @@ pub fn stream_chat_with_tools(
     tools: &[Value],
     sink: &mut dyn FnMut(&str) -> bool,
 ) -> Result<ChatTurnResult, String> {
+    if messages.is_empty() {
+        return Err("没有要说的话".to_string());
+    }
+    if reverse_llm::is_reverse_provider(&cfg.provider) {
+        return reverse_llm::stream_chat_with_tools(cfg, messages, tools, sink);
+    }
     let endpoint = cfg.endpoint.trim();
     if endpoint.is_empty() {
         return Err("未配置大模型服务地址".to_string());
-    }
-    if messages.is_empty() {
-        return Err("没有要说的话".to_string());
     }
 
     let url = completions_url(endpoint);
@@ -569,7 +580,7 @@ pub fn stream_chat(
     user: &str,
     sink: &mut dyn FnMut(&str) -> bool,
 ) -> Result<String, String> {
-    if cfg.endpoint.trim().is_empty() {
+    if !reverse_llm::is_reverse_provider(&cfg.provider) && cfg.endpoint.trim().is_empty() {
         return Err("未配置大模型服务地址".to_string());
     }
     if user.trim().is_empty() {

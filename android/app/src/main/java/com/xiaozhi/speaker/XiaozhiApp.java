@@ -29,7 +29,7 @@ public class XiaozhiApp extends Application {
         Logs.i("XZApp", "进程启动 pid=" + android.os.Process.myPid()
                 + "，机型 " + android.os.Build.MODEL + "，Android " + android.os.Build.VERSION.RELEASE);
         // 唤醒引擎不依赖服务/核心：进程一起就并行加载（ARMv7 老设备构建 ONNX 图约 12~14s），
-        // 尽量让「小智小智」在开机/重启后最早就绪。
+        // 尽量让「糖包糖包」在开机/重启后最早就绪。
         try {
             if (Prefs.getBool(this, "wake.enabled", true)) {
                 LocalKws.get().init(this);

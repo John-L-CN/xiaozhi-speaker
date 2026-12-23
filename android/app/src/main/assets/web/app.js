@@ -209,7 +209,7 @@
       if (path === "llm.reasoningEffort" && !String(val || "").trim()) {
         val = "none";
       } else if (path === "llm.provider" && !String(val || "").trim()) {
-        val = "deepseek";
+        val = "deepseek_web";
       } else if (path === "llm.webSearchMode" && !String(val || "").trim()) {
         val = "auto";
       } else if (path === "llm.searchProvider" && !String(val || "").trim()) {
@@ -459,7 +459,6 @@
     }
 
     const svc = st.service || {};
-    const xz = st.xiaozhi || {};
     const eng = st.engines || {};
     const mus = st.music || {};
     const vol = st.volume || {};
@@ -469,21 +468,27 @@
     $("#side-model").textContent = dev.model || "Web 后台管理";
     $("#side-url").textContent = web.primaryUrl || "";
 
-    // 顶栏状态胶囊
+    // 顶栏状态胶囊：小智云端已下线，显示本地服务是否在运行
     const vs = svc.voiceState || "sleep";
     $("#pill-voice-text").textContent = VOICE_LABELS[vs] || vs;
     $("#pill-voice-dot").className = "dot " + (vs === "sleep" ? "ok" : "live");
-    $("#pill-xz-text").textContent = xz.connected ? "小智已连接" : (xz.activation ? "待激活 " + xz.activation : "小智未连接");
-    $("#pill-xz-dot").className = "dot " + (xz.connected ? "ok" : xz.activation ? "warn" : "err");
+    if ($("#pill-xz-text")) {
+      $("#pill-xz-text").textContent = svc.running ? "直连 AI 运行中" : "直连 AI 待机";
+      $("#pill-xz-dot").className = "dot " + (svc.running ? "ok" : "err");
+    }
 
     // 总览页
     $("#ov-svc-switch").checked = !!(svc.enabled || svc.running);
     $("#ov-svc-state").textContent = svc.running ? "运行中" : (svc.enabled ? "已启用（启动中）" : "未开启");
     $("#ov-svc-sub").textContent = "录音权限：" + (svc.micPermission ? "已授予" : "未授予") + " · 相册权限：" + (svc.imagesPermission ? "已授予" : "未授予");
 
-    $("#ov-xz-state").textContent = xz.connected ? "已连接" : (xz.activation ? "等待激活" : "未连接");
-    $("#ov-xz-sub").textContent = xz.msg || (xz.enabled ? "云端对话通道" : "小智已停用");
-    $("#xz-conn-detail").textContent = (xz.connected ? "已连接" : (xz.state || "未连接")) + (xz.msg ? " · " + xz.msg : "");
+    if ($("#ov-xz-state")) {
+      const provName = { deepseek_web: "DeepSeek 网页版", doubao_web: "豆包网页版", deepseek: "DeepSeek 官方" }[
+        (state.cfg && getPath(state.cfg, "llm.provider", "deepseek_web")) || "deepseek_web"
+      ] || "自定义大模型";
+      $("#ov-xz-state").textContent = "直连 AI";
+      $("#ov-xz-sub").textContent = provName + " · 小智 AI 云端已下线";
+    }
 
     $("#ov-vol-val").textContent = (vol.percent || 0) + "%" + (vol.muted ? "（静音）" : "");
     if (document.activeElement !== $("#ov-vol-slider")) {
@@ -522,11 +527,7 @@
       $("#ov-m-dur").textContent = durMs > 0 ? fmtMediaMs(durMs) : "--:--";
     }
 
-    // 激活码
-    const act = xz.activation || "";
-    $("#xz-act-code").textContent = act || "— — —";
-    $("#xz-act-hint").textContent = act ? "请登录 xiaozhi.me 输入此 6 位激活码绑定设备" : "设备已绑定或尚未申请激活码时此处为空";
-    $("#xz-pkt-stats").textContent = `音频包统计：上行 ${xz.upPackets || 0} · 下行 ${xz.downPackets || 0} · 异常 ${xz.codecFailures || 0}`;
+    // 小智 AI 官方云端已下线（相关 DOM 与操作已移除）
 
     // 引擎状态
     $("#wake-engine-sub").textContent = eng.kwsReady
@@ -701,36 +702,10 @@
       });
     }
 
-    // 小智 AI
-    const xzConn = () => api("/api/xiaozhi/connect", { method: "POST" }).then(() => toast("正在连接小智 AI")).catch((e) => toast(e.message));
-    const xzDisc = () => api("/api/xiaozhi/disconnect", { method: "POST" }).then(() => toast("已断开小智")).catch((e) => toast(e.message));
-    $("#ov-xz-conn").addEventListener("click", xzConn);
-    $("#xz-btn-conn").addEventListener("click", xzConn);
-    $("#ov-xz-disc").addEventListener("click", xzDisc);
-    $("#xz-btn-disc").addEventListener("click", xzDisc);
-    $("#xz-copy-act").addEventListener("click", () => {
-      const code = $("#xz-act-code").textContent.trim();
-      if (!code || code.includes("—")) return toast("当前没有激活码");
-      navigator.clipboard && navigator.clipboard.writeText(code).then(() => toast("已复制 " + code));
-    });
-    $("#xz-regen-id").addEventListener("click", () => {
-      if (!confirm("重新生成 MAC 与 UUID 会清除旧绑定令牌并需要重新激活，确定继续？")) return;
-      api("/api/xiaozhi/regenerate-id", { method: "POST" }).then((r) => {
-        toast("已生成新设备标识 " + r.deviceMac);
-        return loadInitial();
-      }).catch((e) => toast(e.message));
-    });
-    $("#xz-send-test").addEventListener("click", () => {
-      const text = $("#xz-test-text").value.trim();
-      if (!text) return toast("请输入测试内容");
-      api("/api/xiaozhi/send", { method: "POST", json: { text } })
-        .then(() => toast("已发送，请查看设备回复与字幕"))
-        .catch((e) => toast(e.message));
-    });
-    $("#btn-save-xiaozhi").addEventListener("click", () => saveSectionFields("xiaozhi"));
-
-    // 直连模式快捷切换、按模式分屏显隐、LLM 预设（推荐 DeepSeek）与模型拉取、豆包 TTS 扫码/Cookie
+    // 直连模式：LLM 预设（默认逆向 DeepSeek）与模型拉取、豆包 TTS 扫码/Cookie
     const LLM_PRESETS = {
+      deepseek_web: { endpoint: "", model: "deepseek-web" },
+      doubao_web: { endpoint: "", model: "doubao-fast" },
       deepseek: { endpoint: "https://api.deepseek.com/v1", model: "deepseek-chat" },
       qwen: { endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
       siliconflow: { endpoint: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
@@ -743,11 +718,14 @@
       const presetSel = $("#llm-provider-preset");
       const epEl = $('[data-cfg="llm.endpoint"]');
       const mEl = $('[data-cfg="llm.model"]');
-      const prov = (presetSel && presetSel.value) || getPath(state.cfg, "llm.provider", "deepseek") || "deepseek";
+      const prov = (presetSel && presetSel.value) || getPath(state.cfg, "llm.provider", "deepseek_web") || "deepseek_web";
       const p = LLM_PRESETS[prov];
       if (!p) return;
       if (epEl && !epEl.value.trim() && p.endpoint) {
         epEl.value = p.endpoint;
+      }
+      if (prov.endsWith("_web") && epEl) {
+        epEl.value = "";
       }
       if (mEl && !mEl.value.trim() && p.model) {
         mEl.value = p.model;
@@ -756,15 +734,8 @@
     window.ensureLlmEndpointPreset = ensureLlmEndpointPreset;
 
     function updateAiModePanels() {
-      const xzEnabled = !!(state.cfg && state.cfg.xiaozhi && state.cfg.xiaozhi.enabled !== false);
-      const pXz = $("#panel-mode-xiaozhi");
       const pDm = $("#panel-mode-direct");
-      const bXz = $("#btn-mode-xiaozhi");
-      const bDm = $("#btn-mode-direct");
-      if (pXz) pXz.classList.toggle("hidden", !xzEnabled);
-      if (pDm) pDm.classList.toggle("hidden", xzEnabled);
-      if (bXz) bXz.classList.toggle("btn-primary", xzEnabled);
-      if (bDm) bDm.classList.toggle("btn-primary", !xzEnabled);
+      if (pDm) pDm.classList.remove("hidden");
 
       const asrSel = $("#direct-asr-provider");
       const isDoubaoAsr = !asrSel || asrSel.value !== "openai";
@@ -795,20 +766,20 @@
         if (!p) return;
         const epEl = $('[data-cfg="llm.endpoint"]');
         const mEl = $('[data-cfg="llm.model"]');
-        if (p.endpoint && epEl) epEl.value = p.endpoint;
+        if (presetSel.value.endsWith("_web")) {
+          if (epEl) epEl.value = "";
+        } else if (p.endpoint && epEl) {
+          epEl.value = p.endpoint;
+        }
         if (p.model && mEl) mEl.value = p.model;
         if (presetSel.value === "custom" && $("#direct-adv-details")) {
           $("#direct-adv-details").open = true;
         }
       });
     }
-    const switchMode = (direct) => api("/api/direct/mode", { method: "POST", json: { direct } })
-      .then((r) => {
-        toast(direct ? "已切入直连模式（已断开小智 WS）" : "已切回小智 AI 模式");
-        return loadInitial().then(() => { if (direct) loadMemories(); });
-      }).catch((e) => toast(e.message));
-    if ($("#btn-mode-direct")) $("#btn-mode-direct").addEventListener("click", () => switchMode(true));
-    if ($("#btn-mode-xiaozhi")) $("#btn-mode-xiaozhi").addEventListener("click", () => switchMode(false));
+    if ($("#btn-save-xiaozhi")) {
+      $("#btn-save-xiaozhi").addEventListener("click", () => saveSectionFields("xiaozhi"));
+    }
 
     // 长期记忆列表加载、删除、清空
     async function loadMemories() {
@@ -996,7 +967,7 @@
     // 唤醒词与音频
     $$(".wake-preset").forEach((cb) => cb.addEventListener("change", () => {
       const cur = $("#wake-words-text").value.split(/[,，\n;；]/).map((s) => s.trim()).filter(Boolean);
-      const custom = cur.filter((w) => !["小智小智", "小智同学", "你好小智", "小智你好"].includes(w));
+      const custom = cur.filter((w) => !["糖包糖包", "你好糖包", "糖包你好"].includes(w));
       const presets = $$(".wake-preset").filter((x) => x.checked).map((x) => x.value);
       $("#wake-words-text").value = presets.concat(custom).join(",");
     }));

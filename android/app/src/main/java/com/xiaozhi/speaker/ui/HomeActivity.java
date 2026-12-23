@@ -44,7 +44,6 @@ import com.xiaozhi.speaker.util.BootTrace;
 import com.xiaozhi.speaker.ui.settings.MusicSettingsActivity;
 import com.xiaozhi.speaker.ui.settings.SettingsActivity;
 import com.xiaozhi.speaker.ui.settings.WebSettingsActivity;
-import com.xiaozhi.speaker.ui.settings.XiaozhiSettingsActivity;
 import com.xiaozhi.speaker.update.UpdateManager;
 import com.xiaozhi.speaker.util.Logs;
 import com.xiaozhi.speaker.util.PerfDiag;
@@ -678,7 +677,7 @@ public class HomeActivity extends Activity {
 
         LinearLayout col = Ui.column(this);
         TextView title = Ui.text(this, "先配置 AI 对话服务", Theme.T_HEAD, Theme.TEXT, Theme.medium());
-        TextView sub = Ui.text(this, "你可以使用「直连模式」（填 DeepSeek 等大模型密钥），或切换回「小智 AI」官方云端。",
+        TextView sub = Ui.text(this, "默认使用逆向 DeepSeek 网页版（登录 Token 免 API Key）；也可切换逆向豆包网页版或官方接口。",
                 Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         LinearLayout.LayoutParams subLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -697,19 +696,6 @@ public class HomeActivity extends Activity {
             }
         });
         btnRow.addView(btnDirect);
-
-        TextView btnXz = pillButton("使用小智 AI", Theme.TEXT_DIM);
-        LinearLayout.LayoutParams xzLp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        xzLp.leftMargin = Ui.dp(10f);
-        Ui.clickable(btnXz, new Runnable() {
-            @Override
-            public void run() {
-                Prefs.switchAiMode(HomeActivity.this, false);
-                updateOverlays();
-            }
-        });
-        btnRow.addView(btnXz, xzLp);
 
         col.addView(title);
         col.addView(sub, subLp);
@@ -731,7 +717,7 @@ public class HomeActivity extends Activity {
 
         LinearLayout col = Ui.column(this);
         TextView title = Ui.text(this, "需要麦克风权限", Theme.T_HEAD, Theme.TEXT, Theme.medium());
-        TextView sub = Ui.text(this, "授权后可用「小智小智 / 小智同学 / 你好小智 / 小智你好」随时唤醒对话。",
+        TextView sub = Ui.text(this, "授权后可用「糖包糖包 / 你好糖包 / 糖包你好」随时唤醒对话。",
                 Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         LinearLayout.LayoutParams subLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -1070,8 +1056,17 @@ public class HomeActivity extends Activity {
     }
 
     private boolean isConfigured() {
-        if (Prefs.getBool(this, "xiaozhi.enabled", true)) {
-            return true;
+        String prov = Prefs.getString(this, "llm.provider", "deepseek_web").trim().toLowerCase(java.util.Locale.US);
+        if ("deepseek_web".equals(prov)) {
+            return !Prefs.getString(this, "llm.apiKey", "").trim().isEmpty();
+        }
+        if ("doubao_web".equals(prov)) {
+            try {
+                JSONObject st = new JSONObject(com.xiaozhi.speaker.core.CoreBridge.request("{\"cmd\":\"doubao_tts_status\"}"));
+                return st.optBoolean("loggedIn", false);
+            } catch (Throwable ignored) {
+                return false;
+            }
         }
         String ep = Prefs.getString(this, "llm.endpoint", "").trim();
         if (ep.isEmpty()) {

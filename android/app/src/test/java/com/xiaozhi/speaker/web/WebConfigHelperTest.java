@@ -249,6 +249,12 @@ public class WebConfigHelperTest {
                         .put("doubaoSpeed", 3.5));
         JSONObject clean = WebConfigHelper.sanitizePatch(patch, new JSONObject());
         assertEquals("tokenrhythm", clean.getJSONObject("llm").getString("provider"));
+        JSONObject reverseDs = WebConfigHelper.sanitizePatch(new JSONObject()
+                .put("llm", new JSONObject().put("provider", " DeepSeek_Web ")), new JSONObject());
+        assertEquals("deepseek_web", reverseDs.getJSONObject("llm").getString("provider"));
+        JSONObject reverseDb = WebConfigHelper.sanitizePatch(new JSONObject()
+                .put("llm", new JSONObject().put("provider", "doubao_web")), new JSONObject());
+        assertEquals("doubao_web", reverseDb.getJSONObject("llm").getString("provider"));
         assertEquals("https://v.example.com/v1", clean.getJSONObject("llm").getString("visionEndpoint"));
         assertEquals("sk-vis", clean.getJSONObject("llm").getString("visionApiKey"));
         assertEquals("gpt-4o", clean.getJSONObject("llm").getString("visionModel"));

@@ -197,11 +197,10 @@ public final class WebApiHandler implements HttpServer.Handler {
                 return handleTestTts(req);
             }
             if ("/api/direct/mode".equals(path) && isPost(req)) {
-                JSONObject b = bodyJson(req);
-                boolean direct = b.optBoolean("direct", false);
-                Prefs.switchAiMode(app, direct);
+                // 小智 AI 官方云端已下线：该接口仅保证设备留在直连模式。
+                Prefs.switchAiMode(app, true);
                 return ok(new JSONObject()
-                        .put("direct", direct)
+                        .put("direct", true)
                         .put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
             }
             if ("/api/direct/test-llm".equals(path) && isPost(req)) {
@@ -325,17 +324,8 @@ public final class WebApiHandler implements HttpServer.Handler {
                 AsrModelManager.get(app).deleteAll();
                 return ok(new JSONObject().put("msg", "端侧识别模型已删除"));
             }
-            if ("/api/xiaozhi/connect".equals(path) && isPost(req)) {
-                return handleXiaozhiConnect();
-            }
-            if ("/api/xiaozhi/disconnect".equals(path) && isPost(req)) {
-                return handleXiaozhiDisconnect();
-            }
-            if ("/api/xiaozhi/send".equals(path) && isPost(req)) {
-                return handleXiaozhiSend(req);
-            }
-            if ("/api/xiaozhi/regenerate-id".equals(path) && isPost(req)) {
-                return handleXiaozhiRegenId();
+            if (path.startsWith("/api/xiaozhi/")) {
+                return error(410, "小智 AI 官方云端通道已下线");
             }
             if ("/api/music/import".equals(path) && isPost(req)) {
                 return handleMusicImport(req);

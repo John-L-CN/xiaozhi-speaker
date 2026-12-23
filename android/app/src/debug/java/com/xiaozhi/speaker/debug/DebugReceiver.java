@@ -110,7 +110,7 @@ public class DebugReceiver extends BroadcastReceiver {
                 }
             }
             if (arr.length() == 0) {
-                arr.put("小智小智");
+                arr.put("糖包糖包");
             }
             JSONObject patch = new JSONObject();
             patch.put("wake", new JSONObject().put("words", arr));

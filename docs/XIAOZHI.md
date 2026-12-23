@@ -1,5 +1,7 @@
 # 小智 AI 接入笔记（协议 + 我们的实现计划）
 
+> **现状（实验分支 `experiment/doubao-llm-tts-shared-cookie`）**：小智 AI 官方云端通道已从 App 入口与运行路径下线，本文仅作为历史协议记录保留，便于审计与开源署名；当前对话统一走端侧直连 AI（默认逆向 DeepSeek 网页版，保留逆向豆包网页版），详见 [`WEB_LLM.md`](WEB_LLM.md)。
+
 > 这一页是「读透参考项目 + 官方协议」之后的结论。参考项目是
 > [zanjie1999/workdayAlarmClockAndroid](https://github.com/zanjie1999/workdayAlarmClockAndroid)，
 > 它的闹钟调度在 Go 后端（[workdayAlarmClockGo](https://github.com/zanjie1999/workdayAlarmClockGo)），

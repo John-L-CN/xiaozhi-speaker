@@ -164,7 +164,7 @@ pub struct AudioCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AsrCfg {
-    /// "doubao"（默认，豆包输入法 ASR，内置免配置）| "openai"（小智云端/端侧或 OpenAI 兼容端点）
+    /// "doubao"（默认，豆包输入法 ASR，内置免配置）| "openai"（OpenAI 兼容端点）
     pub provider: String,
     /// 豆包 ASR 定稿后再调「智能文字整理 / 智能纠错」做二次处理（失败沿用原始识别文本）
     pub doubao_organize: bool,
@@ -177,7 +177,8 @@ pub struct AsrCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LlmCfg {
-    /// UI 提供商预设标识："tokenrhythm" | "deepseek" | "qwen" | "siliconflow" | "ark" | "openai" | "custom"
+    /// 服务商标识："deepseek_web"（默认，逆向 DeepSeek 网页）| "doubao_web"（逆向豆包网页，Cookie 与 TTS 共用）
+    /// | "tokenrhythm" | "deepseek" | "qwen" | "siliconflow" | "ark" | "openai" | "custom"
     pub provider: String,
     pub endpoint: String,
     pub api_key: String,
@@ -288,7 +289,8 @@ impl XiaozhiCfg {
 impl Default for XiaozhiCfg {
     fn default() -> Self {
         XiaozhiCfg {
-            enabled: true,
+            // 小智 AI 官方云端通道已下线，仅保留字段兼容旧配置的读取。
+            enabled: false,
             ota_url: "https://api.tenclass.net/xiaozhi/ota/".into(),
             ws_url: String::new(),
             token: String::new(),
@@ -362,10 +364,9 @@ impl Default for WakeCfg {
             kws_threshold: 0.15,
             kws_score: 2.5,
             words: vec![
-                "小智小智".to_string(),
-                "小智同学".to_string(),
-                "你好小智".to_string(),
-                "小智你好".to_string(),
+                "糖包糖包".to_string(),
+                "你好糖包".to_string(),
+                "糖包你好".to_string(),
             ],
         }
     }
@@ -400,7 +401,7 @@ impl Default for AudioCfg {
 impl Default for AsrCfg {
     fn default() -> Self {
         AsrCfg {
-            provider: "openai".to_string(),
+            provider: "doubao".to_string(),
             doubao_organize: true,
             endpoint: String::new(),
             api_key: String::new(),
@@ -413,12 +414,14 @@ impl Default for AsrCfg {
 impl Default for LlmCfg {
     fn default() -> Self {
         LlmCfg {
-            provider: "deepseek".to_string(),
-            endpoint: "https://api.deepseek.com/v1".to_string(),
+            // 默认走逆向 DeepSeek 网页通道（无需 API Key / endpoint）；
+            // 官方 DeepSeek、豆包网页等其余 provider 全部保留，可在设置里切换。
+            provider: "deepseek_web".to_string(),
+            endpoint: String::new(),
             api_key: String::new(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-web".to_string(),
             system_prompt:
-                "你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。"
+                "你是这台智能音箱的语音助手。回答口语化、简洁，控制在两句以内，不要使用 Markdown。"
                     .to_string(),
             max_tokens: 300,
             temperature: 0.6,
@@ -439,7 +442,7 @@ impl Default for LlmCfg {
 impl Default for TtsCfg {
     fn default() -> Self {
         TtsCfg {
-            engine: "system".to_string(),
+            engine: "doubao".to_string(),
             endpoint: String::new(),
             api_key: String::new(),
             model: "tts-1".to_string(),
@@ -529,10 +532,19 @@ impl Config {
         (0.74 - 0.22 * self.wake.effective_sensitivity()).clamp(0.35, 0.95)
     }
 
-    /// 是否具备云端语音链路
+    /// 是否具备对话链路：逆向网页 provider 不需要 endpoint，其余 OpenAI 兼容 provider 需填地址。
     pub fn cloud_ready(&self) -> bool {
         let asr_ready = self.asr.provider.eq_ignore_ascii_case("doubao") || !self.asr.endpoint.is_empty();
-        asr_ready && !self.llm.endpoint.is_empty()
+        let llm_ready = self.llm_is_reverse() || !self.llm.endpoint.is_empty();
+        asr_ready && llm_ready
+    }
+
+    /// 当前 LLM 是否为逆向网页通道（豆包 / DeepSeek 共用本地登录态）。
+    pub fn llm_is_reverse(&self) -> bool {
+        matches!(
+            self.llm.provider.trim().to_ascii_lowercase().as_str(),
+            "doubao_web" | "deepseek_web"
+        )
     }
 }
 
@@ -572,7 +584,7 @@ mod tests {
         assert_eq!(c2.album.scale_mode, "cover");
         assert_eq!(c2.album.transition, "fade");
         assert_eq!(c2.album.motion, "ken_burns");
-        assert_eq!(c2.wake.words.len(), 4);
+        assert_eq!(c2.wake.words.len(), 3);
         assert!(c2.web.enabled);
         assert_eq!(c2.web.port, 8080);
         assert!(c2.web.pin.is_empty());
@@ -623,25 +635,26 @@ mod tests {
     #[test]
     fn asr_provider_defaults_and_doubao_needs_no_endpoint() {
         let mut c = Config::default();
-        assert_eq!(c.asr.provider, "openai");
+        assert_eq!(c.asr.provider, "doubao");
         assert!(!c.skills.enabled);
         assert!(c.asr.doubao_organize);
-        // 默认 llm.endpoint 已有 DeepSeek 官方地址，但 openai provider 仍需 asr.endpoint
-        assert!(!c.llm.endpoint.is_empty());
-        assert!(!c.cloud_ready());
-        // 切到 doubao 后不需要 asr.endpoint，默认 DeepSeek 地址下即可就绪
-        c.apply_json(r#"{"asr":{"provider":"doubao"}}"#);
-        assert_eq!(c.asr.provider, "doubao");
+        // 默认 LLM 是逆向 DeepSeek 网页通道：无需 endpoint/API Key 即视为就绪
+        assert!(c.llm.endpoint.is_empty());
+        assert!(c.llm_is_reverse());
         assert!(c.cloud_ready());
-        // 清空 llm.endpoint 后不再就绪
+        // 默认豆包 ASR 不需要 asr.endpoint
+        c.llm.endpoint = "https://api.x/v1".into();
+        c.llm.provider = "custom".into();
+        assert!(c.cloud_ready());
+        // 清空 openAI 兼容 endpoint 后不再就绪
         c.llm.endpoint.clear();
         assert!(!c.cloud_ready());
         c.llm.endpoint = "https://api.x/v1".into();
         assert!(c.cloud_ready());
-        // 老配置无 provider 字段 → 默认 openai
+        // 老配置无 provider 字段 → 默认豆包识别
         let c2 = Config::from_json(r#"{"asr":{"endpoint":"https://api.x/v1"}}"#);
-        assert_eq!(c2.asr.provider, "openai");
-        // 部分补丁改回 openai 时需要 asr.endpoint
+        assert_eq!(c2.asr.provider, "doubao");
+        // 切到 openai 需要 asr.endpoint
         c.apply_json(r#"{"asr":{"provider":"openai"}}"#);
         assert_eq!(c.asr.provider, "openai");
         assert!(!c.cloud_ready());
@@ -704,10 +717,12 @@ mod tests {
     #[test]
     fn direct_mode_llm_and_tts_fields_roundtrip() {
         let mut c = Config::default();
-        assert_eq!(c.llm.provider, "deepseek");
-        assert_eq!(c.llm.endpoint, "https://api.deepseek.com/v1");
-        assert_eq!(c.llm.model, "deepseek-chat");
+        assert_eq!(c.llm.provider, "deepseek_web");
+        assert!(c.llm.endpoint.is_empty());
+        assert_eq!(c.llm.model, "deepseek-web");
         assert_eq!(c.llm.reasoning_effort, "none");
+        assert_eq!(c.tts.engine, "doubao");
+        assert!(!c.xiaozhi.enabled);
         assert!(c.llm.memory_enabled);
         assert!(c.llm.web_search_enabled);
         assert_eq!(c.llm.web_search_mode, "auto");

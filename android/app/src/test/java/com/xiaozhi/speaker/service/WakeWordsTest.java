@@ -48,15 +48,13 @@ public class WakeWordsTest {
     @Test
     public void defaultWordsBuildPresetLines() {
         WakeWords.Built b = WakeWords.build(null, null);
-        assertEquals(4, b.labels.size());
-        assertTrue(b.labels.contains("小智小智"));
-        assertTrue(b.labels.contains("小智同学"));
-        assertTrue(b.labels.contains("你好小智"));
-        assertTrue(b.labels.contains("小智你好"));
-        assertTrue(b.keywordsText.contains("@小智小智"));
-        assertTrue(b.keywordsText.contains("@小智同学"));
-        assertTrue(b.keywordsText.contains("@你好小智"));
-        assertTrue(b.keywordsText.contains("@小智你好"));
+        assertEquals(3, b.labels.size());
+        assertTrue(b.labels.contains("糖包糖包"));
+        assertTrue(b.labels.contains("你好糖包"));
+        assertTrue(b.labels.contains("糖包你好"));
+        assertTrue(b.keywordsText.contains("@糖包糖包"));
+        assertTrue(b.keywordsText.contains("@你好糖包"));
+        assertTrue(b.keywordsText.contains("@糖包你好"));
         // 默认就应该带上加权与门限（默认更灵敏：:2.50 / #0.150）
         assertTrue(b.keywordsText.contains(":2.50"));
         assertTrue(b.keywordsText.contains("#0.150"));
@@ -71,8 +69,8 @@ public class WakeWordsTest {
         }
         Set<String> set = WakeWords.parseTokenSet(tokens);
         assertTrue("tokens.txt 应解析出上百个 token", set.size() > 100);
-        WakeWords.Built b = WakeWords.build("小智小智,小智同学,你好小智,小智你好", set);
-        assertEquals(4, b.labels.size());
+        WakeWords.Built b = WakeWords.build("糖包糖包,你好糖包,糖包你好", set);
+        assertEquals(3, b.labels.size());
         for (String line : b.keywordsText.split("\n")) {
             if (line.trim().length() == 0) {
                 continue;
@@ -97,8 +95,8 @@ public class WakeWordsTest {
         Set<String> fake = new java.util.HashSet<String>();
         fake.add("n");
         WakeWords.Built b = WakeWords.build("q q q @瞎写", fake);
-        assertTrue(b.labels.contains("小智小智") && b.labels.contains("小智同学")
-                && b.labels.contains("你好小智") && b.labels.contains("小智你好"));
+        assertTrue(b.labels.contains("糖包糖包") && b.labels.contains("你好糖包")
+                && b.labels.contains("糖包你好"));
         for (String line : b.keywordsText.split("\n")) {
             assertFalse(line.startsWith("q "));
         }
@@ -108,10 +106,10 @@ public class WakeWordsTest {
     @Test
     public void invalidNonChineseWordsAreRejectedAndFallBack() {
         WakeWords.Built b = WakeWords.build("hello,小", null);
-        assertEquals(4, b.labels.size());
+        assertEquals(3, b.labels.size());
         assertFalse(b.labels.contains("hello"));
         assertFalse(b.labels.contains("小"));
-        assertTrue(b.labels.contains("小智你好"));
+        assertTrue(b.labels.contains("糖包你好"));
         assertFalse(b.warnings.isEmpty());
     }
 

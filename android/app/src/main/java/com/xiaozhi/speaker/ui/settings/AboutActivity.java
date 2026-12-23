@@ -84,7 +84,7 @@ public class AboutActivity extends Activity {
         autoInstallRequested = getIntent() != null
                 && getIntent().getBooleanExtra("from_update", false);
 
-        page.note("本地仅跑轻量内置 4 组唤醒词与自定义词检测、以及 VAD，日常唤醒不上传音频；对话识别与回复由小智 AI 云端负责。");
+        page.note("本地仅跑轻量内置 4 组唤醒词与自定义词检测、以及 VAD，日常唤醒不上传音频；对话识别与回复由你在「AI 对话服务」里配置的直连 AI 负责（默认逆向 DeepSeek 网页版，保留逆向豆包网页版）。");
 
         loadCore();
     }

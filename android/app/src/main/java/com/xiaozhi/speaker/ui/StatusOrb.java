@@ -46,7 +46,7 @@ public class StatusOrb extends LinearLayout {
         dot = new DotView(c);
         addView(dot, Ui.llp(Ui.dp(9f), Ui.dp(9f)));
 
-        label = Ui.text(c, "小智 · 待机", Theme.T_SUB, Theme.TEXT, Theme.medium());
+        label = Ui.text(c, "糖包 · 待机", Theme.T_SUB, Theme.TEXT, Theme.medium());
         label.setSingleLine(true);
         label.setEllipsize(TextUtils.TruncateAt.END);
         label.setMaxWidth(Ui.dp(185f));
@@ -114,9 +114,9 @@ public class StatusOrb extends LinearLayout {
         connState = st == null ? "" : st;
         if (SLEEP.equals(cur)) {
             if ("activating".equals(connState)) {
-                customLabel = "待激活 · 点设置查看激活码";
+                customLabel = "请先配置 AI 对话服务";
             } else if ("error".equals(connState)) {
-                customLabel = "未连小智 · 点按对话";
+                customLabel = "AI 服务未就绪 · 点按设置";
             } else if ("connected".equals(connState)) {
                 customLabel = readyHint();
             } else {
@@ -126,7 +126,7 @@ public class StatusOrb extends LinearLayout {
         render();
     }
 
-    /** 唤醒词或开关变化后刷新左上角就绪提示（不再硬编码「小智小智」）。 */
+    /** 唤醒词或开关变化后刷新左上角就绪提示。 */
     public void refreshWakeHint() {
         if (SLEEP.equals(cur) && "connected".equals(connState)) {
             customLabel = readyHint();
@@ -137,13 +137,13 @@ public class StatusOrb extends LinearLayout {
     private String readyHint() {
         Context ctx = getContext();
         if (ctx == null || !Prefs.getBool(ctx, "wake.enabled", true)) {
-            return "小智已就绪 · 点按对话";
+            return "糖包已就绪 · 点按对话";
         }
         String word = firstActiveWakeWord(ctx);
         if (word.length() == 0) {
-            return "小智已就绪 · 点按对话";
+            return "糖包已就绪 · 点按对话";
         }
-        return "小智已就绪 · 说「" + word + "」";
+        return "糖包已就绪 · 说「" + word + "」";
     }
 
     private static String firstActiveWakeWord(Context ctx) {
@@ -164,7 +164,7 @@ public class StatusOrb extends LinearLayout {
                 }
             }
         }
-        return "小智小智";
+        return "糖包糖包";
     }
 
     public void setOnOrbClick(Runnable r) {
@@ -192,7 +192,7 @@ public class StatusOrb extends LinearLayout {
             txt = "正在聆听…";
         } else if (THINKING.equals(cur)) {
             dotColor = Theme.ORANGE;
-            txt = "小智思考中…";
+            txt = "糖包思考中…";
         } else if (SPEAKING.equals(cur)) {
             dotColor = Theme.ACCENT;
             txt = "播报中 · 点按打断";
@@ -200,9 +200,11 @@ public class StatusOrb extends LinearLayout {
             dotColor = Theme.GREEN;
             txt = "请继续说…";
         } else {
-            dotColor = "connected".equals(connState) ? Theme.GREEN
+            boolean wakeReady = Prefs.getBool(getContext(), "wake.enabled", true);
+            dotColor = "connected".equals(connState) || wakeReady ? Theme.GREEN
                     : ("activating".equals(connState) || "error".equals(connState) ? Theme.ORANGE : Theme.TEXT_FAINT);
-            txt = customLabel != null && customLabel.length() > 0 ? customLabel : "点按对话 · 或喊小智";
+            txt = customLabel != null && customLabel.length() > 0 ? customLabel
+                    : (readyHint().length() > 0 ? readyHint() : "点按对话 · 或喊糖包");
         }
         dot.setColor(dotColor);
         label.setText(txt);

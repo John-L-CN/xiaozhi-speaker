@@ -94,7 +94,7 @@ public class VoiceSettingsActivity extends Activity {
         buildAdvancedSection();
         page.note("唤醒只需要一个灵敏度档位：标准适合大多数场景；远场或小声叫不醒选「更灵敏」，"
                 + "电视/聊天误唤醒多选「更保守」。增益、门限与回声消除已自动管理，无需手动调节。");
-        page.note("端侧仅运行轻量唤醒词识别，内置四组中文唤醒词：小智小智、小智同学、你好小智、小智你好；"
+        page.note("端侧仅运行轻量唤醒词识别，内置三组中文唤醒词：糖包糖包、你好糖包、糖包你好；"
                 + "还支持用中文添加自定义唤醒词，唤醒后再走云端对话。");
 
         registerEvents();

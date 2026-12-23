@@ -2,7 +2,7 @@
 
 本文档记录直连模式下「逆向豆包 TTS」与「豆包扫码登录」的协议细节，作为 `rust/core/src/net/doubao_tts.rs` 的实现基线。
 
-> 安全声明：本文档不包含任何真实私人 Cookie、会话 Token 或账号信息。运行时凭据单独存储于 `{files_dir}/doubao_tts_credentials.json`（Unix 权限 `0600`），不写入普通 `config_json`。
+> 安全声明：本文档不包含任何真实私人 Cookie、会话 Token 或账号信息。运行时凭据单独存储于 `{files_dir}/doubao_credentials.json`（Unix 权限 `0600`），不写入普通 `config_json`。
 
 ---
 
@@ -67,7 +67,7 @@
   - `"confirm"` / `"confirmed"` → `confirmed`（登录成功）
     - 吸收本次响应的 `Set-Cookie`（含 `sessionid` / `sid_tt` / `uid_tt` 等会话 Cookie）；
     - 若响应包含 `data.redirect_url`，将其 query 参数（除 `next` 外）合并进 `cookieJar`；
-    - 与全局 `ttwid` 合并去重，生成规范的 `k1=v1; k2=v2` 字符串并落盘至 `{files_dir}/doubao_tts_credentials.json`。
+    - 与全局 `ttwid` 合并去重，生成规范的 `k1=v1; k2=v2` 字符串并落盘至 `{files_dir}/doubao_credentials.json`。
   - `"expired"` → 若响应同时附带新的 `data.qrcode` 与 `data.token`，原地续期并返回 `refreshed`（附新二维码与过期时间）；否则返回 `expired`。
 - **风控与特殊错误码**：
   - `data.error_code == 2046`（`account_flow=verify`，提示“为保证账号安全，暂不支持此操作”）：触发豆包网页二次验证风控，纯 HTTP 轮询无法绕过，返回明确提示引导用户改用「手动输入 Cookie」方式导入。
@@ -77,7 +77,7 @@
 
 ## 2. 手动 Cookie 导入与凭据管理
 
-- **存储路径**：`{files_dir}/doubao_tts_credentials.json`（Unix 权限 `0600`）。
+- **存储路径**：`{files_dir}/doubao_credentials.json`（Unix 权限 `0600`）。
 - **清洗规则**：
   - 去除首尾空白、回车换行（`\r`/`\n`）；
   - 若以 `Cookie:`（大小写不敏感）开头，剥离前缀；

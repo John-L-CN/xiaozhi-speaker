@@ -52,7 +52,7 @@ public class LogExporterTest {
         String report = LogExporter.buildReport(sampleMeta(), status, config, events,
                 entries, true, "线程堆栈示例", "logcat 示例");
 
-        assertTrue(report.contains("小智音箱 · 运行日志包"));
+        assertTrue(report.contains("糖包音箱 · 运行日志包"));
         assertTrue(report.contains("1. 设备与环境"));
         assertTrue(report.contains("XiaoZhi-Test"));
         assertTrue(report.contains("2. 运行状态快照"));

@@ -37,7 +37,7 @@ final class UpdateNotifier {
                 b = new Notification.Builder(c);
             }
             b.setSmallIcon(R.mipmap.ic_launcher);
-            b.setContentTitle("小智音箱 · 发现新版本 v" + version);
+            b.setContentTitle("糖包音箱 · 发现新版本 v" + version);
             b.setContentText("已通过国内镜像下载，点击打开安装");
             b.setAutoCancel(true);
             b.setOnlyAlertOnce(true);

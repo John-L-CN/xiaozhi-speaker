@@ -30,18 +30,18 @@ public final class Prefs {
     private static final String DEFAULTS = "{"
             + "\"wake\":{\"enabled\":true,\"threshold\":0.604,\"sensitivity\":0.62,\"cooldownMs\":1200,"
             + "\"kwsThreshold\":0.15,\"kwsScore\":2.5,"
-            + "\"words\":[\"小智小智\",\"小智同学\",\"你好小智\",\"小智你好\"]},"
+            + "\"words\":[\"糖包糖包\",\"你好糖包\",\"糖包你好\"]},"
             + "\"dialog\":{\"continuous\":true,\"followupMs\":6000,\"maxTurns\":12,\"bargeIn\":\"keyword\","
             + "\"bargeRatio\":1.55,\"bargeMinMs\":200,\"bargeGraceMs\":350,\"bargeAutoFallback\":true},"
             + "\"audio\":{\"inputGain\":2.2,\"autoGain\":true,\"aec\":true,\"sampleRate\":16000},"
-            + "\"asr\":{\"provider\":\"openai\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
-            + "\"llm\":{\"provider\":\"deepseek\",\"endpoint\":\"https://api.deepseek.com/v1\",\"apiKey\":\"\",\"model\":\"deepseek-chat\","
-            + "\"systemPrompt\":\"你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
+            + "\"asr\":{\"provider\":\"doubao\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
+            + "\"llm\":{\"provider\":\"deepseek_web\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"deepseek-web\","
+            + "\"systemPrompt\":\"你是这台智能音箱的语音助手。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
             + "\"maxTokens\":300,\"temperature\":0.6,\"reasoningEffort\":\"none\","
             + "\"visionEndpoint\":\"\",\"visionApiKey\":\"\",\"visionModel\":\"\","
             + "\"memoryEnabled\":true,\"webSearchEnabled\":true,\"webSearchMode\":\"auto\","
             + "\"searchProvider\":\"builtin\",\"searchEndpoint\":\"\",\"searchApiKey\":\"\"},"
-            + "\"tts\":{\"engine\":\"system\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"tts-1\","
+            + "\"tts\":{\"engine\":\"doubao\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"tts-1\","
             + "\"voice\":\"alloy\",\"speed\":1.0,\"rate\":0.5,"
             + "\"doubaoVoice\":\"zh_female_wenroutaozi_uranus_bigtts\",\"doubaoSpeed\":1.0},"
             + "\"weather\":{\"city\":\"北京\",\"lat\":39.9042,\"lon\":116.4074,\"refreshMin\":30,\"unit\":\"c\"},"
@@ -58,7 +58,7 @@ public final class Prefs {
             + "\"sources\":[],\"activeSourceId\":\"\"},"
             + "\"book\":{\"enabled\":false,\"baseUrl\":\"\",\"token\":\"\",\"timeoutMs\":15000},"
             + "\"skills\":{\"enabled\":false,\"announceTrack\":true},"
-            + "\"xiaozhi\":{\"enabled\":true,\"otaUrl\":\"https://api.tenclass.net/xiaozhi/ota/\","
+            + "\"xiaozhi\":{\"enabled\":false,\"otaUrl\":\"https://api.tenclass.net/xiaozhi/ota/\","
             + "\"wsUrl\":\"\",\"token\":\"\",\"deviceMac\":\"\",\"clientId\":\"\","
             + "\"mode\":\"manual\",\"asrMode\":\"cloud\",\"allowPhoto\":false},"
             + "\"update\":{\"enabled\":true},"
@@ -83,8 +83,12 @@ public final class Prefs {
      * 14 = 补全直连模式 LLM provider/视觉模型与豆包 TTS 默认字段（不强改小智开关）
      * 15 = 补全 llm.reasoningEffort 默认值
      * 16 = 补全 DeepSeek 默认地址与长期记忆/联网搜索默认字段
+     * 17 = 小智 AI 云端通道下线，强制直连模式；默认 LLM 切为逆向 DeepSeek 网页版，
+     *      默认 TTS 切为豆包（与豆包网页 LLM 共用登录 Cookie）
+     * 18 = 项目更名「糖包音箱」：仍在使用旧默认唤醒词的用户迁移为
+     *      糖包糖包 / 你好糖包 / 糖包你好，自定义唤醒词保持不变
      */
-    private static final int MIG_VERSION = 16;
+    private static final int MIG_VERSION = 18;
 
     private Prefs() {
     }
@@ -562,6 +566,71 @@ public final class Prefs {
                     }
                 }
             }
+            if (mig < 17) {
+                // 小智 AI 官方云端通道下线：老配置也强制回到本地直连。
+                JSONObject xz17 = cfg.optJSONObject("xiaozhi");
+                if (xz17 == null) {
+                    xz17 = new JSONObject();
+                    cfg.put("xiaozhi", xz17);
+                }
+                xz17.put("enabled", false);
+                JSONObject llm17 = cfg.optJSONObject("llm");
+                if (llm17 == null) {
+                    llm17 = new JSONObject();
+                    cfg.put("llm", llm17);
+                }
+                String prov17 = llm17.optString("provider", "").trim().toLowerCase(java.util.Locale.US);
+                String ep17 = llm17.optString("endpoint", "").trim();
+                String key17 = llm17.optString("apiKey", "").trim();
+                String model17 = llm17.optString("model", "").trim();
+                boolean defaultOfficial = ("deepseek".equals(prov17) && key17.isEmpty()
+                        && ("https://api.deepseek.com/v1".equals(ep17) || ep17.isEmpty())
+                        && (model17.isEmpty() || "deepseek-chat".equals(model17) || "deepseek-web".equals(model17)));
+                if (prov17.isEmpty() || defaultOfficial) {
+                    llm17.put("provider", "deepseek_web");
+                    llm17.put("endpoint", "");
+                    llm17.put("model", "deepseek-web");
+                }
+                if (llm17.optString("systemPrompt", "").trim().isEmpty()) {
+                    llm17.put("systemPrompt", "你是这台智能音箱的语音助手。回答口语化、简洁，控制在两句以内，不要使用 Markdown。");
+                }
+                JSONObject tts17 = cfg.optJSONObject("tts");
+                if (tts17 != null) {
+                    String eng17 = tts17.optString("engine", "").trim().toLowerCase(java.util.Locale.US);
+                    String tep17 = tts17.optString("endpoint", "").trim();
+                    if (eng17.isEmpty() || ("system".equals(eng17) && tep17.isEmpty())) {
+                        tts17.put("engine", "doubao");
+                    }
+                }
+            }
+            if (mig < 18) {
+                // 旧品牌唤醒词是默认值就迁移为糖包；用户自定义过的唤醒词原样保留。
+                JSONObject wk18 = cfg.optJSONObject("wake");
+                if (wk18 == null) {
+                    wk18 = new JSONObject();
+                    cfg.put("wake", wk18);
+                }
+                JSONArray old = wk18.optJSONArray("words");
+                boolean oldDefault = old == null || old.length() == 0;
+                if (!oldDefault) {
+                    oldDefault = true;
+                    for (int i = 0; i < old.length(); i++) {
+                        String w = old.optString(i, "").trim();
+                        if (!("小智小智".equals(w) || "小智同学".equals(w)
+                                || "你好小智".equals(w) || "小智你好".equals(w))) {
+                            oldDefault = false;
+                            break;
+                        }
+                    }
+                }
+                if (oldDefault) {
+                    JSONArray fresh = new JSONArray();
+                    fresh.put("糖包糖包");
+                    fresh.put("你好糖包");
+                    fresh.put("糖包你好");
+                    wk18.put("words", fresh);
+                }
+            }
         } catch (Throwable ignored) {
         }
         try {
@@ -696,6 +765,7 @@ public final class Prefs {
     public static String presetEndpointForProvider(String provider) {
         if (provider == null) return "https://api.deepseek.com/v1";
         String p = provider.trim().toLowerCase(java.util.Locale.US);
+        if ("deepseek_web".equals(p) || "doubao_web".equals(p)) return "";
         if ("qwen".equals(p)) return "https://dashscope.aliyuncs.com/compatible-mode/v1";
         if ("siliconflow".equals(p)) return "https://api.siliconflow.cn/v1";
         if ("ark".equals(p)) return "https://ark.cn-beijing.volces.com/api/v3";

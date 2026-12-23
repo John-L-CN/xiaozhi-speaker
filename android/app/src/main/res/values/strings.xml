@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">小智音箱</string>
+    <string name="app_name">糖包音箱</string>
     <string name="settings">设置</string>
     <string name="settings_voice">唤醒与语音</string>
     <string name="settings_interrupt">打断与对话</string>
@@ -19,5 +19,5 @@
     <string name="listening">正在聆听…</string>
     <string name="thinking">正在思考…</string>
     <string name="speaking">正在播报…</string>
-    <string name="sleeping">说“小智小智”唤醒</string>
+    <string name="sleeping">说“糖包糖包”唤醒</string>
 </resources>

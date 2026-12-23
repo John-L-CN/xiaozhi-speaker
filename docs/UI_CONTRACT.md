@@ -1,4 +1,4 @@
-# 小智音箱 · Java 层契约（唯一真相）
+# 糖包音箱 · Java 层契约（唯一真相）
 
 包名 `com.xiaozhi.speaker`，**纯 Android framework，零第三方依赖**，minSdk 19 / targetSdk 34。
 所有 UI 用代码构建（不用 layout XML，除 `activity_home.xml` 允许），视觉令牌只允许来自 `ui.kit.Theme`。
@@ -117,7 +117,7 @@ public class SpeakerService extends Service {
 }
 ```
 要求：
-- 前台通知（26+ 建 channel），文案「小智音箱 · 正在聆听」，带「停止」action。
+- 前台通知（26+ 建 channel），文案「糖包音箱 · 正在聆听」，带「停止」action。
 - AudioRecord：待机优先 `VOICE_RECOGNITION`（远场增益/降噪），失败回退 `MIC`；播放/对话会话优先 `VOICE_COMMUNICATION`（HAL AEC/NS）并切 `MODE_IN_COMMUNICATION`，16k/单声道/16bit；buffer 320 采样（20ms）。
 - 采集线程：增益 → 先喂 `LocalKws`（聆听态也不静音，保证唤醒词打断流连续）→ `CoreBridge.pushPcm` → 小智上行；非 `VOICE_COMMUNICATION` 链路且 `AcousticEchoCanceler` 成功 `setEnabled(true)` 时 attach。链路打开后向核心上报实际 `aec` 状态。
 - 播放线程：`speak_start(engine=cloud)` 后每 20ms 拉 PCM 写 AudioTrack（STREAM_MUSIC，采样率来自事件）；`speak_end` 或 `stop_speak` 时 flush 并停。

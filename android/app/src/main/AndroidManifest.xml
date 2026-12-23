@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- 小智 AI 拍照：默认关闭，仅在设置页「允许 AI 拍照」打开并授权后使用 -->
+    <!-- 糖包音箱：AI 拍照默认关闭，仅在设置页「允许 AI 拍照」打开并授权后使用 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -125,14 +125,9 @@
             android:label="音乐与技能" />
 
         <activity
-            android:name=".ui.settings.XiaozhiSettingsActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden"
-            android:label="小智 AI" />
-
-        <activity
             android:name=".ui.settings.DirectAiSettingsActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
-            android:label="直连 AI 模式" />
+            android:label="AI 对话服务" />
 
         <!-- 端侧（离线）语音识别：引擎状态 + 模型下载/删除 -->
         <activity

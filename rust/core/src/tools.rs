@@ -155,7 +155,7 @@ pub fn mcp_tools_list_flags(book_ready: bool, allow_photo: bool) -> Value {
     let mut tools = vec![
         json!({
             "name": "self.get_device_status",
-            "description": "获取小智音箱当前设备状态（版本号、对话状态、界面主题、音乐源配置、绘本服务与连接模式）",
+            "description": "获取糖包音箱当前设备状态（版本号、对话状态、界面主题、音乐源配置、绘本服务与连接模式）",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1160,6 +1160,8 @@ pub fn execute_tool(
                         }
                     };
                     let v_cfg = LlmConfig {
+                        provider: "custom".to_string(),
+                        files_dir: std::path::PathBuf::new(),
                         endpoint: v_ep,
                         api_key: v_key,
                         model: v_model,

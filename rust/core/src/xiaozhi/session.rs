@@ -168,7 +168,7 @@ pub(crate) fn device_info(c: &Config) -> DeviceInfo {
             c.xiaozhi.client_id.clone()
         },
         version: crate::VERSION.to_string(),
-        board: "XiaoZhi Speaker".into(),
+        board: "Tangbao Speaker".into(),
         language: "zh-CN".into(),
     }
 }

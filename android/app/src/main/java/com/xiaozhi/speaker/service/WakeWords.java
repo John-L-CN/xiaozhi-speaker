@@ -22,8 +22,8 @@ import java.util.Set;
  */
 public final class WakeWords {
 
-    public static final String DEFAULT_WAKE_WORDS = "小智小智,小智同学,你好小智,小智你好";
-    public static final String[] BUILTIN_WORDS = {"小智小智", "小智同学", "你好小智", "小智你好"};
+    public static final String DEFAULT_WAKE_WORDS = "糖包糖包,你好糖包,糖包你好";
+    public static final String[] BUILTIN_WORDS = {"糖包糖包", "你好糖包", "糖包你好"};
     public static final int DEFAULT_THRESHOLD_PERCENT = 15;
     public static final int MIN_THRESHOLD_PERCENT = 5;
     public static final int MAX_THRESHOLD_PERCENT = 60;
@@ -76,8 +76,15 @@ public final class WakeWords {
         }
     }
 
-    /** 内置四组唤醒词的音素表（保留完整带韵母发音及平翘舌变体，抑制过短音素误唤醒）。 */
+    /** 糖包音箱内置唤醒词的音素表（保留完整带韵母发音，抑制过短音素误唤醒）。 */
     private static final String[][] PRESETS = {
+            {"糖包糖包", "t áng b āo t áng b āo @糖包糖包"},
+            {"你好糖包", "n ǐ h ǎo t áng b āo @你好糖包"},
+            {"糖包你好", "t áng b āo n ǐ h ǎo @糖包你好"},
+    };
+
+    /** 旧版小智音箱内置词：不再展示在 UI，但老用户已有配置仍能正常解析。 */
+    private static final String[][] LEGACY_PRESETS = {
             {"小智小智", "x iǎo zh ì x iǎo zh ì @小智小智\n"
                     + "x iǎo z ì x iǎo z ì @小智小智"},
             {"小智同学", "x iǎo zh ì t óng x ué @小智同学\n"
@@ -370,7 +377,7 @@ public final class WakeWords {
                 labels.add(p[0]);
             }
             if (input.trim().length() > 0) {
-                warnings.add("没有可用的唤醒词，已回退到默认：小智小智,小智同学,你好小智,小智你好");
+                warnings.add("没有可用的唤醒词，已回退到默认：" + DEFAULT_WAKE_WORDS);
             }
         }
 
@@ -385,6 +392,11 @@ public final class WakeWords {
 
     private static String presetLines(String key) {
         for (String[] p : PRESETS) {
+            if (p[0].equals(key)) {
+                return p[1];
+            }
+        }
+        for (String[] p : LEGACY_PRESETS) {
             if (p[0].equals(key)) {
                 return p[1];
             }

@@ -77,7 +77,6 @@ const BARGE_RESUME_GUARD_MS: u64 = 250;
 /// 唤醒应答「我在」期间等待 Java 回调 `wake_ack_done` 的兜底超时；
 /// 正常约 0.5s 内就会收到精确的播完通知，超时仅防异常状态下永久卡在 Waked。
 const WAKED_FALLBACK_MS: u64 = 2000;
-const THINKING_TIMEOUT_MS: u64 = 12_000;
 const DIRECT_THINKING_TIMEOUT_MS: u64 = 45_000;
 const ENROLL_TAKE_MAX_MS: u32 = 3000;
 const ENROLL_TAKE_END_SILENCE_MS: u32 = 600;
@@ -658,7 +657,7 @@ impl AudioPath {
                 }
                 self.rec.extend_from_slice(frame);
                 let frame_ms = (frame.len() * 1000 / SR as usize).max(1) as u32;
-                let (voiced, thr_db) = self.eval_listen_frame(vf.rms_db, frame_ms);
+                let (_voiced, thr_db) = self.eval_listen_frame(vf.rms_db, frame_ms);
                 let elapsed_ms = (self.rec.len() * 1000 / SR as usize) as u32;
                 let quiet_ratio = self.listen_quiet_ratio();
                 if self.had_speech && elapsed_ms >= self.last_listen_diag_ms.saturating_add(5000) {
@@ -777,32 +776,17 @@ impl AudioPath {
                         self.set_state(shared, State::Sleep);
                     }
                 } else {
-                    let limit_ms = if self.cfg.xiaozhi.enabled {
-                        THINKING_TIMEOUT_MS
-                    } else {
-                        DIRECT_THINKING_TIMEOUT_MS
-                    };
+                    let limit_ms = DIRECT_THINKING_TIMEOUT_MS;
                     if self.thinking_since_ms > 0
                         && now.saturating_sub(self.thinking_since_ms) > limit_ms
                     {
-                        // 云端或弱网长时间无响应：兜底恢复到待机，防止 UI/状态机卡死在思考中
+                        // 弱网长时间无响应：兜底恢复到待机，防止 UI/状态机卡死在思考中
                         self.thinking_since_ms = 0;
                         self.awaiting_cloud_stt = false;
-                        if self.cfg.xiaozhi.enabled {
-                            if let Some(xz) = &self.xz {
-                                xz.send(XzCmd::Abort);
-                            }
-                            shared.tts_clear();
-                            shared.clear_tts_opus();
-                            shared.playing.store(false, Ordering::SeqCst);
-                            shared.push_event(Event::XiaozhiUplink { on: false });
-                            shared.push_event(Event::error("xiaozhi", "回复超时，请再说一次"));
-                        } else {
-                            shared.interrupt.store(true, Ordering::SeqCst);
-                            shared.tts_clear();
-                            shared.playing.store(false, Ordering::SeqCst);
-                            shared.push_event(Event::error("llm", "模型回复超时，请再说一次"));
-                        }
+                        shared.interrupt.store(true, Ordering::SeqCst);
+                        shared.tts_clear();
+                        shared.playing.store(false, Ordering::SeqCst);
+                        shared.push_event(Event::error("llm", "模型回复超时，请再说一次"));
                         self.set_state(shared, State::Sleep);
                     }
                 }
@@ -1012,9 +996,9 @@ impl AudioPath {
         }
     }
 
-    /// 是否走小智云端 Opus 识别：小智模式固定走云端识别，直连模式固定走本地豆包/自定义 ASR。
+    /// 小智 AI 官方云端通道已下线：语音始终走本地豆包输入法 / OpenAI 兼容 ASR。
     fn use_cloud_asr(&self) -> bool {
-        self.cfg.xiaozhi.enabled
+        false
     }
 
     /// 播报期间的人声打断仲裁；返回 true 表示已触发打断。
@@ -1277,7 +1261,6 @@ impl AudioPath {
         // 端侧识别：把录音留给 Java 取走，等 asr_result 回来
         // （豆包 ASR 在 Rust 工作线程里同步识别，不走这条 sherpa 路径）
         if !self.cfg.asr.provider.eq_ignore_ascii_case("doubao")
-            && self.cfg.xiaozhi.asr_mode == "local"
             && self.asr_local_ready
         {
             let id = _now;
@@ -1358,11 +1341,6 @@ impl AudioPath {
                 }
             }
             State::Thinking | State::Speaking => {
-                if self.cfg.xiaozhi.enabled {
-                    if let Some(xz) = &self.xz {
-                        xz.send(XzCmd::Abort);
-                    }
-                }
                 shared.tts_clear();
                 shared.clear_tts_opus();
                 shared.playing.store(false, Ordering::SeqCst);
@@ -1633,8 +1611,7 @@ pub enum Job {
 struct Brain {
     shared: Arc<Shared>,
     audio: Arc<Mutex<AudioPath>>,
-    xz: Arc<XzSession>,
-    /// 应用私有目录：豆包 ASR 的匿名设备凭据写在这里
+    /// 应用私有目录：豆包 ASR/LLM/TTS 的凭据与长期记忆写在这里
     files_dir: PathBuf,
 }
 
@@ -1964,21 +1941,10 @@ impl Brain {
             }
         }
 
-        // 小智 AI：端侧识别出文本后直接 detect 给云端，由它跑 LLM + TTS
-        if cfg.xiaozhi.enabled {
-            self.xz.send(XzCmd::Connect);
-            self.xz.send(XzCmd::SendText(text));
-            self.shared.push_event(Event::Log {
-                level: "info".into(),
-                msg: "已交给小智处理".into(),
-            });
-            return;
-        }
-
-        if cfg.llm.endpoint.is_empty() {
+        if !cfg.llm_is_reverse() && cfg.llm.endpoint.is_empty() {
             self.shared.push_event(Event::error(
                 "config",
-                "未配置对话模型，请到「直连 AI 设置」里填写 LLM 地址",
+                "未配置对话模型，请到「AI 对话设置」里填写 LLM 地址",
             ));
             self.to_sleep();
             return;
@@ -2035,6 +2001,8 @@ impl Brain {
         messages.push(llm::ChatMessage::user(user_text.clone()));
 
         let lcfg = llm::LlmConfig {
+            provider: cfg.llm.provider.clone(),
+            files_dir: self.files_dir.clone(),
             endpoint: cfg.llm.endpoint.clone(),
             api_key: cfg.llm.api_key.clone(),
             model: cfg.llm.model.clone(),
@@ -2393,7 +2361,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
             }
             "test_llm" => {
                 let cfg = self.cfg();
-                if cfg.llm.endpoint.is_empty() {
+                if !cfg.llm_is_reverse() && cfg.llm.endpoint.is_empty() {
                     self.shared.push_event(Event::CmdResult {
                         cmd: cmd.into(),
                         ok: false,
@@ -2402,10 +2370,12 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                     return;
                 }
                 let lcfg = llm::LlmConfig {
+                    provider: cfg.llm.provider.clone(),
+                    files_dir: self.files_dir.clone(),
                     endpoint: cfg.llm.endpoint.clone(),
                     api_key: cfg.llm.api_key.clone(),
                     model: cfg.llm.model.clone(),
-                    system_prompt: "你是小智，用一句话回答。".into(),
+                    system_prompt: "你是智能音箱的语音助手，用一句话回答。".into(),
                     max_tokens: cfg.llm.max_tokens.max(512),
                     temperature: 0.6,
                     reasoning_effort: cfg.llm.reasoning_effort.clone(),
@@ -2948,6 +2918,31 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
             }
             "list_llm_models" => {
                 let cfg = self.cfg();
+                let prov = cfg.llm.provider.trim().to_ascii_lowercase();
+                if prov == "deepseek_web" || prov == "doubao_web" {
+                    let models: Vec<&str> = if prov == "deepseek_web" {
+                        vec!["deepseek-web"]
+                    } else {
+                        vec![
+                            "doubao-fast",
+                            "doubao-turbo",
+                            "doubao-pro",
+                            "doubao-lite",
+                            "doubao-auto",
+                            "doubao-think",
+                        ]
+                    };
+                    self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({
+                            "models": models,
+                            "count": models.len(),
+                            "reply": format!("已拉取 {} 个模型", models.len())
+                        }),
+                    });
+                    return;
+                }
                 let ep = args
                     .get("endpoint")
                     .and_then(|v| v.as_str())
@@ -3206,7 +3201,6 @@ impl Engine {
         let brain = Brain {
             shared: shared.clone(),
             audio: audio.clone(),
-            xz: xz.clone(),
             files_dir: files_dir.clone(),
         };
         let worker = thread::Builder::new()
@@ -3338,7 +3332,7 @@ impl Engine {
                 json!({ "ok": true, "words": words, "ready": !a.templates.is_empty() }).to_string()
             }
             "enroll_start" => {
-                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("小智小智").to_string();
+                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("糖包糖包").to_string();
                 let shared = self.shared.clone();
                 self.audio.lock().unwrap().enroll_start(&shared, &name);
                 json!({ "ok": true }).to_string()
@@ -3398,48 +3392,28 @@ impl Engine {
             })
             .to_string(),
             "holiday_status" => self.shared.holidays.lock().unwrap().status_json(),
-            "xz_connect" => {
-                self.xz.send(XzCmd::Connect);
-                json!({ "ok": true, "connected": self.xz.is_connected() }).to_string()
-            }
-            "xz_connect_auto" => {
-                self.xz.send(XzCmd::ConnectAuto);
-                json!({ "ok": true, "connected": self.xz.is_connected() }).to_string()
-            }
-            "xz_disconnect" => {
-                self.xz.send(XzCmd::Disconnect);
-                json!({ "ok": true }).to_string()
+            "xz_connect" | "xz_connect_auto" | "xz_disconnect" => {
+                json!({ "ok": false, "msg": "小智 AI 官方云端通道已下线" }).to_string()
             }
             "xz_status" => json!({
                 "ok": true,
-                "enabled": self.cfg.xiaozhi.enabled,
-                "connected": self.xz.is_connected(),
-                "activation": self.xz.activation(),
-                "wsUrl": self.cfg.xiaozhi.ws_url,
-                "asrMode": self.cfg.xiaozhi.asr_mode,
+                "enabled": false,
+                "connected": false,
+                "activation": "",
+                "msg": "小智 AI 官方云端通道已下线",
+                "wsUrl": "",
+                "asrMode": "",
             })
             .to_string(),
-            "xz_send_text" => {
-                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                if text.is_empty() {
-                    return json!({ "ok": false, "msg": "text 为空" }).to_string();
-                }
-                self.xz.send(XzCmd::Connect);
-                self.xz.send(XzCmd::SendText(text.clone()));
-                self.shared.push_event(Event::AsrFinal { text: text.clone() });
-                {
-                    let shared = self.shared.clone();
-                    let mut a = self.audio.lock().unwrap();
-                    a.set_state(&shared, State::Thinking);
-                }
-                json!({ "ok": true }).to_string()
+            "xz_send_text" | "xz_listen" => {
+                json!({ "ok": false, "msg": "小智 AI 官方云端通道已下线" }).to_string()
             }
             "wake_hit" => {
                 // 端侧唤醒词引擎命中（Java 的 sherpa-onnx KWS）
                 let word = v
                     .get("word")
                     .and_then(|x| x.as_str())
-                    .unwrap_or("小智小智")
+                    .unwrap_or("糖包糖包")
                     .to_string();
                 let score = v.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
                 let shared = self.shared.clone();
@@ -3557,13 +3531,9 @@ impl Engine {
                     "ready": a.asr_local_ready,
                     "kwsReady": a.kws_external,
                     "pending": a.pending_utterance.is_some(),
-                    "mode": self.cfg.xiaozhi.asr_mode,
+                    "mode": "local",
                 })
                 .to_string()
-            }
-            "xz_listen" => {
-                self.xz.send(XzCmd::ListenStart);
-                json!({ "ok": true }).to_string()
             }
             "holiday_refresh" => {
                 let years: Vec<i32> = v
@@ -3581,9 +3551,6 @@ impl Engine {
                 json!({ "ok": true, "state": a.state.as_str() }).to_string()
             }
             "stop_speak" => {
-                if self.cfg.xiaozhi.enabled {
-                    self.xz.send(XzCmd::Abort);
-                }
                 self.shared.interrupt.store(true, Ordering::SeqCst);
                 self.shared.tts_clear();
                 self.shared.clear_tts_opus();
@@ -4422,9 +4389,10 @@ mod barge_tests {
     }
 
     #[test]
-    fn doubao_provider_bypasses_xiaozhi_cloud_asr() {
+    fn xiaozhi_cloud_is_disabled_and_doubao_routes_local() {
         let mut cfg = Config::default();
         cfg.wake.enabled = false;
+        // 即使旧配置里仍写着 enabled/cloud，也必须走本地识别，绝不再连小智云端。
         cfg.xiaozhi.enabled = true;
         cfg.xiaozhi.asr_mode = "cloud".to_string();
         cfg.asr.provider = "doubao".to_string();
@@ -4433,12 +4401,7 @@ mod barge_tests {
         let dir = std::env::temp_dir().join(format!("xz-doubao-route-test-{}", n));
         std::fs::create_dir_all(&dir).unwrap();
         let mut a = AudioPath::new_for_test(cfg, dir.clone());
-        // 小智模式固定走小智云端识别，不受 asr.provider 干扰
-        assert!(a.use_cloud_asr(), "小智模式应固定走小智云端 stt");
-
-        // 切入直连模式后走本地豆包 ASR
-        a.cfg.xiaozhi.enabled = false;
-        assert!(!a.use_cloud_asr(), "直连模式应走本地豆包/自定义 ASR");
+        assert!(!a.use_cloud_asr(), "小智 AI 官方云端通道已下线");
 
         let shared = Shared::new();
         let (tx, rx) = channel();

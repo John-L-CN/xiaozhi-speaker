@@ -408,14 +408,14 @@ public class DisplaySettingsActivity extends Activity {
     private void buildLauncherSection() {
         SettingsSection sec = page.section("系统桌面");
         SettingsRow swRow = sec.switchRow(IconDraw.INFO, "接管系统桌面（设为开机主屏）",
-                "开启后可作为设备主屏幕，按 Home 键直接回到小智音箱",
+                "开启后可作为设备主屏幕，按 Home 键直接回到糖包音箱",
                 LauncherHelper.isLauncherEnabled(this), new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {
                         LauncherHelper.setLauncherEnabled(DisplaySettingsActivity.this, checked);
                         refreshLauncherRows();
                         if (checked) {
-                            Toast2.show(DisplaySettingsActivity.this, "请在系统弹窗中选择小智音箱为默认桌面");
+                            Toast2.show(DisplaySettingsActivity.this, "请在系统弹窗中选择糖包音箱为默认桌面");
                             LauncherHelper.openHomeChooser(DisplaySettingsActivity.this);
                         } else {
                             Toast2.show(DisplaySettingsActivity.this, "已取消桌面接管，恢复原系统桌面");

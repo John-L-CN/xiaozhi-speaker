@@ -1044,7 +1044,7 @@ public class MusicSettingsActivity extends Activity {
                 });
 
         sec.switchRow(IconDraw.BOLT, "本地技能总开关",
-                "关闭后所有口令都交由小智云端处理",
+                "关闭后所有口令直接交给 AI 大模型处理",
                 Prefs.getBool(this, "skills.enabled", true),
                 new IOSSwitch.OnCheckedChange() {
                     @Override

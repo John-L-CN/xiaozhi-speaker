@@ -53,14 +53,14 @@ public final class Notifier {
         }
     }
 
-    /** 构建常驻聆听通知，标题固定「小智音箱 · 正在聆听」，text 为可选第二行说明。 */
+    /** 构建常驻聆听通知，标题固定「糖包音箱 · 正在聆听」，text 为可选第二行说明。 */
     public static Notification build(Context c, String text) {
-        return buildListening(c, "小智音箱 · 正在聆听", text);
+        return buildListening(c, "糖包音箱 · 正在聆听", text);
     }
 
     /** 麦克风静音时的常驻通知：服务仍在运行（音乐/闹钟不受影响），只是不采集麦克风。 */
     public static Notification buildMuted(Context c, String text) {
-        return buildListening(c, "小智音箱 · 麦克风已静音", text);
+        return buildListening(c, "糖包音箱 · 麦克风已静音", text);
     }
 
     /** 更新常驻聆听通知正文（不重建通道）。 */
@@ -100,7 +100,7 @@ public final class Notifier {
         Notification.Builder b = builder(c, true);
         try {
             b.setSmallIcon(R.mipmap.ic_launcher);
-            b.setContentTitle("小智音箱 · 闹钟");
+            b.setContentTitle("糖包音箱 · 闹钟");
             String body = text == null || text.length() == 0 ? "闹钟响铃中" : text;
             b.setContentText(body);
             b.setOngoing(true);
@@ -135,7 +135,7 @@ public final class Notifier {
         Notification.Builder b = builder(c, false);
         try {
             b.setSmallIcon(R.mipmap.ic_launcher);
-            b.setContentTitle("小智音箱 · Web 后台");
+            b.setContentTitle("糖包音箱 · Web 后台");
             String body = subtitle == null || subtitle.length() == 0
                     ? "局域网浏览器可远程管理全部设置" : subtitle;
             b.setContentText(body);
@@ -225,7 +225,7 @@ public final class Notifier {
             }
             android.app.NotificationChannel ch = new android.app.NotificationChannel(
                     CHANNEL, "常驻聆听", NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("小智音箱后台聆听状态");
+            ch.setDescription("糖包音箱后台聆听状态");
             ch.setShowBadge(false);
             ch.setSound(null, null);
             ch.enableVibration(false);

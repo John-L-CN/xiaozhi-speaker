@@ -81,8 +81,8 @@ fn enroll_wake_and_finish_utterance() {
     let mut cfg = Config::default();
     cfg.wake.enabled = true;
     cfg.wake.sensitivity = 0.5;
-    cfg.asr.endpoint = String::new(); // 故意不配置，验证错误路径
-    cfg.xiaozhi.enabled = false;       // 关掉小智，走本地 ASR 分支才能验证「未配置」提示
+    cfg.asr.provider = "openai".to_string();
+    cfg.asr.endpoint = String::new(); // 故意不配置，验证 OpenAI 兼容 ASR 的错误路径
     let mut engine = Engine::new(cfg, dir.clone());
     assert!(engine.start());
 
