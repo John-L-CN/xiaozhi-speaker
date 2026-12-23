@@ -35,11 +35,15 @@ public final class Prefs {
             + "\"bargeRatio\":1.55,\"bargeMinMs\":200,\"bargeGraceMs\":350,\"bargeAutoFallback\":true},"
             + "\"audio\":{\"inputGain\":2.2,\"autoGain\":true,\"aec\":true,\"sampleRate\":16000},"
             + "\"asr\":{\"provider\":\"openai\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
-            + "\"llm\":{\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"gpt-4o-mini\","
+            + "\"llm\":{\"provider\":\"deepseek\",\"endpoint\":\"https://api.deepseek.com/v1\",\"apiKey\":\"\",\"model\":\"deepseek-chat\","
             + "\"systemPrompt\":\"你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
-            + "\"maxTokens\":300,\"temperature\":0.6},"
+            + "\"maxTokens\":300,\"temperature\":0.6,\"reasoningEffort\":\"default\","
+            + "\"visionEndpoint\":\"\",\"visionApiKey\":\"\",\"visionModel\":\"\","
+            + "\"memoryEnabled\":true,\"webSearchEnabled\":true,\"webSearchMode\":\"auto\","
+            + "\"searchProvider\":\"builtin\",\"searchEndpoint\":\"\",\"searchApiKey\":\"\"},"
             + "\"tts\":{\"engine\":\"system\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"tts-1\","
-            + "\"voice\":\"alloy\",\"speed\":1.0,\"rate\":0.5},"
+            + "\"voice\":\"alloy\",\"speed\":1.0,\"rate\":0.5,"
+            + "\"doubaoVoice\":\"zh_female_wenroutaozi_uranus_bigtts\",\"doubaoSpeed\":1.0},"
             + "\"weather\":{\"city\":\"北京\",\"lat\":39.9042,\"lon\":116.4074,\"refreshMin\":30,\"unit\":\"c\"},"
             + "\"ui\":{\"subtitles\":true,\"captionLines\":6,\"clock24h\":true,\"brightness\":0.85,"
             + "\"clockScale\":1.0,\"clockAlign\":\"center\",\"clockOffsetY\":0,\"autoHideMs\":5000,"
@@ -76,8 +80,11 @@ public final class Prefs {
      * 11 = 新增内置唤醒词「小智你好」（旧默认三词组自动补上，自定义过的不动）
      * 12 = 默认启用豆包输入法 ASR（未自定义 OpenAI 兼容端点的旧配置自动切换为 doubao）
      * 13 = 小智模式默认改回云端 Opus 识别并关闭本地技能截胡（统一由云端小智 + MCP 处理与语音回复）
+     * 14 = 补全直连模式 LLM provider/视觉模型与豆包 TTS 默认字段（不强改小智开关）
+     * 15 = 补全 llm.reasoningEffort 默认值
+     * 16 = 补全 DeepSeek 默认地址与长期记忆/联网搜索默认字段
      */
-    private static final int MIG_VERSION = 13;
+    private static final int MIG_VERSION = 16;
 
     private Prefs() {
     }
@@ -485,6 +492,76 @@ public final class Prefs {
                 }
                 sk13.put("enabled", false);
             }
+            if (mig < 14) {
+                // 补全直连模式相关默认值，不强改现有小智用户的 xiaozhi.enabled 状态
+                JSONObject llm14 = cfg.optJSONObject("llm");
+                if (llm14 == null) {
+                    llm14 = new JSONObject();
+                    cfg.put("llm", llm14);
+                }
+                if (!llm14.has("provider") || llm14.optString("provider", "").trim().isEmpty()) {
+                    llm14.put("provider", "deepseek");
+                }
+                if (!llm14.has("visionEndpoint")) {
+                    llm14.put("visionEndpoint", "");
+                }
+                if (!llm14.has("visionApiKey")) {
+                    llm14.put("visionApiKey", "");
+                }
+                if (!llm14.has("visionModel")) {
+                    llm14.put("visionModel", "");
+                }
+                JSONObject tts14 = cfg.optJSONObject("tts");
+                if (tts14 == null) {
+                    tts14 = new JSONObject();
+                    cfg.put("tts", tts14);
+                }
+                if (!tts14.has("doubaoVoice") || tts14.optString("doubaoVoice", "").trim().isEmpty()) {
+                    tts14.put("doubaoVoice", "zh_female_wenroutaozi_uranus_bigtts");
+                }
+                if (!tts14.has("doubaoSpeed")) {
+                    tts14.put("doubaoSpeed", 1.0);
+                }
+            }
+            if (mig < 15) {
+                // 补齐思考等级默认值（确保已处于 mig_version=14 的设备升级后也能拿到 default）
+                JSONObject llm15 = cfg.optJSONObject("llm");
+                if (llm15 == null) {
+                    llm15 = new JSONObject();
+                    cfg.put("llm", llm15);
+                }
+                if (!llm15.has("reasoningEffort") || llm15.optString("reasoningEffort", "").trim().isEmpty()) {
+                    llm15.put("reasoningEffort", "default");
+                }
+            }
+            if (mig < 16) {
+                JSONObject llm16 = cfg.optJSONObject("llm");
+                if (llm16 == null) {
+                    llm16 = new JSONObject();
+                    cfg.put("llm", llm16);
+                }
+                if (!llm16.has("memoryEnabled")) llm16.put("memoryEnabled", true);
+                if (!llm16.has("webSearchEnabled")) llm16.put("webSearchEnabled", true);
+                if (!llm16.has("webSearchMode") || llm16.optString("webSearchMode", "").trim().isEmpty()) {
+                    llm16.put("webSearchMode", "auto");
+                }
+                if (!llm16.has("searchProvider") || llm16.optString("searchProvider", "").trim().isEmpty()) {
+                    llm16.put("searchProvider", "builtin");
+                }
+                if (!llm16.has("searchEndpoint")) llm16.put("searchEndpoint", "");
+                if (!llm16.has("searchApiKey")) llm16.put("searchApiKey", "");
+                String prov16 = llm16.optString("provider", "").trim().toLowerCase(java.util.Locale.US);
+                String ep16 = llm16.optString("endpoint", "").trim();
+                String key16 = llm16.optString("apiKey", "").trim();
+                String model16 = llm16.optString("model", "").trim();
+                if ((prov16.isEmpty() || "deepseek".equals(prov16)) && ep16.isEmpty()) {
+                    llm16.put("provider", "deepseek");
+                    llm16.put("endpoint", "https://api.deepseek.com/v1");
+                    if ((model16.isEmpty() || "gpt-4o-mini".equals(model16)) && key16.isEmpty()) {
+                        llm16.put("model", "deepseek-chat");
+                    }
+                }
+            }
         } catch (Throwable ignored) {
         }
         try {
@@ -563,6 +640,69 @@ public final class Prefs {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    /**
+     * 在「小智 AI」与「直连模式」之间平滑切换。
+     *
+     * @param directMode true = 切入直连模式（xiaozhi.enabled=false）；false = 切回小智 AI
+     */
+    public static synchronized void switchAiMode(Context c, boolean directMode) {
+        try {
+            JSONObject cur = config(c);
+            JSONObject patch = new JSONObject();
+            JSONObject xz = new JSONObject();
+            xz.put("enabled", !directMode);
+            patch.put("xiaozhi", xz);
+
+            if (directMode) {
+                JSONObject curAsr = cur.optJSONObject("asr");
+                String asrEp = curAsr != null ? curAsr.optString("endpoint", "").trim() : "";
+                if (asrEp.isEmpty()) {
+                    JSONObject asr = new JSONObject();
+                    asr.put("provider", "doubao");
+                    patch.put("asr", asr);
+                }
+                JSONObject curTts = cur.optJSONObject("tts");
+                String ttsEng = curTts != null ? curTts.optString("engine", "system").trim() : "system";
+                String ttsEp = curTts != null ? curTts.optString("endpoint", "").trim() : "";
+                if ("system".equalsIgnoreCase(ttsEng) && ttsEp.isEmpty()) {
+                    JSONObject tts = new JSONObject();
+                    tts.put("engine", "doubao");
+                    patch.put("tts", tts);
+                }
+                JSONObject curLlm = cur.optJSONObject("llm");
+                String llmEp = curLlm != null ? curLlm.optString("endpoint", "").trim() : "";
+                if (llmEp.isEmpty()) {
+                    String prov = curLlm != null ? curLlm.optString("provider", "deepseek").trim() : "deepseek";
+                    String presetEp = presetEndpointForProvider(prov);
+                    if (!presetEp.isEmpty()) {
+                        JSONObject llm = new JSONObject();
+                        llm.put("endpoint", presetEp);
+                        patch.put("llm", llm);
+                    }
+                }
+            }
+            patch(c, patch);
+            if (directMode) {
+                CoreBridge.request("{\"cmd\":\"xz_disconnect\"}");
+            } else {
+                CoreBridge.request("{\"cmd\":\"xz_connect\"}");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static String presetEndpointForProvider(String provider) {
+        if (provider == null) return "https://api.deepseek.com/v1";
+        String p = provider.trim().toLowerCase(java.util.Locale.US);
+        if ("qwen".equals(p)) return "https://dashscope.aliyuncs.com/compatible-mode/v1";
+        if ("siliconflow".equals(p)) return "https://api.siliconflow.cn/v1";
+        if ("ark".equals(p)) return "https://ark.cn-beijing.volces.com/api/v3";
+        if ("tokenrhythm".equals(p)) return "https://tokenrhythm.studio/v1";
+        if ("openai".equals(p)) return "https://api.openai.com/v1";
+        if ("custom".equals(p)) return "";
+        return "https://api.deepseek.com/v1";
     }
 
     public static void addListener(Listener l) {

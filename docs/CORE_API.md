@@ -154,8 +154,39 @@ pub fn score_from_distance(dist: f32) -> f32;
 ## 7. net/http.rs  （Agent B）
 
 ```rust
-pub struct Resp { pub status: u16, pub body: Vec<u8> }
-impl Resp { pub fn text(&self) -> String; pub fn json(&self) -> Result<serde_json::Value, String>; }
+pub struct Resp { pub status: u16, pub body: Vec<u8>, pub headers: Vec<(String, String)> }
+impl Resp {
+    pub fn text(&self) -> String;
+    pub fn json(&self) -> Result<serde_json::Value, String>;
+    pub fn set_cookies(&self) -> Vec<String>;
+    pub fn header(&self, name: &str) -> Option<&str>;
+}
+```
+
+### 直连模式新增命令与显式 EOS 契约
+
+- `Engine::tts_pcm_read(&self, out: &mut [u8]) -> isize`（JNI `nativeTtsPcmRead`）：
+  - `> 0`：拷贝的 PCM 字节数；
+  - `0`：队列暂空但流尚未结束（等待下一句合成）；
+  - `-1`：队列已空且 `tts_eos == true`，播放端立即收口并回调 `onSpoken("cloud")`。
+- 同步命令（`Engine::request` 立即返回）：
+  - `doubao_tts_status`：返回 `{ ok, loggedIn, accountHint, updatedAtMs }`
+  - `doubao_tts_voices`：返回内置 29 个豆包稳定音色列表
+  - `doubao_tts_set_cookie`（`cookie`）：清洗校验并保存手动 Cookie
+  - `doubao_tts_logout`：清除豆包 TTS 凭据
+  - `memory_list`：返回 `{ ok, items: [{ id, text, createdAtMs }] }`
+  - `memory_add`（`text`）：新增或去重更新一条长期记忆
+  - `memory_delete`（`id` 或 `keyword`）：按 ID 或关键词删除记忆
+  - `memory_clear`：清空全部长期记忆
+- 直连模式专属工具（仅在 `openai_tools_schema` 暴露，不影响小智 MCP 工具清单）：
+  - `self_memory_save` / `self_memory_delete`：模型在对话中按需记住或忘掉用户偏好
+  - `self_web_search`：联网搜索（支持内置免 Key Bing/DDG/Wiki 及博查/Tavily/SearXNG）；通义千问在 `auto` 模式下优先走原生 `enable_search: true` 透传
+- 异步命令（排入工作线程，完成推 `Event::CmdResult`）：
+  - `doubao_tts_qr_start`：获取豆包登录二维码（`token`、`qrImage`、`qrUrl`、`expiresIn`）
+  - `doubao_tts_qr_poll`（`token`）：轮询扫码状态（`pending` / `scanned` / `confirmed` / `refreshed` / `expired` / `failed`）
+  - `list_llm_models`（可选 `endpoint`、`apiKey`）：调用 `GET /models` 返回排序后的模型列表
+  - `test_asr`：校验当前 ASR 连通性
+  - `test_tts`：支持测试 `"doubao"` / `"cloud"` / `"system"` 引擎并实际播报
 
 /// 同步 GET；timeout_ms 建议 15000。网络失败/超时返回 Err(可读中文错误)。
 pub fn get(url: &str, headers: &[(&str, String)], timeout_ms: u64) -> Result<Resp, String>;

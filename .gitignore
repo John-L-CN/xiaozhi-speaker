@@ -24,3 +24,4 @@ android/app/src/main/assets/models/
 *.iml
 .DS_Store
 *.log
+GEMINI_TASK.md

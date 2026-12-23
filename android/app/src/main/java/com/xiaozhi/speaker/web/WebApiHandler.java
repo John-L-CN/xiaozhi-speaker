@@ -196,6 +196,117 @@ public final class WebApiHandler implements HttpServer.Handler {
             if ("/api/voice/test-tts".equals(path) && isPost(req)) {
                 return handleTestTts(req);
             }
+            if ("/api/direct/mode".equals(path) && isPost(req)) {
+                JSONObject b = bodyJson(req);
+                boolean direct = b.optBoolean("direct", false);
+                Prefs.switchAiMode(app, direct);
+                return ok(new JSONObject()
+                        .put("direct", direct)
+                        .put("config", WebConfigHelper.maskConfigForRead(Prefs.config(app))));
+            }
+            if ("/api/direct/test-llm".equals(path) && isPost(req)) {
+                return handleTestCmd("test_llm", new JSONObject().put("cmd", "test_llm"), 25_000L);
+            }
+            if ("/api/direct/test-tts".equals(path) && isPost(req)) {
+                return handleTestTts(req);
+            }
+            if ("/api/direct/test-asr".equals(path) && isPost(req)) {
+                JSONObject b = bodyJson(req);
+                JSONObject cmd = new JSONObject().put("cmd", "test_asr");
+                if (b.has("provider")) cmd.put("provider", b.optString("provider", ""));
+                if (b.has("endpoint")) cmd.put("endpoint", b.optString("endpoint", ""));
+                if (b.has("apiKey")) cmd.put("apiKey", b.optString("apiKey", ""));
+                if (b.has("model")) cmd.put("model", b.optString("model", ""));
+                if (b.has("language")) cmd.put("language", b.optString("language", ""));
+                return handleTestCmd("test_asr", cmd, 25_000L);
+            }
+            if ("/api/direct/llm-models".equals(path) && isPost(req)) {
+                JSONObject b = bodyJson(req);
+                JSONObject cmd = new JSONObject().put("cmd", "list_llm_models");
+                if (b.has("endpoint")) cmd.put("endpoint", b.optString("endpoint", ""));
+                if (b.has("apiKey")) cmd.put("apiKey", b.optString("apiKey", ""));
+                return handleTestCmd("list_llm_models", cmd, 25_000L);
+            }
+            if ("/api/doubao/tts/status".equals(path) && isGet(req)) {
+                ensureCoreNonMic();
+                return ok(new JSONObject(CoreBridge.request("{\"cmd\":\"doubao_tts_status\"}")));
+            }
+            if ("/api/doubao/tts/qr/start".equals(path) && isPost(req)) {
+                return handleTestCmd("doubao_tts_qr_start",
+                        new JSONObject().put("cmd", "doubao_tts_qr_start"), 20_000L);
+            }
+            if ("/api/doubao/tts/qr/poll".equals(path) && isGet(req)) {
+                String tok = req.queryParam("token", "").trim();
+                if (tok.isEmpty()) {
+                    return error(400, "缺少 token 参数");
+                }
+                return handleTestCmd("doubao_tts_qr_poll",
+                        new JSONObject().put("cmd", "doubao_tts_qr_poll").put("token", tok), 20_000L);
+            }
+            if ("/api/doubao/tts/cookie".equals(path) && isPost(req)) {
+                JSONObject b = bodyJson(req);
+                String cookie = b.optString("cookie", "").trim();
+                if (cookie.isEmpty()) {
+                    return error(400, "Cookie 不能为空");
+                }
+                ensureCoreNonMic();
+                JSONObject cmd = new JSONObject().put("cmd", "doubao_tts_set_cookie").put("cookie", cookie);
+                JSONObject res = new JSONObject(CoreBridge.request(cmd.toString()));
+                if (!res.optBoolean("ok", false)) {
+                    return error(400, res.optString("msg", "保存 Cookie 失败"));
+                }
+                return ok(res);
+            }
+            if ("/api/doubao/tts/logout".equals(path) && isPost(req)) {
+                ensureCoreNonMic();
+                return ok(new JSONObject(CoreBridge.request("{\"cmd\":\"doubao_tts_logout\"}")));
+            }
+            if ("/api/doubao/tts/voices".equals(path) && isGet(req)) {
+                ensureCoreNonMic();
+                return ok(new JSONObject(CoreBridge.request("{\"cmd\":\"doubao_tts_voices\"}")));
+            }
+            if ("/api/memory/list".equals(path) && isGet(req)) {
+                ensureCoreNonMic();
+                return ok(new JSONObject(CoreBridge.request("{\"cmd\":\"memory_list\"}")));
+            }
+            if ("/api/memory/add".equals(path) && isPost(req)) {
+                JSONObject b = bodyJson(req);
+                String content = b.optString("content", "").trim();
+                if (content.isEmpty()) {
+                    return error(400, "记忆内容不能为空");
+                }
+                ensureCoreNonMic();
+                JSONObject cmd = new JSONObject()
+                        .put("cmd", "memory_add")
+                        .put("content", content)
+                        .put("category", b.optString("category", "other"));
+                JSONObject res = new JSONObject(CoreBridge.request(cmd.toString()));
+                if (!res.optBoolean("ok", false)) {
+                    return error(400, res.optString("msg", "保存记忆失败"));
+                }
+                return ok(res);
+            }
+            if ("/api/memory/delete".equals(path) && isPost(req)) {
+                JSONObject b = bodyJson(req);
+                String id = b.optString("id", "").trim();
+                String kw = b.optString("keyword", "").trim();
+                if (id.isEmpty() && kw.isEmpty()) {
+                    return error(400, "请提供记忆 id 或关键词");
+                }
+                ensureCoreNonMic();
+                JSONObject cmd = new JSONObject().put("cmd", "memory_delete");
+                if (!id.isEmpty()) cmd.put("id", id);
+                if (!kw.isEmpty()) cmd.put("keyword", kw);
+                JSONObject res = new JSONObject(CoreBridge.request(cmd.toString()));
+                if (!res.optBoolean("ok", false)) {
+                    return error(400, res.optString("msg", "删除记忆失败"));
+                }
+                return ok(res);
+            }
+            if ("/api/memory/clear".equals(path) && isPost(req)) {
+                ensureCoreNonMic();
+                return ok(new JSONObject(CoreBridge.request("{\"cmd\":\"memory_clear\"}")));
+            }
             if ("/api/wake/templates".equals(path)) {
                 if (isGet(req)) {
                     return handleTemplatesList();

@@ -129,6 +129,11 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:label="小智 AI" />
 
+        <activity
+            android:name=".ui.settings.DirectAiSettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="直连 AI 模式" />
+
         <!-- 端侧（离线）语音识别：引擎状态 + 模型下载/删除 -->
         <activity
             android:name=".ui.settings.LocalAsrSettingsActivity"

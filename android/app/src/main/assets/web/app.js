@@ -28,7 +28,7 @@
 
   const TAB_TITLES = {
     overview: "总览与遥控",
-    xiaozhi: "小智 AI & 服务端",
+    xiaozhi: "AI 对话服务",
     wake: "唤醒与音频",
     dialog: "打断与对话",
     music: "音乐与技能",
@@ -138,6 +138,8 @@
       loadAlbumPhotos().catch(() => {});
     } else if (tab === "wake") {
       loadTemplates().catch(() => {});
+    } else if (tab === "xiaozhi") {
+      if (typeof window.loadMemories === "function") window.loadMemories();
     }
     if (tab === "logs") {
       startLogPolling();
@@ -203,13 +205,28 @@
 
     $$("[data-cfg]").forEach((el) => {
       const path = el.dataset.cfg;
-      const val = getPath(cfg, path, "");
+      let val = getPath(cfg, path, "");
+      if (path === "llm.reasoningEffort" && !String(val || "").trim()) {
+        val = "default";
+      } else if (path === "llm.provider" && !String(val || "").trim()) {
+        val = "deepseek";
+      } else if (path === "llm.webSearchMode" && !String(val || "").trim()) {
+        val = "auto";
+      } else if (path === "llm.searchProvider" && !String(val || "").trim()) {
+        val = "builtin";
+      }
       if (el.type === "checkbox") {
         el.checked = !!val;
       } else if (document.activeElement !== el) {
         el.value = val == null ? "" : String(val);
       }
     });
+    if (typeof window.ensureLlmEndpointPreset === "function") {
+      window.ensureLlmEndpointPreset();
+    }
+    if (typeof updateAiModePanels === "function") {
+      updateAiModePanels();
+    }
 
     $$("[data-seg]").forEach((seg) => {
       const path = seg.dataset.seg;
@@ -711,19 +728,270 @@
         .catch((e) => toast(e.message));
     });
     $("#btn-save-xiaozhi").addEventListener("click", () => saveSectionFields("xiaozhi"));
+
+    // 直连模式快捷切换、按模式分屏显隐、LLM 预设（推荐 DeepSeek）与模型拉取、豆包 TTS 扫码/Cookie
+    const LLM_PRESETS = {
+      deepseek: { endpoint: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+      qwen: { endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+      siliconflow: { endpoint: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
+      ark: { endpoint: "https://ark.cn-beijing.volces.com/api/v3", model: "" },
+      tokenrhythm: { endpoint: "https://tokenrhythm.studio/v1", model: "gpt-4o-mini" },
+      openai: { endpoint: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+      custom: { endpoint: "", model: "" }
+    };
+    function ensureLlmEndpointPreset() {
+      const presetSel = $("#llm-provider-preset");
+      const epEl = $('[data-cfg="llm.endpoint"]');
+      const mEl = $('[data-cfg="llm.model"]');
+      const prov = (presetSel && presetSel.value) || getPath(state.cfg, "llm.provider", "deepseek") || "deepseek";
+      const p = LLM_PRESETS[prov];
+      if (!p) return;
+      if (epEl && !epEl.value.trim() && p.endpoint) {
+        epEl.value = p.endpoint;
+      }
+      if (mEl && !mEl.value.trim() && p.model) {
+        mEl.value = p.model;
+      }
+    }
+    window.ensureLlmEndpointPreset = ensureLlmEndpointPreset;
+
+    function updateAiModePanels() {
+      const xzEnabled = !!(state.cfg && state.cfg.xiaozhi && state.cfg.xiaozhi.enabled !== false);
+      const pXz = $("#panel-mode-xiaozhi");
+      const pDm = $("#panel-mode-direct");
+      const bXz = $("#btn-mode-xiaozhi");
+      const bDm = $("#btn-mode-direct");
+      if (pXz) pXz.classList.toggle("hidden", !xzEnabled);
+      if (pDm) pDm.classList.toggle("hidden", xzEnabled);
+      if (bXz) bXz.classList.toggle("btn-primary", xzEnabled);
+      if (bDm) bDm.classList.toggle("btn-primary", !xzEnabled);
+
+      const asrSel = $("#direct-asr-provider");
+      const isDoubaoAsr = !asrSel || asrSel.value !== "openai";
+      if ($("#direct-asr-doubao-box")) $("#direct-asr-doubao-box").classList.toggle("hidden", !isDoubaoAsr);
+      if ($("#direct-asr-custom-box")) $("#direct-asr-custom-box").classList.toggle("hidden", isDoubaoAsr);
+
+      const ttsSel = $("#direct-tts-engine");
+      const ttsEng = ttsSel ? ttsSel.value : "doubao";
+      if ($("#direct-tts-doubao-box")) $("#direct-tts-doubao-box").classList.toggle("hidden", ttsEng !== "doubao");
+      if ($("#direct-tts-cloud-box")) $("#direct-tts-cloud-box").classList.toggle("hidden", ttsEng !== "cloud");
+      if ($("#direct-tts-system-box")) $("#direct-tts-system-box").classList.toggle("hidden", ttsEng !== "system");
+
+      const searchSel = $("#direct-search-provider");
+      const searchProv = searchSel ? searchSel.value : "builtin";
+      if ($("#direct-search-custom-box")) {
+        $("#direct-search-custom-box").classList.toggle("hidden", searchProv === "builtin");
+      }
+    }
+    window.updateAiModePanels = updateAiModePanels;
+    if ($("#direct-asr-provider")) $("#direct-asr-provider").addEventListener("change", updateAiModePanels);
+    if ($("#direct-tts-engine")) $("#direct-tts-engine").addEventListener("change", updateAiModePanels);
+    if ($("#direct-search-provider")) $("#direct-search-provider").addEventListener("change", updateAiModePanels);
+
+    const presetSel = $("#llm-provider-preset");
+    if (presetSel) {
+      presetSel.addEventListener("change", () => {
+        const p = LLM_PRESETS[presetSel.value];
+        if (!p) return;
+        const epEl = $('[data-cfg="llm.endpoint"]');
+        const mEl = $('[data-cfg="llm.model"]');
+        if (p.endpoint && epEl) epEl.value = p.endpoint;
+        if (p.model && mEl) mEl.value = p.model;
+        if (presetSel.value === "custom" && $("#direct-adv-details")) {
+          $("#direct-adv-details").open = true;
+        }
+      });
+    }
+    const switchMode = (direct) => api("/api/direct/mode", { method: "POST", json: { direct } })
+      .then((r) => {
+        toast(direct ? "已切入直连模式（已断开小智 WS）" : "已切回小智 AI 模式");
+        return loadInitial().then(() => { if (direct) loadMemories(); });
+      }).catch((e) => toast(e.message));
+    if ($("#btn-mode-direct")) $("#btn-mode-direct").addEventListener("click", () => switchMode(true));
+    if ($("#btn-mode-xiaozhi")) $("#btn-mode-xiaozhi").addEventListener("click", () => switchMode(false));
+
+    // 长期记忆列表加载、删除、清空
+    async function loadMemories() {
+      const listEl = $("#direct-memory-list");
+      const sumEl = $("#direct-memory-summary");
+      if (!listEl) return;
+      try {
+        const r = await api("/api/memory/list");
+        const items = Array.isArray(r.items) ? r.items : [];
+        if (sumEl) sumEl.textContent = "音箱记住的内容（共 " + items.length + " 条）";
+        if (!items.length) {
+          listEl.innerHTML = '<div class="stat-sub">暂无记忆。对话时可以说「记住我喜欢喝美式」让音箱记住。</div>';
+          return;
+        }
+        listEl.innerHTML = items.map((it) => `
+          <div class="sub-card" style="padding:8px 10px;">
+            <div style="flex:1; min-width:0; font-size:13px; word-break:break-word;">${esc(it.text || "")}</div>
+            <button class="btn btn-sm btn-danger mem-del" data-id="${esc(it.id || "")}">删除</button>
+          </div>`).join("");
+        $$(".mem-del", listEl).forEach((b) => b.addEventListener("click", () => {
+          api("/api/memory/delete", { method: "POST", json: { id: b.dataset.id } })
+            .then(() => { toast("已删除记忆"); loadMemories(); })
+            .catch((e) => toast(e.message));
+        }));
+      } catch (e) {
+        if (sumEl) sumEl.textContent = "音箱记住的内容";
+        listEl.innerHTML = '<div class="stat-sub">读取记忆失败：' + esc(e.message) + '</div>';
+      }
+    }
+    window.loadMemories = loadMemories;
+    if ($("#btn-mem-refresh")) $("#btn-mem-refresh").addEventListener("click", loadMemories);
+    if ($("#btn-mem-clear")) {
+      $("#btn-mem-clear").addEventListener("click", () => {
+        if (!confirm("确定清空音箱记住的全部内容？此操作不可恢复。")) return;
+        api("/api/memory/clear", { method: "POST" })
+          .then(() => { toast("已清空全部记忆"); loadMemories(); })
+          .catch((e) => toast(e.message));
+      });
+    }
+    loadMemories();
+
+    if ($("#btn-fetch-llm-models")) {
+      $("#btn-fetch-llm-models").addEventListener("click", async () => {
+        ensureLlmEndpointPreset();
+        const ep = ($('[data-cfg="llm.endpoint"]') || {}).value || "";
+        const key = ($('[data-cfg="llm.apiKey"]') || {}).value || "";
+        if (!ep.trim()) return toast("请先在高级设置填写 LLM 接口地址");
+        toast("正在拉取模型列表…");
+        try {
+          const r = await api("/api/direct/llm-models", { method: "POST", json: { endpoint: ep.trim(), apiKey: key.trim() } });
+          const models = r.models || [];
+          const sel = $("#llm-models-select");
+          if (!models.length) return toast("模型列表为空");
+          sel.innerHTML = '<option value="">-- 选择拉取到的模型（共 ' + models.length + ' 个）--</option>'
+            + models.map((m) => '<option value="' + esc(m) + '">' + esc(m) + '</option>').join("");
+          sel.classList.remove("hidden");
+          toast("已拉取 " + models.length + " 个模型");
+        } catch (e) {
+          toast(e.message);
+        }
+      });
+    }
+    if ($("#llm-models-select")) {
+      $("#llm-models-select").addEventListener("change", (ev) => {
+        const val = ev.target.value;
+        if (val && $('[data-cfg="llm.model"]')) {
+          $('[data-cfg="llm.model"]').value = val;
+        }
+      });
+    }
+    if ($("#btn-test-asr")) {
+      $("#btn-test-asr").addEventListener("click", async () => {
+        await saveSectionFields("xiaozhi");
+        toast("正在测试 ASR 连通性…");
+        api("/api/direct/test-asr", { method: "POST", json: {} })
+          .then((r) => toast(r.reply || "ASR 连通正常"))
+          .catch((e) => toast(e.message));
+      });
+    }
     $("#btn-test-llm").addEventListener("click", async () => {
+      ensureLlmEndpointPreset();
       await saveSectionFields("xiaozhi");
       toast("正在测试 LLM…");
-      api("/api/voice/test-llm", { method: "POST" })
+      api("/api/direct/test-llm", { method: "POST" })
         .then((r) => toast("LLM 回复：" + (r.reply || "ok")))
         .catch((e) => toast(e.message));
     });
     $("#btn-test-tts").addEventListener("click", async () => {
       await saveSectionFields("xiaozhi");
-      api("/api/voice/test-tts", { method: "POST", json: { text: "你好，我是小智，语音合成正常。" } })
+      api("/api/direct/test-tts", { method: "POST", json: { text: "你好，我是小智，语音合成正常。" } })
         .then(() => toast("已发起测试播报"))
         .catch((e) => toast(e.message));
     });
+
+    // 豆包 TTS 状态、音色、扫码登录、Cookie 管理
+    let dbQrTimer = null;
+    let dbQrToken = "";
+    const stopDbQrPoll = () => {
+      if (dbQrTimer) { clearInterval(dbQrTimer); dbQrTimer = null; }
+      dbQrToken = "";
+    };
+    const refreshDbTtsStatus = () => api("/api/doubao/tts/status")
+      .then((r) => {
+        const el = $("#db-tts-status");
+        if (!el) return;
+        el.textContent = r.loggedIn
+          ? ("状态：已登录 · " + (r.accountHint || "凭据有效"))
+          : "状态：未登录（请扫码或粘贴 Cookie）";
+      }).catch(() => {});
+    const loadDbVoices = () => api("/api/doubao/tts/voices")
+      .then((r) => {
+        const sel = $("#doubao-voice-select");
+        if (!sel) return;
+        const cur = (state.cfg && state.cfg.tts && state.cfg.tts.doubaoVoice) || r.defaultVoice || "";
+        const vs = r.voices || [];
+        sel.innerHTML = vs.map((v) => '<option value="' + esc(v.styleId) + '">' + esc(v.name) + '（' + esc(v.gender) + '）</option>').join("");
+        if (cur) sel.value = cur;
+      }).catch(() => {});
+    refreshDbTtsStatus();
+    loadDbVoices();
+    if ($("#btn-db-status-refresh")) $("#btn-db-status-refresh").addEventListener("click", refreshDbTtsStatus);
+    if ($("#btn-db-logout")) {
+      $("#btn-db-logout").addEventListener("click", () => {
+        stopDbQrPoll();
+        api("/api/doubao/tts/logout", { method: "POST" })
+          .then(() => { toast("已退出豆包 TTS 登录"); refreshDbTtsStatus(); })
+          .catch((e) => toast(e.message));
+      });
+    }
+    if ($("#btn-db-cookie-save")) {
+      $("#btn-db-cookie-save").addEventListener("click", () => {
+        const raw = ($("#db-cookie-input") || {}).value || "";
+        if (!raw.trim()) return toast("请粘贴豆包 Cookie");
+        api("/api/doubao/tts/cookie", { method: "POST", json: { cookie: raw.trim() } })
+          .then((r) => {
+            $("#db-cookie-input").value = "";
+            toast("Cookie 已保存：" + (r.accountHint || ""));
+            refreshDbTtsStatus();
+          }).catch((e) => toast(e.message));
+      });
+    }
+    if ($("#btn-db-qr-start")) {
+      $("#btn-db-qr-start").addEventListener("click", async () => {
+        stopDbQrPoll();
+        const box = $("#db-qr-box");
+        const img = $("#db-qr-img");
+        const msg = $("#db-qr-msg");
+        if (box) box.classList.remove("hidden");
+        if (msg) msg.textContent = "正在获取豆包登录二维码…";
+        try {
+          const r = await api("/api/doubao/tts/qr/start", { method: "POST" });
+          dbQrToken = r.token || "";
+          if (img && r.qrImage) img.src = r.qrImage;
+          if (msg) msg.textContent = "请使用手机豆包或抖音 App 扫码登录";
+          dbQrTimer = setInterval(async () => {
+            if (!dbQrToken) return stopDbQrPoll();
+            try {
+              const p = await api("/api/doubao/tts/qr/poll?token=" + encodeURIComponent(dbQrToken));
+              if (p.status === "confirmed") {
+                stopDbQrPoll();
+                if (msg) msg.textContent = p.message || "登录成功！";
+                toast("豆包 TTS 登录成功");
+                refreshDbTtsStatus();
+              } else if (p.status === "scanned") {
+                if (msg) msg.textContent = p.message || "已扫码，请在手机确认登录";
+              } else if (p.status === "refreshed") {
+                if (p.token) dbQrToken = p.token;
+                if (img && p.qrImage) img.src = p.qrImage;
+                if (msg) msg.textContent = "二维码已自动刷新，请重新扫码";
+              } else if (p.status === "expired" || p.status === "failed") {
+                stopDbQrPoll();
+                if (msg) msg.textContent = p.message || "二维码已失效，请重新获取或手动粘贴 Cookie";
+              }
+            } catch (err) {
+              if (msg) msg.textContent = "轮询异常：" + err.message;
+            }
+          }, 2000);
+        } catch (e) {
+          if (msg) msg.textContent = "获取二维码失败：" + e.message;
+          toast(e.message);
+        }
+      });
+    }
 
     // 唤醒词与音频
     $$(".wake-preset").forEach((cb) => cb.addEventListener("change", () => {
@@ -1153,6 +1421,9 @@
   }
 
   async function saveSectionFields(tabPaneName) {
+    if (tabPaneName === "xiaozhi" && typeof window.ensureLlmEndpointPreset === "function") {
+      window.ensureLlmEndpointPreset();
+    }
     const pane = $(`.tab-pane[data-pane="${tabPaneName}"]`);
     const patch = {};
     $$("[data-cfg]", pane).forEach((el) => {

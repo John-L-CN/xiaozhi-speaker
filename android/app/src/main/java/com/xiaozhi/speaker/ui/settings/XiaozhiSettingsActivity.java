@@ -119,24 +119,36 @@ public class XiaozhiSettingsActivity extends Activity {
         setContentView(page);
 
         ensureIdentity();
+        buildModeSwitch();
         buildConnect();
         buildActivation();
-        buildAsr();
-        buildDialog();
-        buildBarge();
-        buildPhoto();
-        buildDevice();
+        buildCommonFeatures();
         buildTest();
+        buildAdvancedDevice();
 
         page.note("隐私：只有在你唤醒「小智小智 / 小智同学 / 你好小智 / 小智你好」或手动开始聆听后，语音才会上行到小智云端；平时麦克风只在本机做唤醒词匹配。");
         page.note("激活：第一次连接会拿到 6 位激活码，登录 xiaozhi.me 输入即可绑定这台设备；"
-                + "绑定成功后 OTA 会下发 WebSocket 地址与 Token，不再需要激活码。");
-        page.note("连不上时先看「连接状态」里的错误文案：显示「小智未启用」说明上面开关没开；"
-                + "「等待服务端 hello 超时」通常是到 api.tenclass.net 的网络不通。");
+                + "绑定成功后会自动下发连接凭证，不再需要激活码。");
 
         registerEvents();
         ui.post(statsTick);
         refreshStatusAsync();
+    }
+
+    private void buildModeSwitch() {
+        SettingsSection sec = page.section("AI 对话模式");
+        sec.segmentRow(IconDraw.WAVE, "当前模式", new String[]{"小智 AI", "直连模式"},
+                0, new SegmentedControl.OnSelect() {
+                    @Override
+                    public void onSelect(int idx) {
+                        if (idx == 1) {
+                            Prefs.switchAiMode(XiaozhiSettingsActivity.this, true);
+                            Toast2.show(XiaozhiSettingsActivity.this, "已切换为直连模式");
+                            startActivity(new Intent(XiaozhiSettingsActivity.this, DirectAiSettingsActivity.class));
+                            finish();
+                        }
+                    }
+                }).subtitle("小智 AI 省心好用；直连模式可自配 DeepSeek 等大模型");
     }
 
     @Override
@@ -168,22 +180,7 @@ public class XiaozhiSettingsActivity extends Activity {
     // ---------------------------------------------------------------- 连接
 
     private void buildConnect() {
-        SettingsSection sec = page.section("连接");
-        sec.switchRow(IconDraw.WAVE, "启用小智 AI", "官方云端识别与播报（需要联网）",
-                Prefs.getBool(this, "xiaozhi.enabled", true), new IOSSwitch.OnCheckedChange() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        Prefs.setBool(XiaozhiSettingsActivity.this, "xiaozhi.enabled", checked);
-                        if (!checked) {
-                            // 关掉就断开，避免后台还挂着一条 WS
-                            SpeakerService.command(XiaozhiSettingsActivity.this,
-                                    "{\"cmd\":\"xz_disconnect\"}");
-                        }
-                        Toast2.show(XiaozhiSettingsActivity.this,
-                                checked ? "已启用小智 AI" : "已停用小智 AI");
-                    }
-                });
-
+        SettingsSection sec = page.section("连接状态");
         LinearLayout st = Ui.row(this);
         st.setMinimumHeight(Ui.dp(44));
         st.setPadding(Ui.dp(16), Ui.dp(14), Ui.dp(16), Ui.dp(14));
@@ -478,12 +475,12 @@ public class XiaozhiSettingsActivity extends Activity {
      * 允许 AI 拍照：打开时申请系统相机权限，授权成功才写入配置。
      * 关闭时立即收回能力（工具从 tools/list 消失，旧会话也无法再调用）。
      */
-    private void buildPhoto() {
-        SettingsSection sec = page.section("视觉");
+    private void buildCommonFeatures() {
+        SettingsSection sec = page.section("常用功能");
         boolean on = Prefs.getBool(this, "xiaozhi.allowPhoto", false)
                 && Perms.hasCamera(this);
-        SettingsRow row = sec.switchRow(IconDraw.PHOTO, "允许 AI 拍照",
-                "对话中允许小智拍一张照片，上传到小智网关下发的视觉服务做画面识别；默认关闭，只拍单张、不录视频",
+        SettingsRow row = sec.switchRow(IconDraw.PHOTO, "允许 AI 拍照看画面",
+                "开启后可对音箱说「看看我手里拿的是什么」（仅拍单张、不保存本机，需相机权限）",
                 on, new IOSSwitch.OnCheckedChange() {
                     @Override
                     public void onChanged(boolean checked) {
@@ -495,13 +492,18 @@ public class XiaozhiSettingsActivity extends Activity {
                 });
         photoSwitch = findSwitch(row);
         if (photoSwitch != null) {
-            // 历史配置里可能有「开关开着但权限被系统收回」的情况：显示为关，并同步配置。
             if (Prefs.getBool(this, "xiaozhi.allowPhoto", false) && !Perms.hasCamera(this)) {
                 Prefs.setBool(XiaozhiSettingsActivity.this, "xiaozhi.allowPhoto", false);
             }
         }
-        page.note("拍照说明：只有你在本页打开「允许 AI 拍照」并授予相机权限后，模型才看得到拍照工具；"
-                + "每次调用只拍一张 JPEG，并由小智视觉服务返回文字描述。照片不会保存在本机。");
+        SettingsRow intRow = sec.row(IconDraw.INTERRUPT, "打断与追问设置",
+                "调节连续对话等待时长与说话打断方式", true);
+        Ui.clickable(intRow, new Runnable() {
+            @Override
+            public void run() {
+                startActivity(new Intent(XiaozhiSettingsActivity.this, InterruptSettingsActivity.class));
+            }
+        });
     }
 
     private void onPhotoSwitch(boolean checked) {
@@ -567,8 +569,21 @@ public class XiaozhiSettingsActivity extends Activity {
 
     // ---------------------------------------------------------------- 设备
 
-    private void buildDevice() {
-        SettingsSection sec = page.section("设备");
+    private void buildAdvancedDevice() {
+        SettingsSection sec = page.section("高级设置（一般无需修改）");
+        final LinearLayout advCol = Ui.column(this);
+        advCol.setVisibility(View.GONE);
+        final SettingsRow toggleRow = sec.row(IconDraw.INFO, "设备参数与自建地址",
+                "点击展开 OTA 地址、MAC、UUID、手动 WS 与统计信息", true);
+        Ui.clickable(toggleRow, new Runnable() {
+            @Override
+            public void run() {
+                boolean show = advCol.getVisibility() != View.VISIBLE;
+                advCol.setVisibility(show ? View.VISIBLE : View.GONE);
+                toggleRow.subtitle(show ? "点击收起高级设备参数" : "点击展开 OTA 地址、MAC、UUID、手动 WS 与统计信息");
+            }
+        });
+
         EditText ota = input(Prefs.getString(this, "xiaozhi.otaUrl",
                 "https://api.tenclass.net/xiaozhi/ota/"), false);
         EditText mac = input(Prefs.getString(this, "xiaozhi.deviceMac", ""), false);
@@ -576,21 +591,17 @@ public class XiaozhiSettingsActivity extends Activity {
         bind(ota, "xiaozhi.otaUrl");
         bind(mac, "xiaozhi.deviceMac");
         bind(cid, "xiaozhi.clientId");
-        sec.addFull(field("OTA 地址", ota, "留空则用官方地址"));
-        sec.addFull(field("设备 MAC", mac, "设备标识，必须是 02:xx:xx:xx:xx:xx 形式"));
-        sec.addFull(field("客户端 ID", cid, "UUID，首次打开已自动生成"));
-
-        TextView adv = Ui.text(this, "高级：直接指定连接地址", Theme.T_SUB, Theme.TEXT_FAINT,
-                Theme.regular());
-        adv.setPadding(Ui.dp(16), Ui.dp(18), Ui.dp(16), Ui.dp(2));
-        sec.addFull(adv);
+        advCol.addView(field("OTA 地址", ota, "留空则用官方地址"));
+        advCol.addView(field("设备 MAC", mac, "设备标识，必须是 02:xx:xx:xx:xx:xx 形式"));
+        advCol.addView(field("客户端 ID", cid, "UUID，首次打开已自动生成"));
 
         EditText ws = input(Prefs.getString(this, "xiaozhi.wsUrl", ""), false);
         EditText token = input(Prefs.getString(this, "xiaozhi.token", ""), true);
         bind(ws, "xiaozhi.wsUrl");
         bind(token, "xiaozhi.token");
-        sec.addFull(field("WebSocket 地址", ws, "留空走 OTA 自动获取"));
-        sec.addFull(field("Token", token, "留空走 OTA / 激活流程"));
+        advCol.addView(field("手动 WebSocket 地址", ws, "留空走 OTA 自动获取"));
+        advCol.addView(field("Token", token, "留空走 OTA / 激活流程"));
+        sec.addFull(advCol);
     }
 
     /** 首次进页面补齐设备身份：MAC（02:xx…，小写冒号）与客户端 UUID。 */
