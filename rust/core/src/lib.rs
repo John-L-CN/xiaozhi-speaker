@@ -17,6 +17,7 @@ pub mod music;
 pub mod net;
 pub mod skills;
 pub mod state;
+pub mod tools;
 pub mod xiaozhi;
 
 /// 版本号，Java 侧自检用。

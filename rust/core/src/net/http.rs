@@ -25,11 +25,12 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// multipart 分隔边界；固定值便于单测断言结构。
 const MULTIPART_BOUNDARY: &str = "XiaoZhiSpeakerBoundary7MA4YWxkTrZu0gW";
 
-/// 一次 HTTP 响应。`status` 可能是 4xx/5xx，`body` 是原始字节。
+/// 一次 HTTP 响应。`status` 可能是 4xx/5xx，`body` 是原始字节，`headers` 保留全部响应头（含多个 Set-Cookie）。
 #[derive(Debug, Clone)]
 pub struct Resp {
     pub status: u16,
     pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
 }
 
 impl Resp {
@@ -42,6 +43,23 @@ impl Resp {
     pub fn json(&self) -> Result<serde_json::Value, String> {
         serde_json::from_slice::<serde_json::Value>(&self.body)
             .map_err(|e| format!("响应不是合法 JSON：{}", e))
+    }
+
+    /// 返回全部 `Set-Cookie` 响应头值（大小写不敏感）。
+    pub fn set_cookies(&self) -> Vec<String> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    /// 返回首个匹配名称的响应头值（大小写不敏感）。
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -60,24 +78,26 @@ pub fn join_api_path(endpoint: &str, path: &str) -> String {
 
 // ─────────────────────────── agent 构造 ───────────────────────────
 
-fn agent(timeout_ms: u64) -> ureq::Agent {
+fn agent(timeout_ms: u64, headers: &[(&str, String)]) -> ureq::Agent {
     let t = Duration::from_millis(timeout_ms.max(1));
-    ureq::AgentBuilder::new()
-        .timeout_connect(t)
-        .timeout(t)
-        .user_agent(USER_AGENT)
-        .build()
+    let mut builder = ureq::AgentBuilder::new().timeout_connect(t).timeout(t);
+    if !has_header(headers, "user-agent") {
+        builder = builder.user_agent(USER_AGENT);
+    }
+    builder.build()
 }
 
-fn stream_agent(timeout_ms: u64) -> ureq::Agent {
+fn stream_agent(timeout_ms: u64, headers: &[(&str, String)]) -> ureq::Agent {
     let t = Duration::from_millis(timeout_ms.max(1));
     let read = Duration::from_millis(timeout_ms.max(MIN_READ_TIMEOUT_MS));
-    ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(t)
         .timeout_write(t)
-        .timeout_read(read)
-        .user_agent(USER_AGENT)
-        .build()
+        .timeout_read(read);
+    if !has_header(headers, "user-agent") {
+        builder = builder.user_agent(USER_AGENT);
+    }
+    builder.build()
 }
 
 // ─────────────────────────── 错误文案 ───────────────────────────
@@ -119,11 +139,21 @@ fn transport_err(e: &ureq::Error) -> String {
 
 fn read_resp(resp: ureq::Response) -> Resp {
     let status = resp.status();
+    let mut headers = Vec::new();
+    for name in resp.headers_names() {
+        for val in resp.all(&name) {
+            headers.push((name.clone(), val.to_string()));
+        }
+    }
     let mut body = Vec::new();
     let mut reader = resp.into_reader().take(MAX_BODY_BYTES as u64);
     // 读 body 失败时保留已读部分：状态码比 body 更重要。
     let _ = reader.read_to_end(&mut body);
-    Resp { status, body }
+    Resp {
+        status,
+        body,
+        headers,
+    }
 }
 
 /// 统一的「发送并保留非 2xx」收尾。
@@ -146,7 +176,7 @@ fn has_header(headers: &[(&str, String)], name: &str) -> bool {
 
 /// 同步 GET。
 pub fn get(url: &str, headers: &[(&str, String)], timeout_ms: u64) -> Result<Resp, String> {
-    let ag = agent(timeout_ms);
+    let ag = agent(timeout_ms, headers);
     let mut req = ag.get(url);
     for (k, v) in headers {
         req = req.set(k, v.as_str());
@@ -236,7 +266,7 @@ pub fn post_json(
     body: &[u8],
     timeout_ms: u64,
 ) -> Result<Resp, String> {
-    let ag = agent(timeout_ms);
+    let ag = agent(timeout_ms, headers);
     let mut req = ag.post(url);
     for (k, v) in headers {
         req = req.set(k, v.as_str());
@@ -256,7 +286,7 @@ pub fn post_multipart(
     timeout_ms: u64,
 ) -> Result<Resp, String> {
     let (boundary, body) = build_multipart_body(fields, file);
-    let ag = agent(timeout_ms);
+    let ag = agent(timeout_ms, headers);
     let mut req = ag.post(url);
     for (k, v) in headers {
         req = req.set(k, v.as_str());
@@ -276,7 +306,7 @@ pub fn post_stream(
     timeout_ms: u64,
     on_line: &mut dyn FnMut(&str) -> bool,
 ) -> Result<u16, String> {
-    let ag = stream_agent(timeout_ms);
+    let ag = stream_agent(timeout_ms, headers);
     let mut req = ag.post(url);
     for (k, v) in headers {
         req = req.set(k, v.as_str());
@@ -451,13 +481,21 @@ mod tests {
         let ok = Resp {
             status: 200,
             body: br#"{"a":1}"#.to_vec(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Set-Cookie".into(), "ttwid=abc; Path=/".into()),
+                ("set-cookie".into(), "sessionid=xyz; HttpOnly".into()),
+            ],
         };
         assert_eq!(ok.text(), r#"{"a":1}"#);
         assert_eq!(ok.json().unwrap()["a"], 1);
+        assert_eq!(ok.header("content-type"), Some("application/json"));
+        assert_eq!(ok.set_cookies().len(), 2);
 
         let bad = Resp {
             status: 500,
             body: b"oops".to_vec(),
+            headers: vec![],
         };
         assert!(bad.json().unwrap_err().starts_with("响应不是合法 JSON"));
     }

@@ -35,11 +35,13 @@ public final class Prefs {
             + "\"bargeRatio\":1.55,\"bargeMinMs\":200,\"bargeGraceMs\":350,\"bargeAutoFallback\":true},"
             + "\"audio\":{\"inputGain\":2.2,\"autoGain\":true,\"aec\":true,\"sampleRate\":16000},"
             + "\"asr\":{\"provider\":\"openai\",\"doubaoOrganize\":true,\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"whisper-1\",\"language\":\"zh\"},"
-            + "\"llm\":{\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"gpt-4o-mini\","
+            + "\"llm\":{\"provider\":\"tokenrhythm\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"gpt-4o-mini\","
             + "\"systemPrompt\":\"你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。\","
-            + "\"maxTokens\":300,\"temperature\":0.6},"
+            + "\"maxTokens\":300,\"temperature\":0.6,"
+            + "\"visionEndpoint\":\"\",\"visionApiKey\":\"\",\"visionModel\":\"\"},"
             + "\"tts\":{\"engine\":\"system\",\"endpoint\":\"\",\"apiKey\":\"\",\"model\":\"tts-1\","
-            + "\"voice\":\"alloy\",\"speed\":1.0,\"rate\":0.5},"
+            + "\"voice\":\"alloy\",\"speed\":1.0,\"rate\":0.5,"
+            + "\"doubaoVoice\":\"zh_female_wenroutaozi_uranus_bigtts\",\"doubaoSpeed\":1.0},"
             + "\"weather\":{\"city\":\"北京\",\"lat\":39.9042,\"lon\":116.4074,\"refreshMin\":30,\"unit\":\"c\"},"
             + "\"ui\":{\"subtitles\":true,\"captionLines\":6,\"clock24h\":true,\"brightness\":0.85,"
             + "\"clockScale\":1.0,\"clockAlign\":\"center\",\"clockOffsetY\":0,\"autoHideMs\":5000,"
@@ -76,8 +78,9 @@ public final class Prefs {
      * 11 = 新增内置唤醒词「小智你好」（旧默认三词组自动补上，自定义过的不动）
      * 12 = 默认启用豆包输入法 ASR（未自定义 OpenAI 兼容端点的旧配置自动切换为 doubao）
      * 13 = 小智模式默认改回云端 Opus 识别并关闭本地技能截胡（统一由云端小智 + MCP 处理与语音回复）
+     * 14 = 补全直连模式 LLM provider/视觉模型与豆包 TTS 默认字段（不强改小智开关）
      */
-    private static final int MIG_VERSION = 13;
+    private static final int MIG_VERSION = 14;
 
     private Prefs() {
     }
@@ -485,6 +488,37 @@ public final class Prefs {
                 }
                 sk13.put("enabled", false);
             }
+            if (mig < 14) {
+                // 补全直连模式相关默认值，不强改现有小智用户的 xiaozhi.enabled 状态
+                JSONObject llm14 = cfg.optJSONObject("llm");
+                if (llm14 == null) {
+                    llm14 = new JSONObject();
+                    cfg.put("llm", llm14);
+                }
+                if (!llm14.has("provider") || llm14.optString("provider", "").trim().isEmpty()) {
+                    llm14.put("provider", "tokenrhythm");
+                }
+                if (!llm14.has("visionEndpoint")) {
+                    llm14.put("visionEndpoint", "");
+                }
+                if (!llm14.has("visionApiKey")) {
+                    llm14.put("visionApiKey", "");
+                }
+                if (!llm14.has("visionModel")) {
+                    llm14.put("visionModel", "");
+                }
+                JSONObject tts14 = cfg.optJSONObject("tts");
+                if (tts14 == null) {
+                    tts14 = new JSONObject();
+                    cfg.put("tts", tts14);
+                }
+                if (!tts14.has("doubaoVoice") || tts14.optString("doubaoVoice", "").trim().isEmpty()) {
+                    tts14.put("doubaoVoice", "zh_female_wenroutaozi_uranus_bigtts");
+                }
+                if (!tts14.has("doubaoSpeed")) {
+                    tts14.put("doubaoSpeed", 1.0);
+                }
+            }
         } catch (Throwable ignored) {
         }
         try {
@@ -562,6 +596,46 @@ public final class Prefs {
                 l.onConfigChanged(fresh);
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    /**
+     * 在「小智 AI」与「直连模式」之间平滑切换。
+     *
+     * @param directMode true = 切入直连模式（xiaozhi.enabled=false）；false = 切回小智 AI
+     */
+    public static synchronized void switchAiMode(Context c, boolean directMode) {
+        try {
+            JSONObject cur = config(c);
+            JSONObject patch = new JSONObject();
+            JSONObject xz = new JSONObject();
+            xz.put("enabled", !directMode);
+            patch.put("xiaozhi", xz);
+
+            if (directMode) {
+                JSONObject curAsr = cur.optJSONObject("asr");
+                String asrEp = curAsr != null ? curAsr.optString("endpoint", "").trim() : "";
+                if (asrEp.isEmpty()) {
+                    JSONObject asr = new JSONObject();
+                    asr.put("provider", "doubao");
+                    patch.put("asr", asr);
+                }
+                JSONObject curTts = cur.optJSONObject("tts");
+                String ttsEng = curTts != null ? curTts.optString("engine", "system").trim() : "system";
+                String ttsEp = curTts != null ? curTts.optString("endpoint", "").trim() : "";
+                if ("system".equalsIgnoreCase(ttsEng) && ttsEp.isEmpty()) {
+                    JSONObject tts = new JSONObject();
+                    tts.put("engine", "doubao");
+                    patch.put("tts", tts);
+                }
+            }
+            patch(c, patch);
+            if (directMode) {
+                CoreBridge.request("{\"cmd\":\"xz_disconnect\"}");
+            } else {
+                CoreBridge.request("{\"cmd\":\"xz_connect\"}");
+            }
+        } catch (Throwable ignored) {
         }
     }
 

@@ -177,18 +177,24 @@ pub struct AsrCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LlmCfg {
+    /// UI 提供商预设标识："tokenrhythm" | "deepseek" | "qwen" | "siliconflow" | "ark" | "openai" | "custom"
+    pub provider: String,
     pub endpoint: String,
     pub api_key: String,
     pub model: String,
     pub system_prompt: String,
     pub max_tokens: u32,
     pub temperature: f32,
+    /// 可选多模态视觉模型配置（任一项留空时对应回退主 LLM）
+    pub vision_endpoint: String,
+    pub vision_api_key: String,
+    pub vision_model: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TtsCfg {
-    /// "system" | "cloud"
+    /// "doubao"（直连模式默认，逆向豆包 TTS）| "cloud"（自定义 OpenAI 兼容）| "system"（Android 系统 TTS）
     pub engine: String,
     pub endpoint: String,
     pub api_key: String,
@@ -196,6 +202,10 @@ pub struct TtsCfg {
     pub voice: String,
     pub speed: f32,
     pub rate: f32,
+    /// 豆包 TTS 音色 StyleID
+    pub doubao_voice: String,
+    /// 豆包 TTS 语速（0.5 ~ 2.0，默认 1.0）
+    pub doubao_speed: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -389,6 +399,7 @@ impl Default for AsrCfg {
 impl Default for LlmCfg {
     fn default() -> Self {
         LlmCfg {
+            provider: "tokenrhythm".to_string(),
             endpoint: String::new(),
             api_key: String::new(),
             model: "gpt-4o-mini".to_string(),
@@ -397,6 +408,9 @@ impl Default for LlmCfg {
                     .to_string(),
             max_tokens: 300,
             temperature: 0.6,
+            vision_endpoint: String::new(),
+            vision_api_key: String::new(),
+            vision_model: String::new(),
         }
     }
 }
@@ -411,6 +425,8 @@ impl Default for TtsCfg {
             voice: "alloy".to_string(),
             speed: 1.0,
             rate: 0.5,
+            doubao_voice: "zh_female_wenroutaozi_uranus_bigtts".to_string(),
+            doubao_speed: 1.0,
         }
     }
 }
@@ -658,5 +674,41 @@ mod tests {
         assert!((c.wake.effective_kws_threshold() - 0.10).abs() < 1e-6);
         // 旧的手调加权同样保留（档位为空时由 Android 侧沿用 kwsScore）
         assert!((c.wake.kws_score - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn direct_mode_llm_and_tts_fields_roundtrip() {
+        let mut c = Config::default();
+        assert_eq!(c.llm.provider, "tokenrhythm");
+        assert!(c.llm.vision_endpoint.is_empty());
+        assert!(c.llm.vision_api_key.is_empty());
+        assert!(c.llm.vision_model.is_empty());
+        assert_eq!(c.tts.doubao_voice, "zh_female_wenroutaozi_uranus_bigtts");
+        assert!((c.tts.doubao_speed - 1.0).abs() < 1e-6);
+
+        c.apply_json(
+            r#"{
+                "xiaozhi":{"enabled":false},
+                "asr":{"provider":"doubao"},
+                "llm":{
+                    "provider":"tokenrhythm",
+                    "endpoint":"https://tokenrhythm.studio/v1",
+                    "model":"gpt-4o-mini",
+                    "visionModel":"gpt-4o"
+                },
+                "tts":{
+                    "engine":"doubao",
+                    "doubaoVoice":"zh_male_nuanxinshizhe_mars_bigtts",
+                    "doubaoSpeed":1.2
+                }
+            }"#,
+        );
+        assert!(!c.xiaozhi.enabled);
+        assert!(c.cloud_ready());
+        assert_eq!(c.llm.provider, "tokenrhythm");
+        assert_eq!(c.llm.vision_model, "gpt-4o");
+        assert_eq!(c.tts.engine, "doubao");
+        assert_eq!(c.tts.doubao_voice, "zh_male_nuanxinshizhe_mars_bigtts");
+        assert!((c.tts.doubao_speed - 1.2).abs() < 1e-6);
     }
 }

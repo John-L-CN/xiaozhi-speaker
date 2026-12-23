@@ -76,6 +76,21 @@ pub fn parse_vision_config(value: &Value) -> Option<VisionConfig> {
     })
 }
 
+/// 仅通过相机回调采集 JPEG 并校验文件头与体积（供小智视觉和直连多模态 LLM 共用）。
+pub fn capture_jpeg(camera: i32, capture: PhotoCapture) -> Result<Vec<u8>, String> {
+    if camera < 0 {
+        return Err("摄像头编号无效，请使用 0 或更大的编号".into());
+    }
+    let jpeg = capture(camera)?;
+    if jpeg.len() < 4 || jpeg.len() > MAX_JPEG_BYTES {
+        return Err("相机没有返回有效的照片".into());
+    }
+    if jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return Err("相机返回的数据不是 JPEG 图片".into());
+    }
+    Ok(jpeg)
+}
+
 /// 拍照并上传，返回视觉服务给出的文字描述。
 ///
 /// 任何一步失败都返回可直接展示给用户的中文错误，不包含上传地址或 token。
@@ -90,17 +105,7 @@ pub fn take_photo(
     if !vision.is_ready() {
         return Err("视觉服务尚未就绪：网关还没有下发可用的视觉地址".into());
     }
-    if camera < 0 {
-        return Err("摄像头编号无效，请使用 0 或更大的编号".into());
-    }
-
-    let jpeg = capture(camera)?;
-    if jpeg.len() < 4 || jpeg.len() > MAX_JPEG_BYTES {
-        return Err("相机没有返回有效的照片".into());
-    }
-    if jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
-        return Err("相机返回的数据不是 JPEG 图片".into());
-    }
+    let jpeg = capture_jpeg(camera, capture)?;
 
     let ask = question.trim();
     let question = if ask.is_empty() { "请描述这张图片里的内容" } else { ask };

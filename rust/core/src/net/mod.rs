@@ -2,6 +2,7 @@
 
 pub mod asr;
 pub mod doubao;
+pub mod doubao_tts;
 pub mod http;
 pub mod llm;
 pub mod sse;

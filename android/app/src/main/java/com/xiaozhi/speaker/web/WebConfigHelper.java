@@ -128,6 +128,33 @@ public final class WebConfigHelper {
 
         JSONObject llm = p.optJSONObject("llm");
         if (llm != null) {
+            if (llm.has("provider")) {
+                String lp = llm.optString("provider", "tokenrhythm").trim().toLowerCase(Locale.ROOT);
+                if (!"tokenrhythm".equals(lp) && !"deepseek".equals(lp) && !"qwen".equals(lp)
+                        && !"siliconflow".equals(lp) && !"ark".equals(lp)
+                        && !"openai".equals(lp) && !"custom".equals(lp)) {
+                    lp = "custom";
+                }
+                llm.put("provider", lp);
+            }
+            if (llm.has("endpoint")) {
+                llm.put("endpoint", llm.optString("endpoint", "").trim());
+            }
+            if (llm.has("apiKey")) {
+                llm.put("apiKey", llm.optString("apiKey", "").trim());
+            }
+            if (llm.has("model")) {
+                llm.put("model", llm.optString("model", "").trim());
+            }
+            if (llm.has("visionEndpoint")) {
+                llm.put("visionEndpoint", llm.optString("visionEndpoint", "").trim());
+            }
+            if (llm.has("visionApiKey")) {
+                llm.put("visionApiKey", llm.optString("visionApiKey", "").trim());
+            }
+            if (llm.has("visionModel")) {
+                llm.put("visionModel", llm.optString("visionModel", "").trim());
+            }
             if (llm.has("maxTokens")) {
                 llm.put("maxTokens", clampInt(llm.optInt("maxTokens", 300), 16, 4096));
             }
@@ -139,8 +166,8 @@ public final class WebConfigHelper {
         JSONObject tts = p.optJSONObject("tts");
         if (tts != null) {
             if (tts.has("engine")) {
-                String eng = tts.optString("engine", "system");
-                if (!"system".equals(eng) && !"cloud".equals(eng)) {
+                String eng = tts.optString("engine", "system").trim().toLowerCase(Locale.ROOT);
+                if (!"system".equals(eng) && !"cloud".equals(eng) && !"doubao".equals(eng)) {
                     eng = "system";
                 }
                 tts.put("engine", eng);
@@ -150,6 +177,16 @@ public final class WebConfigHelper {
             }
             if (tts.has("rate")) {
                 tts.put("rate", round(clamp(tts.optDouble("rate", 0.5), 0.0, 1.0), 2));
+            }
+            if (tts.has("doubaoVoice")) {
+                String dv = tts.optString("doubaoVoice", "").trim();
+                if (dv.isEmpty()) {
+                    dv = "zh_female_wenroutaozi_uranus_bigtts";
+                }
+                tts.put("doubaoVoice", dv);
+            }
+            if (tts.has("doubaoSpeed")) {
+                tts.put("doubaoSpeed", round(clamp(tts.optDouble("doubaoSpeed", 1.0), 0.5, 2.0), 2));
             }
         }
 
@@ -411,7 +448,8 @@ public final class WebConfigHelper {
     private static final String SECRET_PLACEHOLDER = "***已隐藏***";
 
     private static final String[] SECRET_KEYS = {
-            "apikey", "api_key", "token", "secret", "password", "pin", "accesskey", "accesstoken"
+            "apikey", "api_key", "token", "secret", "password", "pin", "accesskey", "accesstoken",
+            "cookie", "sessionid", "sidtt", "visionapikey"
     };
 
     /**

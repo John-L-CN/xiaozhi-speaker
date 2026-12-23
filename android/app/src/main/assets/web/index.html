@@ -225,8 +225,12 @@
           </div>
 
           <div class="card">
-            <div class="card-title">语音服务（ASR / LLM / TTS）</div>
-            <div class="row-sub">ASR 供应商选「豆包输入法」时，小智开着时也先用豆包把录音转成文字（只把文字发给云端跑 LLM/TTS）。OpenAI 兼容 ASR 仅在小智关闭时使用。</div>
+            <div class="card-title">直连 AI 模式（豆包 ASR + 自定义 LLM / TokenRhythm + 逆向豆包 TTS）</div>
+            <div class="row-sub">切入直连模式将关闭小智云端并自动断开 WS，默认使用内置豆包 ASR 与逆向豆包 TTS，全量 17 项本机控制通过 OpenAI Function Calling 触发。</div>
+            <div class="btn-row" style="margin:10px 0;">
+              <button class="btn btn-primary" id="btn-mode-direct">切入直连模式</button>
+              <button class="btn" id="btn-mode-xiaozhi">切回小智 AI 模式</button>
+            </div>
             <div class="row">
               <div class="row-info">
                 <div class="row-title">豆包二次整理（智能纠错）</div>
@@ -237,18 +241,39 @@
             <div class="grid-2">
               <div class="field"><div class="field-label">ASR 供应商</div>
                 <select data-cfg="asr.provider">
+                  <option value="doubao">豆包输入法（内置默认，免配置）</option>
                   <option value="openai">OpenAI 兼容（自定义端点）</option>
-                  <option value="doubao">豆包输入法（内置，免配置）</option>
                 </select>
               </div>
               <div class="field"><div class="field-label">ASR 接口地址</div><input type="url" data-cfg="asr.endpoint" placeholder="https://.../v1"></div>
               <div class="field"><div class="field-label">ASR API Key</div><input type="password" data-cfg="asr.apiKey" autocomplete="new-password"></div>
-              <div class="field"><div class="field-label">ASR 模型</div><input type="text" data-cfg="asr.model"></div>
-              <div class="field"><div class="field-label">ASR 语言</div><input type="text" data-cfg="asr.language"></div>
+              <div class="field"><div class="field-label">ASR 模型 / 语言</div>
+                <div class="btn-row">
+                  <input type="text" data-cfg="asr.model" placeholder="whisper-1" style="flex:1;">
+                  <input type="text" data-cfg="asr.language" placeholder="zh" style="width:90px;">
+                </div>
+              </div>
 
-              <div class="field"><div class="field-label">LLM 接口地址</div><input type="url" data-cfg="llm.endpoint" placeholder="https://.../v1"></div>
+              <div class="field"><div class="field-label">LLM 服务商预设</div>
+                <select id="llm-provider-preset" data-cfg="llm.provider">
+                  <option value="tokenrhythm">基元律动 (TokenRhythm) · 推荐</option>
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="qwen">通义千问 (DashScope)</option>
+                  <option value="siliconflow">硅基流动 (SiliconFlow)</option>
+                  <option value="ark">火山方舟 (Ark)</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="custom">自定义</option>
+                </select>
+              </div>
+              <div class="field"><div class="field-label">LLM 接口地址</div><input type="url" data-cfg="llm.endpoint" placeholder="https://tokenrhythm.studio/v1"></div>
               <div class="field"><div class="field-label">LLM API Key</div><input type="password" data-cfg="llm.apiKey" autocomplete="new-password"></div>
-              <div class="field"><div class="field-label">LLM 模型</div><input type="text" data-cfg="llm.model"></div>
+              <div class="field"><div class="field-label">LLM 模型</div>
+                <div class="btn-row">
+                  <input type="text" data-cfg="llm.model" placeholder="gpt-4o-mini" style="flex:1;">
+                  <button class="btn btn-sm" id="btn-fetch-llm-models">拉取模型</button>
+                </div>
+                <select id="llm-models-select" class="hidden" style="margin-top:6px; width:100%;"></select>
+              </div>
               <div class="field"><div class="field-label">Max Tokens / Temperature</div>
                 <div class="btn-row">
                   <input type="number" min="16" max="4096" data-cfg="llm.maxTokens" style="width:110px;">
@@ -257,12 +282,28 @@
               </div>
             </div>
             <div class="field"><div class="field-label">System Prompt</div><textarea data-cfg="llm.systemPrompt"></textarea></div>
-            <div class="grid-2" style="margin-top:12px;">
+            <details style="margin-top:10px;">
+              <summary style="cursor:pointer; font-size:13px; color:var(--muted);">多模态视觉模型（AI 拍照用，留空自动复用主 LLM）</summary>
+              <div class="grid-2" style="margin-top:8px;">
+                <div class="field"><div class="field-label">视觉模型地址</div><input type="url" data-cfg="llm.visionEndpoint" placeholder="留空复用主 LLM 地址"></div>
+                <div class="field"><div class="field-label">视觉 API Key</div><input type="password" data-cfg="llm.visionApiKey" autocomplete="new-password" placeholder="留空复用主 LLM Key"></div>
+                <div class="field"><div class="field-label">视觉模型名称</div><input type="text" data-cfg="llm.visionModel" placeholder="如 gpt-4o（留空复用主模型）"></div>
+              </div>
+            </details>
+
+            <div class="grid-2" style="margin-top:14px;">
               <div class="field"><div class="field-label">TTS 引擎</div>
                 <select data-cfg="tts.engine">
-                  <option value="system">system（安卓本机语音）</option>
-                  <option value="cloud">cloud（OpenAI 兼容接口）</option>
+                  <option value="doubao">doubao（逆向豆包 TTS，直连默认）</option>
+                  <option value="cloud">cloud（自定义 OpenAI 兼容接口）</option>
+                  <option value="system">system（安卓本机系统语音）</option>
                 </select>
+              </div>
+              <div class="field"><div class="field-label">豆包音色 / 豆包语速（0.5~2.0）</div>
+                <div class="btn-row">
+                  <select id="doubao-voice-select" data-cfg="tts.doubaoVoice" style="flex:1;"></select>
+                  <input type="number" step="0.05" min="0.5" max="2" data-cfg="tts.doubaoSpeed" style="width:90px;">
+                </div>
               </div>
               <div class="field"><div class="field-label">系统语速（0~1） / 云端语速（0.25~4）</div>
                 <div class="btn-row">
@@ -270,12 +311,36 @@
                   <input type="number" step="0.1" min="0.25" max="4" data-cfg="tts.speed" style="width:110px;">
                 </div>
               </div>
-              <div class="field"><div class="field-label">TTS 接口地址</div><input type="url" data-cfg="tts.endpoint"></div>
-              <div class="field"><div class="field-label">TTS API Key</div><input type="password" data-cfg="tts.apiKey" autocomplete="new-password"></div>
-              <div class="field"><div class="field-label">TTS 模型</div><input type="text" data-cfg="tts.model"></div>
-              <div class="field"><div class="field-label">TTS 音色</div><input type="text" data-cfg="tts.voice"></div>
+              <div class="field"><div class="field-label">自定义 TTS 接口地址</div><input type="url" data-cfg="tts.endpoint"></div>
+              <div class="field"><div class="field-label">自定义 TTS API Key</div><input type="password" data-cfg="tts.apiKey" autocomplete="new-password"></div>
+              <div class="field"><div class="field-label">自定义 TTS 模型 / 音色</div>
+                <div class="btn-row">
+                  <input type="text" data-cfg="tts.model" placeholder="tts-1" style="flex:1;">
+                  <input type="text" data-cfg="tts.voice" placeholder="alloy" style="flex:1;">
+                </div>
+              </div>
             </div>
+
+            <div style="margin-top:14px; padding:12px; border:1px solid var(--border); border-radius:10px;">
+              <div class="row-title" style="margin-bottom:4px;">豆包 TTS 登录凭据（独立加密存盘，导出自动脱敏）</div>
+              <div class="row-sub" id="db-tts-status">状态：查询中…</div>
+              <div class="btn-row" style="margin-top:8px;">
+                <button class="btn btn-sm btn-primary" id="btn-db-qr-start">扫码登录</button>
+                <button class="btn btn-sm" id="btn-db-status-refresh">刷新状态</button>
+                <button class="btn btn-sm" id="btn-db-logout">退出登录</button>
+              </div>
+              <div id="db-qr-box" class="hidden" style="margin-top:10px; text-align:center;">
+                <img id="db-qr-img" alt="豆包登录二维码" style="width:200px; height:200px; background:#fff; padding:8px; border-radius:8px; border:1px solid var(--border);">
+                <div class="row-sub" id="db-qr-msg" style="margin-top:6px;">请使用豆包或抖音 App 扫码登录</div>
+              </div>
+              <div class="btn-row" style="margin-top:10px;">
+                <input type="password" id="db-cookie-input" placeholder="或手动粘贴豆包 Cookie（含 sessionid / sid_tt）" autocomplete="new-password" style="flex:1;">
+                <button class="btn btn-sm" id="btn-db-cookie-save">保存 Cookie</button>
+              </div>
+            </div>
+
             <div class="btn-row" style="margin-top:12px;">
+              <button class="btn" id="btn-test-asr">测试 ASR 连通</button>
               <button class="btn" id="btn-test-llm">测试 LLM 连通</button>
               <button class="btn" id="btn-test-tts">测试 TTS 播报</button>
               <button class="btn btn-primary" id="btn-save-xiaozhi">保存以上全部端点设置</button>

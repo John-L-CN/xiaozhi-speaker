@@ -28,9 +28,10 @@ use crate::dsp::resample;
 use crate::dsp::vad::{Vad, VadConfig};
 use crate::event::Event;
 use crate::music;
-use crate::net::{asr, llm, tts, weather};
+use crate::net::{asr, doubao, doubao_tts, llm, tts, weather};
 use crate::skills;
 use crate::state::{now_ms, BargeMode, EchoGate, Session, State};
+use crate::tools;
 use crate::xiaozhi::session::{Cmd as XzCmd, XzSession};
 
 const FRAME: usize = 320; // 20ms @16k
@@ -88,6 +89,8 @@ pub struct Shared {
     events: Mutex<VecDeque<Event>>,
     tts_pcm: Mutex<VecDeque<i16>>,
     tts_rate: Mutex<u32>,
+    /// TTS 流是否已结束（true 且队列空时 tts_read 返回 -1 通知播放端收口）
+    tts_eos: AtomicBool,
     /// 工作线程需要尽快放弃当前回合
     interrupt: AtomicBool,
     pub playing: AtomicBool,
@@ -104,6 +107,7 @@ impl Shared {
             events: Mutex::new(VecDeque::new()),
             tts_pcm: Mutex::new(VecDeque::new()),
             tts_rate: Mutex::new(24000),
+            tts_eos: AtomicBool::new(true),
             interrupt: AtomicBool::new(false),
             playing: AtomicBool::new(false),
             tts_opus: Mutex::new(VecDeque::new()),
@@ -127,21 +131,40 @@ impl Shared {
         self.tts_pcm.lock().unwrap().len() * 2
     }
 
-    pub fn tts_read(&self, out: &mut [u8]) -> usize {
+    /// 读取 PCM 字节：有数据返回字节数（>0）；空且流已结束返回 -1；空且流进行中返回 0。
+    pub fn tts_read(&self, out: &mut [u8]) -> isize {
         let mut q = self.tts_pcm.lock().unwrap();
         let max = out.len() / 2;
         let n = max.min(q.len());
+        if n == 0 {
+            return if self.tts_eos.load(Ordering::Acquire) {
+                -1
+            } else {
+                0
+            };
+        }
         for i in 0..n {
             let s = q[i];
             out[i * 2] = (s & 0xff) as u8;
             out[i * 2 + 1] = ((s >> 8) & 0xff) as u8;
         }
         q.drain(0..n);
-        n * 2
+        (n * 2) as isize
+    }
+
+    pub fn tts_begin_stream(&self, rate: u32) {
+        self.tts_pcm.lock().unwrap().clear();
+        *self.tts_rate.lock().unwrap() = rate.max(8_000);
+        self.tts_eos.store(false, Ordering::Release);
+    }
+
+    pub fn tts_finish_stream(&self) {
+        self.tts_eos.store(true, Ordering::Release);
     }
 
     pub fn tts_clear(&self) {
         self.tts_pcm.lock().unwrap().clear();
+        self.tts_eos.store(true, Ordering::Release);
     }
 
     fn tts_push(&self, pcm: &[i16], rate: u32) {
@@ -1894,75 +1917,294 @@ impl Brain {
         if cfg.llm.endpoint.is_empty() {
             self.shared.push_event(Event::error(
                 "config",
-                "未配置对话模型，请到「语音服务」里填写 LLM 地址",
+                "未配置对话模型，请到「直连 AI 设置」里填写 LLM 地址",
             ));
             self.to_sleep();
             return;
         }
 
+        self.handle_direct_llm(&cfg, text);
+    }
+
+    /// 直连模式主通路：LLM Function Calling 工具循环（上限 5 轮）+ 按句并发流式 TTS 流水线。
+    fn handle_direct_llm(&self, cfg: &Config, user_text: String) {
+        const MAX_TOOL_ROUNDS: usize = 5;
+
         let history: Vec<(String, String)> = self.audio.lock().unwrap().session.history.clone();
+        let tools_schema = tools::openai_tools_schema(&self.audio);
+
+        let now_epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let (today, min_of_day) = civil::local_parts(now_epoch_ms, 480);
+        let (hh, mm) = (min_of_day / 60, min_of_day % 60);
+        let sys_prompt = format!(
+            "{}\n当前本机时间：{} {:02}:{:02}（{}）。如需控制音箱（音量、亮度、亮灭屏、打开/关闭应用、播歌、歌单、设闹钟、绘本、拍照等），请直接调用对应工具，完成后用简短自然的口语告知用户。",
+            cfg.llm.system_prompt.trim(),
+            today.iso(),
+            hh,
+            mm,
+            today.weekday_cn()
+        );
+
+        let mut messages: Vec<llm::ChatMessage> = Vec::with_capacity(history.len() + 6);
+        messages.push(llm::ChatMessage::system(sys_prompt));
+        for (role, content) in &history {
+            if content.trim().is_empty() {
+                continue;
+            }
+            if role.eq_ignore_ascii_case("assistant") {
+                messages.push(llm::ChatMessage::assistant(content.clone()));
+            } else {
+                messages.push(llm::ChatMessage::user(content.clone()));
+            }
+        }
+        messages.push(llm::ChatMessage::user(user_text.clone()));
+
         let lcfg = llm::LlmConfig {
             endpoint: cfg.llm.endpoint.clone(),
             api_key: cfg.llm.api_key.clone(),
             model: cfg.llm.model.clone(),
-            system_prompt: cfg.llm.system_prompt.clone(),
+            system_prompt: String::new(),
             max_tokens: cfg.llm.max_tokens,
             temperature: cfg.llm.temperature,
             timeout_ms: 60_000,
         };
-        let shared = self.shared.clone();
-        let mut sink = |delta: &str| -> bool {
-            if shared.interrupt.load(Ordering::SeqCst) {
-                return false;
-            }
-            shared.push_event(Event::ReplyDelta { text: delta.to_string() });
-            true
-        };
-        let reply = match llm::stream_chat(&lcfg, &history, &text, &mut sink) {
-            Ok(r) => r,
-            Err(e) => {
-                if !self.shared.interrupt.load(Ordering::SeqCst) {
-                    self.shared.push_event(Event::error("llm", e));
-                }
-                self.to_sleep();
+
+        let use_stream_tts = cfg.tts.engine == "doubao"
+            || (cfg.tts.engine == "cloud" && !cfg.tts.endpoint.is_empty());
+
+        let mut final_reply = String::new();
+        let mut any_end_conv = false;
+        let mut streamed_started = false;
+        let mut stream_fallback_err: Option<String> = None;
+
+        for round in 0..MAX_TOOL_ROUNDS {
+            if self.shared.interrupt.load(Ordering::SeqCst) {
                 return;
             }
-        };
+            // 刷新 Thinking 看门狗，避免多轮工具调用被 12s 看门狗误中断
+            {
+                let mut a = self.audio.lock().unwrap();
+                a.thinking_since_ms = now_ms();
+            }
+
+            // 为本轮对话启动按句流式 TTS 合成线程（只在流式引擎启用时启动）
+            let mut splitter = SentenceSplitter::new();
+            let mut tts_tx: Option<Sender<String>> = None;
+            let mut tts_handle: Option<JoinHandle<(bool, Option<String>)>> = None;
+            if use_stream_tts {
+                let (stx, srx) = channel::<String>();
+                let shared_c = self.shared.clone();
+                let audio_c = self.audio.clone();
+                let cfg_c = cfg.clone();
+                let files_c = self.files_dir.clone();
+                tts_handle = Some(thread::spawn(move || {
+                    run_sentence_tts_worker(srx, shared_c, audio_c, cfg_c, files_c)
+                }));
+                tts_tx = Some(stx);
+            }
+
+            let shared = self.shared.clone();
+            let mut sink = |delta: &str| -> bool {
+                if shared.interrupt.load(Ordering::SeqCst) {
+                    return false;
+                }
+                shared.push_event(Event::ReplyDelta {
+                    text: delta.to_string(),
+                });
+                if let Some(ref tx) = tts_tx {
+                    for seg in splitter.push(delta) {
+                        let _ = tx.send(seg);
+                    }
+                }
+                true
+            };
+
+            let turn = match llm::stream_chat_with_tools(&lcfg, &messages, &tools_schema, &mut sink) {
+                Ok(t) => t,
+                Err(e) => {
+                    drop(tts_tx);
+                    if let Some(h) = tts_handle {
+                        let _ = h.join();
+                    }
+                    if !self.shared.interrupt.load(Ordering::SeqCst) {
+                        self.shared.push_event(Event::error("llm", e));
+                    }
+                    self.to_sleep();
+                    return;
+                }
+            };
+
+            if self.shared.interrupt.load(Ordering::SeqCst) {
+                drop(tts_tx);
+                if let Some(h) = tts_handle {
+                    let _ = h.join();
+                }
+                self.shared.tts_clear();
+                return;
+            }
+
+            // 收尾本轮残余半句
+            if let Some(ref tx) = tts_tx {
+                if let Some(tail) = splitter.finish() {
+                    let _ = tx.send(tail);
+                }
+            }
+            drop(tts_tx);
+            if let Some(h) = tts_handle {
+                if let Ok((started, err)) = h.join() {
+                    if started {
+                        streamed_started = true;
+                    }
+                    if err.is_some() && stream_fallback_err.is_none() {
+                        stream_fallback_err = err;
+                    }
+                }
+            }
+
+            if !turn.text.trim().is_empty() {
+                if !final_reply.is_empty() {
+                    final_reply.push(' ');
+                }
+                final_reply.push_str(turn.text.trim());
+            }
+
+            if turn.tool_calls.is_empty() {
+                break;
+            }
+
+            // 执行本轮工具调用
+            messages.push(llm::ChatMessage::assistant_tool_calls(
+                turn.text.clone(),
+                turn.tool_calls.clone(),
+            ));
+            let capture = crate::xiaozhi::photo::photo_capture();
+            for tc in &turn.tool_calls {
+                if self.shared.interrupt.load(Ordering::SeqCst) {
+                    return;
+                }
+                {
+                    let mut a = self.audio.lock().unwrap();
+                    a.thinking_since_ms = now_ms();
+                }
+                let exec = tools::call_tool_for_direct(
+                    &self.shared,
+                    &self.audio,
+                    &tc.name,
+                    &tc.arguments,
+                    capture,
+                );
+                if exec.ends_conversation {
+                    any_end_conv = true;
+                }
+                let result_str = serde_json::to_string(&exec.content).unwrap_or_else(|_| "{}".into());
+                messages.push(llm::ChatMessage::tool_result(tc.id.clone(), result_str));
+            }
+
+            if round + 1 >= MAX_TOOL_ROUNDS {
+                break;
+            }
+        }
+
         if self.shared.interrupt.load(Ordering::SeqCst) {
             return;
         }
-        let reply = reply.trim().to_string();
+
+        let reply = final_reply.trim().to_string();
         if reply.is_empty() {
-            self.shared.push_event(Event::error("llm", "模型没有返回内容"));
-            self.to_sleep();
+            if any_end_conv {
+                self.to_sleep();
+            } else {
+                self.shared.push_event(Event::error("llm", "模型没有返回内容"));
+                self.to_sleep();
+            }
             return;
         }
-        self.shared.push_event(Event::ReplyFinal { text: reply.clone() });
+
+        self.shared.push_event(Event::ReplyFinal {
+            text: reply.clone(),
+        });
 
         {
             let mut a = self.audio.lock().unwrap();
-            a.session.push("user", &text);
+            a.session.push("user", &user_text);
             a.session.push("assistant", &reply);
             a.session.turns += 1;
+            if any_end_conv {
+                a.end_after_playback = true;
+            }
         }
 
-        self.speak(&cfg, &reply);
+        if streamed_started {
+            // 流式 TTS 已正常推流并标记 EOS，等待播放端 onSpoken 回调即可
+            return;
+        }
+
+        if let Some(err) = stream_fallback_err {
+            self.shared.push_event(Event::Notice {
+                level: "warn".into(),
+                msg: format!("{}，已回退系统语音播报", err),
+            });
+            self.shared.push_event(Event::error("tts", err));
+        }
+
+        self.speak_system(cfg, &reply);
     }
 
-    /// 播报：云端 TTS 直接推 PCM；否则交给 Java 的系统 TTS。
+    fn speak_system(&self, cfg: &Config, text: &str) {
+        self.shared.push_event(Event::SpeakStart {
+            engine: "system".into(),
+            sample_rate: 0,
+            text: text.to_string(),
+            rate: cfg.tts.rate,
+        });
+        {
+            let mut a = self.audio.lock().unwrap();
+            a.set_state_state_only(State::Speaking);
+            a.on_playback_start();
+        }
+        self.shared.playing.store(true, Ordering::SeqCst);
+        self.shared.push_event(Event::State {
+            state: State::Speaking.as_str().to_string(),
+            since_ms: now_ms(),
+        });
+    }
+
+    /// 播报（整段）：豆包 TTS / 云端 TTS 直接推 PCM 并标记 EOS；失败或系统引擎走 Android 系统 TTS。
     fn speak(&self, cfg: &Config, text: &str) {
         let mut cloud_ok = false;
-        if cfg.tts.engine == "cloud" && !cfg.tts.endpoint.is_empty() {
-            match tts::synthesize(&tts::TtsConfig {
-                endpoint: cfg.tts.endpoint.clone(),
-                api_key: cfg.tts.api_key.clone(),
-                model: cfg.tts.model.clone(),
-                voice: cfg.tts.voice.clone(),
-                speed: cfg.tts.speed,
-                timeout_ms: 60_000,
-            }, text) {
+        let synth_res = if cfg.tts.engine == "doubao" {
+            Some(doubao_tts::synthesize(
+                &self.files_dir,
+                &cfg.tts.doubao_voice,
+                cfg.tts.doubao_speed,
+                text,
+                Some(&self.shared.interrupt),
+            ))
+        } else if cfg.tts.engine == "cloud" && !cfg.tts.endpoint.is_empty() {
+            Some(tts::synthesize(
+                &tts::TtsConfig {
+                    endpoint: cfg.tts.endpoint.clone(),
+                    api_key: cfg.tts.api_key.clone(),
+                    model: cfg.tts.model.clone(),
+                    voice: cfg.tts.voice.clone(),
+                    speed: cfg.tts.speed,
+                    timeout_ms: 60_000,
+                },
+                text,
+            ))
+        } else {
+            None
+        };
+
+        if let Some(res) = synth_res {
+            match res {
                 Ok(out) if !out.pcm.is_empty() => {
+                    self.shared.tts_begin_stream(out.sample_rate);
                     self.shared.tts_push(&out.pcm, out.sample_rate);
+                    self.shared.tts_finish_stream();
                     cloud_ok = true;
                     self.shared.push_event(Event::SpeakStart {
                         engine: "cloud".into(),
@@ -1970,22 +2212,23 @@ impl Brain {
                         text: String::new(),
                         rate: 0.0,
                     });
+                    self.shared.push_event(Event::SpeakStreamEnd);
                 }
                 Ok(_) => {
-                    self.shared.push_event(Event::error("tts", "云端语音合成返回空音频，改用系统语音"));
+                    self.shared.push_event(Event::error("tts", "语音合成返回空音频，改用系统语音"));
                 }
                 Err(e) => {
-                    self.shared.push_event(Event::error("tts", format!("云端合成失败（{}），改用系统语音", e)));
+                    self.shared.push_event(Event::Notice {
+                        level: "warn".into(),
+                        msg: format!("{}，改用系统语音", e),
+                    });
+                    self.shared.push_event(Event::error("tts", format!("语音合成失败（{}），改用系统语音", e)));
                 }
             }
         }
         if !cloud_ok {
-            self.shared.push_event(Event::SpeakStart {
-                engine: "system".into(),
-                sample_rate: 0,
-                text: text.to_string(),
-                rate: cfg.tts.rate,
-            });
+            self.speak_system(cfg, text);
+            return;
         }
         {
             let mut a = self.audio.lock().unwrap();
@@ -2427,25 +2670,79 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
             }
             "test_tts" => {
                 let cfg = self.cfg();
-                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("你好，我是小智").to_string();
-                if cfg.tts.engine == "cloud" && !cfg.tts.endpoint.is_empty() {
-                    match tts::synthesize(&tts::TtsConfig {
-                        endpoint: cfg.tts.endpoint.clone(),
-                        api_key: cfg.tts.api_key.clone(),
-                        model: cfg.tts.model.clone(),
-                        voice: cfg.tts.voice.clone(),
-                        speed: cfg.tts.speed,
-                        timeout_ms: 60_000,
-                    }, &text) {
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("你好，我是小智，当前语音合成工作正常。")
+                    .to_string();
+                let eng = args
+                    .get("engine")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&cfg.tts.engine);
+                if eng == "doubao" {
+                    let voice = args
+                        .get("doubaoVoice")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&cfg.tts.doubao_voice);
+                    let speed = args
+                        .get("doubaoSpeed")
+                        .and_then(|v| v.as_f64())
+                        .map(|f| f as f32)
+                        .unwrap_or(cfg.tts.doubao_speed);
+                    match doubao_tts::synthesize(&self.files_dir, voice, speed, &text, None) {
                         Ok(out) => {
                             let n = out.pcm.len();
+                            self.shared.tts_begin_stream(out.sample_rate);
                             self.shared.tts_push(&out.pcm, out.sample_rate);
+                            self.shared.tts_finish_stream();
                             self.shared.push_event(Event::SpeakStart {
                                 engine: "cloud".into(),
                                 sample_rate: out.sample_rate,
                                 text: String::new(),
                                 rate: 0.0,
                             });
+                            self.shared.push_event(Event::SpeakStreamEnd);
+                            {
+                                let mut a = self.audio.lock().unwrap();
+                                a.set_state_state_only(State::Speaking);
+                                a.on_playback_start();
+                            }
+                            self.shared.push_event(Event::CmdResult {
+                                cmd: cmd.into(),
+                                ok: true,
+                                data: json!({ "reply": format!("豆包语音合成成功（{} 采样点 / {} Hz）", n, out.sample_rate) }),
+                            });
+                        }
+                        Err(e) => self.shared.push_event(Event::CmdResult {
+                            cmd: cmd.into(),
+                            ok: false,
+                            data: json!({ "reply": e }),
+                        }),
+                    }
+                } else if eng == "cloud" && !cfg.tts.endpoint.is_empty() {
+                    match tts::synthesize(
+                        &tts::TtsConfig {
+                            endpoint: cfg.tts.endpoint.clone(),
+                            api_key: cfg.tts.api_key.clone(),
+                            model: cfg.tts.model.clone(),
+                            voice: cfg.tts.voice.clone(),
+                            speed: cfg.tts.speed,
+                            timeout_ms: 60_000,
+                        },
+                        &text,
+                    ) {
+                        Ok(out) => {
+                            let n = out.pcm.len();
+                            self.shared.tts_begin_stream(out.sample_rate);
+                            self.shared.tts_push(&out.pcm, out.sample_rate);
+                            self.shared.tts_finish_stream();
+                            self.shared.push_event(Event::SpeakStart {
+                                engine: "cloud".into(),
+                                sample_rate: out.sample_rate,
+                                text: String::new(),
+                                rate: 0.0,
+                            });
+                            self.shared.push_event(Event::SpeakStreamEnd);
                             {
                                 let mut a = self.audio.lock().unwrap();
                                 a.set_state_state_only(State::Speaking);
@@ -2475,6 +2772,147 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                         ok: true,
                         data: json!({ "reply": "已交给系统语音播报" }),
                     });
+                }
+            }
+            "test_asr" => {
+                let cfg = self.cfg();
+                let prov = args
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&cfg.asr.provider);
+                if prov.eq_ignore_ascii_case("doubao") {
+                    // 发送 0.5 秒静音到豆包 ASR 验证凭据注册/WS 连通性（未识别到语音亦代表链路连通）
+                    let silence = vec![0i16; 8_000];
+                    match doubao::transcribe(&self.files_dir, &silence) {
+                        Ok(t) => self.shared.push_event(Event::CmdResult {
+                            cmd: cmd.into(),
+                            ok: true,
+                            data: json!({ "reply": format!("豆包 ASR 连通正常（{}）", t) }),
+                        }),
+                        Err(e) if e.contains("没有识别到语音") => {
+                            self.shared.push_event(Event::CmdResult {
+                                cmd: cmd.into(),
+                                ok: true,
+                                data: json!({ "reply": "豆包 ASR 服务连通正常（凭据有效）" }),
+                            });
+                        }
+                        Err(e) => self.shared.push_event(Event::CmdResult {
+                            cmd: cmd.into(),
+                            ok: false,
+                            data: json!({ "reply": e }),
+                        }),
+                    }
+                } else {
+                    let ep = args
+                        .get("endpoint")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&cfg.asr.endpoint);
+                    let key = args
+                        .get("apiKey")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&cfg.asr.api_key);
+                    let model = args
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&cfg.asr.model);
+                    let lang = args
+                        .get("language")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&cfg.asr.language);
+                    if ep.trim().is_empty() {
+                        self.shared.push_event(Event::CmdResult {
+                            cmd: cmd.into(),
+                            ok: false,
+                            data: json!({ "reply": "未配置自定义 ASR 地址" }),
+                        });
+                        return;
+                    }
+                    let silence = vec![0i16; 8_000];
+                    let acfg = asr::AsrConfig {
+                        endpoint: ep.to_string(),
+                        api_key: key.to_string(),
+                        model: model.to_string(),
+                        language: lang.to_string(),
+                        timeout_ms: 20_000,
+                    };
+                    match asr::transcribe(&acfg, &silence, 16_000) {
+                        Ok(t) => self.shared.push_event(Event::CmdResult {
+                            cmd: cmd.into(),
+                            ok: true,
+                            data: json!({ "reply": format!("自定义 ASR 连通正常（{}）", t) }),
+                        }),
+                        Err(e) if e.contains("没有识别到语音") || e.contains("空") => {
+                            self.shared.push_event(Event::CmdResult {
+                                cmd: cmd.into(),
+                                ok: true,
+                                data: json!({ "reply": "自定义 ASR 接口连通正常" }),
+                            });
+                        }
+                        Err(e) => self.shared.push_event(Event::CmdResult {
+                            cmd: cmd.into(),
+                            ok: false,
+                            data: json!({ "reply": e }),
+                        }),
+                    }
+                }
+            }
+            "list_llm_models" => {
+                let cfg = self.cfg();
+                let ep = args
+                    .get("endpoint")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&cfg.llm.endpoint);
+                let key = args
+                    .get("apiKey")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&cfg.llm.api_key);
+                match llm::list_models(ep, key, 20_000) {
+                    Ok(models) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({
+                            "models": models,
+                            "count": models.len(),
+                            "reply": format!("已拉取 {} 个模型", models.len())
+                        }),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": e }),
+                    }),
+                }
+            }
+            "doubao_tts_qr_start" => match doubao_tts::qr_start(&self.files_dir) {
+                Ok(r) => self.shared.push_event(Event::CmdResult {
+                    cmd: cmd.into(),
+                    ok: true,
+                    data: serde_json::to_value(r).unwrap_or(json!({})),
+                }),
+                Err(e) => self.shared.push_event(Event::CmdResult {
+                    cmd: cmd.into(),
+                    ok: false,
+                    data: json!({ "reply": e }),
+                }),
+            },
+            "doubao_tts_qr_poll" => {
+                let token = args
+                    .get("token")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match doubao_tts::qr_poll(&self.files_dir, token) {
+                    Ok(r) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: serde_json::to_value(r).unwrap_or(json!({})),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": e }),
+                    }),
                 }
             }
             _ => {}
@@ -2742,7 +3180,7 @@ impl Engine {
         self.shared.tts_available()
     }
 
-    pub fn tts_pcm_read(&self, out: &mut [u8]) -> usize {
+    pub fn tts_pcm_read(&self, out: &mut [u8]) -> isize {
         self.shared.tts_read(out)
     }
 
@@ -3269,8 +3707,45 @@ impl Engine {
                     Err(e) => json!({ "ok": false, "msg": e }).to_string(),
                 }
             }
-            "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "music_search"
-            | "music_resolve" | "music_play_query" | "music_source_test"
+            "doubao_tts_status" => {
+                let st = doubao_tts::status_summary(&self.files_dir);
+                json!({
+                    "ok": true,
+                    "loggedIn": st.logged_in,
+                    "accountHint": st.account_hint,
+                    "updatedAtMs": st.updated_at_ms
+                })
+                .to_string()
+            }
+            "doubao_tts_voices" => {
+                let vs = doubao_tts::list_voices();
+                json!({
+                    "ok": true,
+                    "defaultVoice": doubao_tts::DEFAULT_VOICE,
+                    "voices": vs
+                })
+                .to_string()
+            }
+            "doubao_tts_set_cookie" => {
+                let raw = v.get("cookie").and_then(|x| x.as_str()).unwrap_or("");
+                match doubao_tts::set_cookie_raw(&self.files_dir, raw) {
+                    Ok(st) => json!({
+                        "ok": true,
+                        "loggedIn": st.logged_in,
+                        "accountHint": st.account_hint,
+                        "updatedAtMs": st.updated_at_ms
+                    })
+                    .to_string(),
+                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+                }
+            }
+            "doubao_tts_logout" => match doubao_tts::clear_creds(&self.files_dir) {
+                Ok(()) => json!({ "ok": true, "loggedIn": false }).to_string(),
+                Err(e) => json!({ "ok": false, "msg": e }).to_string(),
+            },
+            "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "test_asr"
+            | "list_llm_models" | "doubao_tts_qr_start" | "doubao_tts_qr_poll"
+            | "music_search" | "music_resolve" | "music_play_query" | "music_source_test"
             | "music_playlist_search" | "music_playlist_play" | "book_test"
             | "book_list" | "book_play" => {
                 let _ = self.tx.send(Job::Cmd(cmd.clone(), v.clone()));
@@ -3292,6 +3767,193 @@ impl Drop for Engine {
             let _ = h.join();
         }
     }
+}
+
+// ───────────────────────── 流式分句器与有序 TTS 工作线程 ─────────────────────────
+
+/// 清洗 Markdown 符号与纯标点，避免 TTS 读出乱码字符。
+pub(crate) fn clean_for_tts(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        let body = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .trim_start_matches("• ")
+            .trim_start();
+        for ch in body.chars() {
+            if matches!(ch, '*' | '`' | '~' | '_') {
+                continue;
+            }
+            out.push(ch);
+        }
+        if !body.is_empty() {
+            out.push(' ');
+        }
+    }
+    let cleaned = out.trim().to_string();
+    let has_readable = cleaned.chars().any(|c| {
+        c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+    });
+    if has_readable {
+        cleaned
+    } else {
+        String::new()
+    }
+}
+
+/// 中文流式分句器：首句在 >= 12 字遇逗号即可提前切出以压低首音延迟，后续按强标点或 60 字阈值切分。
+pub(crate) struct SentenceSplitter {
+    buf: String,
+    first_emitted: bool,
+}
+
+impl SentenceSplitter {
+    pub fn new() -> Self {
+        Self {
+            buf: String::new(),
+            first_emitted: false,
+        }
+    }
+
+    pub fn push(&mut self, delta: &str) -> Vec<String> {
+        let mut emitted = Vec::new();
+        for ch in delta.chars() {
+            self.buf.push(ch);
+            let strong = matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '\n');
+            let soft = matches!(ch, '，' | ',' | '、' | '：' | ':');
+            let count = self.buf.chars().count();
+
+            let should_cut = if strong {
+                true
+            } else if !self.first_emitted && soft && count >= 12 {
+                true
+            } else {
+                count >= 60 && (soft || count >= 72)
+            };
+
+            if should_cut {
+                let piece = std::mem::take(&mut self.buf);
+                let cleaned = clean_for_tts(&piece);
+                if !cleaned.is_empty() {
+                    self.first_emitted = true;
+                    emitted.push(cleaned);
+                }
+            }
+        }
+        emitted
+    }
+
+    pub fn finish(&mut self) -> Option<String> {
+        let piece = std::mem::take(&mut self.buf);
+        let cleaned = clean_for_tts(&piece);
+        if cleaned.is_empty() {
+            None
+        } else {
+            self.first_emitted = true;
+            Some(cleaned)
+        }
+    }
+}
+
+/// 有序流式 TTS 工作线程：逐句合成并推入 `Shared::tts_pcm`，首句到达即发 `SpeakStart`，
+/// 全部完成后置 `tts_finish_stream()` 与 `Event::SpeakStreamEnd`。
+/// 返回 `(是否已通过流式 TTS 开始播报, 首句失败时的错误原因)`。
+fn run_sentence_tts_worker(
+    rx: Receiver<String>,
+    shared: Arc<Shared>,
+    audio: Arc<Mutex<AudioPath>>,
+    cfg: Config,
+    files_dir: PathBuf,
+) -> (bool, Option<String>) {
+    let mut started = false;
+    let mut base_rate: u32 = 24_000;
+    let mut first_err: Option<String> = None;
+
+    for sentence in rx {
+        if shared.interrupt.load(Ordering::SeqCst) {
+            break;
+        }
+        let s = sentence.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let synth = if cfg.tts.engine == "doubao" {
+            doubao_tts::synthesize(
+                &files_dir,
+                &cfg.tts.doubao_voice,
+                cfg.tts.doubao_speed,
+                s,
+                Some(&shared.interrupt),
+            )
+        } else {
+            tts::synthesize(
+                &tts::TtsConfig {
+                    endpoint: cfg.tts.endpoint.clone(),
+                    api_key: cfg.tts.api_key.clone(),
+                    model: cfg.tts.model.clone(),
+                    voice: cfg.tts.voice.clone(),
+                    speed: cfg.tts.speed,
+                    timeout_ms: 45_000,
+                },
+                s,
+            )
+        };
+
+        if shared.interrupt.load(Ordering::SeqCst) {
+            break;
+        }
+
+        match synth {
+            Ok(out) if !out.pcm.is_empty() => {
+                if !started {
+                    base_rate = out.sample_rate.max(8_000);
+                    shared.tts_begin_stream(base_rate);
+                    shared.tts_push(&out.pcm, base_rate);
+                    shared.push_event(Event::SpeakStart {
+                        engine: "cloud".into(),
+                        sample_rate: base_rate,
+                        text: String::new(),
+                        rate: 0.0,
+                    });
+                    {
+                        let mut a = audio.lock().unwrap();
+                        a.set_state_state_only(State::Speaking);
+                        a.on_playback_start();
+                    }
+                    shared.playing.store(true, Ordering::SeqCst);
+                    shared.push_event(Event::State {
+                        state: State::Speaking.as_str().to_string(),
+                        since_ms: now_ms(),
+                    });
+                    started = true;
+                } else if out.sample_rate == base_rate {
+                    shared.tts_push(&out.pcm, base_rate);
+                } else {
+                    let f = resample::to_f32(&out.pcm);
+                    let r = resample::resample_linear(&f, out.sample_rate, base_rate);
+                    let aligned = resample::to_i16(&r);
+                    shared.tts_push(&aligned, base_rate);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if !started {
+                    first_err = Some(e);
+                    break;
+                } else {
+                    shared.push_event(Event::error("tts", format!("后续分句合成失败：{}", e)));
+                }
+            }
+        }
+    }
+
+    if started {
+        shared.tts_finish_stream();
+        shared.push_event(Event::SpeakStreamEnd);
+    }
+    (started, first_err)
 }
 
 #[cfg(test)]
@@ -3879,5 +4541,43 @@ mod barge_tests {
         let end_idx = types.iter().position(|t| t == "speak_end").expect("missing speak_end");
         let barge_idx = types.iter().position(|t| t == "barge_in").expect("missing barge_in");
         assert!(end_idx < barge_idx, "speak_end 应先于 barge_in 发出: {:?}", types);
+    }
+
+    #[test]
+    fn sentence_splitter_cuts_first_clause_and_strips_markdown() {
+        let mut sp = SentenceSplitter::new();
+        let s1 = sp.push("今天北京天气非常不错，");
+        assert_eq!(s1.len(), 0);
+        let s2 = sp.push("适合出去散步，");
+        assert_eq!(s2.len(), 1);
+        assert!(s2[0].contains("今天北京天气非常不错"));
+
+        let s3 = sp.push("**重点提示**：记得带水！\n");
+        assert!(s3.iter().any(|x| x.contains("重点提示") && !x.contains('*')));
+
+        let s4 = sp.push("   ***   ");
+        assert!(s4.is_empty());
+        assert_eq!(sp.finish(), None);
+    }
+
+    #[test]
+    fn shared_tts_eos_returns_zero_while_streaming_and_neg_one_after_finish() {
+        let shared = Shared::new();
+        let mut buf = [0u8; 64];
+        // 初始 tts_eos = true，空队列返回 -1
+        assert_eq!(shared.tts_read(&mut buf), -1);
+
+        // 开始流式推流：空队列返回 0（等待下一句）
+        shared.tts_begin_stream(24_000);
+        assert_eq!(shared.tts_read(&mut buf), 0);
+
+        // 推入 2 个采样点 → 读出 4 字节，读完后仍返回 0
+        shared.tts_push(&[100, -100], 24_000);
+        assert_eq!(shared.tts_read(&mut buf), 4);
+        assert_eq!(shared.tts_read(&mut buf), 0);
+
+        // 标记结束 → 返回 -1
+        shared.tts_finish_stream();
+        assert_eq!(shared.tts_read(&mut buf), -1);
     }
 }

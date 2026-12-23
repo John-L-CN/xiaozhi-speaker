@@ -92,6 +92,20 @@
 
 未配置 `provider` 时缺省 `openai`，行为与旧版一致。
 
+### 直连模式大模型与视觉（`llm`）与语音合成（`tts`）
+
+直连模式（`xiaozhi.enabled = false`）下，`asr` 默认使用 `doubao`，`tts` 默认使用 `doubao`（逆向豆包 TTS，详见 `docs/DOUBAO_TTS.md`），`llm` 支持任意 OpenAI 兼容 API（含 Function Calling 与多模态拍照）：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `llm.provider` | `"tokenrhythm"` | UI 预设标识：`tokenrhythm`（基元律动 `https://tokenrhythm.studio/v1`）/ `deepseek` / `qwen` / `siliconflow` / `ark` / `openai` / `custom` |
+| `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置，任一项留空时自动复用主 `llm` 对应字段；在 `xiaozhi.allowPhoto = true` 时供直连拍照使用 |
+| `tts.engine` | `"system"`（切入直连默认 `"doubao"`） | `"doubao"`（逆向豆包 TTS）/ `"cloud"`（自定义 OpenAI `/audio/speech`）/ `"system"`（Android 系统 TTS）；云端或豆包异常时自动回退系统 TTS |
+| `tts.doubaoVoice` | `"zh_female_wenroutaozi_uranus_bigtts"` | 豆包 TTS 音色 StyleID |
+| `tts.doubaoSpeed` | `1.0` | 豆包 TTS 语速（0.5 ~ 2.0） |
+
+> 豆包 TTS 登录 Cookie 单独存储在 `{files_dir}/doubao_tts_credentials.json`（Unix `0600` 权限），不写入 `config_json`，日志/配置导出自动脱敏。
+
 ### 唤醒灵敏度档位（`wake.level`）
 
 用户侧只有一个唤醒灵敏度旋钮：三档单选。一个档位同时决定灵敏度、端侧 KWS 门限与 DTW 兜底阈值，

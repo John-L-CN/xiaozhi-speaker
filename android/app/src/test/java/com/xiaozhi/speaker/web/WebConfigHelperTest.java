@@ -234,4 +234,42 @@ public class WebConfigHelperTest {
                 .put("asr", new JSONObject().put("doubaoOrganize", false)), new JSONObject());
         assertEquals(false, org.getJSONObject("asr").getBoolean("doubaoOrganize"));
     }
+
+    @Test
+    public void sanitizesDirectModeLlmTtsAndMasksCookieSecrets() throws Exception {
+        JSONObject patch = new JSONObject()
+                .put("llm", new JSONObject()
+                        .put("provider", " TokenRhythm ")
+                        .put("visionEndpoint", " https://v.example.com/v1 ")
+                        .put("visionApiKey", " sk-vis ")
+                        .put("visionModel", " gpt-4o "))
+                .put("tts", new JSONObject()
+                        .put("engine", " DouBao ")
+                        .put("doubaoVoice", "  ")
+                        .put("doubaoSpeed", 3.5));
+        JSONObject clean = WebConfigHelper.sanitizePatch(patch, new JSONObject());
+        assertEquals("tokenrhythm", clean.getJSONObject("llm").getString("provider"));
+        assertEquals("https://v.example.com/v1", clean.getJSONObject("llm").getString("visionEndpoint"));
+        assertEquals("sk-vis", clean.getJSONObject("llm").getString("visionApiKey"));
+        assertEquals("gpt-4o", clean.getJSONObject("llm").getString("visionModel"));
+        assertEquals("doubao", clean.getJSONObject("tts").getString("engine"));
+        assertEquals("zh_female_wenroutaozi_uranus_bigtts", clean.getJSONObject("tts").getString("doubaoVoice"));
+        assertEquals(2.0, clean.getJSONObject("tts").getDouble("doubaoSpeed"), 0.001);
+
+        JSONObject badProv = WebConfigHelper.sanitizePatch(new JSONObject()
+                .put("llm", new JSONObject().put("provider", "unknown_x")), new JSONObject());
+        assertEquals("custom", badProv.getJSONObject("llm").getString("provider"));
+
+        JSONObject secretCfg = new JSONObject()
+                .put("llm", new JSONObject().put("visionApiKey", "sk-v"))
+                .put("extra", new JSONObject()
+                        .put("cookie", "sessionid=abc")
+                        .put("sessionid", "xyz")
+                        .put("sid_tt", "sid123"));
+        JSONObject masked = WebConfigHelper.maskSecretsForExport(secretCfg);
+        assertEquals(HIDDEN, masked.getJSONObject("llm").getString("visionApiKey"));
+        assertEquals(HIDDEN, masked.getJSONObject("extra").getString("cookie"));
+        assertEquals(HIDDEN, masked.getJSONObject("extra").getString("sessionid"));
+        assertEquals(HIDDEN, masked.getJSONObject("extra").getString("sid_tt"));
+    }
 }

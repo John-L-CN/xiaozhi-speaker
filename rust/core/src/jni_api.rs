@@ -335,13 +335,17 @@ pub extern "system" fn Java_com_xiaozhi_speaker_core_CoreBridge_nativeTtsPcmRead
         return 0;
     }
     let mut tmp = vec![0u8; cap];
-    let n = guard(0, || with_engine(|e| e.tts_pcm_read(&mut tmp)).unwrap_or(0));
+    let n = guard(-1, || with_engine(|e| e.tts_pcm_read(&mut tmp)).unwrap_or(-1));
+    if n < 0 {
+        return -1;
+    }
     if n == 0 {
         return 0;
     }
-    let signed: Vec<i8> = tmp[..n].iter().map(|b| *b as i8).collect();
+    let count = (n as usize).min(cap);
+    let signed: Vec<i8> = tmp[..count].iter().map(|b| *b as i8).collect();
     let _ = env.set_byte_array_region(&dst, 0, &signed);
-    n as jint
+    count as jint
 }
 
 #[no_mangle]

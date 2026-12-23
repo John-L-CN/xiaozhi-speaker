@@ -161,13 +161,15 @@ public class SettingsActivity extends Activity {
         });
         col.addView(micRow);
 
-        // 小智 AI 连接状态
+        // AI 对话服务连接状态（兼容小智 AI 与直连模式）
         cloudValue = statusValue("", Theme.TEXT_DIM);
-        View cloudRow = statusRow(IconDraw.WAVE, "小智 AI", cloudValue);
+        View cloudRow = statusRow(IconDraw.WAVE, "AI 对话服务", cloudValue);
         Ui.clickable(cloudRow, new Runnable() {
             @Override
             public void run() {
-                startActivity(new Intent(SettingsActivity.this, XiaozhiSettingsActivity.class));
+                boolean xzOn = Prefs.getBool(SettingsActivity.this, "xiaozhi.enabled", true);
+                startActivity(new Intent(SettingsActivity.this,
+                        xzOn ? XiaozhiSettingsActivity.class : DirectAiSettingsActivity.class));
             }
         });
         col.addView(cloudRow);
@@ -262,31 +264,39 @@ public class SettingsActivity extends Activity {
         micValue.setText(mic ? "已授予" : "未授予 · 点此授权");
         micValue.setTextColor(mic ? Theme.GREEN : Theme.ORANGE);
 
-        // 小智：已连接 / 等待激活 / 未连接（直接问核心，别再从旧的端点字段推断）
+        // AI 服务状态：兼容小智模式与直连模式
         boolean xzEnabled = Prefs.getBool(this, "xiaozhi.enabled", true);
-        String xzText = "未启用 · 点此开启";
-        int xzColor = Theme.ORANGE;
-        boolean xzOn = false;
-        try {
-            org.json.JSONObject st = new org.json.JSONObject(CoreBridge.get().xzStatus());
-            boolean conn = st.optBoolean("connected", false);
-            String act = st.optString("activation", "");
-            if (!xzEnabled) {
-                xzText = "未启用 · 点此开启";
-            } else if (conn) {
-                xzText = "已连接";
-                xzColor = Theme.GREEN;
-                xzOn = true;
-            } else if (act != null && act.length() > 0) {
-                xzText = "等待激活 " + act;
-            } else {
-                xzText = "未连接 · 点此连接";
+        if (!xzEnabled) {
+            String asrProv = Prefs.getString(this, "asr.provider", "doubao");
+            String llmEp = Prefs.getString(this, "llm.endpoint", "").trim();
+            String llmModel = Prefs.getString(this, "llm.model", "").trim();
+            String ttsEng = Prefs.getString(this, "tts.engine", "doubao");
+            String asrLabel = "doubao".equalsIgnoreCase(asrProv) ? "豆包 ASR" : "自定义 ASR";
+            String llmLabel = llmEp.isEmpty() ? "未配 LLM" : (llmModel.isEmpty() ? "已配 LLM" : llmModel);
+            String ttsLabel = "doubao".equalsIgnoreCase(ttsEng) ? "豆包 TTS"
+                    : ("cloud".equalsIgnoreCase(ttsEng) ? "自定义 TTS" : "系统 TTS");
+            cloudValue.setText("直连 · " + asrLabel + " / " + llmLabel + " / " + ttsLabel);
+            cloudValue.setTextColor(llmEp.isEmpty() ? Theme.ORANGE : Theme.GREEN);
+        } else {
+            String xzText = "未启用 · 点此开启";
+            int xzColor = Theme.ORANGE;
+            try {
+                org.json.JSONObject st = new org.json.JSONObject(CoreBridge.get().xzStatus());
+                boolean conn = st.optBoolean("connected", false);
+                String act = st.optString("activation", "");
+                if (conn) {
+                    xzText = "小智 AI · 已连接";
+                    xzColor = Theme.GREEN;
+                } else if (act != null && act.length() > 0) {
+                    xzText = "小智 AI · 等待激活 " + act;
+                } else {
+                    xzText = "小智 AI · 未连接";
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
+            cloudValue.setText(xzText);
+            cloudValue.setTextColor(xzColor);
         }
-        cloudValue.setText(xzText);
-        cloudValue.setTextColor(xzColor);
-        boolean _unused = xzOn;
 
         SharedPreferences sp = getSharedPreferences(SP, MODE_PRIVATE);
         String err = sp.getString(KEY_LAST_ERROR, "");
@@ -371,6 +381,8 @@ public class SettingsActivity extends Activity {
                 MusicSettingsActivity.class);
         link(voice, IconDraw.WAVE, "小智 AI", "云端对话与播报、激活码与设备标识",
                 XiaozhiSettingsActivity.class);
+        link(voice, IconDraw.WAVE, "直连 AI 模式", "豆包 ASR + 自定义 LLM / TokenRhythm + 豆包 TTS 与扫码登录",
+                DirectAiSettingsActivity.class);
 
         SettingsSection look = page.section("画面");
         link(look, IconDraw.TEXT, "外观与显示",

@@ -217,10 +217,9 @@ public final class TtsPlayer {
                 }
                 if (n == 0) {
                     idle++;
-                    // Rust 是「整段合成完才发 speak_start」，所以环形缓冲被拉空后不会再来数据；
-                    // 拉到过数据后空转 300ms 即视为播完（write 是阻塞的，真正在放时不会空转）。
-                    // 没拉到过任何数据时给 5s 宽限，避免合成慢导致的误收口。
-                    if ((got && idle > 15) || (!got && idle > 250)) {
+                    // Rust 侧支持按句流式推流：n == 0 表示下一句正在合成中，等待期间不提前掐断；
+                    // 仅当 Rust 置位 tts_eos 后返回 n < 0 才正常收口。这里保留 15s 兜底超时防死锁。
+                    if (idle > 750) {
                         break;
                     }
                     try {
