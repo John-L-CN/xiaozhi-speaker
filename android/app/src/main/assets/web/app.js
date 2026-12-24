@@ -1359,10 +1359,36 @@
           .catch((e) => toast(e.message));
       });
     }
+    (function initDbCaptureHelp() {
+      const cmdEl = $("#db-capture-cmd");
+      const cmd = "powershell -ExecutionPolicy Bypass -File .\\capture-doubao-cookie.ps1 -Device " + location.origin;
+      if (cmdEl) cmdEl.textContent = cmd;
+      const copyBtn = $("#btn-db-capture-copy");
+      if (copyBtn) {
+        copyBtn.addEventListener("click", () => {
+          const done = () => toast("命令已复制，到下载目录执行即可");
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(cmd).then(done).catch(() => fallbackCopy(cmd, done));
+          } else {
+            fallbackCopy(cmd, done);
+          }
+        });
+      }
+      function fallbackCopy(text, done) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); done(); } catch (_) { toast("请手动选中命令复制"); }
+        document.body.removeChild(ta);
+      }
+    })();
     if ($("#btn-db-cookie-save")) {
       $("#btn-db-cookie-save").addEventListener("click", () => {
         const raw = ($("#db-cookie-input") || {}).value || "";
-        if (!raw.trim()) return toast("请粘贴豆包 Cookie");
+        if (!raw.trim()) return toast("请粘贴豆包 Cookie 或浏览器 Copy as cURL 文本");
         api("/api/doubao/tts/cookie", { method: "POST", json: { cookie: raw.trim() } })
           .then((r) => {
             $("#db-cookie-input").value = "";

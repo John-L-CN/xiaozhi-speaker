@@ -15,6 +15,7 @@ import android.os.Looper;
 import com.tangbao.speaker.core.CoreBridge;
 import com.tangbao.speaker.data.Alarm;
 import com.tangbao.speaker.data.AlarmStore;
+import com.tangbao.speaker.data.DoubaoCookieParser;
 import com.tangbao.speaker.data.PhotoStore;
 import com.tangbao.speaker.data.Prefs;
 import com.tangbao.speaker.service.AsrModelManager;
@@ -242,9 +243,9 @@ public final class WebApiHandler implements HttpServer.Handler {
             }
             if ("/api/doubao/tts/cookie".equals(path) && isPost(req)) {
                 JSONObject b = bodyJson(req);
-                String cookie = b.optString("cookie", "").trim();
+                String cookie = DoubaoCookieParser.extractCookie(b.optString("cookie", ""));
                 if (cookie.isEmpty()) {
-                    return error(400, "Cookie 不能为空");
+                    return error(400, "未识别到豆包 Cookie：可粘贴 Cookie 请求头，或浏览器「Copy as cURL」整段文本");
                 }
                 ensureCoreNonMic();
                 JSONObject cmd = new JSONObject().put("cmd", "doubao_tts_set_cookie").put("cookie", cookie);
@@ -465,6 +466,10 @@ public final class WebApiHandler implements HttpServer.Handler {
         } else if ("/favicon.svg".equals(p)) {
             assetName = "web/favicon.svg";
             contentType = "image/svg+xml";
+        } else if ("/capture-doubao-cookie.ps1".equals(p)) {
+            // 电脑端一键抓取豆包 Cookie 的 PowerShell 脚本（在 Web 后台「电脑浏览器抓取」里下载）
+            assetName = "web/capture-doubao-cookie.ps1";
+            contentType = "text/plain; charset=utf-8";
         } else {
             return error(404, "资源不存在");
         }
@@ -475,8 +480,12 @@ public final class WebApiHandler implements HttpServer.Handler {
         if ("HEAD".equals(req.method)) {
             return HttpServer.Response.bytes(200, contentType, new byte[0]);
         }
-        return HttpServer.Response.bytes(200, contentType, data)
+        HttpServer.Response resp = HttpServer.Response.bytes(200, contentType, data)
                 .header("Cache-Control", "no-cache");
+        if ("/capture-doubao-cookie.ps1".equals(p)) {
+            resp.header("Content-Disposition", "attachment; filename=\"capture-doubao-cookie.ps1\"");
+        }
+        return resp;
     }
 
     // ---------------------------------------------------------------- 鉴权

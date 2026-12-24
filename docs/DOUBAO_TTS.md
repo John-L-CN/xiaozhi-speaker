@@ -86,6 +86,28 @@
   豆包网页 LLM 与豆包 TTS 共用这份 Cookie。
 - 提取成功后清理 WebView 的 Cookie / localStorage，方便下次换账号。
 
+### 1.5 老设备 WebView 过旧与电脑浏览器抓取 Cookie
+
+- 现象：Android 7 等老设备的系统 WebView 版本很旧（实测某机为 `55.0.2883.91`，Chromium 55），
+  打开 `www.doubao.com/login` 只能渲染出 HTML/CSS 骨架，页面脚本因不支持的现代 JS 语法解析失败 →
+  登录页空白、刷不出内容（同机 Chrome 78 可正常渲染官方页面）。此类设备仅升级系统 WebView 能根治：
+  安装 Chromium ≥ 80 的「Android System WebView」（Android 7 最高可装 119.x）即可。
+- App 内会读取 WebView UA 的 `Chrome/<major>`：主版本 < 80 时在内置登录页顶部追加过旧提示，
+  并在页面加载失败时显示错误说明（`util/WebViewSupport.java`）。
+- 不依赖设备 WebView 的替代路径 —— **电脑浏览器抓取 Cookie**（Web 后台）：
+  - Web 后台「第 2 步 · 豆包账号登录」新增「电脑浏览器抓取 Cookie」说明：
+    1. 电脑浏览器打开 `https://www.doubao.com/login` 登录；
+    2. 一键脚本：下载 `/capture-doubao-cookie.ps1`（APK 资产 `web/capture-doubao-cookie.ps1`），
+       执行 `powershell -ExecutionPolicy Bypass -File .\capture-doubao-cookie.ps1 -Device http://<设备IP>:8080`。
+       脚本用独立临时用户目录拉起 Chrome/Edge（`--remote-debugging-port`），登录后经 CDP
+       `Network.getAllCookies` 读取含 HttpOnly 的 `.doubao.com` Cookie，校验到登录态键后
+       `POST /api/doubao/tts/cookie` 写入设备（带 Web 密码时脚本会提示输入，作为 `X-Admin-Pin` 发送）。
+    3. 手工：DevTools → Network → 任意 `www.doubao.com` 请求右键 Copy → Copy as cURL，
+       整段粘贴到 Web 后台输入框或 App「粘贴 Cookie」即可（后端自动提取 `cookie:` 头）。
+  - 后端 `data/DoubaoCookieParser.java` 支持：纯 Cookie、`Cookie:` 请求头、Chrome/Edge
+    `Copy as cURL`（bash 的 `\` 续行与 cmd 的 `^` 续行）、`curl -b/--cookie` 与 Copy as fetch；
+    输入显然是命令却找不到 Cookie 时返回空串并提示，不会把整段命令当 Cookie。
+
 ## 2. 手动 Cookie 导入与凭据管理
 
 - **存储路径**：`{files_dir}/doubao_credentials.json`（Unix 权限 `0600`）。
