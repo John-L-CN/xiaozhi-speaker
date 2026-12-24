@@ -205,9 +205,13 @@ public class DirectAiSettingsActivity extends Activity {
         Theme.applySystemBars(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         page = new SettingsPage(this, "AI 对话服务");
+        // 不让第一个输入框抢焦点并把顶部的官网入口滚出屏幕。
+        page.setFocusableInTouchMode(true);
+        page.requestFocus();
         setContentView(page);
 
         ensureDefaultEndpoint();
+        buildOfficialSites();
         buildLlmSection();
         buildTtsSection();
         buildCommonFeaturesSection();
@@ -354,6 +358,15 @@ public class DirectAiSettingsActivity extends Activity {
     }
 
     // ---------------------------------------------------------------- 第 1 步：AI 大模型
+
+    private void buildOfficialSites() {
+        SettingsSection sites = page.section("官网独立登录 · 仅在浏览器生效");
+        for (OfficialSite site : OfficialSite.values()) {
+            SettingsRow row = sites.row(IconDraw.INFO, site.title,
+                    "使用浏览器登录，关闭网页返回糖包。不会绑定音箱。", true);
+            Ui.clickable(row, () -> site.open(this));
+        }
+    }
 
     private void buildLlmSection() {
         SettingsSection sec = page.section("第 1 步 · 选择 AI 大模型（回答你的问题）");
