@@ -20,10 +20,10 @@ LLM 默认使用 **逆向豆包网页版**（与豆包 TTS 共用登录 Cookie�
 | provider | 说明 | 凭证 |
 |---|---|---|
 | `doubao_web`（默认） | 逆向 `www.doubao.com` 网页对话 | 与豆包 TTS 共用 `{files_dir}/doubao_credentials.json` 里的 Cookie |
-| `deepseek_web`（第二排序） | 逆向 `chat.deepseek.com` 网页对话，走 PoW + SSE | App「DeepSeek 网页版一键登录」自动写入；或 `llm.apiKey` 保存 `localStorage.userToken` 的 `.value` / 整段 JSON |
+| `deepseek_web`（第二排序） | 逆向 `chat.deepseek.com` 网页对话，走 PoW + SSE | 「糖包 Cookie 助手」抓取推送，或 App「粘贴 DeepSeek Token」写入；`llm.apiKey` 保存 `localStorage.userToken` 的 `.value` / 整段 JSON |
 | `deepseek` / `qwen` / `siliconflow` / `ark` / `tokenrhythm` / `openai` / `custom` | 原有 OpenAI 兼容 API 通道 | `llm.apiKey` |
 
-设置页的「第 2 步」点「豆包网页登录」完成一次官方登录（支持手机号验证码 / 扫码 / 抖音授权，遇到二次认证也在页面内完成）即可，默认的豆包网页 LLM 与豆包语音即刻同时可用。
+音箱本体只保留粘贴 Cookie / Token（以及局域网接收 Cookie 助手推送），不再内置登录浏览器。手机安装配套的「糖包 Cookie 助手」App 后，可在现代手机的系统 WebView 里完成官方登录并自动局域网推送给音箱（详见 [`COOKIE_HELPER.md`](COOKIE_HELPER.md)），让豆包网页 LLM 与豆包语音同时使用同一份 Cookie。
 
 ## 2. 豆包网页 LLM
 
@@ -67,7 +67,7 @@ LLM 默认使用 **逆向豆包网页版**（与豆包 TTS 共用登录 Cookie�
 
 ### 3.1 凭证
 
-**推荐（App 一键登录）**：设置 → AI 对话服务 → 第 1 步点「DeepSeek 网页版一键登录」，在内置官方登录页用手机号验证码 / 密码 / 扫码登录，完成后自动读取 `localStorage.userToken` 写入 `llm.apiKey` 并切到 `deepseek_web`（实现：`android/.../ui/settings/DeepSeekLoginActivity.java`）。不自行实现 DeepSeek 短信/验证码接口，直接复用官方页面，降低普通用户门槛。
+**推荐（手机 Cookie 助手推送）**：在现代手机安装「糖包 Cookie 助手」App → 点「WebView 登录抓 Token」在系统 WebView 官方页登录 → 自动读取 `localStorage.userToken` 并通过局域网推送到音箱（`POST /api/deepseek/token`，默认写入 `llm.apiKey` 并切到 `deepseek_web`）。音箱本机也可点设置 → AI 对话服务 →「粘贴 DeepSeek Token」手动填入。不自行实现 DeepSeek 短信/验证码接口，直接复用官方页面。
 
 **手动（Web 后台 / 备用）**：登录 `https://chat.deepseek.com`，在浏览器控制台执行：
 

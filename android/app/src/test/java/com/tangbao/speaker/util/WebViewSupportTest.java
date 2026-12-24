@@ -23,15 +23,6 @@ public class WebViewSupportTest {
     }
 
     @Test
-    public void fullRequiresLollipopAndPrimaryArm32() {
-        assertFalse(WebViewSupport.supportsFull(19, "armeabi-v7a"));
-        assertTrue(WebViewSupport.supportsFull(21, "armeabi-v7a"));
-        assertFalse(WebViewSupport.supportsFull(24, "arm64-v8a"));
-        assertFalse(WebViewSupport.supportsFull(30, null));
-        assertFalse(WebViewSupport.supportsFull(24, "x86"));
-    }
-
-    @Test
     public void warnsOnlyOnOldWebView() {
         String oldTip = WebViewSupport.oldWebViewTip(55);
         assertTrue(oldTip.contains("Chromium 55"));

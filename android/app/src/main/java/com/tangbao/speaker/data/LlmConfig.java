@@ -97,6 +97,49 @@ public final class LlmConfig {
         return false;
     }
 
+    /**
+     * 规范化 DeepSeek Token 输入：兼容 evaluateJavascript 返回值、localStorage.userToken 的
+     * JSON（含 {@code {"value":"..."}} 包装）以及 {@code Bearer } 前缀；无效返回空串。
+     */
+    public static String parseTokenInput(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String s = raw.trim();
+        if (s.isEmpty() || "null".equalsIgnoreCase(s) || "\"\"".equals(s)) {
+            return "";
+        }
+        for (int i = 0; i < 3; i++) {
+            if (s.startsWith("\"")) {
+                try {
+                    Object v = new org.json.JSONTokener(s).nextValue();
+                    if (v instanceof String) {
+                        s = ((String) v).trim();
+                        continue;
+                    }
+                } catch (Throwable ignored) {
+                }
+                break;
+            }
+            if (s.startsWith("{")) {
+                try {
+                    String v = new JSONObject(s).optString("value", "").trim();
+                    if (!v.isEmpty()) {
+                        s = v;
+                        continue;
+                    }
+                } catch (Throwable ignored) {
+                }
+                break;
+            }
+            break;
+        }
+        if (s.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            s = s.substring(7).trim();
+        }
+        return s.isEmpty() || "null".equalsIgnoreCase(s) || s.length() > 8192 ? "" : s;
+    }
+
     private static String readUtf8(File f) throws Exception {
         StringBuilder sb = new StringBuilder();
         try (BufferedReader r = new BufferedReader(

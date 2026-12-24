@@ -1,6 +1,6 @@
 # 第三方开源组件与许可声明
 
-糖包音箱（Tangbao Speaker）在运行或构建时使用下列第三方开源组件与模型。各组件版权归原项目作者所有，并按其自身许可证发布；本项目不改变、不取代其许可证。
+糖包音箱（Tangbao Speaker，含配套「糖包 Cookie 助手」`android/cookie-helper`）在运行或构建时使用下列第三方开源组件与模型。各组件版权归原项目作者所有，并按其自身许可证发布；本项目不改变、不取代其许可证。「糖包 Cookie 助手」与音箱本体的苹果风 UI 组件（`ui/kit`）均直接复用本仓库自有 MIT 代码，零第三方运行库、不打包任何第三方浏览器内核；凭据抓取仅使用 Android 系统自带 `WebView`。
 
 | 组件 | 来源 | 本项目用途 | 许可证 | 版权/署名 |
 |---|---|---|---|---|
@@ -10,7 +10,6 @@
 | QuickJS 引擎 | <https://github.com/bellard/quickjs> | 由 QuickJS Wrapper 内置的 JavaScript 引擎 | MIT | © Fabrice Bellard、Charlie Gordon 及 QuickJS 贡献者 |
 | pinyin4j | <https://github.com/belerweb/pinyin4j>（Maven `com.belerweb:pinyin4j:2.5.1`） | 中文自定义唤醒词转带调拼音音素 | GPL-2.0 | © pinyin4j contributors |
 | holiday-cn | <https://github.com/NateScarlet/holiday-cn> | 中国法定节假日与调休 JSON 数据，用于闹钟规则 | CC0-1.0 | © NateScarlet |
-| GeckoView | <https://github.com/mozilla/geckoview>（Maven `org.mozilla.geckoview:geckoview-armeabi-v7a:119.0.20231108221453`，含 `geckoview-exoplayer2`、`omni.ja`、`libxul.so`） | 老设备（armeabi-v7a 且系统 WebView 过旧）登录页内置浏览器内核（`ui/settings/GeckoLoginPage.java`、`assets/geckologin/` 内置扩展） | MPL-2.0 | © Mozilla Foundation 及 GeckoView 贡献者 |
 
 ## 核实说明
 

@@ -70,49 +70,25 @@
     - 与全局 `ttwid` 合并去重，生成规范的 `k1=v1; k2=v2` 字符串并落盘至 `{files_dir}/doubao_credentials.json`。
   - `"expired"` → 若响应同时附带新的 `data.qrcode` 与 `data.token`，原地续期并返回 `refreshed`（附新二维码与过期时间）；否则返回 `expired`。
 - **风控与特殊错误码**：
-  - `data.error_code == 2046`（`account_flow=verify`，提示“为保证账号安全，暂不支持此操作”）：触发豆包网页二次验证风控，纯 HTTP 轮询无法绕过，提示用户改用设置页「豆包网页登录」（内置官方页面，见下方 1.4）完成二次认证，或手动粘贴 Cookie。
+  - `data.error_code == 2046`（`account_flow=verify`，提示“为保证账号安全，暂不支持此操作”）：触发豆包网页二次验证风控，纯 HTTP 轮询无法绕过，提示用户改用「糖包 Cookie 助手」手机官方网页登录（支持二次认证后自动推送）或手动粘贴 Cookie。
   - 二维码超过 `expire_time` 后保留 150 秒宽限期（手机确认可能晚于 60 秒显示倒计时），宽限期内若返回业务错误再按 `expired` 处理。
 
 ---
 
-### 1.4 内置官方网页登录（推荐，支持二次认证）
+### 1.4 配套手机「糖包 Cookie 助手」抓取与推送（推荐，支持二次认证）
 
-- 实现：`android/app/src/main/java/com/tangbao/speaker/ui/settings/DoubaoLoginActivity.java`
-- 操作路径：设置 → AI 对话服务 → 第 2 步「豆包网页登录」。
-- 内置 WebView 加载官方 `https://www.doubao.com/login`，用户用手机号验证码 / 扫码 / 抖音授权登录；
-  遇到 2046 的二次认证也在官方页面内完成，不自行逆向短信或风控接口。
-- 登录成功后从 `CookieManager` 汇总 `www.doubao.com` / `doubao.com` 下的 Cookie，调用
-  `doubao_tts_set_cookie` 写入 `{files_dir}/doubao_credentials.json`，自动退出登录页并刷新状态；
-  豆包网页 LLM 与豆包 TTS 共用这份 Cookie。
-- 提取成功后清理 WebView 的 Cookie / localStorage，方便下次换账号。
+> 2026-12-25 起音箱本体移除内置登录页（`DoubaoLoginActivity` / `DeepSeekLoginActivity`）与 GeckoView，App 内只保留「粘贴 Cookie」，避免打包几十 MB 以上的浏览器内核。
 
-### 1.5 老设备 WebView 过旧与电脑浏览器抓取 Cookie
+- 实现：`android/cookie-helper/`（独立模块 `:cookie-helper`，包名 `com.tangbao.cookiehelper`）。
+- 手机（现代 Android 系统 WebView）打开官方 `https://www.doubao.com/login`，用户用手机号验证码 / 扫码 / 抖音授权登录；遇到 2046 二次认证也在官方页面内完成。
+- 登录成功后从 `CookieManager` 汇总 `doubao.com` 下 Cookie（含 HttpOnly），自动返回主界面并经局域网 `POST /api/doubao/tts/cookie` 推送到勾选的音箱；音箱端复用原有 `doubao_tts_set_cookie` 命令写入 `{files_dir}/doubao_credentials.json`，豆包网页 LLM 与豆包 TTS 共用这份 Cookie。
+- 抓取成功后清理助手内 WebView 的 Cookie / localStorage，方便下次换号；也支持一键复制 Cookie 供手动粘贴。详见 [`COOKIE_HELPER.md`](COOKIE_HELPER.md)。
 
-- 现象：Android 7 等老设备的系统 WebView 版本很旧（实测某机为 `55.0.2883.91`，Chromium 55），
-  打开 `www.doubao.com/login` 只能渲染出 HTML/CSS 骨架，页面脚本因不支持的现代 JS 语法解析失败 →
-  登录页空白、刷不出内容（同机 Chrome 78 可正常渲染官方页面）。此类设备仅升级系统 WebView 能根治：
-  安装 Chromium ≥ 80 的「Android System WebView」（Android 7 最高可装 119.x）即可。
-- App 内会读取 WebView UA 的 `Chrome/<major>`：主版本 < 80 时在内置登录页顶部追加过旧提示，
-  并在页面加载失败时显示错误说明（`util/WebViewSupport.java`）。
-- **标准版 Lite** 仅使用系统网页组件。检测到 Chromium 低于 80 时提示更新，可选“仍然尝试”。无法识别版本时不拦截。设备支持 Full 时可查看项目发布页。
-- **兼容版 Full 内置 GeckoView**（`src/full/`）：
-  - 依赖 `org.mozilla.geckoview:geckoview-armeabi-v7a:119.0.20231108221453`（MPL 2.0），只打进 armeabi-v7a 构建；
-    Android 5.0+、主 ABI 为 armeabi-v7a 且检测到系统 WebView Chromium < 80 时，豆包 / DeepSeek 登录页
-    自动改用内置 GeckoView 渲染；新设备（arm64 等）继续走系统 WebView，不加载 Gecko 内核。
-    实测 Android 7.0 / LGT31（系统 WebView 55）可正常渲染豆包页面并看到「登录」按钮，首次初始化需数秒。
-  - 登录态由内置 WebExtension（ID `dsh-login-helper@tangbao.local`）读取：后台脚本每 1.5s
-    `browser.cookies.getAll({domain:"doubao.com"})`，校验到登录态键后 `runtime.sendNativeMessage("dshLogin", JSON)` 回传；
-    DeepSeek 由 content script 读取 `localStorage.userToken` 经后台转发。Java 侧 `WebExtension.MessageDelegate`
-    收到消息后复用原保存逻辑（`doubao_tts_set_cookie` / `llm.apiKey`）。
-  - 登录成功或退出后调用 `StorageController.clearData(ClearFlags.SITE_DATA)` 清空 Gecko 浏览数据。
-  - Full 不生成通用包。Lite 各架构和通用包均不含 GeckoView、`omni.ja` 和扩展资源。
-- **Android 4.4（API 19）兼容**：Lite 保留 `minSdk=19`，
-  可以安装；但 GeckoView 要求 API 21+，`GeckoLoginBridge.useGecko` 在 4.4 上恒为 false，登录页继续走系统 WebView
-  （4.4 自带 Chromium 30/33，仍渲染不了官方登录页）。为避免 Dalvik 校验 Gecko 类导致旧系统崩溃，
-  两个登录 Activity 只引用纯 Java 的 `GeckoLoginBridge` / `LoginPage`，Gecko 实现（`GeckoLoginSupport` / `GeckoLoginPage`）
-  仅在 `useGecko` 为 true 时经反射加载（已用 `javap` 确认 Activity 常量池不含 Gecko 类型引用）。
-  要让 4.4 也能登录，需要额外方案（如腾讯 TBS X5 内核，支持 Android 4.0+，但依赖运行时下载内核），或升级设备。
-- 不依赖设备 WebView 的替代路径 —— **电脑浏览器抓取 Cookie**（Web 后台）：
+### 1.5 老设备 WebView 与电脑浏览器抓取 Cookie
+
+- 音箱保留 `minSdk=19`（Android 4.4），但不再承担网页登录任务，因此老设备系统 WebView 过旧（如 LGT31 Chromium 55）完全不影响登录拿 Cookie。
+- 登录抓取全部交给现代手机的「糖包 Cookie 助手」（系统 WebView）或电脑浏览器，把结果粘贴/推送进音箱即可。
+- 电脑端路径 —— **电脑浏览器抓取 Cookie**（Web 后台）：
   - Web 后台「第 2 步 · 豆包账号登录」新增「电脑浏览器抓取 Cookie」说明：
     1. 电脑浏览器打开 `https://www.doubao.com/login` 登录；
     2. 一键脚本：下载 `/capture-doubao-cookie.ps1`（APK 资产 `web/capture-doubao-cookie.ps1`），

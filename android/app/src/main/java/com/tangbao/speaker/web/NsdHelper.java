@@ -3,6 +3,7 @@ package com.tangbao.speaker.web;
 import android.content.Context;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.os.Build;
 import com.tangbao.speaker.util.Logs;
 
 /**
@@ -36,6 +37,9 @@ public final class NsdHelper {
             info.setServiceName(SERVICE_NAME);
             info.setServiceType(SERVICE_TYPE);
             info.setPort(port);
+            if (Build.VERSION.SDK_INT >= 21) {
+                info.setAttribute("product", WebApiHandler.DEVICE_MARKER);
+            }
 
             NsdManager.RegistrationListener l = new NsdManager.RegistrationListener() {
                 @Override

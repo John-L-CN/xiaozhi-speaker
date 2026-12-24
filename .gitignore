@@ -1,6 +1,9 @@
 # ── 构建产物 ──
 android/build/
 android/app/build/
+android/cookie-helper/build/
+android/cookie-helper/.gradle/
+/dist/
 android/.gradle/
 android/local.properties
 rust/core/target/

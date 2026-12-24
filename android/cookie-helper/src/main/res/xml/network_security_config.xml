@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 仅与局域网内的音箱通信（明文 HTTP 为音箱内置后台协议） -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

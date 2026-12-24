@@ -3,27 +3,22 @@
 糖包音箱是一台把闲置 Android 手机 / 平板变成端侧直连 AI 智能音箱的应用：离线语音唤醒、连续对话、可打断、字幕、横屏时钟、天气、电子相册与闹钟都在一台设备上完成。语音识别、对话与合成直接连接用户配置的服务，不再经过历史云端中转。
 
 - **Android 包名**：`com.tangbao.speaker`（调试包后缀 `.debug`）
+- **配套 Cookie 助手**：「糖包 Cookie 助手」独立小 App（包名 `com.tangbao.cookiehelper`，装在现代手机上抓 Cookie/Token 并推给音箱，兼作音箱 WebUI 遥控端）
 - **Rust 核心**：`tangbao_core` → `libtangbao_core.so`
-- **最低系统**：Android 4.4（API 19）及以上；支持 `armeabi-v7a` / `arm64-v8a` / `x86` / `x86_64`
+- **最低系统**：音箱 Android 4.4（API 19）及以上；支持 `armeabi-v7a` / `arm64-v8a` / `x86` / `x86_64`；Cookie 助手 Android 8.0（API 26）及以上
 - **唤醒词**：默认「糖包糖包 / 你好糖包 / 糖包你好」，支持中文自定义唤醒词与音素行
 - **许可**：MIT，详见 [LICENSE](LICENSE)；第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ## 下载时选哪个版本？
 
-[打开糖包音箱下载页](https://github.com/John-L-CN/xiaozhi-speaker/releases) · **只装一个版本，安装到用作音箱的设备上。** 如果用另一部手机打开了下载页，请把安装包传到音箱设备上再安装。
+[打开糖包音箱下载页](https://github.com/John-L-CN/xiaozhi-speaker/releases) · **只装一个音箱版本，安装到用作音箱的设备上。**
 
-> 以下说明适用于同时提供 Lite 和 Full 的版本。v1.12.26 还没有分版，下载列表里没有 Full。
+音箱本体不再内置第三方浏览器内核（已移除 GeckoView / Full 兼容版），所有设备统一使用同一个精简包：
 
-| 音箱设备的情况 | 推荐下载 |
-|---|---|
-| 较新的手机或平板，网页能正常打开 | **Lite 标准版**，安装包更小 |
-| 老款 32 位 ARM 设备（如 LGT31），Android 5.0 或以上，网页经常空白或只显示一部分 | **直接装 Full 兼容版**，已内置网页组件，无需先装 Lite |
-| Android 4.4 | **只能装 Lite**，系统网页组件较旧，部分网页可能无法使用 |
-| 64 位 ARM 或 Intel 设备 | **选 Lite**，当前 Full 仅适配主架构为 `armeabi-v7a` 的设备 |
+- 64 位手机/平板选 `*-arm64-v8a.apk`；32 位老设备（如 LGT31）选 `*-armeabi-v7a.apk`；不清楚架构就选 `*-universal.apk`。
+- 旧版 Full 已安装用户可通过 OTA 或覆盖安装直接升级到统一精简包（包名、签名不变）。
 
-**找安装包时看文件名末尾**。Full 兼容版以 `-armeabi-v7a-full.apk` 结尾。不清楚设备型号时，选以 `-universal.apk` 结尾的 Lite 通用包。
-
-如果已安装糖包，可在手机 Web 后台的「设备与核心诊断」里查看音箱的 Android 版本和处理器架构（ABI）。
+如果还需要自动抓取 Cookie/Token 或网页遥控音箱，再在你的**现代手机**上另装「糖包 Cookie 助手」APK（`tangbao-cookie-helper-vX.Y.Z.apk`）。详见 [`docs/COOKIE_HELPER.md`](docs/COOKIE_HELPER.md)。
 
 ## 功能概览
 
@@ -32,7 +27,7 @@
 | 离线唤醒 | sherpa-onnx KWS 模型随 APK 内置，约 13 MB；默认三组糖包唤醒词，支持中文自动转拼音音素 |
 | 连续对话 | 播报结束后进入追问窗口（默认 6 秒、最多 12 轮），可选实时打断或唤醒词打断，带回声门与无 AEC 自动降级 |
 | 字幕与界面 | 流式字幕、横屏时钟、天气、相册背景、苹果风设置页与动画组件 |
-| 直连 AI | 默认逆向豆包网页版（与豆包语音共用登录 Cookie，扫码即用），第二选项为逆向 DeepSeek 网页版（App 内一键登录自动获取 Token）；另有 DeepSeek / 通义千问 / 硅基流动 / 火山方舟 / TokenRhythm / OpenAI / 自定义兼容接口 |
+| 直连 AI | 默认逆向豆包网页版（与豆包语音共用登录 Cookie），第二选项为逆向 DeepSeek 网页版（粘贴 Token）；凭据可本机粘贴，或用手机「糖包 Cookie 助手」自动抓取并局域网推送；另有官方兼容 API |
 | 语音识别 | 默认豆包输入法 ASR（免配置、16 kHz PCM 直传、可选纠错加标点）；可切换 OpenAI 兼容 ASR |
 | 语音合成 | 默认豆包 TTS（与豆包网页 LLM 共用登录 Cookie），支持自定义云端 TTS 与系统 TTS 回退 |
 | 端侧工具 | 数据驱动注册表：设备状态、音量、亮度、屏幕、应用启停、音乐、音频直链、闹钟、绘本、拍照、长期记忆、联网搜索 |
@@ -53,16 +48,15 @@ bash scripts/install-toolchain.sh
 # 2) 编译 Rust 核心 → android/app/src/main/jniLibs/<abi>/libtangbao_core.so
 bash scripts/build-rust.sh
 
-# 3) 运行单元测试并构建 APK
+# 3) 运行单元测试并构建音箱与 Cookie 助手 APK
 cd android
-gradle --no-daemon :app:testLiteDebugUnitTest :app:testFullDebugUnitTest
-gradle --no-daemon :app:assembleLiteDebug
-# 默认标准版：android/app/build/outputs/apk/lite/debug/
-# 仅 Android 5.0+ 且主 ABI 为 armeabi-v7a 的老设备可选兼容版
-gradle --no-daemon :app:assembleFullDebug
+gradle --no-daemon :app:testDebugUnitTest :cookie-helper:testDebugUnitTest
+gradle --no-daemon :app:assembleDebug :cookie-helper:assembleDebug
+# 音箱产物：android/app/build/outputs/apk/debug/app-<abi>-debug.apk
+# Cookie 助手产物：android/cookie-helper/build/outputs/apk/debug/cookie-helper-debug.apk
 ```
 
-首次使用：说「糖包糖包」唤醒 → 在 App 的「AI 对话服务」里选择大模型并填写凭据（默认逆向豆包网页版，第 2 步点「豆包网页登录」完成手机号/扫码或二次认证后对话与语音共用 Cookie；切到逆向 DeepSeek 网页版点「DeepSeek 网页版一键登录」即可自动获取并填入 Token）→ 保存。协议、字段与排障说明见 [`docs/WEB_LLM.md`](docs/WEB_LLM.md)、[`docs/CONFIG.md`](docs/CONFIG.md)、[`docs/BUILD.md`](docs/BUILD.md)。
+首次使用：说「糖包糖包」唤醒 → 在「AI 对话服务」里选择大模型并配置凭据（豆包 Cookie 点「粘贴 Cookie」或让手机上的「糖包 Cookie 助手」自动登录推送；DeepSeek 网页版点「粘贴 DeepSeek Token」或由 Cookie 助手一键抓取推送）→ 保存。Cookie 助手用法见 [`docs/COOKIE_HELPER.md`](docs/COOKIE_HELPER.md)，协议与排障见 [`docs/WEB_LLM.md`](docs/WEB_LLM.md)、[`docs/CONFIG.md`](docs/CONFIG.md)、[`docs/BUILD.md`](docs/BUILD.md)。
 
 一键自检（Linux / Git Bash）：
 
@@ -86,7 +80,7 @@ android/
     service/                   前台服务、采集与播放、KWS/ASR、音乐、闹钟、技能路由
     ui/                        主页、时钟、天气、相册、字幕、状态球
     ui/kit/                    苹果风组件库（卡片/开关/滑块/分段/滚轮）
-    ui/settings/               直连 AI、语音、打断、显示、音乐、相册、天气、Web、更新设置
+    ui/settings/               直连 AI（仅粘贴 Cookie/Token）、语音、打断、显示、音乐、相册、天气、Web、更新设置
     ui/alarm/                  闹钟列表 / 编辑 / 响铃
     web/                       内置 HTTP 服务、PIN 鉴权、mDNS、REST API
     update/                    自动检查、下载与校验
@@ -94,6 +88,7 @@ android/
   app/src/main/assets/web/     离线 Web 管理后台（HTML/CSS/JS）
   app/src/main/jniLibs/        各 ABI 的 libtangbao_core.so 与 sherpa-onnx 运行库
   app/src/main/java/com/k2fsa/sherpa/onnx/   第三方 sherpa-onnx Java 绑定（不改动）
+  cookie-helper/               配套「糖包 Cookie 助手」小 App（系统 WebView 抓凭据 + 局域网推送 + 套壳 WebUI 遥控）
 rust/core/
   src/config.rs                配置模型（含 camera.allowPhoto）
   src/camera.rs                本地 JPEG 采集与校验

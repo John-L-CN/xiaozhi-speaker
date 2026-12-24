@@ -9,6 +9,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -30,6 +31,17 @@ public class LlmConfigTest {
         try (FileOutputStream out = new FileOutputStream(f)) {
             out.write(json.getBytes(StandardCharsets.UTF_8));
         }
+    }
+
+    @Test
+    public void parsesTokenInputFormats() {
+        assertEquals("tok-123", LlmConfig.parseTokenInput("tok-123"));
+        assertEquals("tok-123", LlmConfig.parseTokenInput("\"tok-123\""));
+        assertEquals("tok-123", LlmConfig.parseTokenInput("{\"value\":\"tok-123\"}"));
+        assertEquals("tok-123", LlmConfig.parseTokenInput("Bearer tok-123"));
+        assertEquals("", LlmConfig.parseTokenInput("  "));
+        assertEquals("", LlmConfig.parseTokenInput("null"));
+        assertEquals("", LlmConfig.parseTokenInput(null));
     }
 
     @Test

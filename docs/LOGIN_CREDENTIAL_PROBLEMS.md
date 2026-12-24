@@ -1,5 +1,7 @@
 # App 内逆向获取豆包 / DeepSeek 登录态：遇到的问题与已尝试方案
 
+> **2026-12-25 后续结论（本文保留为历史问题记录）**：音箱本体已移除 GeckoView / Full 分版与内置登录页（WebView 登录、原生扫码与短信弹窗），只保留粘贴 Cookie/Token；官方页登录与抓取改由现代手机上的独立小 App「糖包 Cookie 助手」完成并局域网推送，另配套壳 WebUI 遥控端。最新状态见 [`LOGIN_CAPTURE_STATUS.md`](LOGIN_CAPTURE_STATUS.md) 与 [`COOKIE_HELPER.md`](COOKIE_HELPER.md)。
+
 > 记录时间：2026-12-24　　实验分支：`experiment/doubao-llm-tts-shared-cookie`（当前 HEAD：`4ce1fc1`）
 >
 > 目的：把「App 内拿到豆包 Cookie / DeepSeek Token」这件事上踩过的坑、试过的方案和还没解决的问题集中写清楚，方便外部同学一起出主意。

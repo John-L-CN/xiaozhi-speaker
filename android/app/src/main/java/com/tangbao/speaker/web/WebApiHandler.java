@@ -258,6 +258,23 @@ public final class WebApiHandler implements HttpServer.Handler {
                 }
                 return ok(res);
             }
+            if ("/api/deepseek/token".equals(path) && isPost(req)) {
+                JSONObject b = bodyJson(req);
+                String token = com.tangbao.speaker.data.LlmConfig.parseTokenInput(b.optString("token", ""));
+                if (token.isEmpty()) {
+                    return error(400, "未识别到 DeepSeek Token");
+                }
+                boolean applyProvider = !b.has("applyProvider") || b.optBoolean("applyProvider", true);
+                JSONObject llm = new JSONObject().put("apiKey", token);
+                if (applyProvider) {
+                    llm.put("provider", "deepseek_web")
+                            .put("endpoint", "")
+                            .put("model", "deepseek-web");
+                }
+                Prefs.patch(app, new JSONObject().put("llm", llm));
+                Logs.i(TAG, "局域网写入 DeepSeek Token（applyProvider=" + applyProvider + "）");
+                return ok(new JSONObject().put("providerApplied", applyProvider));
+            }
             if ("/api/doubao/tts/logout".equals(path) && isPost(req)) {
                 ensureCoreNonMic();
                 return ok(new JSONObject(CoreBridge.request("{\"cmd\":\"doubao_tts_logout\"}")));
@@ -493,8 +510,14 @@ public final class WebApiHandler implements HttpServer.Handler {
 
     // ---------------------------------------------------------------- 鉴权
 
+    /** 音箱公开身份标识：供「糖包 Cookie 助手」在局域网内无密码发现与校验设备。 */
+    public static final String DEVICE_MARKER = "tangbao-speaker";
+
     private HttpServer.Response handleAuthStatus(HttpServer.Request req) throws JSONException {
         JSONObject o = new JSONObject();
+        o.put("device", DEVICE_MARKER);
+        o.put("product", "糖包音箱");
+        o.put("model", Build.MODEL == null ? "" : Build.MODEL);
         o.put("authRequired", auth.isAuthRequired());
         o.put("authenticated", auth.isAuthorized(req));
         return ok(o);
@@ -2088,11 +2111,8 @@ public final class WebApiHandler implements HttpServer.Handler {
             major = WebViewSupport.systemWebViewMajor(app);
             webViewMajor = major;
         }
-        d.put("edition", WebViewSupport.isFull() ? "Full" : "Lite");
         d.put("webViewMajor", major);
         d.put("webViewTip", WebViewSupport.oldWebViewTip(major));
-        d.put("offerFull", WebViewSupport.isOld(major) && !WebViewSupport.isFull()
-                && WebViewSupport.supportsFull());
         d.put("model", Build.MODEL == null ? "未知" : Build.MODEL);
         d.put("device", Build.DEVICE == null ? "未知" : Build.DEVICE);
         d.put("android", "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")");

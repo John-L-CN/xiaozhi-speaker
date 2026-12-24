@@ -2,37 +2,29 @@ package com.tangbao.speaker.ui.settings;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
-import android.app.Dialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
-import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.EditText;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.tangbao.speaker.core.CoreBridge;
+import com.tangbao.speaker.data.LlmConfig;
 import com.tangbao.speaker.data.Prefs;
 import com.tangbao.speaker.service.SpeakerService;
 import com.tangbao.speaker.ui.kit.AppDialog;
@@ -46,9 +38,7 @@ import com.tangbao.speaker.ui.kit.SettingsSection;
 import com.tangbao.speaker.ui.kit.Theme;
 import com.tangbao.speaker.ui.kit.Toast2;
 import com.tangbao.speaker.ui.kit.Ui;
-import com.tangbao.speaker.update.UpdatePolicy;
 import com.tangbao.speaker.util.Perms;
-import com.tangbao.speaker.util.WebViewSupport;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -64,24 +54,20 @@ import java.util.concurrent.Executors;
 /**
  * 直连 AI 模式设置页（面向普通用户精简设计）：
  * - 第 1 步 · 选择 AI 大模型（默认逆向豆包网页，第二选项为逆向 DeepSeek 网页，也可选官方 API）；
- * - 第 2 步 · 语音播报（默认豆包语音，支持扫码登录 / 粘贴 Cookie / 选声 / 试听）；
+ * - 第 2 步 · 语音播报（默认豆包语音，支持粘贴 Cookie / 接收 Cookie 助手推送 / 选声 / 试听）；
  * - 常用功能：长期记忆（含查看与管理弹窗）、联网搜索、AI 拍照、打断与追问；
  * - 高级设置（默认折叠）：语音识别方式、播报声音来源、接口地址、思考深度、人设、视觉模型、自定义搜索源。
  */
 public class DirectAiSettingsActivity extends Activity {
 
     private static final int REQ_CAMERA = 0x5850;
-    private static final int REQ_DEEPSEEK_LOGIN = 0x5851;
-    private static final int REQ_DOUBAO_WEB_LOGIN = 0x5852;
-    private static final int REQ_WEB_UPDATE = 0x5853;
-    private int pendingLogin;
 
     private static final String[] PROVIDER_IDS = {
             "doubao_web", "deepseek_web", "deepseek", "qwen", "siliconflow", "ark", "tokenrhythm", "openai", "custom"
     };
     private static final String[] PROVIDER_LABELS = {
             "豆包网页版（逆向 · 默认，与语音共用登录）",
-            "DeepSeek 网页版（逆向 · 一键登录自动获取）",
+            "DeepSeek 网页版（逆向 · 粘贴 Token）",
             "DeepSeek 官方 API",
             "通义千问（阿里云）",
             "硅基流动（SiliconFlow）",
@@ -148,12 +134,10 @@ public class DirectAiSettingsActivity extends Activity {
 
     // Step 1: LLM
     private SettingsRow providerRow;
-    private SettingsRow dsLoginRow;
+    private SettingsRow dsTokenRow;
     private EditText llmApiKeyEdit;
     private EditText llmModelEdit;
     private TextView llmTestResult;
-    private String dsSmsMobile = "";
-    private String dsSmsAreaCode = "+86";
 
     // Step 2: TTS
     private View ttsDoubaoBox;
@@ -182,27 +166,9 @@ public class DirectAiSettingsActivity extends Activity {
     private SettingsRow searchProvRow;
     private View searchCustomBox;
 
-    // 扫码弹窗
-    private Dialog qrDialog;
-    private ImageView qrImageView;
-    private TextView qrStatusText;
-    private String activeQrToken = "";
-    private boolean qrPolling;
-    private final Runnable qrPollTick = new Runnable() {
-        @Override
-        public void run() {
-            if (!qrPolling || activeQrToken.isEmpty()) {
-                return;
-            }
-            sendCmdAsync("{\"cmd\":\"doubao_tts_qr_poll\",\"token\":"
-                    + JSONObject.quote(activeQrToken) + "}");
-        }
-    };
-
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        if (savedInstanceState != null) pendingLogin = savedInstanceState.getInt("pendingLogin");
         Theme.apply(this);
         Theme.applySystemBars(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -215,7 +181,7 @@ public class DirectAiSettingsActivity extends Activity {
         buildCommonFeaturesSection();
         buildAdvancedSection();
 
-        page.note("使用指南：第 1 步默认用豆包网页版（第 2 步点「豆包网页登录」用手机号验证码、扫码或抖音授权登录，二次认证在官方页直接完成，豆包对话与语音共用同一份 Cookie）；切 DeepSeek 网页版可点「DeepSeek 网页版一键登录」，用手机号验证码、密码或扫码登录后自动填入 Token。");
+        page.note("使用指南：音箱本体只负责粘贴/接收凭据，不再内置登录浏览器。第 1 步默认豆包网页版（对话与语音共用同一份 Cookie），在第 2 步「粘贴 Cookie」填入，或用手机安装「糖包 Cookie 助手」登录后自动扫描本机并推送；选 DeepSeek 网页版可点「粘贴 Token」填入 userToken，或由 Cookie 助手一键推送并自动切换。");
         registerEvents();
         refreshDoubaoStatusAsync();
         refreshMemoryCountAsync();
@@ -238,121 +204,14 @@ public class DirectAiSettingsActivity extends Activity {
     @Override
     protected void onPause() {
         flushWrites();
-        stopQrPolling();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        stopQrPolling();
-        if (qrDialog != null && qrDialog.isShowing()) {
-            try {
-                qrDialog.dismiss();
-            } catch (Throwable ignored) {
-            }
-        }
         unregisterEvents();
         bg.shutdownNow();
         super.onDestroy();
-    }
-
-    @Override
-    protected void onSaveInstanceState(Bundle out) {
-        out.putInt("pendingLogin", pendingLogin);
-        super.onSaveInstanceState(out);
-    }
-
-    private void openLogin(int request) {
-        Class<?> page = request == REQ_DEEPSEEK_LOGIN ? DeepSeekLoginActivity.class : DoubaoLoginActivity.class;
-        startActivityForResult(new Intent(this, page), request);
-    }
-
-    private void checkBrowser(int request) {
-        int major = WebViewSupport.systemWebViewMajor(this);
-        if (!WebViewSupport.isOld(major) || GeckoLoginBridge.useGecko(this)) {
-            openLogin(request);
-            return;
-        }
-        boolean updatable = Build.VERSION.SDK_INT >= 21;
-        String provider = WebViewSupport.providerPackage();
-        boolean store = "com.google.android.webview".equals(provider) || "com.android.chrome".equals(provider);
-        String help = updatable
-                ? (store ? "可在应用商店检查更新，返回后会自动检测。" : "请在音箱的系统设置中检查更新，返回后会自动检测。")
-                : "此系统无法单独更新网页组件，糖包兼容版也不支持此系统。";
-        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
-                .setTitle("网页可能无法正常显示")
-                .setMessage(WebViewSupport.oldWebViewTip(major) + "\n\n" + help)
-                .setNegativeButton("仍然尝试", (d, w) -> openLogin(request));
-        if (updatable) {
-            dialog.setPositiveButton(store ? "检查更新" : "打开系统设置", (d, w) -> {
-                pendingLogin = request;
-                if (store && openUpdate(new Intent(Intent.ACTION_VIEW,
-                        Uri.parse("https://play.google.com/store/apps/details?id=" + provider)))) return;
-                if (!openUpdate(new Intent(Settings.ACTION_SETTINGS))) {
-                    pendingLogin = 0;
-                    Toast2.show(this, "无法打开设置，请在音箱上手动检查系统更新");
-                }
-            });
-        } else {
-            dialog.setPositiveButton("返回", null);
-        }
-        if (!WebViewSupport.isFull() && WebViewSupport.supportsFull()) {
-            dialog.setNeutralButton("兼容版发布页", (d, w) -> {
-                if (!openUpdate(new Intent(Intent.ACTION_VIEW,
-                        Uri.parse("https://github.com/" + UpdatePolicy.REPO + "/releases")))) {
-                    Toast2.show(this, "请在手机后台的设备信息中查看兼容版");
-                }
-            });
-        }
-        dialog.show();
-    }
-
-    private boolean openUpdate(Intent intent) {
-        try {
-            startActivityForResult(intent, REQ_WEB_UPDATE);
-            return true;
-        } catch (android.content.ActivityNotFoundException | SecurityException e) {
-            return false;
-        }
-    }
-
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_WEB_UPDATE && pendingLogin != 0) {
-            int request = pendingLogin;
-            pendingLogin = 0;
-            checkBrowser(request);
-            return;
-        }
-        if (requestCode == REQ_DOUBAO_WEB_LOGIN) {
-            if (resultCode == RESULT_OK) {
-                refreshDoubaoStatusAsync();
-                Toast2.show(this, "豆包登录成功，凭据已保存");
-            }
-            return;
-        }
-        if (requestCode != REQ_DEEPSEEK_LOGIN || resultCode != RESULT_OK) {
-            return;
-        }
-        String token = Prefs.getString(this, "llm.apiKey", "").trim();
-        if (providerRow != null) {
-            providerRow.subtitle(providerLabelOf("deepseek_web"));
-        }
-        if (llmApiKeyEdit != null) {
-            llmApiKeyEdit.setText(token);
-        }
-        if (llmModelEdit != null) {
-            llmModelEdit.setText("deepseek-web");
-        }
-        if (llmEndpointEdit != null) {
-            llmEndpointEdit.setText("");
-        }
-        if (llmTestResult != null) {
-            llmTestResult.setText("已通过 DeepSeek 站内登录自动保存 Token，可点「测试能否对话」");
-            llmTestResult.setTextColor(Theme.GREEN);
-        }
-        Toast2.show(this, "DeepSeek 登录成功，已自动填入 Token");
     }
 
     // ---------------------------------------------------------------- 第 1 步：AI 大模型
@@ -370,24 +229,20 @@ public class DirectAiSettingsActivity extends Activity {
 
         LinearLayout basicBox = Ui.column(this);
         llmApiKeyEdit = addInput(basicBox, "API Key / 登录 Token（按服务商填写）", "llm.apiKey",
-                "官方 API 填 sk-...；DeepSeek 网页版点下方一键登录自动填，也支持粘贴 userToken 或 copy(localStorage.userToken) 的整段内容；豆包网页版共用第 2 步登录", true);
+                "官方 API 填 sk-...；DeepSeek 网页版可点下方「粘贴 Token」填入；豆包网页版共用第 2 步 Cookie", true);
         llmModelEdit = addInput(basicBox, "对话模型", "llm.model", "doubao-fast", false);
         sec.addFull(basicBox);
 
-        dsLoginRow = sec.row(IconDraw.INFO, "DeepSeek 网页版一键登录",
-                "手机号验证码 / 密码 / 扫码登录，成功后自动填入 Token 并切到 DeepSeek 网页版", true);
-        Ui.clickable(dsLoginRow, new Runnable() {
+        dsTokenRow = sec.row(IconDraw.INFO, "粘贴 DeepSeek Token",
+                "粘贴 userToken（也支持 JSON / copy 内容），或用「糖包 Cookie 助手」手机推送", true);
+        Ui.clickable(dsTokenRow, new Runnable() {
             @Override
             public void run() {
                 flushWrites();
-                if (needsNativeBrowserFallback()) {
-                    showDeepSeekSmsPhoneDialog();
-                } else {
-                    checkBrowser(REQ_DEEPSEEK_LOGIN);
-                }
+                openDeepSeekTokenDialog();
             }
         });
-        refreshDsLoginVisibility();
+        refreshDsTokenRowVisibility();
 
         SettingsRow fetchRow = sec.row(IconDraw.INFO, "自动获取可用模型", "填好密钥后点这里直接挑选模型，不用手打", true);
         Ui.clickable(fetchRow, new Runnable() {
@@ -442,21 +297,7 @@ public class DirectAiSettingsActivity extends Activity {
 
         LinearLayout btnRow = Ui.row(this);
         btnRow.setPadding(Ui.dp(14), Ui.dp(6), Ui.dp(14), Ui.dp(10));
-        TextView webLoginBtn = makePillButton("豆包网页登录", Theme.ACCENT);
-        if (needsNativeBrowserFallback()) {
-            webLoginBtn.setText("豆包扫码登录");
-        }
-        Ui.clickable(webLoginBtn, new Runnable() {
-            @Override
-            public void run() {
-                if (needsNativeBrowserFallback()) {
-                    openQrLoginDialog();
-                } else {
-                    checkBrowser(REQ_DOUBAO_WEB_LOGIN);
-                }
-            }
-        });
-        TextView cookieBtn = makePillButton("粘贴 Cookie", Theme.TEXT_DIM);
+        TextView cookieBtn = makePillButton("粘贴 Cookie", Theme.ACCENT);
         Ui.clickable(cookieBtn, new Runnable() {
             @Override
             public void run() {
@@ -483,13 +324,10 @@ public class DirectAiSettingsActivity extends Activity {
                 });
             }
         });
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f);
-        lp1.rightMargin = Ui.dp(8);
-        btnRow.addView(webLoginBtn, lp1);
-        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f);
         lp2.rightMargin = Ui.dp(8);
         btnRow.addView(cookieBtn, lp2);
-        btnRow.addView(logoutBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f));
+        btnRow.addView(logoutBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         dbCol.addView(btnRow);
 
         doubaoVoiceRow = new SettingsRow(this, IconDraw.SPEAKER, "选择播报声音",
@@ -951,80 +789,12 @@ public class DirectAiSettingsActivity extends Activity {
                         if (doubaoStatusRow != null) {
                             doubaoStatusRow.subtitle(fLogged
                                     ? ("已登录 · " + (fHint.isEmpty() ? "可正常播报" : fHint))
-                                    : "未登录（点下方「豆包网页登录」或「粘贴 Cookie」）");
+                                    : "未登录（点下方「粘贴 Cookie」或用「糖包 Cookie 助手」推送）");
                         }
                     }
                 });
             }
         });
-    }
-
-    private void openQrLoginDialog() {
-        stopQrPolling();
-        LinearLayout root = Ui.column(this);
-        root.setGravity(Gravity.CENTER_HORIZONTAL);
-
-        qrImageView = new ImageView(this);
-        qrImageView.setBackgroundColor(Color.WHITE);
-        qrImageView.setPadding(Ui.dp(10), Ui.dp(10), Ui.dp(10), Ui.dp(10));
-        qrImageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        root.addView(qrImageView, new LinearLayout.LayoutParams(Ui.dp(220), Ui.dp(220)));
-
-        qrStatusText = Ui.text(this, "正在获取豆包登录二维码…", Theme.T_SUB, Theme.TEXT, Theme.regular());
-        qrStatusText.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        tp.topMargin = Ui.dp(12);
-        root.addView(qrStatusText, tp);
-
-        qrDialog = AppDialog.panel(this, "手机扫码登录豆包", root,
-                "关闭", null,
-                "刷新二维码", new Runnable() {
-                    @Override
-                    public void run() {
-                        ui.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                openQrLoginDialog();
-                            }
-                        });
-                    }
-                });
-        if (qrDialog != null) {
-            qrDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-                @Override
-                public void onDismiss(DialogInterface dialog) {
-                    stopQrPolling();
-                }
-            });
-        }
-
-        sendCmdAsync("{\"cmd\":\"doubao_tts_qr_start\"}");
-    }
-
-    private void stopQrPolling() {
-        qrPolling = false;
-        activeQrToken = "";
-        ui.removeCallbacks(qrPollTick);
-    }
-
-    private void renderQrImage(String dataUri) {
-        if (qrImageView == null || dataUri == null || dataUri.isEmpty()) {
-            return;
-        }
-        try {
-            String b64 = dataUri;
-            int comma = b64.indexOf(',');
-            if (comma >= 0) {
-                b64 = b64.substring(comma + 1);
-            }
-            byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
-            Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-            if (bmp != null) {
-                qrImageView.setImageBitmap(bmp);
-            }
-        } catch (Throwable ignored) {
-        }
     }
 
     private void openCookieInputDialog() {
@@ -1178,148 +948,53 @@ public class DirectAiSettingsActivity extends Activity {
         return labelOf(PROVIDER_IDS, PROVIDER_LABELS, id);
     }
 
-    /** 「DeepSeek 网页版一键登录」只在选中 DeepSeek 网页版（逆向）时显示。 */
-    private void refreshDsLoginVisibility() {
-        if (dsLoginRow == null) {
+    /** 「粘贴 DeepSeek Token」只在选中 DeepSeek 网页版（逆向）时显示。 */
+    private void refreshDsTokenRowVisibility() {
+        if (dsTokenRow == null) {
             return;
         }
         String prov = Prefs.getString(this, "llm.provider", "doubao_web");
-        dsLoginRow.setVisibility("deepseek_web".equalsIgnoreCase(prov) ? View.VISIBLE : View.GONE);
+        dsTokenRow.setVisibility("deepseek_web".equalsIgnoreCase(prov) ? View.VISIBLE : View.GONE);
     }
 
-    private boolean needsNativeBrowserFallback() {
-        int major = WebViewSupport.systemWebViewMajor(this);
-        return WebViewSupport.isOld(major) && !GeckoLoginBridge.useGecko(this);
-    }
-
-    /** 解析手机号输入为 [区号, 本地号码]；支持 +86 138...、+86138... 和纯手机号。 */
-    private static String[] parsePhoneInput(String raw) {
-        return LoginPhoneInput.parse(raw);
-    }
-
-    private void showDeepSeekSmsPhoneDialog() {
-        LinearLayout box = Ui.column(this);
-        final EditText phone = new EditText(this);
-        phone.setHint("手机号（可带 +86）");
-        phone.setSingleLine(true);
-        phone.setInputType(InputType.TYPE_CLASS_PHONE);
-        phone.setTextColor(Theme.TEXT);
-        phone.setHintTextColor(Theme.TEXT_FAINT);
-        box.addView(phone, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        AppDialog.panel(this, "DeepSeek 验证码登录", box,
-                "网页登录", new Runnable() {
+    private void openDeepSeekTokenDialog() {
+        AppDialog.input(this, "粘贴 DeepSeek Token",
+                "在 chat.deepseek.com 登录后于控制台执行 copy(localStorage.userToken) 粘贴过来，也可直接用「糖包 Cookie 助手」手机自动登录并推送",
+                "粘贴 userToken 或其 JSON 内容",
+                InputType.TYPE_CLASS_TEXT, 3, false, "保存并切换",
+                new AppDialog.OnSubmit() {
                     @Override
-                    public void run() {
-                        openLogin(REQ_DEEPSEEK_LOGIN);
-                    }
-                }, "发送验证码", new Runnable() {
-                    @Override
-                    public void run() {
-                        String raw = phone.getText().toString().trim();
-                        String[] parsed = parsePhoneInput(raw);
-                        if (parsed[1].length() < 6) {
-                            Toast2.show(DirectAiSettingsActivity.this, "请填写有效的手机号");
-                            showDeepSeekSmsPhoneDialog();
-                            return;
+                    public boolean onSubmit(String rawText) {
+                        String token = LlmConfig.parseTokenInput(rawText);
+                        if (token.isEmpty()) {
+                            Toast2.show(DirectAiSettingsActivity.this, "未识别到 DeepSeek Token");
+                            return false;
                         }
-                        dsSmsAreaCode = parsed[0];
-                        dsSmsMobile = parsed[1];
+                        flushWrites();
                         try {
-                            JSONObject req = new JSONObject();
-                            req.put("cmd", "deepseek_web_send_sms_code");
-                            req.put("mobile", dsSmsMobile);
-                            sendCmdAsync(req.toString());
-                            Toast2.show(DirectAiSettingsActivity.this, "正在发送验证码…");
-                        } catch (Throwable ignored) {
+                            JSONObject llm = new JSONObject()
+                                    .put("provider", "deepseek_web")
+                                    .put("endpoint", "")
+                                    .put("model", "deepseek-web")
+                                    .put("apiKey", token);
+                            Prefs.patch(DirectAiSettingsActivity.this, new JSONObject().put("llm", llm));
+                        } catch (Throwable t) {
+                            Toast2.show(DirectAiSettingsActivity.this, "保存失败");
+                            return false;
                         }
+                        if (llmApiKeyEdit != null) llmApiKeyEdit.setText(token);
+                        if (llmModelEdit != null) llmModelEdit.setText("deepseek-web");
+                        if (llmEndpointEdit != null) llmEndpointEdit.setText("");
+                        if (providerRow != null) providerRow.subtitle(providerLabelOf("deepseek_web"));
+                        refreshDsTokenRowVisibility();
+                        if (llmTestResult != null) {
+                            llmTestResult.setText("Token 已保存并切到 DeepSeek 网页版，可点「测试能否对话」");
+                            llmTestResult.setTextColor(Theme.GREEN);
+                        }
+                        Toast2.show(DirectAiSettingsActivity.this, "DeepSeek Token 已保存");
+                        return true;
                     }
                 });
-    }
-
-    private void showDeepSeekSmsCodeDialog() {
-        LinearLayout box = Ui.column(this);
-        TextView hint = Ui.text(this, "验证码已发送至 " + dsSmsAreaCode + " " + dsSmsMobile,
-                Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
-        box.addView(hint);
-        final EditText code = new EditText(this);
-        code.setHint("6 位验证码");
-        code.setSingleLine(true);
-        code.setInputType(InputType.TYPE_CLASS_NUMBER);
-        code.setTextColor(Theme.TEXT);
-        code.setHintTextColor(Theme.TEXT_FAINT);
-        box.addView(code, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        AppDialog.panel(this, "输入 DeepSeek 验证码", box,
-                "重新发送", new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            JSONObject req = new JSONObject();
-                            req.put("cmd", "deepseek_web_send_sms_code");
-                            req.put("mobile", dsSmsMobile);
-                            sendCmdAsync(req.toString());
-                            Toast2.show(DirectAiSettingsActivity.this, "正在重新发送验证码…");
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }, "登录", new Runnable() {
-                    @Override
-                    public void run() {
-                        String smsCode = code.getText().toString().trim();
-                        if (smsCode.length() != 6) {
-                            Toast2.show(DirectAiSettingsActivity.this, "请输入 6 位验证码");
-                            showDeepSeekSmsCodeDialog();
-                            return;
-                        }
-                        try {
-                            JSONObject req = new JSONObject();
-                            req.put("cmd", "deepseek_web_login_sms");
-                            req.put("mobile", dsSmsMobile);
-                            req.put("areaCode", dsSmsAreaCode);
-                            req.put("smsCode", smsCode);
-                            sendCmdAsync(req.toString());
-                            Toast2.show(DirectAiSettingsActivity.this, "正在登录 DeepSeek…");
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                });
-    }
-
-    private void saveDeepSeekWebToken(String token) {
-        Prefs.setString(this, "llm.provider", "deepseek_web");
-        Prefs.setString(this, "llm.endpoint", "");
-        Prefs.setString(this, "llm.model", "deepseek-web");
-        Prefs.setString(this, "llm.apiKey", token);
-        if (llmEndpointEdit != null) llmEndpointEdit.setText("");
-        if (llmModelEdit != null) llmModelEdit.setText("deepseek-web");
-        if (llmApiKeyEdit != null) llmApiKeyEdit.setText(token);
-        if (providerRow != null) providerRow.subtitle("DeepSeek 网页版（逆向 · 一键登录自动获取）");
-        refreshDsLoginVisibility();
-        if (llmTestResult != null) {
-            llmTestResult.setText("已通过 DeepSeek 验证码登录自动保存 Token，可点「测试能否对话」");
-            llmTestResult.setTextColor(Theme.GREEN);
-        }
-        Toast2.show(this, "DeepSeek 登录成功，Token 已保存");
-    }
-
-    private void handleDeepSeekAuthError(String msg) {
-        if (llmTestResult != null) {
-            llmTestResult.setText(msg);
-            llmTestResult.setTextColor(Theme.RED);
-        }
-        Toast2.show(this, msg);
-        if (!isFinishing() && (msg.contains("CAPTCHA") || msg.contains("captcha")
-                || msg.contains("二次验证") || msg.contains("MFA"))) {
-            TextView content = Ui.text(this, msg, Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
-            AppDialog.panel(this, "需要完成二次验证", content, "取消", null, "网页登录",
-                    new Runnable() {
-                        @Override
-                        public void run() {
-                            checkBrowser(REQ_DEEPSEEK_LOGIN);
-                        }
-                    });
-        }
     }
 
     private void showProviderPicker() {
@@ -1353,7 +1028,7 @@ public class DirectAiSettingsActivity extends Activity {
                             llmModelEdit.setText(PROVIDER_MODELS[which]);
                             Prefs.setString(DirectAiSettingsActivity.this, "llm.model", PROVIDER_MODELS[which]);
                         }
-                        refreshDsLoginVisibility();
+                        refreshDsTokenRowVisibility();
                         Toast2.show(DirectAiSettingsActivity.this, "已选择：" + PROVIDER_LABELS[which]);
                     }
                 });
@@ -1595,87 +1270,6 @@ public class DirectAiSettingsActivity extends Activity {
                             Prefs.setString(DirectAiSettingsActivity.this, "llm.model", chosen);
                         }
                     });
-        } else if ("deepseek_web_send_sms_code".equals(cmd)) {
-            if (!ok) {
-                handleDeepSeekAuthError(reply.isEmpty() ? "发送验证码失败，请改用网页登录" : reply);
-                return;
-            }
-            if (!isFinishing()) {
-                showDeepSeekSmsCodeDialog();
-            }
-        } else if ("deepseek_web_login_sms".equals(cmd)) {
-            if (!ok) {
-                handleDeepSeekAuthError(reply.isEmpty() ? "DeepSeek 验证码登录失败，请改用网页登录" : reply);
-                return;
-            }
-            String token = data.optString("token", "").trim();
-            if (token.isEmpty()) {
-                handleDeepSeekAuthError("DeepSeek 登录未返回 Token");
-                return;
-            }
-            saveDeepSeekWebToken(token);
-        } else if ("doubao_tts_qr_start".equals(cmd)) {
-            if (!ok) {
-                if (qrStatusText != null) {
-                    qrStatusText.setText(reply.isEmpty() ? "获取二维码失败" : reply);
-                    qrStatusText.setTextColor(Theme.RED);
-                }
-                return;
-            }
-            activeQrToken = data.optString("token", "");
-            renderQrImage(data.optString("qrImage", ""));
-            if (qrStatusText != null) {
-                qrStatusText.setText("请打开手机豆包或抖音 App 扫一扫");
-                qrStatusText.setTextColor(Theme.TEXT);
-            }
-            qrPolling = true;
-            ui.removeCallbacks(qrPollTick);
-            ui.postDelayed(qrPollTick, 2000);
-        } else if ("doubao_tts_qr_poll".equals(cmd)) {
-            if (!qrPolling) {
-                return;
-            }
-            if (!ok) {
-                if (qrStatusText != null) {
-                    qrStatusText.setText(reply.isEmpty() ? "检查状态失败，正在重试…" : reply);
-                    qrStatusText.setTextColor(Theme.RED);
-                }
-                ui.postDelayed(qrPollTick, 2500);
-                return;
-            }
-            String st = data.optString("status", "pending");
-            String msg = data.optString("message", "");
-            if ("confirmed".equals(st)) {
-                stopQrPolling();
-                if (qrDialog != null && qrDialog.isShowing()) {
-                    qrDialog.dismiss();
-                }
-                Toast2.show(this, msg.isEmpty() ? "豆包登录成功" : msg);
-                refreshDoubaoStatusAsync();
-            } else if ("scanned".equals(st)) {
-                if (qrStatusText != null) {
-                    qrStatusText.setText(msg.isEmpty() ? "已扫码，请在手机上点击确认登录" : msg);
-                    qrStatusText.setTextColor(Theme.ACCENT);
-                }
-                ui.postDelayed(qrPollTick, 2000);
-            } else if ("refreshed".equals(st)) {
-                String nt = data.optString("token", "");
-                if (!nt.isEmpty()) activeQrToken = nt;
-                renderQrImage(data.optString("qrImage", ""));
-                if (qrStatusText != null) {
-                    qrStatusText.setText("二维码已自动刷新，请重新扫码");
-                    qrStatusText.setTextColor(Theme.TEXT);
-                }
-                ui.postDelayed(qrPollTick, 2000);
-            } else if ("expired".equals(st) || "failed".equals(st)) {
-                stopQrPolling();
-                if (qrStatusText != null) {
-                    qrStatusText.setText(msg.isEmpty() ? "二维码已失效，请点刷新或改用粘贴 Cookie" : msg);
-                    qrStatusText.setTextColor(Theme.RED);
-                }
-            } else {
-                ui.postDelayed(qrPollTick, 2000);
-            }
         }
     }
 

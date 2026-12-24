@@ -117,10 +117,6 @@ public final class UpdatePolicy {
      * 找不到时回退 universal 通用包。
      */
     public static JSONObject pickAsset(JSONArray assets, String[] deviceAbis) {
-        return pickAsset(assets, deviceAbis, false);
-    }
-
-    public static JSONObject pickAsset(JSONArray assets, String[] deviceAbis, boolean full) {
         if (assets == null) {
             return null;
         }
@@ -130,28 +126,27 @@ public final class UpdatePolicy {
                 if (abi == null || abi.trim().length() == 0) {
                     continue;
                 }
-                // Full 后缀放在 ABI 后，防止旧版 OTA 误选。
-                String suffix = "-" + abi.trim().toLowerCase(Locale.US) + (full ? "-full.apk" : ".apk");
+                String suffix = "-" + abi.trim().toLowerCase(Locale.US) + ".apk";
                 for (int i = 0; i < assets.length(); i++) {
                     JSONObject asset = assets.optJSONObject(i);
                     if (asset == null) {
                         continue;
                     }
                     String name = asset.optString("name", "").toLowerCase(Locale.US);
-                    if (name.endsWith(suffix) && (full || !name.contains("-full-"))) {
+                    // 忽略历史遗留的 -full 包，旧 Full 设备也可平滑升级到统一精简包。
+                    if (name.endsWith(suffix) && !name.contains("-full")) {
                         return asset;
                     }
                 }
             }
         }
-        if (full) return null;
         for (int i = 0; i < assets.length(); i++) {
             JSONObject asset = assets.optJSONObject(i);
             if (asset == null) {
                 continue;
             }
             String name = asset.optString("name", "").toLowerCase(Locale.US);
-            if (!name.contains("-full-") && (name.endsWith("-universal.apk") || name.equals("universal.apk"))) {
+            if (!name.contains("-full") && (name.endsWith("-universal.apk") || name.equals("universal.apk"))) {
                 return asset;
             }
         }
