@@ -34,10 +34,6 @@
 
     <!-- Android 11+ 包可见性：语音「打开应用」按桌面标签/别名查找已安装应用 -->
     <queries>
-        <package android:name="com.android.chrome" />
-        <intent>
-            <action android:name="android.support.customtabs.action.CustomTabsService" />
-        </intent>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
