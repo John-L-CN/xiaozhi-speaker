@@ -23,7 +23,7 @@ LLM 默认使用 **逆向豆包网页版**（与豆包 TTS 共用登录 Cookie�
 | `deepseek_web`（第二排序） | 逆向 `chat.deepseek.com` 网页对话，走 PoW + SSE | App「DeepSeek 网页版一键登录」自动写入；或 `llm.apiKey` 保存 `localStorage.userToken` 的 `.value` / 整段 JSON |
 | `deepseek` / `qwen` / `siliconflow` / `ark` / `tokenrhythm` / `openai` / `custom` | 原有 OpenAI 兼容 API 通道 | `llm.apiKey` |
 
-设置页的「第 2 步」只需要给豆包扫码/粘贴一次 Cookie，默认的豆包网页 LLM 与豆包语音即刻同时可用。
+设置页的「第 2 步」点「豆包网页登录」完成一次官方登录（支持手机号验证码 / 扫码 / 抖音授权，遇到二次认证也在页面内完成）即可，默认的豆包网页 LLM 与豆包语音即刻同时可用。
 
 ## 2. 豆包网页 LLM
 

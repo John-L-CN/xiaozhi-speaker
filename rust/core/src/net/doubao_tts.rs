@@ -351,7 +351,7 @@ pub fn load_creds(files_dir: &Path) -> Option<DoubaoTtsCreds> {
 /// 供豆包逆向 LLM 复用的 Cookie 请求头；与 TTS 共用同一份登录态。
 pub fn cookie_header(files_dir: &Path) -> Result<String, String> {
     let creds = load_creds(files_dir)
-        .ok_or_else(|| "豆包账号尚未登录，请先在 AI 对话设置里扫码登录或粘贴 Cookie".to_string())?;
+        .ok_or_else(|| "豆包账号尚未登录，请先在 AI 对话设置里点「豆包网页登录」或粘贴 Cookie".to_string())?;
     clean_and_validate_cookie(&creds.cookie)
         .map(|(cookie, _)| cookie)
         .map_err(|e| format!("豆包登录态无效：{}", e))
@@ -752,7 +752,7 @@ pub fn qr_poll(files_dir: &Path, token: &str) -> Result<QrPollResult, String> {
             qr_manager().lock().unwrap().sessions.remove(tok);
             return Ok(QrPollResult {
                 status: "failed".to_string(),
-                message: "豆包触发账号安全二次验证（2046），纯扫码暂不支持，请改用「手动输入 Cookie」".to_string(),
+                message: "豆包触发账号安全二次认证（2046），请改用设置页「豆包网页登录」在官方页面完成验证，或粘贴 Cookie".to_string(),
                 account_hint: None,
                 token: None,
                 qr_image: None,
@@ -1418,7 +1418,7 @@ pub fn synthesize(
     interrupt: Option<&AtomicBool>,
 ) -> Result<TtsPcm, String> {
     let creds = load_creds(files_dir)
-        .ok_or_else(|| "豆包语音尚未登录，请先扫码登录或手动输入 Cookie".to_string())?;
+        .ok_or_else(|| "豆包语音尚未登录，请先点「豆包网页登录」或手动输入 Cookie".to_string())?;
     let segments = split_text_segments(text, MAX_SEGMENT_CHARS);
     if segments.is_empty() {
         return Err("没有要合成的文本".to_string());

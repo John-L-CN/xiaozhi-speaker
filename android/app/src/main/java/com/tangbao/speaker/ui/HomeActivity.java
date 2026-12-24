@@ -678,7 +678,7 @@ public class HomeActivity extends Activity {
 
         LinearLayout col = Ui.column(this);
         TextView title = Ui.text(this, "先配置 AI 对话服务", Theme.T_HEAD, Theme.TEXT, Theme.medium());
-        TextView sub = Ui.text(this, "默认使用逆向豆包网页版（与豆包语音共用扫码登录）；也可切换逆向 DeepSeek 网页版（站内一键登录自动获取 Token）或官方接口。",
+        TextView sub = Ui.text(this, "默认使用逆向豆包网页版（第 2 步「豆包网页登录」后与豆包语音共用登录态）；也可切换逆向 DeepSeek 网页版（站内一键登录自动获取 Token）或官方接口。",
                 Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         LinearLayout.LayoutParams subLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);

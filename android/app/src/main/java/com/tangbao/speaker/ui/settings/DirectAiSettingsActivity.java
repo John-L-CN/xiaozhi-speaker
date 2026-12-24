@@ -67,6 +67,7 @@ public class DirectAiSettingsActivity extends Activity {
 
     private static final int REQ_CAMERA = 0x5850;
     private static final int REQ_DEEPSEEK_LOGIN = 0x5851;
+    private static final int REQ_DOUBAO_WEB_LOGIN = 0x5852;
 
     private static final String[] PROVIDER_IDS = {
             "doubao_web", "deepseek_web", "deepseek", "qwen", "siliconflow", "ark", "tokenrhythm", "openai", "custom"
@@ -203,7 +204,7 @@ public class DirectAiSettingsActivity extends Activity {
         buildCommonFeaturesSection();
         buildAdvancedSection();
 
-        page.note("使用指南：第 1 步默认用豆包网页版（第 2 步给豆包扫码登录后，豆包对话与语音共用同一份 Cookie）；切 DeepSeek 网页版可点「DeepSeek 网页版一键登录」，用手机号验证码、密码或扫码登录后自动填入 Token。");
+        page.note("使用指南：第 1 步默认用豆包网页版（第 2 步点「豆包网页登录」用手机号验证码、扫码或抖音授权登录，二次认证在官方页直接完成，豆包对话与语音共用同一份 Cookie）；切 DeepSeek 网页版可点「DeepSeek 网页版一键登录」，用手机号验证码、密码或扫码登录后自动填入 Token。");
         registerEvents();
         refreshDoubaoStatusAsync();
         refreshMemoryCountAsync();
@@ -247,6 +248,13 @@ public class DirectAiSettingsActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_DOUBAO_WEB_LOGIN) {
+            if (resultCode == RESULT_OK) {
+                refreshDoubaoStatusAsync();
+                Toast2.show(this, "豆包登录成功，凭据已保存");
+            }
+            return;
+        }
         if (requestCode != REQ_DEEPSEEK_LOGIN || resultCode != RESULT_OK) {
             return;
         }
@@ -353,11 +361,12 @@ public class DirectAiSettingsActivity extends Activity {
 
         LinearLayout btnRow = Ui.row(this);
         btnRow.setPadding(Ui.dp(14), Ui.dp(6), Ui.dp(14), Ui.dp(10));
-        TextView qrBtn = makePillButton("手机扫码登录", Theme.ACCENT);
-        Ui.clickable(qrBtn, new Runnable() {
+        TextView webLoginBtn = makePillButton("豆包网页登录", Theme.ACCENT);
+        Ui.clickable(webLoginBtn, new Runnable() {
             @Override
             public void run() {
-                openQrLoginDialog();
+                startActivityForResult(new Intent(DirectAiSettingsActivity.this, DoubaoLoginActivity.class),
+                        REQ_DOUBAO_WEB_LOGIN);
             }
         });
         TextView cookieBtn = makePillButton("粘贴 Cookie", Theme.TEXT_DIM);
@@ -389,7 +398,7 @@ public class DirectAiSettingsActivity extends Activity {
         });
         LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f);
         lp1.rightMargin = Ui.dp(8);
-        btnRow.addView(qrBtn, lp1);
+        btnRow.addView(webLoginBtn, lp1);
         LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         lp2.rightMargin = Ui.dp(8);
         btnRow.addView(cookieBtn, lp2);
@@ -855,7 +864,7 @@ public class DirectAiSettingsActivity extends Activity {
                         if (doubaoStatusRow != null) {
                             doubaoStatusRow.subtitle(fLogged
                                     ? ("已登录 · " + (fHint.isEmpty() ? "可正常播报" : fHint))
-                                    : "未登录（点下方「手机扫码登录」或「粘贴 Cookie」）");
+                                    : "未登录（点下方「豆包网页登录」或「粘贴 Cookie」）");
                         }
                     }
                 });

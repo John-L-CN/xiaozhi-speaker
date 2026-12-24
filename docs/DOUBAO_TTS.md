@@ -70,10 +70,21 @@
     - 与全局 `ttwid` 合并去重，生成规范的 `k1=v1; k2=v2` 字符串并落盘至 `{files_dir}/doubao_credentials.json`。
   - `"expired"` → 若响应同时附带新的 `data.qrcode` 与 `data.token`，原地续期并返回 `refreshed`（附新二维码与过期时间）；否则返回 `expired`。
 - **风控与特殊错误码**：
-  - `data.error_code == 2046`（`account_flow=verify`，提示“为保证账号安全，暂不支持此操作”）：触发豆包网页二次验证风控，纯 HTTP 轮询无法绕过，返回明确提示引导用户改用「手动输入 Cookie」方式导入。
+  - `data.error_code == 2046`（`account_flow=verify`，提示“为保证账号安全，暂不支持此操作”）：触发豆包网页二次验证风控，纯 HTTP 轮询无法绕过，提示用户改用设置页「豆包网页登录」（内置官方页面，见下方 1.4）完成二次认证，或手动粘贴 Cookie。
   - 二维码超过 `expire_time` 后保留 150 秒宽限期（手机确认可能晚于 60 秒显示倒计时），宽限期内若返回业务错误再按 `expired` 处理。
 
 ---
+
+### 1.4 内置官方网页登录（推荐，支持二次认证）
+
+- 实现：`android/app/src/main/java/com/tangbao/speaker/ui/settings/DoubaoLoginActivity.java`
+- 操作路径：设置 → AI 对话服务 → 第 2 步「豆包网页登录」。
+- 内置 WebView 加载官方 `https://www.doubao.com/login`，用户用手机号验证码 / 扫码 / 抖音授权登录；
+  遇到 2046 的二次认证也在官方页面内完成，不自行逆向短信或风控接口。
+- 登录成功后从 `CookieManager` 汇总 `www.doubao.com` / `doubao.com` 下的 Cookie，调用
+  `doubao_tts_set_cookie` 写入 `{files_dir}/doubao_credentials.json`，自动退出登录页并刷新状态；
+  豆包网页 LLM 与豆包 TTS 共用这份 Cookie。
+- 提取成功后清理 WebView 的 Cookie / localStorage，方便下次换账号。
 
 ## 2. 手动 Cookie 导入与凭据管理
 

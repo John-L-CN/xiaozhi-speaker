@@ -136,6 +136,13 @@
             android:label="登录 DeepSeek 网页版"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- 豆包网页版内置登录：官方登录页完成手机号/扫码/二次认证后自动提取 Cookie -->
+        <activity
+            android:name=".ui.settings.DoubaoLoginActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="登录豆包网页版"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- 端侧（离线）语音识别：引擎状态 + 模型下载/删除 -->
         <activity
             android:name=".ui.settings.LocalAsrSettingsActivity"
