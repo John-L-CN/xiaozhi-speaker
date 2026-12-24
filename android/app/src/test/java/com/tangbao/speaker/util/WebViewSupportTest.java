@@ -4,6 +4,7 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertFalse;
 
 /** {@link WebViewSupport} 对 WebView UA 的 Chromium 版本解析与过旧提示单测。 */
 public class WebViewSupportTest {
@@ -19,6 +20,15 @@ public class WebViewSupportTest {
         assertEquals(119, WebViewSupport.chromiumMajor(NEW_UA));
         assertEquals(0, WebViewSupport.chromiumMajor((String) null));
         assertEquals(0, WebViewSupport.chromiumMajor("Mozilla/5.0 no chromium token"));
+    }
+
+    @Test
+    public void fullRequiresLollipopAndPrimaryArm32() {
+        assertFalse(WebViewSupport.supportsFull(19, "armeabi-v7a"));
+        assertTrue(WebViewSupport.supportsFull(21, "armeabi-v7a"));
+        assertFalse(WebViewSupport.supportsFull(24, "arm64-v8a"));
+        assertFalse(WebViewSupport.supportsFull(30, null));
+        assertFalse(WebViewSupport.supportsFull(24, "x86"));
     }
 
     @Test

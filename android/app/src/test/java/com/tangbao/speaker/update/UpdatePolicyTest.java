@@ -38,6 +38,19 @@ public class UpdatePolicyTest {
     }
 
     @Test
+    public void updatesStayInInstalledEdition() throws Exception {
+        String[] abi = {"armeabi-v7a"};
+        JSONArray both = new JSONArray();
+        both.put(new JSONObject().put("name", "speaker-v2.0.0-armeabi-v7a-full.apk"));
+        assertNull(UpdatePolicy.pickAsset(both, abi, false));
+        both.put(new JSONObject().put("name", "speaker-v2.0.0-armeabi-v7a.apk"));
+        assertEquals(both.get(1), UpdatePolicy.pickAsset(both, abi, false));
+        assertEquals(both.get(0), UpdatePolicy.pickAsset(both, abi, true));
+        assertNull(UpdatePolicy.pickAsset(assets(), abi, true));
+        assertNull(UpdatePolicy.pickAsset(both, new String[]{"x86"}, true));
+    }
+
+    @Test
     public void picksAssetForFirstSupportedAbi() throws Exception {
         JSONArray assets = assets();
         JSONObject arm64 = UpdatePolicy.pickAsset(assets,

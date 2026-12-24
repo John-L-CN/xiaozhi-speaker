@@ -36,7 +36,7 @@ cargo test
 
 ```bash
 cd android
-gradle --no-daemon :app:testDebugUnitTest
+gradle --no-daemon :app:testLiteDebugUnitTest :app:testFullDebugUnitTest
 ```
 
 覆盖配置脱敏与清洗（`camera.allowPhoto`）、唤醒词三档映射与自定义音素、Web 服务鉴权、日志导出、闹钟规则、播放器模式、脚本引擎等 JVM 用例。若 Web 服务测试因本机端口占用报 `BindException`，请先释放端口或重跑。

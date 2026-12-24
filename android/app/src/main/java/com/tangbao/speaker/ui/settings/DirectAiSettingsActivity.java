@@ -2,6 +2,7 @@ package com.tangbao.speaker.ui.settings;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -12,10 +13,12 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -43,7 +46,9 @@ import com.tangbao.speaker.ui.kit.SettingsSection;
 import com.tangbao.speaker.ui.kit.Theme;
 import com.tangbao.speaker.ui.kit.Toast2;
 import com.tangbao.speaker.ui.kit.Ui;
+import com.tangbao.speaker.update.UpdatePolicy;
 import com.tangbao.speaker.util.Perms;
+import com.tangbao.speaker.util.WebViewSupport;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -68,6 +73,8 @@ public class DirectAiSettingsActivity extends Activity {
     private static final int REQ_CAMERA = 0x5850;
     private static final int REQ_DEEPSEEK_LOGIN = 0x5851;
     private static final int REQ_DOUBAO_WEB_LOGIN = 0x5852;
+    private static final int REQ_WEB_UPDATE = 0x5853;
+    private int pendingLogin;
 
     private static final String[] PROVIDER_IDS = {
             "doubao_web", "deepseek_web", "deepseek", "qwen", "siliconflow", "ark", "tokenrhythm", "openai", "custom"
@@ -193,6 +200,7 @@ public class DirectAiSettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) pendingLogin = savedInstanceState.getInt("pendingLogin");
         Theme.apply(this);
         Theme.applySystemBars(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -247,8 +255,74 @@ public class DirectAiSettingsActivity extends Activity {
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle out) {
+        out.putInt("pendingLogin", pendingLogin);
+        super.onSaveInstanceState(out);
+    }
+
+    private void openLogin(int request) {
+        Class<?> page = request == REQ_DEEPSEEK_LOGIN ? DeepSeekLoginActivity.class : DoubaoLoginActivity.class;
+        startActivityForResult(new Intent(this, page), request);
+    }
+
+    private void checkBrowser(int request) {
+        int major = WebViewSupport.systemWebViewMajor(this);
+        if (!WebViewSupport.isOld(major) || GeckoLoginBridge.useGecko(this)) {
+            openLogin(request);
+            return;
+        }
+        boolean updatable = Build.VERSION.SDK_INT >= 21;
+        String provider = WebViewSupport.providerPackage();
+        boolean store = "com.google.android.webview".equals(provider) || "com.android.chrome".equals(provider);
+        String help = updatable
+                ? (store ? "可在应用商店检查更新，返回后会自动检测。" : "请在音箱的系统设置中检查更新，返回后会自动检测。")
+                : "此系统无法单独更新网页组件，糖包兼容版也不支持此系统。";
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle("网页可能无法正常显示")
+                .setMessage(WebViewSupport.oldWebViewTip(major) + "\n\n" + help)
+                .setNegativeButton("仍然尝试", (d, w) -> openLogin(request));
+        if (updatable) {
+            dialog.setPositiveButton(store ? "检查更新" : "打开系统设置", (d, w) -> {
+                pendingLogin = request;
+                if (store && openUpdate(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse("https://play.google.com/store/apps/details?id=" + provider)))) return;
+                if (!openUpdate(new Intent(Settings.ACTION_SETTINGS))) {
+                    pendingLogin = 0;
+                    Toast2.show(this, "无法打开设置，请在音箱上手动检查系统更新");
+                }
+            });
+        } else {
+            dialog.setPositiveButton("返回", null);
+        }
+        if (!WebViewSupport.isFull() && WebViewSupport.supportsFull()) {
+            dialog.setNeutralButton("兼容版发布页", (d, w) -> {
+                if (!openUpdate(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse("https://github.com/" + UpdatePolicy.REPO + "/releases")))) {
+                    Toast2.show(this, "请在手机后台的设备信息中查看兼容版");
+                }
+            });
+        }
+        dialog.show();
+    }
+
+    private boolean openUpdate(Intent intent) {
+        try {
+            startActivityForResult(intent, REQ_WEB_UPDATE);
+            return true;
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            return false;
+        }
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_WEB_UPDATE && pendingLogin != 0) {
+            int request = pendingLogin;
+            pendingLogin = 0;
+            checkBrowser(request);
+            return;
+        }
         if (requestCode == REQ_DOUBAO_WEB_LOGIN) {
             if (resultCode == RESULT_OK) {
                 refreshDoubaoStatusAsync();
@@ -304,8 +378,7 @@ public class DirectAiSettingsActivity extends Activity {
             @Override
             public void run() {
                 flushWrites();
-                startActivityForResult(new Intent(DirectAiSettingsActivity.this, DeepSeekLoginActivity.class),
-                        REQ_DEEPSEEK_LOGIN);
+                checkBrowser(REQ_DEEPSEEK_LOGIN);
             }
         });
         refreshDsLoginVisibility();
@@ -367,8 +440,7 @@ public class DirectAiSettingsActivity extends Activity {
         Ui.clickable(webLoginBtn, new Runnable() {
             @Override
             public void run() {
-                startActivityForResult(new Intent(DirectAiSettingsActivity.this, DoubaoLoginActivity.class),
-                        REQ_DOUBAO_WEB_LOGIN);
+                checkBrowser(REQ_DOUBAO_WEB_LOGIN);
             }
         });
         TextView cookieBtn = makePillButton("粘贴 Cookie", Theme.TEXT_DIM);
