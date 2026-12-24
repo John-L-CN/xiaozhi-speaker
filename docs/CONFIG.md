@@ -94,7 +94,7 @@
 | `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置；官方 API 模式留空时复用主 `llm`，逆向网页通道需单独填写 OpenAI 兼容视觉接口；由「允许 AI 拍照」开关控制 |
 | `llm.memoryEnabled` | `true` | 直连模式长期记忆总开关；持久化保存在 `{files_dir}/direct_memory.json`（最多 60 条，单条 ≤ 200 字） |
 | `llm.webSearchEnabled` | `true` | 直连模式联网搜索总开关 |
-| `llm.webSearchMode` | `"auto"` | `"auto"`（通义千问自动透传 `enable_search`，DeepSeek 等其他接口自动挂载 `web_search` 工具）/ `"native"` / `"tool"` |
+| `llm.webSearchMode` | `"auto"` | `"auto"`（逆向豆包 `doubao_web`、逆向 DeepSeek `deepseek_web` 与通义千问走自带联网、不挂载本地 `web_search` 工具，其余接口自动挂载 `web_search`）/ `"native"` / `"tool"` |
 | `llm.searchProvider` | `"builtin"` | `"builtin"`（内置免费搜索，免 Key）/ `"bocha"` / `"tavily"` / `"searxng"` |
 | `llm.searchEndpoint` / `llm.searchApiKey` | `""` | 仅自定义搜索源使用；`searchApiKey` 自动脱敏不外泄 |
 | `tts.engine` | `"doubao"` | `"doubao"`（默认，逆向豆包 TTS）/ `"cloud"`（自定义 OpenAI `/audio/speech`）/ `"system"`（Android 系统 TTS）；云端或豆包异常时自动回退系统 TTS |

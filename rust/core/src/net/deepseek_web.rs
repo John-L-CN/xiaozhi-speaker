@@ -282,6 +282,45 @@ fn at_mut<'a>(root: &'a mut Value, path: &str) -> Option<&'a mut Value> {
     Some(cur)
 }
 
+/// SET / REPLACE：覆盖路径值；对象末级键不存在时补建，数组按下标替换。
+fn set_value(root: &mut Value, path: &str, v: &Value) {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let Some((last, parents)) = segs.split_last() else {
+        *root = v.clone();
+        return;
+    };
+    let mut cur = root;
+    for seg in parents {
+        if let Ok(raw) = seg.parse::<isize>() {
+            let Some(arr) = cur.as_array_mut() else { return };
+            let len = arr.len() as isize;
+            let idx = if raw < 0 { len + raw } else { raw };
+            if idx < 0 || idx as usize >= arr.len() {
+                return;
+            }
+            cur = &mut arr[idx as usize];
+        } else {
+            let Some(obj) = cur.as_object_mut() else { return };
+            if !obj.contains_key(*seg) {
+                obj.insert((*seg).to_string(), Value::Object(serde_json::Map::new()));
+            }
+            let Some(next) = obj.get_mut(*seg) else { return };
+            cur = next;
+        }
+    }
+    if let Ok(raw) = last.parse::<isize>() {
+        let Some(arr) = cur.as_array_mut() else { return };
+        let len = arr.len() as isize;
+        let idx = if raw < 0 { len + raw } else { raw };
+        if idx < 0 || idx as usize >= arr.len() {
+            return;
+        }
+        arr[idx as usize] = v.clone();
+    } else if let Some(obj) = cur.as_object_mut() {
+        obj.insert((*last).to_string(), v.clone());
+    }
+}
+
 fn apply_append_value(target: &mut Value, v: &Value) {
     match v {
         Value::String(add) => match target {
@@ -321,23 +360,25 @@ fn apply_patch(state: &mut Value, path: &str, op: &str, v: &Value, root_path: Op
                 }
             }
         }
-        "SET" | "REPLACE" => {
-            if let Some(target) = at_mut(state, path) {
-                *target = v.clone();
-            }
-        }
+        "SET" | "REPLACE" => set_value(state, path, v),
         "BATCH" => {
             if let Some(items) = v.as_array() {
+                // 子项路径相对于本次 patch 的 p；p 为空时退回调用方给的根路径。
+                let base = if !path.is_empty() {
+                    path
+                } else {
+                    root_path.unwrap_or("response")
+                };
                 for item in items {
                     let Some(p) = item.get("p").and_then(|x| x.as_str()) else { continue };
                     let Some(iv) = item.get("v") else { continue };
-                    let iop = item.get("o").and_then(|x| x.as_str()).unwrap_or("APPEND");
+                    // 2026-12 实际抓包：BATCH 子项省略 o 时语义为 SET（如 fragments 整体替换、
+                    // accumulated_token_usage 覆盖），按 APPEND 会丢更新。
+                    let iop = item.get("o").and_then(|x| x.as_str()).unwrap_or("SET");
                     let full = if p.starts_with("response/") || p == "response" {
                         p.to_string()
-                    } else if let Some(root) = root_path {
-                        format!("{}/{}", root.trim_end_matches('/'), p)
                     } else {
-                        format!("response/{}", p)
+                        format!("{}/{}", base.trim_end_matches('/'), p)
                     };
                     apply_patch(state, &full, iop, iv, root_path);
                 }
@@ -372,9 +413,10 @@ impl DeepseekParser {
             {
                 let mut out = String::new();
                 for f in fragments {
-                    let ty = f.get("type").and_then(|x| x.as_str()).unwrap_or("RESPONSE");
-                    let upper = ty.to_ascii_uppercase();
-                    if upper.contains("THINK") {
+                    // 只把 RESPONSE 片段当正文：THINK 是思考过程，SEARCH 是「搜索到 N 个网页」
+                    // 之类的状态块，都不能念给用户。
+                    let ty = f.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    if !ty.is_empty() && !ty.eq_ignore_ascii_case("RESPONSE") {
                         continue;
                     }
                     if let Some(c) = f.get("content").and_then(|x| x.as_str()) {
@@ -429,11 +471,42 @@ impl DeepseekParser {
             }
         }
         let path = obj.get("p").and_then(|x| x.as_str()).unwrap_or("");
-        let op = obj.get("o").and_then(|x| x.as_str()).unwrap_or("");
+        // 缺省 o 时：带 p 的块是 SET（例：{"p":"response/fragments","v":[新片段数组]}），
+        // 不带 p 的裸块是续写增量（另见下方处理）。
+        let op = obj.get("o").and_then(|x| x.as_str()).unwrap_or(if path.is_empty() { "" } else { "SET" });
         if !path.is_empty() {
             self.last_path = path.to_string();
         }
         let Some(v) = obj.get("v") else { return };
+
+        // 新协议（2026-12）：正文后续增量是裸 `{"v":"..."}`，既没有 p 也没有 o，
+        // 语义是追加到最后一次显式更新的正文路径（如 response/fragments/-1/content）。
+        // 早期实现忽略了这类块，导致只有首块快照/首个 APPEND 能显示，回复被截断。
+        if path.is_empty() && op.is_empty() {
+            if v.is_string() {
+                if self.has_state {
+                    if !self.last_path.is_empty() && self.last_path.ends_with("/content") {
+                        let last = self.last_path.clone();
+                        apply_patch(&mut self.state, &last, "APPEND", v, Some("response"));
+                        self.emit_if_new();
+                    }
+                } else if self.legacy_mode == "content" {
+                    if let Some(s) = v.as_str() {
+                        self.legacy_answer.push_str(s);
+                        self.emit_if_new();
+                    }
+                }
+                return;
+            }
+            // 搜索等阶段也会发裸数组：对上次路径做一组子 patch
+            // （例 {"v":[{"p":"status","v":"FINISHED"},{"p":"content","v":"..."}]}）。
+            if v.is_array() && self.has_state && !self.last_path.is_empty() {
+                let last = self.last_path.clone();
+                apply_patch(&mut self.state, &last, "BATCH", v, Some(&last));
+                self.emit_if_new();
+                return;
+            }
+        }
 
         // 旧协议：response/content 与 thinking_content；无 p 的续块归属上一次路径。
         if !self.has_state {
@@ -716,6 +789,62 @@ mod tests {
         assert_eq!(p.emitted, "答案继续");
         p.feed(r#"data: {"p":"response/status","o":"SET","v":"FINISHED"}"#);
         assert!(p.finished);
+    }
+
+    #[test]
+    fn parses_bare_delta_chunks_as_append_to_last_content_path() {
+        let mut p = DeepseekParser::default();
+        assert_eq!(
+            p.feed(r#"data: {"v":{"response":{"fragments":[{"type":"RESPONSE","content":"你好"}]}}}"#),
+            "你好"
+        );
+        assert_eq!(
+            p.feed(r#"data: {"p":"response/fragments/-1/content","o":"APPEND","v":"！"}"#),
+            "！"
+        );
+        // 2026-12 实际协议：后续正文增量是裸 {"v":"..."}（无 p / 无 o）
+        assert_eq!(p.feed(r#"data: {"v":"我是"}"#), "我是");
+        assert_eq!(p.feed(r#"data: {"v":" DeepSeek"}"#), " DeepSeek");
+        assert_eq!(p.emitted, "你好！我是 DeepSeek");
+        p.feed(r#"data: {"p":"response/status","o":"SET","v":"FINISHED"}"#);
+        assert!(p.finished);
+    }
+
+    #[test]
+    fn fragment_array_without_op_replaces_fragments_and_skips_non_response() {
+        let mut p = DeepseekParser::default();
+        p.feed(r#"data: {"v":{"response":{"fragments":[{"type":"THINK","content":"想"}]}}}"#);
+        assert_eq!(p.emitted, "");
+        // 思考结束切到正文：fragments 整体替换，无 o 视为 SET
+        assert_eq!(
+            p.feed(r#"data: {"p":"response/fragments","v":[{"type":"THINK","content":"想完了"},{"type":"RESPONSE","content":"答案"}]}"#),
+            "答案"
+        );
+        assert_eq!(p.emitted, "答案");
+
+        // SEARCH 状态块（「搜索到 N 个网页」）不能混进正文
+        let mut q = DeepseekParser::default();
+        assert_eq!(
+            q.feed(r#"data: {"v":{"response":{"fragments":[{"type":"SEARCH","content":"搜索到 6 个网页"}]}}}"#),
+            ""
+        );
+        assert_eq!(
+            q.feed(r#"data: {"p":"response/fragments","o":"APPEND","v":[{"type":"SEARCH","content":"搜索到 6 个网页"},{"type":"RESPONSE","content":"北京"}]}"#),
+            "北京"
+        );
+        assert_eq!(q.emitted, "北京");
+    }
+
+    #[test]
+    fn bare_array_patch_updates_last_fragment_and_batch_defaults_to_set() {
+        let mut p = DeepseekParser::default();
+        p.feed(r#"data: {"v":{"response":{"fragments":[{"type":"RESPONSE","content":"正文"}]}}}"#);
+        p.feed(r#"data: {"p":"response/fragments/-1","o":"BATCH","v":[{"p":"status","v":"FINISHED"}]}"#);
+        // 裸数组是对上次路径的一组子 patch
+        assert_eq!(p.feed(r#"data: {"v":[{"p":"content","v":"正文更新"}]}"#), "更新");
+        assert_eq!(p.state["response"]["fragments"][0]["status"], "FINISHED");
+        p.feed(r#"data: {"p":"response","o":"BATCH","v":[{"p":"quasi_status","v":"FINISHED"}]}"#);
+        assert_eq!(p.state["response"]["quasi_status"], "FINISHED");
     }
 
     #[test]

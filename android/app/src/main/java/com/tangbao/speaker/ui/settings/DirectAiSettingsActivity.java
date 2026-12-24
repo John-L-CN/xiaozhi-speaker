@@ -119,7 +119,7 @@ public class DirectAiSettingsActivity extends Activity {
 
     private static final String[] SEARCH_MODE_IDS = {"auto", "native", "tool"};
     private static final String[] SEARCH_MODE_LABELS = {
-            "自动选择（推荐）",
+            "自动选择（逆向豆包/DeepSeek 与通义用自带联网，其余用内置搜索）",
             "仅使用模型自带联网",
             "仅使用内置搜索工具"
     };
@@ -141,6 +141,7 @@ public class DirectAiSettingsActivity extends Activity {
 
     // Step 1: LLM
     private SettingsRow providerRow;
+    private SettingsRow dsLoginRow;
     private EditText llmApiKeyEdit;
     private EditText llmModelEdit;
     private TextView llmTestResult;
@@ -297,7 +298,7 @@ public class DirectAiSettingsActivity extends Activity {
         llmModelEdit = addInput(basicBox, "对话模型", "llm.model", "doubao-fast", false);
         sec.addFull(basicBox);
 
-        SettingsRow dsLoginRow = sec.row(IconDraw.INFO, "DeepSeek 网页版一键登录",
+        dsLoginRow = sec.row(IconDraw.INFO, "DeepSeek 网页版一键登录",
                 "手机号验证码 / 密码 / 扫码登录，成功后自动填入 Token 并切到 DeepSeek 网页版", true);
         Ui.clickable(dsLoginRow, new Runnable() {
             @Override
@@ -307,6 +308,7 @@ public class DirectAiSettingsActivity extends Activity {
                         REQ_DEEPSEEK_LOGIN);
             }
         });
+        refreshDsLoginVisibility();
 
         SettingsRow fetchRow = sec.row(IconDraw.INFO, "自动获取可用模型", "填好密钥后点这里直接挑选模型，不用手打", true);
         Ui.clickable(fetchRow, new Runnable() {
@@ -1091,6 +1093,15 @@ public class DirectAiSettingsActivity extends Activity {
         return labelOf(PROVIDER_IDS, PROVIDER_LABELS, id);
     }
 
+    /** 「DeepSeek 网页版一键登录」只在选中 DeepSeek 网页版（逆向）时显示。 */
+    private void refreshDsLoginVisibility() {
+        if (dsLoginRow == null) {
+            return;
+        }
+        String prov = Prefs.getString(this, "llm.provider", "doubao_web");
+        dsLoginRow.setVisibility("deepseek_web".equalsIgnoreCase(prov) ? View.VISIBLE : View.GONE);
+    }
+
     private void showProviderPicker() {
         String curProv = Prefs.getString(this, "llm.provider", "doubao_web");
         AppDialog.pick(this, "选择 AI 大模型服务商", PROVIDER_LABELS, indexOf(PROVIDER_IDS, curProv),
@@ -1122,6 +1133,7 @@ public class DirectAiSettingsActivity extends Activity {
                             llmModelEdit.setText(PROVIDER_MODELS[which]);
                             Prefs.setString(DirectAiSettingsActivity.this, "llm.model", PROVIDER_MODELS[which]);
                         }
+                        refreshDsLoginVisibility();
                         Toast2.show(DirectAiSettingsActivity.this, "已选择：" + PROVIDER_LABELS[which]);
                     }
                 });
