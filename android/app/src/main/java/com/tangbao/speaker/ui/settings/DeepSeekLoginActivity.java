@@ -16,6 +16,7 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -55,9 +56,24 @@ public class DeepSeekLoginActivity extends Activity {
                     + "}catch(e){return '';}})()";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private FrameLayout webHost;
     private WebView web;
+    private LoginPage gecko;
     private TextView tip;
     private boolean done;
+
+    /** GeckoView 内置扩展消息（DeepSeek Token）→ 主线程处理。 */
+    private final GeckoLoginSupport.Listener geckoListener = new GeckoLoginSupport.Listener() {
+        @Override
+        public void onExtensionMessage(final String json) {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    onGeckoMessage(json);
+                }
+            });
+        }
+    };
 
     private final Runnable tokenTick = new Runnable() {
         @Override
@@ -85,7 +101,9 @@ public class DeepSeekLoginActivity extends Activity {
         bar.action("刷新", new Runnable() {
             @Override
             public void run() {
-                if (web != null) {
+                if (gecko != null) {
+                    gecko.reload();
+                } else if (web != null) {
                     web.reload();
                 }
             }
@@ -101,17 +119,74 @@ public class DeepSeekLoginActivity extends Activity {
         root.addView(tip, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        web = new WebView(this);
-        root.addView(web, new LinearLayout.LayoutParams(
+        webHost = new FrameLayout(this);
+        root.addView(webHost, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
 
+        if (GeckoLoginSupport.useGecko(this)) {
+            tip.setText("正在启动内置 GeckoView 内核（首次启动较慢，请稍候）…");
+            GeckoLoginSupport.setListener(geckoListener);
+            GeckoLoginSupport.createPage(this, new GeckoLoginSupport.ReadyCallback() {
+                @Override
+                public void onReady(LoginPage page) {
+                    if (isFinishing() || isDestroyed()) {
+                        page.destroy();
+                        return;
+                    }
+                    gecko = page;
+                    webHost.addView(page.view(), new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT));
+                    tip.setText("当前系统 WebView 过旧，已启用内置 GeckoView 内核渲染官方登录页；登录成功后自动保存 Token。");
+                    page.loadUrl(SIGN_IN_URL);
+                }
+
+                @Override
+                public void onError(String message) {
+                    GeckoLoginSupport.clearListener(geckoListener);
+                    tip.setText("内置浏览器内核启动失败（" + message + "），已回退系统 WebView。");
+                    startSystemWebView();
+                }
+            });
+        } else {
+            startSystemWebView();
+        }
+    }
+
+    /** 系统 WebView 路径（新设备默认；或是 Gecko 初始化失败后的回退）。 */
+    @SuppressWarnings("deprecation")
+    private void startSystemWebView() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        web = new WebView(this);
+        webHost.addView(web, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
         configureWebView();
         String oldTip = WebViewSupport.oldWebViewTip(web);
         if (!oldTip.isEmpty()) {
             tip.setText(tip.getText() + "\n" + oldTip);
         }
         web.loadUrl(SIGN_IN_URL);
+    }
+
+    private void onGeckoMessage(String json) {
+        if (done || gecko == null) {
+            return;
+        }
+        try {
+            JSONObject o = new JSONObject(json);
+            if (!"deepseek_token".equals(o.optString("type", ""))) {
+                return;
+            }
+            String token = o.optString("token", "").trim();
+            if (!token.isEmpty()) {
+                onToken(token);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -278,6 +353,11 @@ public class DeepSeekLoginActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
+        if (gecko != null) {
+            // 清掉内置 GeckoView 的 Cookie / localStorage，下次打开仍是干净登录页
+            GeckoLoginSupport.clearData();
+            GeckoLoginSupport.clearListener(geckoListener);
+        }
         finish();
     }
 
@@ -308,6 +388,14 @@ public class DeepSeekLoginActivity extends Activity {
     @Override
     protected void onDestroy() {
         ui.removeCallbacks(tokenTick);
+        GeckoLoginSupport.clearListener(geckoListener);
+        if (gecko != null) {
+            try {
+                gecko.destroy();
+            } catch (Throwable ignored) {
+            }
+            gecko = null;
+        }
         if (web != null) {
             try {
                 web.stopLoading();

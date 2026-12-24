@@ -10,6 +10,7 @@
 | QuickJS 引擎 | <https://github.com/bellard/quickjs> | 由 QuickJS Wrapper 内置的 JavaScript 引擎 | MIT | © Fabrice Bellard、Charlie Gordon 及 QuickJS 贡献者 |
 | pinyin4j | <https://github.com/belerweb/pinyin4j>（Maven `com.belerweb:pinyin4j:2.5.1`） | 中文自定义唤醒词转带调拼音音素 | GPL-2.0 | © pinyin4j contributors |
 | holiday-cn | <https://github.com/NateScarlet/holiday-cn> | 中国法定节假日与调休 JSON 数据，用于闹钟规则 | CC0-1.0 | © NateScarlet |
+| GeckoView | <https://github.com/mozilla/geckoview>（Maven `org.mozilla.geckoview:geckoview-armeabi-v7a:119.0.20231108221453`，含 `geckoview-exoplayer2`、`omni.ja`、`libxul.so`） | 老设备（armeabi-v7a 且系统 WebView 过旧）登录页内置浏览器内核（`ui/settings/GeckoLoginPage.java`、`assets/geckologin/` 内置扩展） | MPL-2.0 | © Mozilla Foundation 及 GeckoView 贡献者 |
 
 ## 核实说明
 
