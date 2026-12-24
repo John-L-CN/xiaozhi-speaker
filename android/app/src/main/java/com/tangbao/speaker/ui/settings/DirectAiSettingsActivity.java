@@ -441,10 +441,17 @@ public class DirectAiSettingsActivity extends Activity {
         LinearLayout btnRow = Ui.row(this);
         btnRow.setPadding(Ui.dp(14), Ui.dp(6), Ui.dp(14), Ui.dp(10));
         TextView webLoginBtn = makePillButton("豆包网页登录", Theme.ACCENT);
+        if (needsNativeBrowserFallback()) {
+            webLoginBtn.setText("豆包扫码登录");
+        }
         Ui.clickable(webLoginBtn, new Runnable() {
             @Override
             public void run() {
-                checkBrowser(REQ_DOUBAO_WEB_LOGIN);
+                if (needsNativeBrowserFallback()) {
+                    openQrLoginDialog();
+                } else {
+                    checkBrowser(REQ_DOUBAO_WEB_LOGIN);
+                }
             }
         });
         TextView cookieBtn = makePillButton("粘贴 Cookie", Theme.TEXT_DIM);
@@ -1178,9 +1185,13 @@ public class DirectAiSettingsActivity extends Activity {
         dsLoginRow.setVisibility("deepseek_web".equalsIgnoreCase(prov) ? View.VISIBLE : View.GONE);
     }
 
-    private boolean shouldUseNativeDeepSeekLogin() {
+    private boolean needsNativeBrowserFallback() {
         int major = WebViewSupport.systemWebViewMajor(this);
         return WebViewSupport.isOld(major) && !GeckoLoginBridge.useGecko(this);
+    }
+
+    private boolean shouldUseNativeDeepSeekLogin() {
+        return needsNativeBrowserFallback();
     }
 
     /** 老 WebView 且没有 GeckoView 时的 DeepSeek 密码登录兜底（不依赖页面渲染）。 */
