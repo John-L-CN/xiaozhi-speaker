@@ -10,6 +10,9 @@
 //! 使用；不依赖浏览器。PoW 每个 challenge 一次性使用，过期时间约 300 秒。
 //! 该通道与官方 API Key 通道互不影响，用户可在设置里自由切换。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use base64::Engine as _;
 use serde_json::{json, Value};
 
@@ -737,6 +740,156 @@ pub fn chat(
     Ok(parser.emitted)
 }
 
+// ───────────────────────── 原生密码登录（实验） ─────────────────────────
+
+const LOGIN_PATH: &str = "/api/v0/users/login";
+
+static RANDOM_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+
+/// 用时间/进程号/计数器生成 32 字节设备标识（仅用于登录指纹，不是密钥）。
+fn pseudo_random_bytes(len: usize) -> Vec<u8> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let mut x = now
+        ^ ((std::process::id() as u64) << 17)
+        ^ RANDOM_STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    if x == 0 {
+        x = 1;
+    }
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        for b in x.to_le_bytes() {
+            if out.len() == len {
+                break;
+            }
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn new_device_id() -> String {
+    base64::engine::general_purpose::STANDARD.encode(pseudo_random_bytes(32))
+}
+
+fn new_rangers_id() -> String {
+    let bytes = pseudo_random_bytes(8);
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&bytes);
+    let v = u64::from_le_bytes(arr);
+    (1_000_000_000_000_000_000u64 + (v % 9_000_000_000_000_000_000u64)).to_string()
+}
+
+fn login_payload(email: &str, mobile: &str, area_code: &str, password: &str, device_id: &str) -> Value {
+    json!({
+        "email": email.trim(),
+        "mobile": mobile.trim(),
+        "area_code": area_code.trim(),
+        "password": password,
+        "device_id": device_id,
+        "os": "ios"
+    })
+}
+
+/// 协议字段参考 khs0927/deepseek-free-api（MIT）的密码登录流程，仅记录字段、未复制实现代码。
+fn login_headers() -> Vec<(&'static str, String)> {
+    vec![
+        ("Accept", "application/json".to_string()),
+        ("Content-Type", "application/json".to_string()),
+        (
+            "User-Agent",
+            "DeepSeek/2 CFNetwork/1568.100.1 Darwin/24.0.0".to_string(),
+        ),
+        ("x-client-bundle-id", "com.deepseek.chat".to_string()),
+        ("x-client-locale", "zh_CN".to_string()),
+        ("x-client-platform", "ios".to_string()),
+        ("x-client-timezone-offset", "28800".to_string()),
+        ("x-client-version", "2.0.4".to_string()),
+        ("x-rangers-id", new_rangers_id()),
+    ]
+}
+
+fn parse_login_response(status: u16, waf_blocked: bool, body: &[u8]) -> Result<String, String> {
+    if waf_blocked || status == 202 {
+        return Err("DeepSeek 登录被 WAF 拦截，请改用内置登录页".to_string());
+    }
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| format!("DeepSeek 登录响应不是合法 JSON：{}", e))?;
+    let code = value.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
+    let data = value.get("data");
+    let biz_code = data
+        .and_then(|d| d.get("biz_code"))
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
+    let biz_msg = data
+        .and_then(|d| d.get("biz_msg"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let msg = value.get("msg").and_then(|x| x.as_str()).unwrap_or("");
+    if status != 200 || code != 0 || biz_code != 0 {
+        let detail = if !biz_msg.is_empty() {
+            biz_msg
+        } else if !msg.is_empty() {
+            msg
+        } else {
+            "DeepSeek 登录失败"
+        };
+        return Err(format!(
+            "{} (HTTP {}/code={}/biz_code={})",
+            detail, status, code, biz_code
+        ));
+    }
+    let token = data
+        .and_then(|d| d.get("biz_data"))
+        .and_then(|b| b.get("user"))
+        .and_then(|u| u.get("token"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        return Err("DeepSeek 登录响应缺少 token".to_string());
+    }
+    Ok(token)
+}
+
+/// 手机号/邮箱 + 密码直接换 `userToken`（不依赖 WebView）。
+/// 失败时由调用方回退到内置登录页。
+pub fn login_password(
+    mobile: &str,
+    area_code: &str,
+    email: &str,
+    password: &str,
+) -> Result<String, String> {
+    let mobile = mobile.trim();
+    let email = email.trim();
+    if password.is_empty() {
+        return Err("请填写 DeepSeek 登录密码".to_string());
+    }
+    if mobile.is_empty() && email.is_empty() {
+        return Err("请填写手机号或邮箱".to_string());
+    }
+    let area_code = if area_code.trim().is_empty() {
+        "+86"
+    } else {
+        area_code.trim()
+    };
+    let device_id = new_device_id();
+    let body = login_payload(email, mobile, area_code, password, &device_id);
+    let url = format!("{}{}", BASE_URL, LOGIN_PATH);
+    let headers = login_headers();
+    let payload = serde_json::to_vec(&body)
+        .map_err(|e| format!("DeepSeek 登录请求序列化失败：{}", e))?;
+    let resp = http::post_json(&url, &headers, &payload, 30_000)?;
+    let waf = resp.status == 202 && resp.header("x-amzn-waf-action").is_some();
+    parse_login_response(resp.status, waf, &resp.body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,5 +1039,47 @@ mod tests {
         assert_eq!(normalize_token("Bearer tok123"), "tok123");
         assert_eq!(normalize_token("bearer  tok123 "), "tok123");
         assert_eq!(normalize_token("   "), "");
+    }
+
+    #[test]
+    fn login_payload_keeps_mobile_and_email_fields() {
+        let p = login_payload("a@b.com", "13800138000", "+86", "pw", "dev");
+        assert_eq!(p["email"], "a@b.com");
+        assert_eq!(p["mobile"], "13800138000");
+        assert_eq!(p["area_code"], "+86");
+        assert_eq!(p["password"], "pw");
+        assert_eq!(p["device_id"], "dev");
+        assert_eq!(p["os"], "ios");
+    }
+
+    #[test]
+    fn parse_login_response_extracts_token() {
+        let body = br#"{"code":0,"msg":"","data":{"biz_code":0,"biz_msg":"","biz_data":{"user":{"token":"tok.abc"}}}}"#;
+        assert_eq!(parse_login_response(200, false, body).unwrap(), "tok.abc");
+    }
+
+    #[test]
+    fn parse_login_response_reports_biz_error() {
+        let body = br#"{"code":0,"msg":"","data":{"biz_code":1,"biz_msg":"PASSWORD_INVALID"}}"#;
+        let err = parse_login_response(200, false, body).unwrap_err();
+        assert!(err.contains("PASSWORD_INVALID"));
+    }
+
+    #[test]
+    fn parse_login_response_detects_waf_and_missing_token() {
+        let waf = parse_login_response(202, true, b"{}").unwrap_err();
+        assert!(waf.contains("WAF"));
+        let no_token = parse_login_response(200, false, br#"{"code":0,"data":{"biz_code":0,"biz_data":{}}}"#).unwrap_err();
+        assert!(no_token.contains("token"));
+    }
+
+    #[test]
+    fn device_id_is_base64_of_32_bytes() {
+        let id = new_device_id();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(id).unwrap();
+        assert_eq!(bytes.len(), 32);
+        let rangers = new_rangers_id();
+        assert_eq!(rangers.len(), 19);
+        assert!(rangers.chars().all(|c| c.is_ascii_digit()));
     }
 }
