@@ -69,7 +69,7 @@ public class DoubaoLoginActivity extends Activity {
     private String failedCookie = "";
 
     /** GeckoView 内置扩展开关消息 → 主线程处理。 */
-    private final GeckoLoginSupport.Listener geckoListener = new GeckoLoginSupport.Listener() {
+    private final GeckoLoginBridge.Listener geckoListener = new GeckoLoginBridge.Listener() {
         @Override
         public void onExtensionMessage(final String json) {
             ui.post(new Runnable() {
@@ -144,11 +144,11 @@ public class DoubaoLoginActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
 
-        if (GeckoLoginSupport.useGecko(this)) {
+        if (GeckoLoginBridge.useGecko(this)) {
             // 系统 WebView 过旧：使用内置 GeckoView 渲染官方登录页（不依赖系统 WebView）
             tip.setText("正在启动内置 GeckoView 内核（首次启动较慢，请稍候）…");
-            GeckoLoginSupport.setListener(geckoListener);
-            GeckoLoginSupport.createPage(this, new GeckoLoginSupport.ReadyCallback() {
+            GeckoLoginBridge.setListener(geckoListener);
+            GeckoLoginBridge.createPage(this, new GeckoLoginBridge.ReadyCallback() {
                 @Override
                 public void onReady(LoginPage page) {
                     if (isFinishing() || isDestroyed()) {
@@ -165,7 +165,7 @@ public class DoubaoLoginActivity extends Activity {
 
                 @Override
                 public void onError(String message) {
-                    GeckoLoginSupport.clearListener(geckoListener);
+                    GeckoLoginBridge.clearListener(geckoListener);
                     tip.setText("内置浏览器内核启动失败（" + message + "），已回退系统 WebView。");
                     startSystemWebView();
                 }
@@ -442,8 +442,8 @@ public class DoubaoLoginActivity extends Activity {
         }
         if (gecko != null) {
             // 清掉内置 GeckoView 的 Cookie / localStorage，下次打开仍是干净登录页
-            GeckoLoginSupport.clearData();
-            GeckoLoginSupport.clearListener(geckoListener);
+            GeckoLoginBridge.clearData();
+            GeckoLoginBridge.clearListener(geckoListener);
         }
         finish();
     }
@@ -486,7 +486,7 @@ public class DoubaoLoginActivity extends Activity {
     protected void onDestroy() {
         ui.removeCallbacks(pollTick);
         bg.shutdownNow();
-        GeckoLoginSupport.clearListener(geckoListener);
+        GeckoLoginBridge.clearListener(geckoListener);
         if (gecko != null) {
             try {
                 gecko.destroy();

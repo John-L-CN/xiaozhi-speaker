@@ -1,11 +1,8 @@
 package com.tangbao.speaker.ui.settings;
 
 import android.app.Activity;
-import android.content.Context;
-import android.os.Build;
 
 import com.tangbao.speaker.util.Logs;
-import com.tangbao.speaker.util.WebViewSupport;
 
 import org.mozilla.geckoview.GeckoResult;
 import org.mozilla.geckoview.GeckoRuntime;
@@ -13,27 +10,16 @@ import org.mozilla.geckoview.StorageController;
 import org.mozilla.geckoview.WebExtension;
 
 /**
- * 内置 GeckoView 登录内核的进程级门面：
+ * 内置 GeckoView 登录内核的实现（Bean 类，只在 API 21+ 且启用 Gecko 时由
+ * {@link GeckoLoginBridge} 反射加载，不要从 Activity / API 19 路径直接引用本类）。
+ *
  * <ul>
- *   <li>{@link #useGecko(Context)}：仅 armeabi-v7a（GeckoView 只打进该 ABI 的包）且系统 WebView
- *       Chromium &lt; 80 时启用，其余设备继续走系统 WebView，零体积/行为变化；</li>
  *   <li>运行时与内置 WebExtension（{@code assets/geckologin/}）懒加载并进程内复用；</li>
  *   <li>扩展通过 {@code runtime.sendNativeMessage("dshLogin", JSON)} 把豆包 Cookie / DeepSeek Token
- *       经 {@link Listener} 交给当前登录页。</li>
+ *       经 {@link GeckoLoginBridge.Listener} 交给当前登录页。</li>
  * </ul>
  */
 public final class GeckoLoginSupport {
-
-    /** 接收到扩展消息（JSON 字符串）。回调在调用线程，使用方自行切主线程。 */
-    public interface Listener {
-        void onExtensionMessage(String json);
-    }
-
-    public interface ReadyCallback {
-        void onReady(LoginPage page);
-
-        void onError(String message);
-    }
 
     private static final String TAG = "GeckoLoginSupport";
     private static final String EXT_URI = "resource://android/assets/geckologin/";
@@ -42,28 +28,16 @@ public final class GeckoLoginSupport {
 
     private static GeckoRuntime runtime;
     private static boolean failed;
-    private static Listener listener;
+    private static GeckoLoginBridge.Listener listener;
 
     private GeckoLoginSupport() {
     }
 
-    /** 是否启用内置 GeckoView：Android 5.0+、主 ABI 为 armeabi-v7a、系统 WebView 过旧（或无法探测）。 */
-    public static boolean useGecko(Context ctx) {
-        if (ctx == null || Build.VERSION.SDK_INT < 21) {
-            return false;
-        }
-        String[] abis = Build.SUPPORTED_ABIS;
-        if (abis == null || abis.length == 0 || !"armeabi-v7a".equals(abis[0])) {
-            return false;
-        }
-        return WebViewSupport.systemWebViewMajor(ctx) < 80;
-    }
-
-    public static void setListener(Listener l) {
+    public static void setListener(GeckoLoginBridge.Listener l) {
         listener = l;
     }
 
-    public static void clearListener(Listener l) {
+    public static void clearListener(GeckoLoginBridge.Listener l) {
         if (listener == l) {
             listener = null;
         }
@@ -73,7 +47,7 @@ public final class GeckoLoginSupport {
         @Override
         public GeckoResult<Object> onMessage(String nativeApp, Object message, WebExtension.MessageSender sender) {
             if (NATIVE_APP.equals(nativeApp) && message instanceof String) {
-                final Listener l = listener;
+                final GeckoLoginBridge.Listener l = listener;
                 if (l != null) {
                     try {
                         l.onExtensionMessage((String) message);
@@ -87,10 +61,10 @@ public final class GeckoLoginSupport {
     };
 
     /**
-     * 创建 Gecko 登录页。必须先注册 {@link #setListener(Listener)}；创建过程在主线程异步完成，
-     * 完成后回调 {@link ReadyCallback#onReady(LoginPage)}（同样是主线程）。
+     * 创建 Gecko 登录页。必须先注册 {@link #setListener(GeckoLoginBridge.Listener)}；创建过程在主线程异步完成，
+     * 完成后回调 {@link GeckoLoginBridge.ReadyCallback#onReady(LoginPage)}（同样是主线程）。
      */
-    public static void createPage(final Activity activity, final ReadyCallback cb) {
+    public static void createPage(final Activity activity, final GeckoLoginBridge.ReadyCallback cb) {
         if (activity == null) {
             cb.onError("activity is null");
             return;
