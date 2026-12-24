@@ -1,5 +1,7 @@
 package com.tangbao.speaker.util;
 
+import android.content.Context;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 
 import java.util.regex.Matcher;
@@ -30,6 +32,18 @@ public final class WebViewSupport {
         }
         try {
             return chromiumMajor(web.getSettings().getUserAgentString());
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /** 系统 WebView 的 Chromium 主版本（无需实例化 WebView）；解析失败返回 0。 */
+    public static int systemWebViewMajor(Context ctx) {
+        if (ctx == null) {
+            return 0;
+        }
+        try {
+            return chromiumMajor(WebSettings.getDefaultUserAgent(ctx));
         } catch (Throwable ignored) {
             return 0;
         }

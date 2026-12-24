@@ -16,6 +16,7 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -25,6 +26,7 @@ import com.tangbao.speaker.ui.kit.Toolbar;
 import com.tangbao.speaker.ui.kit.Ui;
 import com.tangbao.speaker.util.WebViewSupport;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.Map;
@@ -57,12 +59,27 @@ public class DoubaoLoginActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService bg = Executors.newSingleThreadExecutor();
+    private FrameLayout webHost;
     private WebView web;
+    private LoginPage gecko;
     private TextView tip;
     private boolean done;
     private boolean saving;
     private String pendingCookie = "";
     private String failedCookie = "";
+
+    /** GeckoView 内置扩展开关消息 → 主线程处理。 */
+    private final GeckoLoginSupport.Listener geckoListener = new GeckoLoginSupport.Listener() {
+        @Override
+        public void onExtensionMessage(final String json) {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    onGeckoMessage(json);
+                }
+            });
+        }
+    };
 
     private final Runnable pollTick = new Runnable() {
         @Override
@@ -104,7 +121,9 @@ public class DoubaoLoginActivity extends Activity {
         bar.action("刷新", new Runnable() {
             @Override
             public void run() {
-                if (web != null) {
+                if (gecko != null) {
+                    gecko.reload();
+                } else if (web != null) {
                     web.reload();
                 }
             }
@@ -120,17 +139,103 @@ public class DoubaoLoginActivity extends Activity {
         root.addView(tip, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        web = new WebView(this);
-        root.addView(web, new LinearLayout.LayoutParams(
+        webHost = new FrameLayout(this);
+        root.addView(webHost, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
 
+        if (GeckoLoginSupport.useGecko(this)) {
+            // 系统 WebView 过旧：使用内置 GeckoView 渲染官方登录页（不依赖系统 WebView）
+            tip.setText("正在启动内置 GeckoView 内核（首次启动较慢，请稍候）…");
+            GeckoLoginSupport.setListener(geckoListener);
+            GeckoLoginSupport.createPage(this, new GeckoLoginSupport.ReadyCallback() {
+                @Override
+                public void onReady(LoginPage page) {
+                    if (isFinishing() || isDestroyed()) {
+                        page.destroy();
+                        return;
+                    }
+                    gecko = page;
+                    webHost.addView(page.view(), new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT));
+                    tip.setText("当前系统 WebView 过旧，已启用内置 GeckoView 内核渲染官方登录页；登录成功后自动保存豆包凭据。");
+                    page.loadUrl(LOGIN_URL);
+                }
+
+                @Override
+                public void onError(String message) {
+                    GeckoLoginSupport.clearListener(geckoListener);
+                    tip.setText("内置浏览器内核启动失败（" + message + "），已回退系统 WebView。");
+                    startSystemWebView();
+                }
+            });
+        } else {
+            startSystemWebView();
+        }
+    }
+
+    /** 系统 WebView 路径（新设备默认；或是 Gecko 初始化失败后的回退）。 */
+    @SuppressWarnings("deprecation")
+    private void startSystemWebView() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        web = new WebView(this);
+        webHost.addView(web, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
         configureWebView();
         String oldTip = WebViewSupport.oldWebViewTip(web);
         if (!oldTip.isEmpty()) {
             tip.setText(tip.getText() + "\n" + oldTip);
         }
         web.loadUrl(LOGIN_URL);
+    }
+
+    /** 内置 GeckoView 的扩展消息（豆包 Cookie 列表）→ 组装 Cookie 文本并保存。 */
+    private void onGeckoMessage(String json) {
+        if (done || saving || gecko == null) {
+            return;
+        }
+        try {
+            JSONObject o = new JSONObject(json);
+            if (!"doubao_cookies".equals(o.optString("type", ""))) {
+                return;
+            }
+            JSONArray arr = o.optJSONArray("cookies");
+            if (arr == null) {
+                return;
+            }
+            Map<String, String> jar = new TreeMap<>();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject c = arr.optJSONObject(i);
+                if (c == null) {
+                    continue;
+                }
+                String k = c.optString("name", "").trim();
+                String v = c.optString("value", "").trim();
+                if (k.isEmpty() || v.isEmpty() || "null".equalsIgnoreCase(v)) {
+                    continue;
+                }
+                jar.put(k, v);
+            }
+            if (jar.isEmpty()) {
+                return;
+            }
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, String> e : jar.entrySet()) {
+                if (sb.length() > 0) {
+                    sb.append("; ");
+                }
+                sb.append(e.getKey()).append('=').append(e.getValue());
+            }
+            String cookie = sb.toString();
+            if (hasLoginCookie(cookie) && !cookie.equals(failedCookie)) {
+                saveCookie(cookie);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -335,6 +440,11 @@ public class DoubaoLoginActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
+        if (gecko != null) {
+            // 清掉内置 GeckoView 的 Cookie / localStorage，下次打开仍是干净登录页
+            GeckoLoginSupport.clearData();
+            GeckoLoginSupport.clearListener(geckoListener);
+        }
         finish();
     }
 
@@ -376,6 +486,14 @@ public class DoubaoLoginActivity extends Activity {
     protected void onDestroy() {
         ui.removeCallbacks(pollTick);
         bg.shutdownNow();
+        GeckoLoginSupport.clearListener(geckoListener);
+        if (gecko != null) {
+            try {
+                gecko.destroy();
+            } catch (Throwable ignored) {
+            }
+            gecko = null;
+        }
         if (web != null) {
             try {
                 web.stopLoading();

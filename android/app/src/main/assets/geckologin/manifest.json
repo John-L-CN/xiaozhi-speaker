@@ -1,0 +1,28 @@
+{
+  "manifest_version": 2,
+  "name": "dsh-login-helper",
+  "version": "1.0",
+  "description": "Capture Doubao cookies and DeepSeek web token for the speaker's login flow.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "dsh-login-helper@tangbao.local"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://chat.deepseek.com/*"],
+      "js": ["deepseek.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "permissions": [
+    "nativeMessaging",
+    "geckoViewAddons",
+    "cookies",
+    "https://*.doubao.com/*",
+    "https://chat.deepseek.com/*"
+  ]
+}

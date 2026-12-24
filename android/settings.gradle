@@ -3,7 +3,13 @@ pluginManagement {
 }
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
-    repositories { google(); mavenCentral(); flatDir { dirs "$rootDir/app/libs" } }
+    repositories {
+        google()
+        mavenCentral()
+        // GeckoView（登录页内置现代浏览器内核，仅老设备/旧 WebView 使用）
+        maven { url "https://maven.mozilla.org/maven2/" }
+        flatDir { dirs "$rootDir/app/libs" }
+    }
 }
 rootProject.name = 'TangbaoSpeaker'
 include ':app'

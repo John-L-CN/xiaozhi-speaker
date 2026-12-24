@@ -94,6 +94,18 @@
   安装 Chromium ≥ 80 的「Android System WebView」（Android 7 最高可装 119.x）即可。
 - App 内会读取 WebView UA 的 `Chrome/<major>`：主版本 < 80 时在内置登录页顶部追加过旧提示，
   并在页面加载失败时显示错误说明（`util/WebViewSupport.java`）。
+- **内置 GeckoView 登录内核**（`ui/settings/GeckoLoginSupport.java`、`GeckoLoginPage.java`、`assets/geckologin/`）：
+  - 依赖 `org.mozilla.geckoview:geckoview-armeabi-v7a:119.0.20231108221453`（MPL 2.0），只打进 armeabi-v7a 构建；
+    Android 5.0+、主 ABI 为 armeabi-v7a 且系统 WebView Chromium < 80（或探测不到）时，豆包 / DeepSeek 登录页
+    自动改用内置 GeckoView 渲染；新设备（arm64 等）继续走系统 WebView，不加载 Gecko 内核。
+    实测 Android 7.0 / LGT31（系统 WebView 55）可正常渲染豆包页面并看到「登录」按钮，首次初始化需数秒。
+  - 登录态由内置 WebExtension（ID `dsh-login-helper@tangbao.local`）读取：后台脚本每 1.5s
+    `browser.cookies.getAll({domain:"doubao.com"})`，校验到登录态键后 `runtime.sendNativeMessage("dshLogin", JSON)` 回传；
+    DeepSeek 由 content script 读取 `localStorage.userToken` 经后台转发。Java 侧 `WebExtension.MessageDelegate`
+    收到消息后复用原保存逻辑（`doubao_tts_set_cookie` / `llm.apiKey`）。
+  - 登录成功或退出后调用 `StorageController.clearData(ClearFlags.SITE_DATA)` 清空 Gecko 浏览数据。
+  - 体积代价：armeabi-v7a APK 约 27.8MB → 91.8MB（含未压缩 `libxul.so` 94MB、`omni.ja` 11.7MB），
+    universal 约 124MB；其它 ABI 因共享 `assets/omni.ja` 也增加约 14MB；Gecko 初始化较慢，首屏会先显示启动提示。
 - 不依赖设备 WebView 的替代路径 —— **电脑浏览器抓取 Cookie**（Web 后台）：
   - Web 后台「第 2 步 · 豆包账号登录」新增「电脑浏览器抓取 Cookie」说明：
     1. 电脑浏览器打开 `https://www.doubao.com/login` 登录；
