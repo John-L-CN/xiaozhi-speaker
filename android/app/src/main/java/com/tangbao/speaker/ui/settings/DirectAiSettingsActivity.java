@@ -54,7 +54,7 @@ import java.util.concurrent.Executors;
 /**
  * 直连 AI 模式设置页（面向普通用户精简设计）：
  * - 第 1 步 · 选择 AI 大模型（默认逆向豆包网页，第二选项为逆向 DeepSeek 网页，也可选官方 API）；
- * - 第 2 步 · 语音播报（默认豆包语音，支持粘贴 Cookie / 接收 Cookie 助手推送 / 选声 / 试听）；
+ * - 第 2 步 · 语音播报（默认豆包语音，支持粘贴 Cookie / 接收 遥控器推送 / 选声 / 试听）；
  * - 常用功能：长期记忆（含查看与管理弹窗）、联网搜索、AI 拍照、打断与追问；
  * - 高级设置（默认折叠）：语音识别方式、播报声音来源、接口地址、思考深度、人设、视觉模型、自定义搜索源。
  */
@@ -181,7 +181,7 @@ public class DirectAiSettingsActivity extends Activity {
         buildCommonFeaturesSection();
         buildAdvancedSection();
 
-        page.note("使用指南：音箱本体只负责粘贴/接收凭据，不再内置登录浏览器。第 1 步默认豆包网页版（对话与语音共用同一份 Cookie），在第 2 步「粘贴 Cookie」填入，或用手机安装「糖包 Cookie 助手」登录后自动扫描本机并推送；选 DeepSeek 网页版可点「粘贴 Token」填入 userToken，或由 Cookie 助手一键推送并自动切换。");
+        page.note("使用指南：音箱本体只负责粘贴/接收凭据，不再内置登录浏览器。第 1 步默认豆包网页版（对话与语音共用同一份 Cookie），在第 2 步「粘贴 Cookie」填入，或用手机安装「糖包遥控器」登录后自动扫描本机并推送；选 DeepSeek 网页版可点「粘贴 Token」填入 userToken，或由 遥控器一键推送并自动切换。");
         registerEvents();
         refreshDoubaoStatusAsync();
         refreshMemoryCountAsync();
@@ -234,7 +234,7 @@ public class DirectAiSettingsActivity extends Activity {
         sec.addFull(basicBox);
 
         dsTokenRow = sec.row(IconDraw.INFO, "粘贴 DeepSeek Token",
-                "粘贴 userToken（也支持 JSON / copy 内容），或用「糖包 Cookie 助手」手机推送", true);
+                "粘贴 userToken（也支持 JSON / copy 内容），或用「糖包遥控器」手机推送", true);
         Ui.clickable(dsTokenRow, new Runnable() {
             @Override
             public void run() {
@@ -789,7 +789,7 @@ public class DirectAiSettingsActivity extends Activity {
                         if (doubaoStatusRow != null) {
                             doubaoStatusRow.subtitle(fLogged
                                     ? ("已登录 · " + (fHint.isEmpty() ? "可正常播报" : fHint))
-                                    : "未登录（点下方「粘贴 Cookie」或用「糖包 Cookie 助手」推送）");
+                                    : "未登录（点下方「粘贴 Cookie」或用「糖包遥控器」推送）");
                         }
                     }
                 });
@@ -959,7 +959,7 @@ public class DirectAiSettingsActivity extends Activity {
 
     private void openDeepSeekTokenDialog() {
         AppDialog.input(this, "粘贴 DeepSeek Token",
-                "在 chat.deepseek.com 登录后于控制台执行 copy(localStorage.userToken) 粘贴过来，也可直接用「糖包 Cookie 助手」手机自动登录并推送",
+                "在 chat.deepseek.com 登录后于控制台执行 copy(localStorage.userToken) 粘贴过来，也可直接用「糖包遥控器」手机自动登录并推送",
                 "粘贴 userToken 或其 JSON 内容",
                 InputType.TYPE_CLASS_TEXT, 3, false, "保存并切换",
                 new AppDialog.OnSubmit() {

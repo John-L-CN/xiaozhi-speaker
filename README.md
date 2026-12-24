@@ -3,9 +3,9 @@
 糖包音箱是一台把闲置 Android 手机 / 平板变成端侧直连 AI 智能音箱的应用：离线语音唤醒、连续对话、可打断、字幕、横屏时钟、天气、电子相册与闹钟都在一台设备上完成。语音识别、对话与合成直接连接用户配置的服务，不再经过历史云端中转。
 
 - **Android 包名**：`com.tangbao.speaker`（调试包后缀 `.debug`）
-- **配套 Cookie 助手**：「糖包 Cookie 助手」独立小 App（包名 `com.tangbao.cookiehelper`，装在现代手机上抓 Cookie/Token 并推给音箱，兼作音箱 WebUI 遥控端）
+- **配套遥控器**：「糖包遥控器」独立 App（桌面名「遥控器」，包名 `com.tangbao.remote`）：把现代手机变成音箱随身遥控端，支持发文字对话、按住说话发语音、搜索点播音乐与歌单、原生同步音箱设置，另内置 Cookie/Token 抓取推送工具与全屏网页后台
 - **Rust 核心**：`tangbao_core` → `libtangbao_core.so`
-- **最低系统**：音箱 Android 4.4（API 19）及以上；支持 `armeabi-v7a` / `arm64-v8a` / `x86` / `x86_64`；Cookie 助手 Android 8.0（API 26）及以上
+- **最低系统**：音箱 Android 4.4（API 19）及以上；支持 `armeabi-v7a` / `arm64-v8a` / `x86` / `x86_64`；遥控器 Android 8.0（API 26）及以上
 - **唤醒词**：默认「糖包糖包 / 你好糖包 / 糖包你好」，支持中文自定义唤醒词与音素行
 - **许可**：MIT，详见 [LICENSE](LICENSE)；第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
@@ -18,7 +18,7 @@
 - 64 位手机/平板选 `*-arm64-v8a.apk`；32 位老设备（如 LGT31）选 `*-armeabi-v7a.apk`；不清楚架构就选 `*-universal.apk`。
 - 旧版 Full 已安装用户可通过 OTA 或覆盖安装直接升级到统一精简包（包名、签名不变）。
 
-如果还需要自动抓取 Cookie/Token 或网页遥控音箱，再在你的**现代手机**上另装「糖包 Cookie 助手」APK（`tangbao-cookie-helper-vX.Y.Z.apk`）。详见 [`docs/COOKIE_HELPER.md`](docs/COOKIE_HELPER.md)。
+如果想在手机上直接遥控音箱（发文字/发语音对话、搜歌点唱、改音箱设置），或自动抓取 Cookie/Token，再在你的**现代手机**上另装「糖包遥控器」APK（桌面显示「遥控器」，`tangbao-remote-vX.Y.Z.apk`）。详见 [`docs/REMOTE.md`](docs/REMOTE.md)。
 
 ## 功能概览
 
@@ -27,7 +27,7 @@
 | 离线唤醒 | sherpa-onnx KWS 模型随 APK 内置，约 13 MB；默认三组糖包唤醒词，支持中文自动转拼音音素 |
 | 连续对话 | 播报结束后进入追问窗口（默认 6 秒、最多 12 轮），可选实时打断或唤醒词打断，带回声门与无 AEC 自动降级 |
 | 字幕与界面 | 流式字幕、横屏时钟、天气、相册背景、苹果风设置页与动画组件 |
-| 直连 AI | 默认逆向豆包网页版（与豆包语音共用登录 Cookie），第二选项为逆向 DeepSeek 网页版（粘贴 Token）；凭据可本机粘贴，或用手机「糖包 Cookie 助手」自动抓取并局域网推送；另有官方兼容 API |
+| 直连 AI | 默认逆向豆包网页版（与豆包语音共用登录 Cookie），第二选项为逆向 DeepSeek 网页版（粘贴 Token）；凭据可本机粘贴，或用手机「糖包遥控器」自动抓取并局域网推送；另有官方兼容 API |
 | 语音识别 | 默认豆包输入法 ASR（免配置、16 kHz PCM 直传、可选纠错加标点）；可切换 OpenAI 兼容 ASR |
 | 语音合成 | 默认豆包 TTS（与豆包网页 LLM 共用登录 Cookie），支持自定义云端 TTS 与系统 TTS 回退 |
 | 端侧工具 | 数据驱动注册表：设备状态、音量、亮度、屏幕、应用启停、音乐、音频直链、闹钟、绘本、拍照、长期记忆、联网搜索 |
@@ -35,6 +35,7 @@
 | 音乐 | 兼容洛雪音乐 HTTP 源与自定义 JS 脚本，支持歌单、歌词、队列与播放模式 |
 | 闹钟 | 10 种可组合规则：仅一次 / 每天 / 每周几 / 法定工作日 / 法定休息日 / 大小周 / 倒班轮转 / 间隔 N 天 / 每月某日 / 指定日期 |
 | 绘本与相册 | 家庭绘本馆 MP3 播放、指定文件夹相册背景、内置视频与 HTML 背景 |
+| 手机遥控器 | 配套「糖包遥控器」App：文字/语音直传音箱对话、微信式按住说话松开发送上滑取消、搜歌/搜歌单点播、原生同步音箱设置、凭据抓取推送 |
 | Web 后台 | 局域网 HTTP 管理与遥控、可选 PIN、mDNS `tangbao-speaker._http._tcp.local`、备份恢复、日志导出 |
 | 自动更新 | 经 GitHub Release 检查更新、按 ABI 选包、SHA-256 / 包名 / 版本 / 签名校验；仓库地址待改名后同步更新 |
 | 本地隐私 | 唤醒判断全在本地；密钥、Cookie、记忆只存应用私有目录，配置导出自动脱敏 |
@@ -48,15 +49,15 @@ bash scripts/install-toolchain.sh
 # 2) 编译 Rust 核心 → android/app/src/main/jniLibs/<abi>/libtangbao_core.so
 bash scripts/build-rust.sh
 
-# 3) 运行单元测试并构建音箱与 Cookie 助手 APK
+# 3) 运行单元测试并构建音箱与遥控器 APK
 cd android
-gradle --no-daemon :app:testDebugUnitTest :cookie-helper:testDebugUnitTest
-gradle --no-daemon :app:assembleDebug :cookie-helper:assembleDebug
+gradle --no-daemon :app:testDebugUnitTest :remote:testDebugUnitTest
+gradle --no-daemon :app:assembleDebug :remote:assembleDebug
 # 音箱产物：android/app/build/outputs/apk/debug/app-<abi>-debug.apk
-# Cookie 助手产物：android/cookie-helper/build/outputs/apk/debug/cookie-helper-debug.apk
+# 遥控器产物：android/remote/build/outputs/apk/debug/remote-debug.apk
 ```
 
-首次使用：说「糖包糖包」唤醒 → 在「AI 对话服务」里选择大模型并配置凭据（豆包 Cookie 点「粘贴 Cookie」或让手机上的「糖包 Cookie 助手」自动登录推送；DeepSeek 网页版点「粘贴 DeepSeek Token」或由 Cookie 助手一键抓取推送）→ 保存。Cookie 助手用法见 [`docs/COOKIE_HELPER.md`](docs/COOKIE_HELPER.md)，协议与排障见 [`docs/WEB_LLM.md`](docs/WEB_LLM.md)、[`docs/CONFIG.md`](docs/CONFIG.md)、[`docs/BUILD.md`](docs/BUILD.md)。
+首次使用：说「糖包糖包」唤醒 → 在「AI 对话服务」里选择大模型并配置凭据（豆包 Cookie 点「粘贴 Cookie」或用手机「糖包遥控器」的凭据工具自动登录推送；DeepSeek 网页版点「粘贴 DeepSeek Token」或由遥控器抓取推送）→ 保存。遥控器用法见 [`docs/REMOTE.md`](docs/REMOTE.md)，协议与排障见 [`docs/WEB_LLM.md`](docs/WEB_LLM.md)、[`docs/CONFIG.md`](docs/CONFIG.md)、[`docs/BUILD.md`](docs/BUILD.md)。
 
 一键自检（Linux / Git Bash）：
 
@@ -88,7 +89,7 @@ android/
   app/src/main/assets/web/     离线 Web 管理后台（HTML/CSS/JS）
   app/src/main/jniLibs/        各 ABI 的 libtangbao_core.so 与 sherpa-onnx 运行库
   app/src/main/java/com/k2fsa/sherpa/onnx/   第三方 sherpa-onnx Java 绑定（不改动）
-  cookie-helper/               配套「糖包 Cookie 助手」小 App（系统 WebView 抓凭据 + 局域网推送 + 套壳 WebUI 遥控）
+  remote/                    配套「糖包遥控器」App（文字/语音对话、音乐点播、原生音箱设置同步、Cookie 凭据工具）
 rust/core/
   src/config.rs                配置模型（含 camera.allowPhoto）
   src/camera.rs                本地 JPEG 采集与校验

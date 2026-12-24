@@ -3,6 +3,8 @@ android/build/
 android/app/build/
 android/cookie-helper/build/
 android/cookie-helper/.gradle/
+android/remote/build/
+android/remote/.gradle/
 /dist/
 android/.gradle/
 android/local.properties

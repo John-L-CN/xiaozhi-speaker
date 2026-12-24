@@ -11,4 +11,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = 'TangbaoSpeaker'
 include ':app'
-include ':cookie-helper'
+include ':remote'

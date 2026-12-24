@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Base64;
 
 import com.tangbao.speaker.core.CoreBridge;
 import com.tangbao.speaker.data.Alarm;
@@ -192,6 +193,9 @@ public final class WebApiHandler implements HttpServer.Handler {
             }
             if ("/api/voice/simulate".equals(path) && isPost(req)) {
                 return handleSimulateText(req);
+            }
+            if ("/api/voice/audio".equals(path) && isPost(req)) {
+                return handleVoiceAudio(req);
             }
             if ("/api/voice/test-llm".equals(path) && isPost(req)) {
                 return handleTestCmd("test_llm", new JSONObject().put("cmd", "test_llm"), 25_000L);
@@ -510,7 +514,7 @@ public final class WebApiHandler implements HttpServer.Handler {
 
     // ---------------------------------------------------------------- 鉴权
 
-    /** 音箱公开身份标识：供「糖包 Cookie 助手」在局域网内无密码发现与校验设备。 */
+    /** 音箱公开身份标识：供「糖包遥控器」在局域网内无密码发现与校验设备。 */
     public static final String DEVICE_MARKER = "tangbao-speaker";
 
     private HttpServer.Response handleAuthStatus(HttpServer.Request req) throws JSONException {
@@ -1099,6 +1103,11 @@ public final class WebApiHandler implements HttpServer.Handler {
         String parseRaw = CoreBridge.request(new JSONObject().put("cmd", "skill_parse").put("text", text).toString());
         JSONObject parsed = new JSONObject(parseRaw);
         boolean isLocal = parsed.optBoolean("local", false);
+        if (!isLocal && !SpeakerService.isRunning() && Perms.hasMic(app)) {
+            // 手机「遥控器」发来文字时若常驻服务未开，先拉起播放链路，确保回复能在音箱上播出来
+            SpeakerService.setMicMuted(app, false);
+            SpeakerService.start(app);
+        }
         JSONObject cmd = new JSONObject().put("cmd", "simulate_text").put("text", text);
         if (SpeakerService.isRunning() || isLocal) {
             SpeakerService.command(app, cmd.toString());
@@ -1108,6 +1117,42 @@ public final class WebApiHandler implements HttpServer.Handler {
         return ok(new JSONObject()
                 .put("local", isLocal)
                 .put("intent", parsed.opt("intent")));
+    }
+
+    /**
+     * 手机「遥控器」录制的语音直接发给音箱：接收 16kHz 单声道 16bit 小端 PCM 原始字节
+     * （或 JSON {@code {"pcmB64":"..."}}），交给核心的 remote_voice_pcm 走 ASR → LLM/技能 → TTS。
+     */
+    private HttpServer.Response handleVoiceAudio(HttpServer.Request req) throws JSONException {
+        byte[] pcm = req.body;
+        String ctype = req.header("content-type");
+        if (ctype != null && ctype.contains("application/json")) {
+            JSONObject b = bodyJson(req);
+            String b64 = b.optString("pcmB64", "");
+            if (b64.isEmpty()) return error(400, "缺少 pcmB64 音频数据");
+            try {
+                pcm = Base64.decode(b64, Base64.DEFAULT);
+            } catch (Throwable t) {
+                return error(400, "pcmB64 解码失败");
+            }
+        }
+        if (pcm == null || pcm.length < 3200 || (pcm.length % 2) != 0 || pcm.length > 1_900_000) {
+            return error(400, "语音 PCM 长度需在 3.2KB–1.9MB 之间且为偶数字节（16kHz/16bit 单声道）");
+        }
+        ensureCoreNonMic();
+        if (!SpeakerService.isRunning() && Perms.hasMic(app)) {
+            SpeakerService.setMicMuted(app, false);
+            SpeakerService.start(app);
+        }
+        String pcmB64 = Base64.encodeToString(pcm, Base64.NO_WRAP);
+        CoreBridge.request(new JSONObject()
+                .put("cmd", "remote_voice_pcm")
+                .put("pcmB64", pcmB64)
+                .toString());
+        Logs.i(TAG, "收到手机遥控语音 PCM：" + pcm.length + " 字节，已送核心 ASR");
+        return ok(new JSONObject()
+                .put("bytes", pcm.length)
+                .put("msg", "语音已发给音箱，正在识别与回复"));
     }
 
     private HttpServer.Response handleTestTts(HttpServer.Request req) throws JSONException {

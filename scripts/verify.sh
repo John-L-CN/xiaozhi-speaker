@@ -22,7 +22,7 @@ echo "== 2/5 Rust 交叉编译（32/64 位全 ABI）=="
 bash "$ROOT/scripts/build-rust.sh" >/dev/null 2>&1 && echo "ok" || { echo "FAIL"; fail=1; }
 
 echo "== 3/5 Gradle 单测与 APK 构建 =="
-(cd "$ROOT/android" && "$GRADLE_CMD" --no-daemon :app:testDebugUnitTest :cookie-helper:testDebugUnitTest :app:assembleDebug :app:assembleRelease :cookie-helper:assembleDebug :cookie-helper:assembleRelease 2>&1 | tail -20) || fail=1
+(cd "$ROOT/android" && "$GRADLE_CMD" --no-daemon :app:testDebugUnitTest :remote:testDebugUnitTest :app:assembleDebug :app:assembleRelease :remote:assembleDebug :remote:assembleRelease 2>&1 | tail -20) || fail=1
 
 echo "== 4/5 多架构 Release APK 检查 =="
 REL_DIR="$ROOT/android/app/build/outputs/apk/release"

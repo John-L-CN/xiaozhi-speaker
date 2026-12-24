@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::alarm::{Alarm, Ctx as AlarmCtx};
@@ -2701,6 +2702,27 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                     });
                 }
             }
+            "remote_voice_pcm" => {
+                // 手机「遥控器」App 录好的 16kHz 单声道 PCM16（base64 小端字节），
+                // 直接走与唤醒词完全相同的 utterance 链路：ASR → 本地技能 / LLM → 音箱端 TTS 播报。
+                let b64 = args.get("pcmB64").and_then(|x| x.as_str()).unwrap_or("");
+                let bytes = match base64::engine::general_purpose::STANDARD.decode(b64) {
+                    Ok(b) if b.len() >= 3200 && b.len() % 2 == 0 && b.len() <= 4 * 1024 * 1024 => b,
+                    _ => {
+                        self.shared.push_event(Event::error("asr", "遥控语音 PCM 长度异常或 base64 无效"));
+                        return;
+                    }
+                };
+                let pcm: Vec<f32> = bytes
+                    .chunks_exact(2)
+                    .map(|c| (i16::from_le_bytes([c[0], c[1]]) as f32) / 32768.0)
+                    .collect();
+                self.shared.push_event(Event::Log {
+                    level: "info".into(),
+                    msg: format!("收到手机遥控语音（{} 样本），开始识别", pcm.len()),
+                });
+                self.utterance(pcm);
+            }
             "test_asr" => {
                 let cfg = self.cfg();
                 let prov = args
@@ -3744,6 +3766,7 @@ impl Engine {
                 Err(e) => json!({ "ok": false, "msg": e }).to_string(),
             },
             "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "test_asr"
+            | "remote_voice_pcm"
             | "list_llm_models" | "doubao_tts_qr_start" | "doubao_tts_qr_poll"
             | "deepseek_web_login" | "deepseek_web_send_sms_code" | "deepseek_web_login_sms"
             | "music_search" | "music_resolve" | "music_play_query" | "music_source_test"

@@ -1,0 +1,43 @@
+plugins { id 'com.android.application' }
+
+// 糖包遥控器：把现代手机变成音箱的随身遥控端（文字/语音对话、搜歌点唱、原生设置同步、Cookie 凭据工具）。
+// 零第三方运行库、不打包浏览器内核，仅用系统 WebView 做凭据抓取和可选的全屏网页后台。
+android {
+    namespace 'com.tangbao.remote'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.tangbao.remote'
+        minSdk 26
+        targetSdk 34
+        versionCode 10
+        versionName '1.0.0'
+        resConfigs 'zh', 'en'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix '.debug'
+        }
+        release {
+            minifyEnabled false
+            shrinkResources false
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}

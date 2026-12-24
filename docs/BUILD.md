@@ -54,22 +54,22 @@ cd android
 export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
 export ANDROID_HOME=/home/AIcode/android-sdk
 gradle :app:assembleDebug :app:assembleRelease              # 音箱（不再分 Lite / Full，不打包 GeckoView）
-gradle :cookie-helper:assembleDebug :cookie-helper:assembleRelease  # 配套「糖包 Cookie 助手」
+gradle :remote:assembleDebug :remote:assembleRelease  # 配套「糖包遥控器」
 ```
 
 产物：
 
 - 音箱（Android 4.4+，统一精简版）：`android/app/build/outputs/apk/{debug,release}/app-<abi>.apk` 与 `app-universal.apk`（debug 文件名带 `-debug` 后缀）。包名与签名在 debug/release 间规则与旧版一致；当前 release 使用 debug 签名，上架请换自己的 keystore。
-- Cookie 助手（Android 8.0 / API 26+，零第三方运行库、只用系统 WebView）：`android/cookie-helper/build/outputs/apk/{debug,release}/cookie-helper[-debug].apk`（约几十 KB 级，无浏览器内核、无模型与原生库）。
-- 对外发布/交付时文件名需带版本号（版本来源为 git tag），例如 `tangbao-speaker-vX.Y.Z-armeabi-v7a.apk` 与 `tangbao-cookie-helper-v0.1.0.apk`。
+- 遥控器（Android 8.0 / API 26+，零第三方运行库、只用系统 WebView）：`android/remote/build/outputs/apk/{debug,release}/remote[-debug].apk`（约几十 KB 级，无浏览器内核、无模型与原生库）。
+- 对外发布/交付时文件名需带版本号（版本来源为 git tag），例如 `tangbao-speaker-vX.Y.Z-armeabi-v7a.apk` 与 `tangbao-remote-v0.1.0.apk`。
 
 ## 3. 安装
 
 ```bash
 # 音箱（按设备 ABI 选择）
 adb install -r android/app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk
-# 现代手机上的 Cookie 助手
-adb install -r android/cookie-helper/build/outputs/apk/debug/cookie-helper-debug.apk
+# 现代手机上的 遥控器
+adb install -r android/remote/build/outputs/apk/debug/remote-debug.apk
 ```
 
 Android 4.4 设备用 `adb install` 或直接把 APK 拷进设备点击安装（需允许“未知来源”）。
@@ -78,7 +78,7 @@ Android 4.4 设备用 `adb install` 或直接把 APK 拷进设备点击安装（
 
 1. 允许麦克风权限（6.0+ 会弹窗；4.4 安装即授权）。
 2. 获取 Cookie / Token（两种方式任选）：
-   - **手机 Cookie 助手自动推送（推荐）**：在现代手机安装「糖包 Cookie 助手」→ 自动扫描局域网音箱（或手动输入音箱 IP）→ 点「WebView 登录抓取」在系统 WebView 官方页完成登录 → 自动推送给勾选音箱；也可一键复制 Cookie 手动粘贴。若音箱设了后台密码，在助手里填上密码（作为 `X-Admin-Pin` 发送）。详见 [`COOKIE_HELPER.md`](COOKIE_HELPER.md)。
+   - **手机 遥控器自动推送（推荐）**：在现代手机安装「糖包遥控器」→ 自动扫描局域网音箱（或手动输入音箱 IP）→ 点「WebView 登录抓取」在系统 WebView 官方页完成登录 → 自动推送给勾选音箱；也可一键复制 Cookie 手动粘贴。若音箱设了后台密码，在助手里填上密码（作为 `X-Admin-Pin` 发送）。详见 [`REMOTE.md`](REMOTE.md)。
    - **音箱本机粘贴**：在「设置 → AI 对话服务」点第 2 步「粘贴 Cookie」粘贴豆包 Cookie（支持 Cookie 请求头 / Copy as cURL 整段文本），或选「DeepSeek 网页版」后点「粘贴 DeepSeek Token」粘贴 `userToken`；也可在 Web 后台网页粘贴。也可选官方 OpenAI 兼容 API。
    - 识别默认豆包输入法 ASR，无需额外配置；播报声音来源也可在高级设置改用系统 TTS / 自定义接口。
 3. 回主页，说「糖包糖包」→ 听到应答后直接说问题（唤醒词可在「语音与唤醒」里自定义或改用内置离线 KWS）。
