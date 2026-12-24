@@ -106,6 +106,12 @@
   - 登录成功或退出后调用 `StorageController.clearData(ClearFlags.SITE_DATA)` 清空 Gecko 浏览数据。
   - 体积代价：armeabi-v7a APK 约 27.8MB → 91.8MB（含未压缩 `libxul.so` 94MB、`omni.ja` 11.7MB），
     universal 约 124MB；其它 ABI 因共享 `assets/omni.ja` 也增加约 14MB；Gecko 初始化较慢，首屏会先显示启动提示。
+- **Android 4.4（API 19）兼容**：APK `minSdk=19` 保持不变（`tools:overrideLibrary` 放行 GeckoView 的 API 21 要求），
+  可以安装；但 GeckoView 要求 API 21+，`GeckoLoginBridge.useGecko` 在 4.4 上恒为 false，登录页继续走系统 WebView
+  （4.4 自带 Chromium 30/33，仍渲染不了官方登录页）。为避免 Dalvik 校验 Gecko 类导致旧系统崩溃，
+  两个登录 Activity 只引用纯 Java 的 `GeckoLoginBridge` / `LoginPage`，Gecko 实现（`GeckoLoginSupport` / `GeckoLoginPage`）
+  仅在 `useGecko` 为 true 时经反射加载（已用 `javap` 确认 Activity 常量池不含 Gecko 类型引用）。
+  要让 4.4 也能登录，需要额外方案（如腾讯 TBS X5 内核，支持 Android 4.0+，但依赖运行时下载内核），或升级设备。
 - 不依赖设备 WebView 的替代路径 —— **电脑浏览器抓取 Cookie**（Web 后台）：
   - Web 后台「第 2 步 · 豆包账号登录」新增「电脑浏览器抓取 Cookie」说明：
     1. 电脑浏览器打开 `https://www.doubao.com/login` 登录；

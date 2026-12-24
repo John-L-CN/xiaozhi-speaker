@@ -63,7 +63,7 @@ public class DeepSeekLoginActivity extends Activity {
     private boolean done;
 
     /** GeckoView 内置扩展消息（DeepSeek Token）→ 主线程处理。 */
-    private final GeckoLoginSupport.Listener geckoListener = new GeckoLoginSupport.Listener() {
+    private final GeckoLoginBridge.Listener geckoListener = new GeckoLoginBridge.Listener() {
         @Override
         public void onExtensionMessage(final String json) {
             ui.post(new Runnable() {
@@ -124,10 +124,10 @@ public class DeepSeekLoginActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
 
-        if (GeckoLoginSupport.useGecko(this)) {
+        if (GeckoLoginBridge.useGecko(this)) {
             tip.setText("正在启动内置 GeckoView 内核（首次启动较慢，请稍候）…");
-            GeckoLoginSupport.setListener(geckoListener);
-            GeckoLoginSupport.createPage(this, new GeckoLoginSupport.ReadyCallback() {
+            GeckoLoginBridge.setListener(geckoListener);
+            GeckoLoginBridge.createPage(this, new GeckoLoginBridge.ReadyCallback() {
                 @Override
                 public void onReady(LoginPage page) {
                     if (isFinishing() || isDestroyed()) {
@@ -144,7 +144,7 @@ public class DeepSeekLoginActivity extends Activity {
 
                 @Override
                 public void onError(String message) {
-                    GeckoLoginSupport.clearListener(geckoListener);
+                    GeckoLoginBridge.clearListener(geckoListener);
                     tip.setText("内置浏览器内核启动失败（" + message + "），已回退系统 WebView。");
                     startSystemWebView();
                 }
@@ -355,8 +355,8 @@ public class DeepSeekLoginActivity extends Activity {
         }
         if (gecko != null) {
             // 清掉内置 GeckoView 的 Cookie / localStorage，下次打开仍是干净登录页
-            GeckoLoginSupport.clearData();
-            GeckoLoginSupport.clearListener(geckoListener);
+            GeckoLoginBridge.clearData();
+            GeckoLoginBridge.clearListener(geckoListener);
         }
         finish();
     }
@@ -388,7 +388,7 @@ public class DeepSeekLoginActivity extends Activity {
     @Override
     protected void onDestroy() {
         ui.removeCallbacks(tokenTick);
-        GeckoLoginSupport.clearListener(geckoListener);
+        GeckoLoginBridge.clearListener(geckoListener);
         if (gecko != null) {
             try {
                 gecko.destroy();
