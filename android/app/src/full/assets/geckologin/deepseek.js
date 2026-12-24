@@ -3,6 +3,7 @@
 (function () {
   "use strict";
   var last = "";
+  var armed = false;
 
   function extract() {
     try {
@@ -25,7 +26,15 @@
     }
   }
 
+  function arm() {
+    if (armed) return;
+    armed = true;
+    // 第一次用户交互时把当前 token 作为基线：游客 token / 上次登录残留都不算本次结果。
+    last = extract();
+  }
+
   function tick() {
+    if (!armed) return;
     var t = extract();
     if (t && t !== last) {
       last = t;
@@ -35,6 +44,8 @@
     }
   }
 
+  ["click", "keydown", "touchstart"].forEach(function (ev) {
+    window.addEventListener(ev, arm, { capture: true, once: true });
+  });
   setInterval(tick, 1200);
-  tick();
 })();
