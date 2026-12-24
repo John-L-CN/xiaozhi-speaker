@@ -896,9 +896,26 @@ fn parse_auth_biz(status: u16, body: &[u8]) -> Result<Value, String> {
         } else {
             "DeepSeek 登录失败"
         };
+        let friendly = match biz_code {
+            7 => "DeepSeek 验证码已过期，请重新发送",
+            8 => "DeepSeek 验证码错误",
+            9 => "DeepSeek 验证码尝试次数过多，请稍后再试",
+            11 => "DeepSeek 触发设备风控，需要二次验证（MFA）",
+            13 | 14 => "DeepSeek 需要二次验证（MFA）",
+            98 => "DeepSeek 当前登录渠道暂不可用，请改用官方网页登录",
+            _ if detail.contains("CAPTCHA") || detail.contains("RECAPTCHA") => {
+                "DeepSeek 需要人机验证（reCAPTCHA），请改用官方网页登录"
+            }
+            _ => detail,
+        };
+        let shown = if friendly == detail {
+            detail.to_string()
+        } else {
+            format!("{}：{}", friendly, detail)
+        };
         return Err(format!(
             "{} (HTTP {}/code={}/biz_code={})",
-            detail, status, code, biz_code
+            shown, status, code, biz_code
         ));
     }
     Ok(data.cloned().unwrap_or_else(|| json!({})))
@@ -1267,5 +1284,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("SMS_VERIFY_FAILED"));
+        let captcha = parse_auth_biz(
+            200,
+            br#"{"code":0,"data":{"biz_code":2,"biz_msg":"RECAPTCHA_VERIFY_FAILED"}}"#,
+        )
+        .unwrap_err();
+        assert!(captcha.contains("人机验证"));
+        assert!(captcha.contains("RECAPTCHA_VERIFY_FAILED"));
     }
 }
