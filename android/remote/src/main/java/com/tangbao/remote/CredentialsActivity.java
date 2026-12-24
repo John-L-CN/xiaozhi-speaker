@@ -53,6 +53,7 @@ public class CredentialsActivity extends Activity {
         Theme.applySystemBars(this);
 
         SettingsPage p = new SettingsPage(this, "Cookie 与 Token");
+        setContentView(p);
 
         // 默认带上当前绑定的音箱，推送立即可用
         if (RemoteSession.hasTarget(this)) {
@@ -72,7 +73,7 @@ public class CredentialsActivity extends Activity {
                 openCookieEditor();
             }
         });
-        SettingsRow loginRow = dbSec.row(IconDraw.WAVE, "WebView 登录抓取", "现代系统浏览器登录，成功自动填入并推送", true);
+        SettingsRow loginRow = dbSec.row(IconDraw.WAVE, "WebView 登录抓取", "WebView 打开豆包登录页，成功自动填入并推送", true);
         loginRow.iconColor(Theme.ACCENT);
         Ui.clickable(loginRow, new Runnable() {
             @Override

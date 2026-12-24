@@ -11,6 +11,8 @@ import android.graphics.Paint;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -47,7 +49,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 糖包「遥控器」主界面：四个原生苹果风标签页——遥控 / 对话（文字+语音）/ 音乐（搜索点播）/ 设置。
+ * 「糖包遥控器」主界面：四个原生苹果风标签页——遥控 / 对话（文字+语音）/ 音乐（搜索点播）/ 设置，
+ * 底栏正中间放置大尺寸实体风麦克风键，任意页面按住即可说话、松开发送给音箱。
  * Cookie 抓取只是凭据工具之一，收纳在独立页面里。
  */
 public class MainActivity extends Activity {
@@ -83,6 +86,16 @@ public class MainActivity extends Activity {
     private TextView volValue, playPauseBtn, musicNowLine;
     private boolean bindingUi;
     private long lastVolTouchMs;
+
+    // 底栏中央大麦克风与微信式录音浮层
+    private FrameLayout centerMicBtn;
+    private TabIcon centerMicIcon;
+    private TextView centerMicLabel;
+    private FrameLayout voiceOverlay, voiceOverlayBox;
+    private TabIcon voiceOverlayCancelIcon;
+    private VoiceBarsView voiceBars;
+    private TextView voiceOverlayTitle, voiceOverlaySub;
+    private volatile double voicePeak;
 
     // Tab 1 对话
     private TextView chatStatus, voiceBtn, sendBtn;
@@ -162,7 +175,8 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams phLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         phLp.topMargin = Ui.dp(52);
-        phLp.bottomMargin = Ui.dp(56) + Ui.dp(16);
+        // 内容区只让出标准底栏高度，不再为中央圆钮空出一整行
+        phLp.bottomMargin = Ui.dp(78);
         root.addView(pageHost, phLp);
 
         LinearLayout tabBar = new LinearLayout(this) {
@@ -178,31 +192,83 @@ public class MainActivity extends Activity {
         tabBar.setBackgroundColor(Theme.CARD);
         tabBar.setGravity(Gravity.CENTER_VERTICAL);
         tabBar.setPadding(Ui.dp(4), Ui.dp(3), Ui.dp(4), Ui.dp(5));
-        for (int i = 0; i < 4; i++) {
+        // 五列布局：遥控 | 对话 | [中央大麦克风占位] | 音乐 | 设置
+        int[] tabOrder = {0, 1, -1, 2, 3};
+        for (int slot = 0; slot < tabOrder.length; slot++) {
+            if (tabOrder[slot] < 0) {
+                LinearLayout centerSlot = Ui.column(this);
+                centerSlot.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                centerSlot.setPadding(0, 0, 0, Ui.dp(10));
+                centerMicLabel = Ui.text(this, "按住说话", 11f, Theme.ACCENT, Theme.medium());
+                centerMicLabel.setSingleLine(true);
+                centerSlot.addView(centerMicLabel, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                tabBar.addView(centerSlot, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                continue;
+            }
+            final int idx = tabOrder[slot];
             LinearLayout item = Ui.column(this);
             item.setGravity(Gravity.CENTER);
-            final int idx = i;
             item.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     selectTab(idx, true);
                 }
             });
-            tabIcons[i] = new TabIcon(this, TAB_ICONS[i]);
+            tabIcons[idx] = new TabIcon(this, TAB_ICONS[idx]);
             LinearLayout.LayoutParams ilp = Ui.llp(Ui.dp(20), Ui.dp(20));
             ilp.bottomMargin = Ui.dp(2);
-            item.addView(tabIcons[i], ilp);
-            tabLabels[i] = Ui.text(this, TAB_TITLES[i], 11f, Theme.TEXT_FAINT, Theme.regular());
-            item.addView(tabLabels[i], new LinearLayout.LayoutParams(
+            item.addView(tabIcons[idx], ilp);
+            tabLabels[idx] = Ui.text(this, TAB_TITLES[idx], 11f, Theme.TEXT_FAINT, Theme.regular());
+            item.addView(tabLabels[idx], new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             tabBar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         }
         FrameLayout.LayoutParams tbLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(56), Gravity.BOTTOM);
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(62), Gravity.BOTTOM);
         tbLp.bottomMargin = Ui.dp(16);
         root.addView(tabBar, tbLp);
 
+        // 正中间稍大的圆形麦克风：仅圆钮本身微凸底栏，任意标签页都可按住说话
+        centerMicBtn = new FrameLayout(this);
+        centerMicBtn.setContentDescription("按住说话");
+        centerMicBtn.setClickable(true);
+        centerMicBtn.setElevation(Ui.dp(4));
+        centerMicBtn.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent ev) {
+                return handleVoiceTouch(v, ev);
+            }
+        });
+        centerMicIcon = new TabIcon(this, IconDraw.MIC);
+        centerMicIcon.setTint(0xFFFFFFFF);
+        FrameLayout.LayoutParams micIconLp = new FrameLayout.LayoutParams(
+                Ui.dp(30), Ui.dp(30), Gravity.CENTER);
+        centerMicBtn.addView(centerMicIcon, micIconLp);
+        FrameLayout.LayoutParams micLp = new FrameLayout.LayoutParams(
+                Ui.dp(62), Ui.dp(62), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        micLp.bottomMargin = Ui.dp(45);
+        root.addView(centerMicBtn, micLp);
+        resetVoiceButton();
+
+        buildVoiceOverlay(root);
+
         setContentView(root);
+
+        // 首次启动主动申请一次麦克风权限，避免每次按麦克风才反复弹提示
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                && !prefs.getBoolean("mic_perm_auto_asked", false)) {
+            prefs.edit().putBoolean("mic_perm_auto_asked", true).apply();
+            ui.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (!isFinishing()
+                            && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+                    }
+                }
+            }, 700);
+        }
 
         if (savedInstanceState != null) {
             chatInput.setText(savedInstanceState.getString("chatDraft", ""));
@@ -491,7 +557,7 @@ public class MainActivity extends Activity {
 
         LinearLayout inputRow = Ui.row(this);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
-        Ui.pad(inputRow, 12, 4, 12, 12);
+        Ui.pad(inputRow, 12, 4, 12, 27);
         chatInput = new EditText(this);
         chatInput.setHint("输入文字发给音箱，例如：今天天气怎么样");
         chatInput.setTextSize(14);
@@ -575,10 +641,103 @@ public class MainActivity extends Activity {
                 chatStatus.setText(slideCancel
                         ? String.format(Locale.US, "松开取消录音（%.1fs）", sec)
                         : String.format(Locale.US, "正在录音 %.1fs · 手指上滑可取消", sec));
+                if (voiceOverlaySub != null && !slideCancel) {
+                    voiceOverlaySub.setText(String.format(Locale.US, "%.1fs · 上滑取消", sec));
+                }
+                if (voiceBars != null) voiceBars.invalidate();
                 ui.postDelayed(this, 100);
             }
         }
     };
+
+    private void buildVoiceOverlay(FrameLayout root) {
+        voiceOverlay = new FrameLayout(this);
+        // 不拦截触摸：按住的手指始终由开录按钮处理
+        voiceOverlay.setClickable(false);
+        voiceOverlay.setFocusable(false);
+        voiceOverlay.setVisibility(View.GONE);
+        voiceOverlay.setBackground(Ui.round(0xD9242426, 22f));
+
+        LinearLayout box = Ui.column(this);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        Ui.pad(box, 16, 18, 16, 16);
+        voiceOverlay.addView(box, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        voiceOverlayBox = new FrameLayout(this);
+        voiceOverlayBox.setBackground(Ui.round(0x2EFFFFFF, 16f));
+        voiceBars = new VoiceBarsView(this);
+        voiceOverlayBox.addView(voiceBars, new FrameLayout.LayoutParams(
+                Ui.dp(64), Ui.dp(44), Gravity.CENTER));
+        voiceOverlayCancelIcon = new TabIcon(this, IconDraw.CLOSE);
+        voiceOverlayCancelIcon.setTint(0xFFFFFFFF);
+        voiceOverlayCancelIcon.setVisibility(View.GONE);
+        voiceOverlayBox.addView(voiceOverlayCancelIcon, new FrameLayout.LayoutParams(
+                Ui.dp(40), Ui.dp(40), Gravity.CENTER));
+        box.addView(voiceOverlayBox, new LinearLayout.LayoutParams(Ui.dp(104), Ui.dp(64)));
+
+        voiceOverlayTitle = Ui.text(this, "松开发送", 16f, 0xFFFFFFFF, Theme.medium());
+        voiceOverlayTitle.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = Ui.dp(12);
+        box.addView(voiceOverlayTitle, tlp);
+
+        voiceOverlaySub = Ui.text(this, "上滑取消", 12f, 0xCCFFFFFF, Theme.regular());
+        voiceOverlaySub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dp(5);
+        box.addView(voiceOverlaySub, slp);
+
+        FrameLayout.LayoutParams olp = new FrameLayout.LayoutParams(
+                Ui.dp(196), Ui.dp(172), Gravity.CENTER);
+        root.addView(voiceOverlay, olp);
+    }
+
+    /** 微信式声波动画条：随手机麦克风峰值音量起伏。 */
+    private static final class VoiceBarsView extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        VoiceBarsView(android.content.Context c) {
+            super(c);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            double pk = 0.0;
+            Activity a = null;
+            try { a = (Activity) getContext(); } catch (Throwable ignored) {}
+            if (a instanceof MainActivity) pk = ((MainActivity) a).voicePeak;
+            float amp = (float) Math.min(1.0, pk * 5.5);
+            float w = getWidth();
+            float h = getHeight();
+            float barW = Ui.dp(5);
+            float gap = Ui.dp(8);
+            float totalW = barW * 5 + gap * 4;
+            float startX = (w - totalW) / 2f;
+            long t = System.currentTimeMillis();
+            p.setColor(0xFFFFFFFF);
+            for (int i = 0; i < 5; i++) {
+                float wave = (float) (0.55 + 0.45 * Math.sin(t / 130.0 + i * 1.1));
+                float ratio = 0.25f + 0.75f * Math.max(amp * wave, amp * 0.5f);
+                float bh = Math.max(Ui.dp(6), h * ratio);
+                float x = startX + i * (barW + gap);
+                canvas.drawRoundRect(x, (h - bh) / 2f, x + barW, (h + bh) / 2f, barW / 2f, barW / 2f, p);
+            }
+        }
+    }
+
+    private void haptic(int durationMs, int amplitude) {
+        try {
+            Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (v != null && v.hasVibrator()) {
+                v.vibrate(VibrationEffect.createOneShot(durationMs, amplitude));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
 
     private boolean handleVoiceTouch(View v, android.view.MotionEvent ev) {
         int action = ev.getActionMasked();
@@ -587,7 +746,6 @@ public class MainActivity extends Activity {
             hideKeyboard();
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
-                Toast2.show(this, "请先允许麦克风权限，然后重新按住说话");
                 return true;
             }
             requireTarget();
@@ -597,9 +755,11 @@ public class MainActivity extends Activity {
             pressStartRawY = ev.getRawY();
             pressDownAtMs = System.currentTimeMillis();
             slideCancel = false;
+            voicePeak = 0;
             recorder = new AudioRecorder(new AudioRecorder.LevelListener() {
                 @Override
                 public void onLevel(long elapsedMs, double peakAmplitude) {
+                    voicePeak = peakAmplitude;
                 }
             });
             if (!recorder.start()) {
@@ -608,6 +768,11 @@ public class MainActivity extends Activity {
                 return true;
             }
             v.getParent().requestDisallowInterceptTouchEvent(true);
+            // 轻震反馈按下开录 + 圆钮微缩按下感
+            haptic(22, 120);
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            v.animate().cancel();
+            v.animate().scaleX(0.93f).scaleY(0.93f).setDuration(90).start();
             updateVoiceHoldUi();
             ui.removeCallbacks(voiceHoldTimer);
             ui.post(voiceHoldTimer);
@@ -620,6 +785,8 @@ public class MainActivity extends Activity {
                 boolean nextCancel = upDistance > Ui.dp(56);
                 if (nextCancel != slideCancel) {
                     slideCancel = nextCancel;
+                    // 滑入/滑出取消区给一次更轻的滴答震动
+                    haptic(10, 65);
                     updateVoiceHoldUi();
                 }
             }
@@ -628,13 +795,18 @@ public class MainActivity extends Activity {
 
         if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
             v.getParent().requestDisallowInterceptTouchEvent(false);
+            v.animate().cancel();
+            v.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
             if (recorder != null && recorder.isRunning()) {
                 long heldMs = System.currentTimeMillis() - pressDownAtMs;
                 if (action == android.view.MotionEvent.ACTION_CANCEL || slideCancel) {
+                    haptic(28, 140);
                     cancelRecordingInternal("已取消发送");
                 } else if (heldMs < 600) {
+                    haptic(18, 90);
                     cancelRecordingInternal("说话时间太短（按住超过 0.6 秒再松手）");
                 } else {
+                    haptic(16, 100);
                     stopAndSendVoice();
                 }
             }
@@ -645,22 +817,43 @@ public class MainActivity extends Activity {
 
     private void updateVoiceHoldUi() {
         ui.removeCallbacks(voiceHoldTimer);
-        voiceBtn.setBackground(null);
-        if (slideCancel) {
-            voiceBtn.setText("松开 取消发送");
-            voiceBtn.setTextColor(0xFFFFFFFF);
-            Ui.pressable(voiceBtn, 10, Theme.RED, Theme.mix(Theme.RED, 0xFF000000, 0.15f));
-        } else {
-            voiceBtn.setText("松开 发送");
-            voiceBtn.setTextColor(0xFFFFFFFF);
-            Ui.pressable(voiceBtn, 10, Theme.ACCENT, Theme.mix(Theme.ACCENT, 0xFF000000, 0.15f));
+        if (voiceBtn != null) {
+            voiceBtn.setBackground(null);
+            if (slideCancel) {
+                voiceBtn.setText("松开 取消发送");
+                voiceBtn.setTextColor(0xFFFFFFFF);
+                Ui.pressable(voiceBtn, 10, Theme.RED, Theme.mix(Theme.RED, 0xFF000000, 0.15f));
+            } else {
+                voiceBtn.setText("松开 发送");
+                voiceBtn.setTextColor(0xFFFFFFFF);
+                Ui.pressable(voiceBtn, 10, Theme.ACCENT, Theme.mix(Theme.ACCENT, 0xFF000000, 0.15f));
+            }
+        }
+        if (centerMicBtn != null) {
+            centerMicBtn.setBackground(Ui.roundStroke(
+                    slideCancel ? Theme.RED : Theme.mix(Theme.ACCENT, 0xFF000000, 0.18f), 999f, Theme.CARD, 3f));
+        }
+        if (centerMicIcon != null) centerMicIcon.setTint(0xFFFFFFFF);
+        if (centerMicLabel != null) {
+            centerMicLabel.setText(slideCancel ? "松开取消" : "松开发送");
+            centerMicLabel.setTextColor(slideCancel ? Theme.RED : Theme.ACCENT);
+        }
+        if (voiceOverlay != null) {
+            voiceOverlay.setVisibility(View.VISIBLE);
+            voiceOverlayBox.setBackground(Ui.round(slideCancel ? Theme.RED : 0x2EFFFFFF, 16f));
+            voiceBars.setVisibility(slideCancel ? View.GONE : View.VISIBLE);
+            voiceOverlayCancelIcon.setVisibility(slideCancel ? View.VISIBLE : View.GONE);
+            voiceOverlayTitle.setText(slideCancel ? "松开取消" : "松开发送");
+            voiceOverlaySub.setText(slideCancel ? "手指松开即取消发送" : "0.0s · 上滑取消");
+            voiceOverlay.setAlpha(1f);
         }
         ui.post(voiceHoldTimer);
     }
 
     private void stopAndSendVoice() {
         ui.removeCallbacks(voiceHoldTimer);
-        voiceBtn.setText("正在发送语音…");
+        resetVoiceButton();
+        if (chatStatus != null) chatStatus.setText("正在发送语音…");
         final AudioRecorder r = recorder;
         recorder = null;
         actionBg.execute(new Runnable() {
@@ -705,7 +898,8 @@ public class MainActivity extends Activity {
 
     private void setActionStatus(String s) {
         lastChatActionMsgMs = System.currentTimeMillis();
-        chatStatus.setText(s);
+        if (chatStatus != null) chatStatus.setText(s);
+        Toast2.show(this, s);
     }
 
     private void cancelRecordingInternal(String reason) {
@@ -717,10 +911,25 @@ public class MainActivity extends Activity {
     }
 
     private void resetVoiceButton() {
-        voiceBtn.setText("按住 说话");
-        voiceBtn.setTextColor(Theme.TEXT);
-        voiceBtn.setBackground(null);
-        Ui.pressable(voiceBtn, 10, Theme.CARD, Theme.CARD_PRESS);
+        if (voiceBtn != null) {
+            voiceBtn.setText("按住 说话");
+            voiceBtn.setTextColor(Theme.TEXT);
+            voiceBtn.setBackground(null);
+            Ui.pressable(voiceBtn, 10, Theme.CARD, Theme.CARD_PRESS);
+        }
+        if (centerMicBtn != null) {
+            centerMicBtn.animate().cancel();
+            centerMicBtn.setScaleX(1f);
+            centerMicBtn.setScaleY(1f);
+            centerMicBtn.setBackground(Ui.roundStroke(Theme.ACCENT, 999f, Theme.CARD, 3f));
+        }
+        if (centerMicIcon != null) centerMicIcon.setTint(0xFFFFFFFF);
+        if (centerMicLabel != null) {
+            centerMicLabel.setText("按住说话");
+            centerMicLabel.setTextColor(Theme.ACCENT);
+        }
+        if (voiceOverlay != null) voiceOverlay.setVisibility(View.GONE);
+        voicePeak = 0;
     }
 
     @Override
@@ -728,7 +937,11 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_RECORD_AUDIO) {
             boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            Toast2.show(this, granted ? "麦克风已授权，现在按住按钮说话即可" : "需要麦克风权限才能发送语音");
+            if (granted) {
+                Toast2.show(this, "麦克风已授权，按住底部大麦克风说话即可");
+            } else {
+                Toast2.show(this, "未获得麦克风权限，可在系统设置中开启");
+            }
             startRecordAfterPerm = false;
         }
     }
@@ -1210,7 +1423,7 @@ public class MainActivity extends Activity {
                 if (checked != Theme.isDark()) toggleTheme();
             }
         });
-        p.note("「遥控器」直接连接音箱局域网接口；Cookie 工具只在你需要更新登录凭据时使用。");
+        p.note("「糖包遥控器」直接连接音箱局域网接口；底部正中间的大麦克风在任意页面按住都能说话；Cookie 工具只在你需要更新登录凭据时使用。");
         updateTargetRow();
         return p;
     }
