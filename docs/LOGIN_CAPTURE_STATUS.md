@@ -16,7 +16,7 @@
     - 公开接口 `GET /api/auth/status` 增加 `"device":"tangbao-speaker"`、`"product":"糖包音箱"`、`"model"`，NDS 广播附带 TXT `product=tangbao-speaker`；
     - 豆包沿用 `POST /api/doubao/tts/cookie`（`X-Admin-Pin` 支持带密码推送）；
     - 新增 `POST /api/deepseek/token`（`{"token":"...","applyProvider":true}`），通过 `Prefs.patch` 落盘并实时下发 Rust 核心。
-- **手机「糖包遥控器」（`:remote`，包名 `com.tangbao.remote`，桌面名「遥控器」）**：
+- **手机「糖包遥控器」（`:remote`，包名 `com.tangbao.remote`，桌面名「糖包遥控器」）**：
   - 定位升级为完整智能音箱随身遥控端，凭据抓取收纳为子工具（详见 [`REMOTE.md`](REMOTE.md)）。
   - 四大苹果风原生标签页：遥控（状态大卡、服务/静音开关、音量滑块、播放控制）、对话（文字直传 + 微信式按住说话松开发送上滑取消 + 实时字幕气泡）、音乐（搜歌/搜歌单/直接点唱）、设置（绑定换台、原生同步音箱设置、Cookie 工具、全屏网页后台、深浅色切换留在当前页）。
   - 零第三方运行库、不打包浏览器内核，`minSdk 26`；UI 直接复用音箱 `ui/kit`。
