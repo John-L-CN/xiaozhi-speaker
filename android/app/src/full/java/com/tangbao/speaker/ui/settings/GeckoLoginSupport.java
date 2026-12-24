@@ -1,6 +1,8 @@
 package com.tangbao.speaker.ui.settings;
 
 import android.app.Activity;
+import android.os.Handler;
+import android.os.Looper;
 
 import com.tangbao.speaker.util.Logs;
 
@@ -83,6 +85,14 @@ public final class GeckoLoginSupport {
             cb.onError("内核创建失败 " + t.getClass().getSimpleName());
             return;
         }
+        // 每次打开登录页前清掉上一个账号的 Cookie / localStorage，避免 extension 立刻
+        // 读到旧 userToken 并让登录页一闪而过；清理为异步，稍等再建页面。
+        try {
+            runtime.getStorageController().clearData(
+                    StorageController.ClearFlags.SITE_DATA | StorageController.ClearFlags.COOKIES);
+        } catch (Throwable t) {
+            Logs.w(TAG, "clearData before login failed", t);
+        }
         try {
             GeckoResult<WebExtension> result =
                     runtime.getWebExtensionController().ensureBuiltIn(EXT_URI, EXT_ID);
@@ -92,12 +102,17 @@ public final class GeckoLoginSupport {
                     if (ext != null) {
                         ext.setMessageDelegate(MESSAGE_DELEGATE, NATIVE_APP);
                     }
-                    try {
-                        cb.onReady(new GeckoLoginPage(activity, runtime));
-                    } catch (Throwable t) {
-                        Logs.e(TAG, "create GeckoLoginPage failed", t);
-                        cb.onError("页面创建失败 " + t.getClass().getSimpleName());
-                    }
+                    new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                cb.onReady(new GeckoLoginPage(activity, runtime));
+                            } catch (Throwable t) {
+                                Logs.e(TAG, "create GeckoLoginPage failed", t);
+                                cb.onError("页面创建失败 " + t.getClass().getSimpleName());
+                            }
+                        }
+                    }, 1500);
                 }
             }, new GeckoResult.Consumer<Throwable>() {
                 @Override
