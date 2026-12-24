@@ -87,7 +87,15 @@ Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码
 4. `POST /api/v0/chat/completion`（SSE），请求体包含
    `chat_session_id`、`prompt`、`thinking_enabled`、`search_enabled`、`model_type` 等；
 5. 解析 SSE 的 JSON-Patch 形态（全量状态块 / 增量 APPEND / BATCH / 旧版
-   `response/content`），忽略 `THINK` fragment，只把正式回复交给上层。
+   `response/content`），只把 `RESPONSE` fragment 当正文（忽略 `THINK` 与 `SEARCH`
+   状态块）交给上层。2026-12 实测协议补充：后续正文增量是裸 `{"v":"..."}`
+   （无 `p` / 无 `o`，追加到最后一次显式正文路径）；`{"p":"response/fragments","v":[…]}`
+   这类缺省 `o` 的块是整体 SET；`BATCH` 子项缺省 `o` 同样按 SET 处理。
+
+默认参数：`reasoning_effort` 为 `none` / `default` / `minimal` 时 `thinking_enabled=false`
+（选 low / medium / high 才开启思考，设置页可改）；联网搜索开关默认开启，
+`web_search_mode=auto` 时逆向通路按自带联网处理，`search_enabled=true`，不再挂载本地
+`web_search` 工具（选「仅使用内置搜索工具」时才挂载）。
 
 ### 3.3 DeepSeekHashV1（PoW）
 
@@ -127,6 +135,9 @@ Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码
 - 非工具 JSON 或普通文本原样作为回复；
 - 工具调用轮缓冲整段输出（避免把 JSON 念出来），普通对话逐字流式；
 - 这是提示词层适配，稳定性低于官方 Function Calling；解析失败时会当普通文本回答。
+- 逆向豆包 / 逆向 DeepSeek 自带联网：`web_search_mode=auto`（默认且联网开关开启）时
+  不向它们挂载本地 `web_search` 工具，避免本地搜索与网页端自带搜索重复；
+  只有用户显式选「仅使用内置搜索工具」才会挂载本地搜索。
 
 ## 5. 与历史云端代码的关系
 

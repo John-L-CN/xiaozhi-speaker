@@ -558,7 +558,9 @@ fn mount_enabled(mount: Mount, book_ready: bool, allow_photo: bool, llm: &LlmCfg
     }
 }
 
-/// 判断直连模式是否应对大模型请求透传原生 `enable_search: true`（如通义千问 DashScope）。
+/// 判断直连模式是否应对大模型请求透传原生联网搜索：
+/// - 逆向豆包网页版 / 逆向 DeepSeek 网页版自带联网，由网页端自行决定是否搜索；
+/// - 通义千问 DashScope 走原生 `enable_search: true`。
 pub fn should_use_native_search(llm: &LlmCfg) -> bool {
     if !llm.web_search_enabled {
         return false;
@@ -570,8 +572,12 @@ pub fn should_use_native_search(llm: &LlmCfg) -> bool {
     if mode == "tool" {
         return false;
     }
+    let provider = llm.provider.trim();
+    if provider.eq_ignore_ascii_case("doubao_web") || provider.eq_ignore_ascii_case("deepseek_web") {
+        return true;
+    }
     // auto：通义千问 DashScope 且未单独配置第三方搜索源时走原生搜索
-    let is_dashscope = llm.provider.eq_ignore_ascii_case("qwen")
+    let is_dashscope = provider.eq_ignore_ascii_case("qwen")
         || llm.endpoint.to_ascii_lowercase().contains("dashscope");
     let custom_search_src = !llm.search_provider.trim().is_empty()
         && !llm.search_provider.eq_ignore_ascii_case("builtin");
@@ -1494,17 +1500,33 @@ mod tests {
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
-        // 默认挂载：14 个基础工具 + 绘本 2 + 拍照 1 + 记忆 2 + 搜索 1
-        assert_eq!(tools.len(), 20, "names={:?}", names);
+        // 默认（逆向豆包网页版）走原生联网，不挂本地 web_search：
+        // 14 个基础工具 + 绘本 2 + 拍照 1 + 记忆 2 = 19
+        assert_eq!(tools.len(), 19, "names={:?}", names);
+        assert!(!names.contains(&"web_search"), "reverse provider must not mount local search");
         for name in [
             "music_play",
             "camera_describe",
             "book_play",
             "memory_save",
             "memory_delete",
-            "web_search",
         ] {
             assert!(names.contains(&name), "missing {} in {:?}", name, names);
+        }
+
+        // 逆向豆包 / 逆向 DeepSeek：auto 即原生联网，不挂本地 web_search；切到工具模式才挂
+        for prov in ["doubao_web", "deepseek_web"] {
+            let mut c = Config::default().llm;
+            c.provider = prov.into();
+            assert!(should_use_native_search(&c), "{} auto should use native search", prov);
+            assert!(!should_mount_search_tool(&c));
+            c.web_search_mode = "tool".into();
+            assert!(!should_use_native_search(&c));
+            assert!(should_mount_search_tool(&c));
+            c.web_search_mode = "auto".into();
+            c.web_search_enabled = false;
+            assert!(!should_use_native_search(&c));
+            assert!(!should_mount_search_tool(&c));
         }
         assert!(tools.iter().all(|t| t["type"] == "function"));
 
