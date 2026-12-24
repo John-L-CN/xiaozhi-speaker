@@ -79,6 +79,8 @@ copy(localStorage.userToken)
 该值以 Bearer Token 发送，**不是**官方开放平台 API Key；Rust 端会自动提取 value 并去掉 `Bearer ` 前缀。
 Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码。
 
+**实验性原生密码登录（开发中，未端到端验证）**：Rust 提供 `deepseek_web::login_password` 与 `deepseek_web_login` 命令，调用 `POST /api/v0/users/login` 用手机号/邮箱 + 密码换 `user.token`，不依赖 WebView；遇到 WAF（HTTP 202 / `x-amzn-waf-action`）、短信验证或接口错误时返回失败，由调用方回退内置登录页。
+
 ### 3.2 请求流程
 
 1. `POST /api/v0/chat_session/create`（body `{}`）→ `data.biz_data.chat_session.id`；
@@ -160,6 +162,7 @@ Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码
 | [yeeqen00111/DS-Direct-Proxy](https://github.com/yeeqen00111/DS-Direct-Proxy) | MIT | DeepSeek 会话、PoW 头、completion 请求体、SSE 5 种形态 | `fcb32eb` (2026-09-07) |
 | [shaohuahuawww/deepseek-pow](https://github.com/shaohuahuawww/deepseek-pow) | MIT | DeepSeekHashV1 算法说明、自建测试向量 | 本地浅克隆 2026-12-23 |
 | [Fly143/deepseek-free-api](https://github.com/Fly143/deepseek-free-api) | 无 LICENSE 文件 | 仅错误码/字段对照，未复制代码 | `5219002` (2026-11-09) |
+| [khs0927/deepseek-free-api](https://github.com/khs0927/deepseek-free-api) | MIT | `/api/v0/users/login` 密码登录 payload/响应字段、iOS 客户端请求头字段（仅协议对照） | `d2c8684` (2026-12-24) |
 
 协议可能随上游网页改版变化；如发现失效，应优先按实际情况重新抓包核对，而不是直接搬运
 无许可证仓库的代码。豆包 LLM 的 2026-12 客户端身份对齐参考了上表 MIT/Apache 项目，但代码仍为

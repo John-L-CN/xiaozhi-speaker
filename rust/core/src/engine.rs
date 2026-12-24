@@ -30,7 +30,7 @@ use crate::dsp::vad::{Vad, VadConfig};
 use crate::event::Event;
 use crate::memory;
 use crate::music;
-use crate::net::{asr, doubao, doubao_tts, llm, tts, weather};
+use crate::net::{asr, deepseek_web, doubao, doubao_tts, llm, tts, weather};
 use crate::skills;
 use crate::state::{now_ms, BargeMode, EchoGate, Session, State};
 use crate::tools;
@@ -2867,6 +2867,24 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                     }),
                 }
             }
+            "deepseek_web_login" => {
+                let mobile = args.get("mobile").and_then(|v| v.as_str()).unwrap_or("");
+                let area_code = args.get("areaCode").and_then(|v| v.as_str()).unwrap_or("+86");
+                let email = args.get("email").and_then(|v| v.as_str()).unwrap_or("");
+                let password = args.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                match deepseek_web::login_password(mobile, area_code, email, password) {
+                    Ok(token) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({ "token": token }),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": e }),
+                    }),
+                }
+            }
             _ => {}
         }
     }
@@ -3688,6 +3706,7 @@ impl Engine {
             },
             "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "test_asr"
             | "list_llm_models" | "doubao_tts_qr_start" | "doubao_tts_qr_poll"
+            | "deepseek_web_login"
             | "music_search" | "music_resolve" | "music_play_query" | "music_source_test"
             | "music_playlist_search" | "music_playlist_play" | "book_test"
             | "book_list" | "book_play" => {
