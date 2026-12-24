@@ -743,6 +743,9 @@ pub fn chat(
 // ───────────────────────── 原生密码登录（实验） ─────────────────────────
 
 const LOGIN_PATH: &str = "/api/v0/users/login";
+const SMS_SEND_PATH: &str = "/api/v0/users/create_sms_verification_code";
+const SMS_LOGIN_PATH: &str = "/api/v0/users/login_by_mobile_sms";
+const GUEST_CHALLENGE_PATH: &str = "/api/v0/users/create_guest_challenge";
 
 static RANDOM_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
@@ -812,6 +815,166 @@ fn login_headers() -> Vec<(&'static str, String)> {
         ("x-client-version", "2.0.4".to_string()),
         ("x-rangers-id", new_rangers_id()),
     ]
+}
+
+fn web_auth_headers() -> Vec<(&'static str, String)> {
+    vec![
+        ("Accept", "application/json".to_string()),
+        ("Content-Type", "application/json".to_string()),
+        ("Origin", BASE_URL.to_string()),
+        ("Referer", format!("{}/sign_in", BASE_URL)),
+        ("User-Agent", USER_AGENT.to_string()),
+        ("x-client-version", CLIENT_VERSION.to_string()),
+        ("x-client-platform", "web".to_string()),
+        ("x-client-locale", "zh_CN".to_string()),
+        ("x-client-timezone-offset", "28800".to_string()),
+        ("x-client-bundle-id", "com.deepseek.chat".to_string()),
+    ]
+}
+
+fn guest_pow_value(salt: &str, answer: u64) -> String {
+    let payload = json!({"salt": salt, "answer": answer});
+    base64::engine::general_purpose::STANDARD.encode(payload.to_string().as_bytes())
+}
+
+/// 请求 guest challenge 并求解，返回 `X-DS-Guest-PoW-Response` 请求头。
+fn guest_pow_header(target_path: &str) -> Result<(&'static str, String), String> {
+    let url = format!("{}{}", BASE_URL, GUEST_CHALLENGE_PATH);
+    let body = serde_json::to_vec(&json!({"target_path": target_path}))
+        .map_err(|e| format!("DeepSeek guest challenge 请求序列化失败：{}", e))?;
+    let headers = web_auth_headers();
+    let resp = http::post_json(&url, &headers, &body, 30_000)?;
+    if resp.status != 200 {
+        return Err(format!("DeepSeek guest challenge HTTP {}", resp.status));
+    }
+    let value = resp.json()?;
+    let challenge = value
+        .pointer("/data/biz_data/guest_challenge")
+        .ok_or_else(|| "DeepSeek guest challenge 响应缺 guest_challenge".to_string())?;
+    let challenge_hex = challenge
+        .get("challenge")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let salt = challenge.get("salt").and_then(|x| x.as_str()).unwrap_or("");
+    let expire_at = challenge
+        .get("expire_at")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
+    let difficulty = challenge
+        .get("difficulty")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    if challenge_hex.is_empty() || salt.is_empty() || expire_at == 0 {
+        return Err("DeepSeek guest challenge 缺字段（challenge/salt/expire_at）".to_string());
+    }
+    let answer = solve_pow(challenge_hex, salt, expire_at, difficulty)?;
+    Ok(("X-DS-Guest-PoW-Response", guest_pow_value(salt, answer)))
+}
+
+fn parse_auth_biz(status: u16, body: &[u8]) -> Result<Value, String> {
+    if status == 202 {
+        return Err("DeepSeek 登录被 WAF 拦截，请改用内置登录页".to_string());
+    }
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| format!("DeepSeek 登录响应不是合法 JSON：{}", e))?;
+    let code = value.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
+    let data = value.get("data");
+    let biz_code = data
+        .and_then(|d| d.get("biz_code"))
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
+    let biz_msg = data
+        .and_then(|d| d.get("biz_msg"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let msg = value.get("msg").and_then(|x| x.as_str()).unwrap_or("");
+    if status != 200 || code != 0 || biz_code != 0 {
+        let detail = if !biz_msg.is_empty() {
+            biz_msg
+        } else if !msg.is_empty() {
+            msg
+        } else {
+            "DeepSeek 登录失败"
+        };
+        return Err(format!(
+            "{} (HTTP {}/code={}/biz_code={})",
+            detail, status, code, biz_code
+        ));
+    }
+    Ok(data.cloned().unwrap_or_else(|| json!({})))
+}
+
+/// 发送手机号验证码（官方验证码登录第一步）。返回冷却秒数（服务端给定时）。
+pub fn send_sms_verification_code(mobile: &str) -> Result<u64, String> {
+    let mobile = mobile.trim();
+    if mobile.is_empty() {
+        return Err("请填写 DeepSeek 手机号".to_string());
+    }
+    let device_id = new_device_id();
+    let body = json!({
+        "locale": "zh_CN",
+        "device_id": device_id,
+        "scenario": "login",
+        "mobile_number": mobile
+    });
+    let pow = guest_pow_header(SMS_SEND_PATH)?;
+    let mut headers = web_auth_headers();
+    headers.push(pow);
+    let url = format!("{}{}", BASE_URL, SMS_SEND_PATH);
+    let payload = serde_json::to_vec(&body)
+        .map_err(|e| format!("DeepSeek 验证码请求序列化失败：{}", e))?;
+    let resp = http::post_json(&url, &headers, &payload, 30_000)?;
+    let data = parse_auth_biz(resp.status, &resp.body)?;
+    Ok(data
+        .pointer("/biz_data/send_window_secs")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(60))
+}
+
+/// 手机号 + 短信验证码换 `userToken`（官方验证码登录第二步）。
+pub fn login_with_mobile_sms(
+    mobile: &str,
+    area_code: &str,
+    sms_code: &str,
+) -> Result<String, String> {
+    let mobile = mobile.trim();
+    let code = sms_code.trim();
+    if mobile.is_empty() || code.is_empty() {
+        return Err("请填写 DeepSeek 手机号和验证码".to_string());
+    }
+    let area_code = if area_code.trim().is_empty() {
+        "+86"
+    } else {
+        area_code.trim()
+    };
+    let device_id = new_device_id();
+    let body = json!({
+        "region": "",
+        "locale": "zh_CN",
+        "mobile_number": mobile,
+        "area_code": area_code,
+        "sms_verification_code": code,
+        "device_id": device_id,
+        "os": "web"
+    });
+    let pow = guest_pow_header(SMS_LOGIN_PATH)?;
+    let mut headers = web_auth_headers();
+    headers.push(pow);
+    let url = format!("{}{}", BASE_URL, SMS_LOGIN_PATH);
+    let payload = serde_json::to_vec(&body)
+        .map_err(|e| format!("DeepSeek 验证码登录请求序列化失败：{}", e))?;
+    let resp = http::post_json(&url, &headers, &payload, 30_000)?;
+    let data = parse_auth_biz(resp.status, &resp.body)?;
+    let token = data
+        .pointer("/biz_data/user/token")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        return Err("DeepSeek 验证码登录响应缺少 token（可能要求二次验证）".to_string());
+    }
+    Ok(token)
 }
 
 fn parse_login_response(status: u16, waf_blocked: bool, body: &[u8]) -> Result<String, String> {
@@ -1081,5 +1244,28 @@ mod tests {
         let rangers = new_rangers_id();
         assert_eq!(rangers.len(), 19);
         assert!(rangers.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn guest_pow_value_encodes_salt_and_answer() {
+        let v = guest_pow_value("salt-1", 42);
+        let raw = base64::engine::general_purpose::STANDARD.decode(v).unwrap();
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["salt"], "salt-1");
+        assert_eq!(parsed["answer"], 42);
+        assert!(parsed.get("challenge").is_none());
+    }
+
+    #[test]
+    fn auth_biz_parser_accepts_ok_and_reports_errors() {
+        let ok = br#"{"code":0,"data":{"biz_code":0,"biz_msg":"","biz_data":{"send_window_secs":60}}}"#;
+        let data = parse_auth_biz(200, ok).unwrap();
+        assert_eq!(data["biz_data"]["send_window_secs"], 60);
+        let err = parse_auth_biz(
+            200,
+            br#"{"code":0,"data":{"biz_code":8,"biz_msg":"SMS_VERIFY_FAILED"}}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("SMS_VERIFY_FAILED"));
     }
 }
