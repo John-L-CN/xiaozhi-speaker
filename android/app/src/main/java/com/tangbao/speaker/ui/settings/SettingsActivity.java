@@ -265,8 +265,6 @@ public class SettingsActivity extends Activity {
 
         // AI 服务状态：显示直连 AI 状态。
         String prov = Prefs.getString(this, "llm.provider", "doubao_web");
-        String llmEp = Prefs.getString(this, "llm.endpoint", "").trim();
-        String llmKey = Prefs.getString(this, "llm.apiKey", "").trim();
         String llmModel = Prefs.getString(this, "llm.model", "").trim();
         String provName = "doubao_web".equalsIgnoreCase(prov) ? "豆包网页版"
                 : ("deepseek_web".equalsIgnoreCase(prov) ? "DeepSeek 网页版"
@@ -277,20 +275,8 @@ public class SettingsActivity extends Activity {
                 : ("tokenrhythm".equalsIgnoreCase(prov) ? "基元律动"
                 : ("openai".equalsIgnoreCase(prov) ? "OpenAI" : "自定义")))))));
         boolean reverse = "deepseek_web".equalsIgnoreCase(prov) || "doubao_web".equalsIgnoreCase(prov);
-        boolean ready;
-        if ("deepseek_web".equalsIgnoreCase(prov)) {
-            ready = !llmKey.isEmpty();
-        } else if ("doubao_web".equalsIgnoreCase(prov)) {
-            ready = true;
-            try {
-                JSONObject st = new JSONObject(CoreBridge.request("{\"cmd\":\"doubao_tts_status\"}"));
-                ready = st.optBoolean("loggedIn", false);
-            } catch (Throwable ignored) {
-            }
-        } else {
-            ready = !llmEp.isEmpty() && (!llmKey.isEmpty()
-                    || llmEp.contains("://localhost") || llmEp.contains("://127.") || llmEp.contains("://192.168."));
-        }
+        // 与首页引导卡共用同一份判定（直接读凭据文件，不依赖 Rust 核心初始化时机）
+        boolean ready = com.tangbao.speaker.data.LlmConfig.isConfigured(this);
         String modelTag = llmModel.isEmpty() ? provName : (provName + " · " + llmModel);
         String aiSummary = "直连 · " + modelTag;
         cloudValue.setText(ready ? aiSummary : (reverse

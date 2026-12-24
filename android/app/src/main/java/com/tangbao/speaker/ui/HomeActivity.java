@@ -225,6 +225,7 @@ public class HomeActivity extends Activity {
                         return;
                     }
                     applyConfig();
+                    updateOverlays();
                 }
             });
         }
@@ -1057,30 +1058,9 @@ public class HomeActivity extends Activity {
     }
 
     private boolean isConfigured() {
-        String prov = Prefs.getString(this, "llm.provider", "doubao_web").trim().toLowerCase(java.util.Locale.US);
-        if ("deepseek_web".equals(prov)) {
-            return !Prefs.getString(this, "llm.apiKey", "").trim().isEmpty();
-        }
-        if ("doubao_web".equals(prov)) {
-            try {
-                JSONObject st = new JSONObject(com.tangbao.speaker.core.CoreBridge.request("{\"cmd\":\"doubao_tts_status\"}"));
-                return st.optBoolean("loggedIn", false);
-            } catch (Throwable ignored) {
-                return false;
-            }
-        }
-        String ep = Prefs.getString(this, "llm.endpoint", "").trim();
-        if (ep.isEmpty()) {
-            return false;
-        }
-        String key = Prefs.getString(this, "llm.apiKey", "").trim();
-        if (!key.isEmpty()) {
-            return true;
-        }
-        // 本机或局域网自建大模型（如 Ollama / vLLM）可无需 API Key
-        String low = ep.toLowerCase(java.util.Locale.US);
-        return low.contains("://localhost") || low.contains("://127.")
-                || low.contains("://192.168.") || low.contains("://10.") || low.contains("://172.");
+        // 不依赖 Rust 核心初始化时机：首页 onCreate 早于常驻服务启动核心，
+        // 走 JNI 状态命令会把已登录用户误判成未配置（见 LlmConfig 注释）。
+        return com.tangbao.speaker.data.LlmConfig.isConfigured(this);
     }
 
     private void updateOverlays() {
