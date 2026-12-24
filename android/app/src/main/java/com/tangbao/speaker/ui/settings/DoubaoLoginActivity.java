@@ -11,6 +11,8 @@ import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -21,6 +23,7 @@ import com.tangbao.speaker.core.CoreBridge;
 import com.tangbao.speaker.ui.kit.Theme;
 import com.tangbao.speaker.ui.kit.Toolbar;
 import com.tangbao.speaker.ui.kit.Ui;
+import com.tangbao.speaker.util.WebViewSupport;
 
 import org.json.JSONObject;
 
@@ -123,6 +126,10 @@ public class DoubaoLoginActivity extends Activity {
         setContentView(root);
 
         configureWebView();
+        String oldTip = WebViewSupport.oldWebViewTip(web);
+        if (!oldTip.isEmpty()) {
+            tip.setText(tip.getText() + "\n" + oldTip);
+        }
         web.loadUrl(LOGIN_URL);
     }
 
@@ -161,6 +168,15 @@ public class DoubaoLoginActivity extends Activity {
                 super.onPageFinished(view, url);
                 ui.removeCallbacks(pollTick);
                 ui.post(pollTick);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                if (Build.VERSION.SDK_INT >= 23 && request != null && request.isForMainFrame()) {
+                    String desc = error != null ? String.valueOf(error.getDescription()) : "网络错误";
+                    tip.setText("登录页加载失败：" + desc + "。可点右上角「刷新」重试，或在电脑浏览器登录后在 Web 后台粘贴 Cookie。");
+                }
             }
         });
         web.setWebChromeClient(new WebChromeClient());

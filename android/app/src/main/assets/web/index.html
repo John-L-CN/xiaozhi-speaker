@@ -199,7 +199,7 @@
                 <div style="margin-top:10px; padding:12px; border:1px solid var(--border); border-radius:10px;">
                   <div class="row-title" style="margin-bottom:4px;">豆包账号登录（豆包对话与语音共用，仅保存在本机）</div>
                   <div class="row-sub" id="db-tts-status">状态：查询中…</div>
-                  <div class="row-sub" style="margin-top:4px;">扫码若提示二次认证（2046），请在 App 设置页点「豆包网页登录」完成官方登录，登录态会自动同步；也可直接粘贴 Cookie。</div>
+                  <div class="row-sub" style="margin-top:4px;">扫码若提示二次认证（2046），请在 App 设置页点「豆包网页登录」完成官方登录，登录态会自动同步；也可用电脑浏览器抓取 Cookie。</div>
                   <div class="btn-row" style="margin-top:8px;">
                     <button class="btn btn-sm btn-primary" id="btn-db-qr-start">手机扫码登录</button>
                     <button class="btn btn-sm" id="btn-db-status-refresh">刷新状态</button>
@@ -209,8 +209,23 @@
                     <img id="db-qr-img" alt="豆包登录二维码" style="width:200px; height:200px; background:#fff; padding:8px; border-radius:8px; border:1px solid var(--border);">
                     <div class="row-sub" id="db-qr-msg" style="margin-top:6px;">请打开手机豆包或抖音 App 扫一扫</div>
                   </div>
+                  <details style="margin-top:10px; padding:10px 12px; border:1px dashed var(--border); border-radius:10px;">
+                    <summary style="cursor:pointer; font-weight:600;">电脑浏览器抓取 Cookie（老设备 WebView 打不开登录页时用）</summary>
+                    <div class="row-sub" style="margin-top:8px; line-height:1.65;">
+                      1）电脑浏览器打开 <a href="https://www.doubao.com/login" target="_blank" rel="noopener">https://www.doubao.com/login</a>，用手机号验证码 / 扫码登录。<br>
+                      2）二选一抓取：<br>
+                      &nbsp;&nbsp;• 一键脚本：点下方「下载抓取脚本」，在电脑上执行
+                      <code id="db-capture-cmd" style="word-break:break-all;">powershell -ExecutionPolicy Bypass -File .\capture-doubao-cookie.ps1 -Device </code>
+                      （脚本会另开一个 Chrome/Edge 窗口，登录后自动把 HttpOnly Cookie 回传本后台，电脑需装有 Chrome 或 Edge）；<br>
+                      &nbsp;&nbsp;• 手工：F12 打开开发者工具 → Network → 点任意 www.doubao.com 请求 → 右键 Copy → Copy as cURL，把整段文本粘贴到下方输入框。
+                    </div>
+                    <div class="btn-row" style="margin-top:8px;">
+                      <a class="btn btn-sm" id="btn-db-capture-download" href="/capture-doubao-cookie.ps1" download="capture-doubao-cookie.ps1">下载抓取脚本</a>
+                      <button class="btn btn-sm" id="btn-db-capture-copy">复制脚本命令</button>
+                    </div>
+                  </details>
                   <div class="btn-row" style="margin-top:10px;">
-                    <input type="password" id="db-cookie-input" placeholder="若扫码受限，也可直接粘贴豆包 Cookie 保存" autocomplete="new-password" style="flex:1;">
+                    <input type="password" id="db-cookie-input" placeholder="粘贴 Cookie 请求头，或浏览器 Copy as cURL 整段文本" autocomplete="new-password" style="flex:1;">
                     <button class="btn btn-sm" id="btn-db-cookie-save">保存 Cookie</button>
                   </div>
                 </div>

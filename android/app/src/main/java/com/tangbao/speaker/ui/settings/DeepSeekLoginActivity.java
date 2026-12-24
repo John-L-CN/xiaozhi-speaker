@@ -11,6 +11,8 @@ import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -21,6 +23,7 @@ import com.tangbao.speaker.data.Prefs;
 import com.tangbao.speaker.ui.kit.Theme;
 import com.tangbao.speaker.ui.kit.Toolbar;
 import com.tangbao.speaker.ui.kit.Ui;
+import com.tangbao.speaker.util.WebViewSupport;
 
 import org.json.JSONObject;
 import org.json.JSONTokener;
@@ -53,6 +56,7 @@ public class DeepSeekLoginActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private WebView web;
+    private TextView tip;
     private boolean done;
 
     private final Runnable tokenTick = new Runnable() {
@@ -89,7 +93,7 @@ public class DeepSeekLoginActivity extends Activity {
         root.addView(bar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(52)));
 
-        TextView tip = Ui.text(this,
+        tip = Ui.text(this,
                 "支持手机号验证码、密码或页面上的扫码登录；登录成功后自动保存 Token，无需手动复制。",
                 Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
         tip.setLineSpacing(Ui.dp(3), 1f);
@@ -103,6 +107,10 @@ public class DeepSeekLoginActivity extends Activity {
         setContentView(root);
 
         configureWebView();
+        String oldTip = WebViewSupport.oldWebViewTip(web);
+        if (!oldTip.isEmpty()) {
+            tip.setText(tip.getText() + "\n" + oldTip);
+        }
         web.loadUrl(SIGN_IN_URL);
     }
 
@@ -140,6 +148,15 @@ public class DeepSeekLoginActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 readToken();
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                if (Build.VERSION.SDK_INT >= 23 && request != null && request.isForMainFrame() && tip != null) {
+                    String desc = error != null ? String.valueOf(error.getDescription()) : "网络错误";
+                    tip.setText("登录页加载失败：" + desc + "。可点右上角「刷新」重试，或改用官方 API / 其他服务商。");
+                }
             }
         });
         web.setWebChromeClient(new WebChromeClient());

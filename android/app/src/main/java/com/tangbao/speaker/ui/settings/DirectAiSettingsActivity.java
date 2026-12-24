@@ -944,15 +944,15 @@ public class DirectAiSettingsActivity extends Activity {
 
     private void openCookieInputDialog() {
         AppDialog.input(this, "粘贴豆包 Cookie",
-                "在浏览器登录豆包网页版后，从开发者工具复制完整 Cookie（含 sessionid 或 sid_tt）",
-                "粘贴豆包网页版 Cookie（含 sessionid 或 sid_tt）",
+                "电脑浏览器登录豆包网页版后，开发者工具 Network 复制 Cookie 请求头，或右键「Copy as cURL」把整段粘贴进来；也可粘贴 Cookie 原文",
+                "粘贴 Cookie，或 Copy as cURL 整段文本",
                 InputType.TYPE_CLASS_TEXT, 4, false, "保存",
                 new AppDialog.OnSubmit() {
                     @Override
                     public boolean onSubmit(String rawText) {
-                        final String raw = rawText.trim();
+                        final String raw = com.tangbao.speaker.data.DoubaoCookieParser.extractCookie(rawText);
                         if (raw.isEmpty()) {
-                            Toast2.show(DirectAiSettingsActivity.this, "Cookie 不能为空");
+                            Toast2.show(DirectAiSettingsActivity.this, "未识别到豆包 Cookie：请粘贴 Cookie 请求头或 Copy as cURL 整段文本");
                             return false;
                         }
                         bg.execute(new Runnable() {
