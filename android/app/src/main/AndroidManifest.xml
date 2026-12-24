@@ -1,11 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
-
-    <!-- GeckoView（登录页内置内核，仅 armeabi-v7a 且系统 WebView 过旧时使用）要求 API 21+；
-         Android 4.4（API 19）继续走系统 WebView，运行时按 SDK/ABI 严格分流 -->
-    <uses-sdk android:minSdkVersion="19" android:targetSdkVersion="34"
-        tools:overrideLibrary="org.mozilla.geckoview,org.mozilla.geckoview.thirdparty" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 糖包音箱：AI 拍照默认关闭，仅在设置页「允许 AI 拍照」打开并授权后使用 -->
@@ -63,7 +57,6 @@
     <application
         android:name=".TangbaoApp"
         android:allowBackup="true"
-        android:largeHeap="true"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"

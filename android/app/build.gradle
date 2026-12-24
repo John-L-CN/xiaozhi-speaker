@@ -13,6 +13,19 @@ android {
         resConfigs 'zh', 'en'
     }
 
+    flavorDimensions += 'browser'
+    productFlavors {
+        lite {
+            dimension 'browser'
+            isDefault = true
+        }
+        full {
+            dimension 'browser'
+            minSdk 21
+            proguardFile 'src/full/proguard-rules.pro'
+        }
+    }
+
     sourceSets {
         main {
             jniLibs.srcDirs = ['src/main/jniLibs']
@@ -64,6 +77,15 @@ android {
     }
 }
 
+// Full 的 Gecko 依赖只有 32 位 ARM 原生库，不生成其他架构或通用包。
+androidComponents {
+    onVariants(selector().withFlavor("browser", "full")) { variant ->
+        variant.outputs.each { output ->
+            output.enabled.set(output.filters.any { it.identifier == 'armeabi-v7a' })
+        }
+    }
+}
+
 // 端侧唤醒词 KWS 模型在构建期拉进 assets（fp32 权重约 13 MB）：
 // 产物自带模型，装机后不需要联网下载；已存在则跳过（想重下拉 --force 或删目录）。
 def modelsAssets = file('src/main/assets/models')
@@ -86,7 +108,7 @@ dependencies {
     implementation files('libs/wrapper-java-2.0.0.jar')
     // GeckoView（MPL 2.0，Mozilla）：原生库只打进 armeabi-v7a 构建；老设备（v7 且系统 WebView
     // 过旧）渲染豆包/DeepSeek 官方登录页。新设备运行时不加载该内核，继续走系统 WebView。
-    implementation 'org.mozilla.geckoview:geckoview-armeabi-v7a:119.0.20231108221453'
+    fullImplementation 'org.mozilla.geckoview:geckoview-armeabi-v7a:119.0.20231108221453'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
 }

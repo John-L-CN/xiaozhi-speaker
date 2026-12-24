@@ -10,7 +10,8 @@
        ├─ GET https://gh-proxy.com/https://api.github.com/repos/John-L-CN/xiaozhi-speaker/releases/latest
        │     失败 → ghfast.top → ghproxy.net → api.github.com
        ├─ 比较 tag_name 与当前 versionName（数值比较，1.12.10 > 1.12.6）
-       ├─ 按 Build.SUPPORTED_ABIS 选资产：*‑<abi>.apk → *‑universal.apk
+       ├─ Lite 按支持的 ABI 选择 *-<abi>.apk，回退 *-universal.apk
+       ├─ Full 只选择 *-armeabi-v7a-full.apk，无匹配时不跨版本类型更新
        ├─ 下载：镜像前缀 + browser_download_url，Range 断点续传，镜像间自动切换
        ├─ 校验：SHA-256（Release asset digest）→ 包名 → versionCode（必须更高）→ 签名证书
        └─ 落盘 files/updates/<asset>，发通知；用户在「关于与自检 → 软件更新」点安装
@@ -49,12 +50,14 @@
 
 镜像只做 HTTPS 转发，不保存私有凭据。Release 元数据与 APK 都可能经过第三方镜像，因此最终信任锚是 Android 签名校验：APK 的签名证书必须与当前安装包一致，且包名相同、versionCode 更高。
 
+发布时保留 Lite 的旧后缀，兼容版使用 `糖包-vX.Y.Z-armeabi-v7a-full.apk`，避免旧客户端按 ABI 后缀误选。版本号取自发布 tag。用户主动切换版本类型时需手动安装。
+
 ## 测试
 
 ```bash
 # 纯逻辑单测（版本比较 / 镜像 URL / ABI 选择）
 cd android
-gradle :app:testDebugUnitTest --tests 'com.tangbao.speaker.update.UpdatePolicyTest'
+gradle :app:testLiteDebugUnitTest --tests 'com.tangbao.speaker.update.UpdatePolicyTest'
 
 # Release 构建（含 R8/Manifest/Provider 检查）
 gradle :app:assembleRelease

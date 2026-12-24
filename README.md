@@ -38,9 +38,11 @@ bash scripts/build-rust.sh
 
 # 3) 运行单元测试并构建 APK
 cd android
-gradle --no-daemon :app:testDebugUnitTest
-gradle --no-daemon :app:assembleDebug
-# 产物：android/app/build/outputs/apk/debug/app-debug.apk
+gradle --no-daemon :app:testLiteDebugUnitTest :app:testFullDebugUnitTest
+gradle --no-daemon :app:assembleLiteDebug
+# 默认标准版：android/app/build/outputs/apk/lite/debug/
+# 仅 Android 5.0+ 且主 ABI 为 armeabi-v7a 的老设备可选兼容版
+gradle --no-daemon :app:assembleFullDebug
 ```
 
 首次使用：说「糖包糖包」唤醒 → 在 App 的「AI 对话服务」里选择大模型并填写凭据（默认逆向豆包网页版，第 2 步点「豆包网页登录」完成手机号/扫码或二次认证后对话与语音共用 Cookie；切到逆向 DeepSeek 网页版点「DeepSeek 网页版一键登录」即可自动获取并填入 Token）→ 保存。协议、字段与排障说明见 [`docs/WEB_LLM.md`](docs/WEB_LLM.md)、[`docs/CONFIG.md`](docs/CONFIG.md)、[`docs/BUILD.md`](docs/BUILD.md)。

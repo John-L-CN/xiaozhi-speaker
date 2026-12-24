@@ -2,7 +2,6 @@ package com.tangbao.speaker.ui.settings;
 
 import android.app.Activity;
 import android.content.Context;
-import android.os.Build;
 
 import com.tangbao.speaker.util.Logs;
 import com.tangbao.speaker.util.WebViewSupport;
@@ -38,19 +37,12 @@ public final class GeckoLoginBridge {
     }
 
     /**
-     * 是否启用内置 GeckoView：Android 5.0+、主 ABI 为 armeabi-v7a、系统 WebView 过旧（或探测不到）。
+     * Full 在 Android 5.0+、主 ABI 为 armeabi-v7a 且已知系统 WebView 过旧时启用。
      * 纯 API 19 安全判定，不触碰任何 Gecko 类。
      */
     public static boolean useGecko(Context ctx) {
-        if (ctx == null || Build.VERSION.SDK_INT < 21) {
-            return false;
-        }
-        // Build.SUPPORTED_ABIS 是 API 21+；这里已保证 SDK_INT >= 21
-        String[] abis = Build.SUPPORTED_ABIS;
-        if (abis == null || abis.length == 0 || !"armeabi-v7a".equals(abis[0])) {
-            return false;
-        }
-        return WebViewSupport.systemWebViewMajor(ctx) < 80;
+        return ctx != null && WebViewSupport.isFull() && WebViewSupport.supportsFull()
+                && WebViewSupport.isOld(WebViewSupport.systemWebViewMajor(ctx));
     }
 
     public static void setListener(Listener l) {
@@ -72,7 +64,7 @@ public final class GeckoLoginBridge {
     }
 
     private static void invoke(String name, Class<?>[] sig, Object[] args) {
-        if (implMissing) {
+        if (!WebViewSupport.isFull() || implMissing) {
             return;
         }
         try {

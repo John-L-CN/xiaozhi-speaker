@@ -53,18 +53,20 @@ Gradle 的 `preBuild` 挂了 `fetchTangbaoModels`：缺模型时自动跑脚本�
 cd android
 export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
 export ANDROID_HOME=/home/AIcode/android-sdk
-gradle :app:assembleDebug      # 或 assembleRelease
+gradle :app:assembleLiteDebug      # 或 assembleLiteRelease
+gradle :app:assembleFullDebug      # 可选，或 assembleFullRelease
 ```
 
 产物：
 
-- `android/app/build/outputs/apk/debug/app-debug.apk`
-- `android/app/build/outputs/apk/release/app-release.apk`（`release` 用 debug 签名，可直接安装；上架请换自己的 keystore）
+- 默认 Lite（Android 4.4+）仅用系统网页组件。产物在 `android/app/build/outputs/apk/lite/{debug,release}/`。
+- 可选 Full（Android 5.0+，主 ABI 为 armeabi-v7a）附带 GeckoView。产物在 `android/app/build/outputs/apk/full/{debug,release}/`。同一构建类型的两版共享包名，覆盖安装需签名相同、版本号不降级。当前 release 使用 debug 签名，上架请换自己的 keystore。
+- 登录时 Chromium 主版本低于 80 会在 Lite 提示更新，可选“仍然尝试”。Android 4.4 无法单独更新网页组件。手机 Web 后台的设备信息显示音箱的组件版本，更新后如显示旧值请重启音箱应用。
 
 ## 3. 安装
 
 ```bash
-adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+adb install -r android/app/build/outputs/apk/lite/debug/app-lite-universal-debug.apk
 ```
 
 Android 4.4 设备用 `adb install` 或直接把 APK 拷进设备点击安装（需允许“未知来源”）。

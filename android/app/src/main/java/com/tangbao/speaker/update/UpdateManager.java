@@ -566,7 +566,8 @@ public final class UpdateManager {
                 throw new IOException("Release 缺少版本号");
             }
             JSONArray assets = root.optJSONArray("assets");
-            JSONObject asset = UpdatePolicy.pickAsset(assets, deviceAbis());
+            JSONObject asset = UpdatePolicy.pickAsset(assets, deviceAbis(),
+                    "full".equals(com.tangbao.speaker.BuildConfig.FLAVOR));
             if (asset == null) {
                 throw new IOException("Release 中没有适配本机架构的 APK");
             }

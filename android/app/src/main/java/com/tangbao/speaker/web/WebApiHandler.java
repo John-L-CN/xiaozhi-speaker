@@ -27,6 +27,7 @@ import com.tangbao.speaker.service.SpeakerService;
 import com.tangbao.speaker.service.WakeWords;
 import com.tangbao.speaker.update.UpdateManager;
 import com.tangbao.speaker.util.BootTrace;
+import com.tangbao.speaker.util.WebViewSupport;
 import com.tangbao.speaker.util.Logs;
 import com.tangbao.speaker.util.PerfDiag;
 import com.tangbao.speaker.util.Perms;
@@ -61,6 +62,8 @@ public final class WebApiHandler implements HttpServer.Handler {
     private static final int EXPORT_LOG_LIMIT = 4000;
 
     private final Context app;
+    // 状态页会轮询，避免每次请求都调用系统 WebView。登录入口另行实时检测。
+    private volatile int webViewMajor = -1;
     private final WebAdminServer server;
     private final WebAuth auth;
     private final WebStateHub hub;
@@ -2080,6 +2083,16 @@ public final class WebApiHandler implements HttpServer.Handler {
     private JSONObject deviceInfoJson() throws JSONException {
         JSONObject d = new JSONObject();
         d.put("appVersion", appVersionString());
+        int major = webViewMajor;
+        if (major < 0) {
+            major = WebViewSupport.systemWebViewMajor(app);
+            webViewMajor = major;
+        }
+        d.put("edition", WebViewSupport.isFull() ? "Full" : "Lite");
+        d.put("webViewMajor", major);
+        d.put("webViewTip", WebViewSupport.oldWebViewTip(major));
+        d.put("offerFull", WebViewSupport.isOld(major) && !WebViewSupport.isFull()
+                && WebViewSupport.supportsFull());
         d.put("model", Build.MODEL == null ? "未知" : Build.MODEL);
         d.put("device", Build.DEVICE == null ? "未知" : Build.DEVICE);
         d.put("android", "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")");

@@ -1025,6 +1025,23 @@
       + `<br>mDNS：${esc(web.mdns || "")}`;
     $("#sys-device-info").innerHTML = `应用版本：${esc(dev.appVersion || "")}<br>型号：${esc(dev.model || "")}（${esc(dev.device || "")}）<br>系统：${esc(dev.android || "")} · ABI：${esc(dev.abi || "")}`;
 
+    const info = $("#sys-device-info");
+    info.appendChild(document.createElement("br"));
+    info.appendChild(document.createTextNode("音箱网页组件：" + (dev.webViewMajor ? "Chromium " + dev.webViewMajor : "版本未知")
+      + (dev.edition ? " · 糖包 " + dev.edition : "")));
+    if (dev.webViewTip && dev.edition !== "Full") {
+      info.appendChild(document.createElement("br"));
+      info.appendChild(document.createTextNode(dev.webViewTip));
+      if (dev.offerFull) {
+        const link = document.createElement("a");
+        link.href = "https://github.com/John-L-CN/xiaozhi-speaker/releases";
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = " 查看发布页（如有 Full 兼容版，请安装到音箱）";
+        info.appendChild(link);
+      }
+    }
+
     // 软件更新状态
     const upd = st.update || {};
     const curVer = upd.installedVersion || dev.appVersion || "";
