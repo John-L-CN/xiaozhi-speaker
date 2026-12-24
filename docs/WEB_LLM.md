@@ -79,7 +79,7 @@ copy(localStorage.userToken)
 该值以 Bearer Token 发送，**不是**官方开放平台 API Key；Rust 端会自动提取 value 并去掉 `Bearer ` 前缀。
 Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码。
 
-**实验性原生密码登录（仅底层保留，非产品路径）**：Rust 提供 `deepseek_web::login_password` 与 `deepseek_web_login` 命令，调用 `POST /api/v0/users/login` 用手机号/邮箱 + 密码换 `user.token`，不依赖 WebView；遇到 WAF（HTTP 202 / `x-amzn-waf-action`）、短信验证或接口错误时返回失败。当前设置页已不暴露该入口，DeepSeek 登录统一走官方验证码登录页（可能触发二次验证），原生验证码发送/登录与 MFA 接入另行实现。
+**实验性原生验证码登录（旧 WebView/无 Gecko 兜底）**：Rust 提供 `deepseek_web_send_sms_code` / `deepseek_web_login_sms`（`deepseek_web::send_sms_verification_code` / `login_with_mobile_sms`），发送前请求 `/api/v0/users/create_guest_challenge` 并带 `X-DS-Guest-PoW-Response`；接口字段来自 2026-12-24 `chat.deepseek.com` 前端静态 JS（commit-id `9740c4b5`）的 `/api/v0/users/create_sms_verification_code`、`/api/v0/users/login_by_mobile_sms` 与 `mfa/*` 路径。缺少 captcha token、或服务端要求 MFA/二次验证时返回错误并引导回官方网页登录页。`deepseek_web::login_password` 仅底层保留，非产品路径。
 
 ### 3.2 请求流程
 

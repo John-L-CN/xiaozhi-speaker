@@ -2885,6 +2885,45 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                     }),
                 }
             }
+            "deepseek_web_send_sms_code" => {
+                let mobile = args.get("mobile").and_then(|v| v.as_str()).unwrap_or("");
+                match deepseek_web::send_sms_verification_code(mobile) {
+                    Ok(secs) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({
+                            "sendWindowSecs": secs,
+                            "message": format!("验证码已发送，{} 秒后可重发", secs)
+                        }),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": e }),
+                    }),
+                }
+            }
+            "deepseek_web_login_sms" => {
+                let mobile = args.get("mobile").and_then(|v| v.as_str()).unwrap_or("");
+                let area_code = args.get("areaCode").and_then(|v| v.as_str()).unwrap_or("+86");
+                let sms_code = args
+                    .get("smsCode")
+                    .or_else(|| args.get("code"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match deepseek_web::login_with_mobile_sms(mobile, area_code, sms_code) {
+                    Ok(token) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: true,
+                        data: json!({ "token": token }),
+                    }),
+                    Err(e) => self.shared.push_event(Event::CmdResult {
+                        cmd: cmd.into(),
+                        ok: false,
+                        data: json!({ "reply": e }),
+                    }),
+                }
+            }
             _ => {}
         }
     }
@@ -3706,7 +3745,7 @@ impl Engine {
             },
             "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "test_asr"
             | "list_llm_models" | "doubao_tts_qr_start" | "doubao_tts_qr_poll"
-            | "deepseek_web_login"
+            | "deepseek_web_login" | "deepseek_web_send_sms_code" | "deepseek_web_login_sms"
             | "music_search" | "music_resolve" | "music_play_query" | "music_source_test"
             | "music_playlist_search" | "music_playlist_play" | "book_test"
             | "book_list" | "book_play" => {

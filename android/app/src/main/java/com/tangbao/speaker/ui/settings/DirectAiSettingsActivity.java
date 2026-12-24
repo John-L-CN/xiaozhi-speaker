@@ -152,6 +152,8 @@ public class DirectAiSettingsActivity extends Activity {
     private EditText llmApiKeyEdit;
     private EditText llmModelEdit;
     private TextView llmTestResult;
+    private String dsSmsMobile = "";
+    private String dsSmsAreaCode = "+86";
 
     // Step 2: TTS
     private View ttsDoubaoBox;
@@ -378,7 +380,11 @@ public class DirectAiSettingsActivity extends Activity {
             @Override
             public void run() {
                 flushWrites();
-                checkBrowser(REQ_DEEPSEEK_LOGIN);
+                if (needsNativeBrowserFallback()) {
+                    showDeepSeekSmsPhoneDialog();
+                } else {
+                    checkBrowser(REQ_DEEPSEEK_LOGIN);
+                }
             }
         });
         refreshDsLoginVisibility();
@@ -1186,6 +1192,153 @@ public class DirectAiSettingsActivity extends Activity {
         return WebViewSupport.isOld(major) && !GeckoLoginBridge.useGecko(this);
     }
 
+    /** 解析手机号输入为 [区号, 本地号码]；支持 +86 138...、+86138... 和纯手机号。 */
+    private static String[] parsePhoneInput(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        String area = "+86";
+        String mobile;
+        if (s.startsWith("+")) {
+            int sp = s.indexOf(' ');
+            if (sp > 0) {
+                area = s.substring(0, sp).trim();
+                mobile = s.substring(sp + 1).trim();
+            } else if (s.startsWith("+86")) {
+                mobile = s.substring(3).trim();
+            } else {
+                mobile = s;
+            }
+        } else {
+            mobile = s;
+        }
+        mobile = mobile.replaceAll("[\\s-]", "");
+        return new String[]{area, mobile};
+    }
+
+    private void showDeepSeekSmsPhoneDialog() {
+        LinearLayout box = Ui.column(this);
+        final EditText phone = new EditText(this);
+        phone.setHint("手机号（可带 +86）");
+        phone.setSingleLine(true);
+        phone.setInputType(InputType.TYPE_CLASS_PHONE);
+        phone.setTextColor(Theme.TEXT);
+        phone.setHintTextColor(Theme.TEXT_FAINT);
+        box.addView(phone, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        AppDialog.panel(this, "DeepSeek 验证码登录", box,
+                "网页登录", new Runnable() {
+                    @Override
+                    public void run() {
+                        openLogin(REQ_DEEPSEEK_LOGIN);
+                    }
+                }, "发送验证码", new Runnable() {
+                    @Override
+                    public void run() {
+                        String raw = phone.getText().toString().trim();
+                        String[] parsed = parsePhoneInput(raw);
+                        if (parsed[1].length() < 6) {
+                            Toast2.show(DirectAiSettingsActivity.this, "请填写有效的手机号");
+                            showDeepSeekSmsPhoneDialog();
+                            return;
+                        }
+                        dsSmsAreaCode = parsed[0];
+                        dsSmsMobile = parsed[1];
+                        try {
+                            JSONObject req = new JSONObject();
+                            req.put("cmd", "deepseek_web_send_sms_code");
+                            req.put("mobile", dsSmsMobile);
+                            sendCmdAsync(req.toString());
+                            Toast2.show(DirectAiSettingsActivity.this, "正在发送验证码…");
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+    }
+
+    private void showDeepSeekSmsCodeDialog() {
+        LinearLayout box = Ui.column(this);
+        TextView hint = Ui.text(this, "验证码已发送至 " + dsSmsAreaCode + " " + dsSmsMobile,
+                Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
+        box.addView(hint);
+        final EditText code = new EditText(this);
+        code.setHint("6 位验证码");
+        code.setSingleLine(true);
+        code.setInputType(InputType.TYPE_CLASS_NUMBER);
+        code.setTextColor(Theme.TEXT);
+        code.setHintTextColor(Theme.TEXT_FAINT);
+        box.addView(code, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        AppDialog.panel(this, "输入 DeepSeek 验证码", box,
+                "重新发送", new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            JSONObject req = new JSONObject();
+                            req.put("cmd", "deepseek_web_send_sms_code");
+                            req.put("mobile", dsSmsMobile);
+                            sendCmdAsync(req.toString());
+                            Toast2.show(DirectAiSettingsActivity.this, "正在重新发送验证码…");
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }, "登录", new Runnable() {
+                    @Override
+                    public void run() {
+                        String smsCode = code.getText().toString().trim();
+                        if (smsCode.length() != 6) {
+                            Toast2.show(DirectAiSettingsActivity.this, "请输入 6 位验证码");
+                            showDeepSeekSmsCodeDialog();
+                            return;
+                        }
+                        try {
+                            JSONObject req = new JSONObject();
+                            req.put("cmd", "deepseek_web_login_sms");
+                            req.put("mobile", dsSmsMobile);
+                            req.put("areaCode", dsSmsAreaCode);
+                            req.put("smsCode", smsCode);
+                            sendCmdAsync(req.toString());
+                            Toast2.show(DirectAiSettingsActivity.this, "正在登录 DeepSeek…");
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+    }
+
+    private void saveDeepSeekWebToken(String token) {
+        Prefs.setString(this, "llm.provider", "deepseek_web");
+        Prefs.setString(this, "llm.endpoint", "");
+        Prefs.setString(this, "llm.model", "deepseek-web");
+        Prefs.setString(this, "llm.apiKey", token);
+        if (llmEndpointEdit != null) llmEndpointEdit.setText("");
+        if (llmModelEdit != null) llmModelEdit.setText("deepseek-web");
+        if (llmApiKeyEdit != null) llmApiKeyEdit.setText(token);
+        if (providerRow != null) providerRow.subtitle("DeepSeek 网页版（逆向 · 一键登录自动获取）");
+        refreshDsLoginVisibility();
+        if (llmTestResult != null) {
+            llmTestResult.setText("已通过 DeepSeek 验证码登录自动保存 Token，可点「测试能否对话」");
+            llmTestResult.setTextColor(Theme.GREEN);
+        }
+        Toast2.show(this, "DeepSeek 登录成功，Token 已保存");
+    }
+
+    private void handleDeepSeekAuthError(String msg) {
+        if (llmTestResult != null) {
+            llmTestResult.setText(msg);
+            llmTestResult.setTextColor(Theme.RED);
+        }
+        Toast2.show(this, msg);
+        if (!isFinishing() && (msg.contains("CAPTCHA") || msg.contains("captcha")
+                || msg.contains("二次验证") || msg.contains("MFA"))) {
+            TextView content = Ui.text(this, msg, Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
+            AppDialog.panel(this, "需要完成二次验证", content, "取消", null, "网页登录",
+                    new Runnable() {
+                        @Override
+                        public void run() {
+                            checkBrowser(REQ_DEEPSEEK_LOGIN);
+                        }
+                    });
+        }
+    }
+
     private void showProviderPicker() {
         String curProv = Prefs.getString(this, "llm.provider", "doubao_web");
         AppDialog.pick(this, "选择 AI 大模型服务商", PROVIDER_LABELS, indexOf(PROVIDER_IDS, curProv),
@@ -1459,6 +1612,25 @@ public class DirectAiSettingsActivity extends Activity {
                             Prefs.setString(DirectAiSettingsActivity.this, "llm.model", chosen);
                         }
                     });
+        } else if ("deepseek_web_send_sms_code".equals(cmd)) {
+            if (!ok) {
+                handleDeepSeekAuthError(reply.isEmpty() ? "发送验证码失败，请改用网页登录" : reply);
+                return;
+            }
+            if (!isFinishing()) {
+                showDeepSeekSmsCodeDialog();
+            }
+        } else if ("deepseek_web_login_sms".equals(cmd)) {
+            if (!ok) {
+                handleDeepSeekAuthError(reply.isEmpty() ? "DeepSeek 验证码登录失败，请改用网页登录" : reply);
+                return;
+            }
+            String token = data.optString("token", "").trim();
+            if (token.isEmpty()) {
+                handleDeepSeekAuthError("DeepSeek 登录未返回 Token");
+                return;
+            }
+            saveDeepSeekWebToken(token);
         } else if ("doubao_tts_qr_start".equals(cmd)) {
             if (!ok) {
                 if (qrStatusText != null) {
