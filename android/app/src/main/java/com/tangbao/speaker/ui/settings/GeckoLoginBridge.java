@@ -41,8 +41,7 @@ public final class GeckoLoginBridge {
      * 纯 API 19 安全判定，不触碰任何 Gecko 类。
      */
     public static boolean useGecko(Context ctx) {
-        return ctx != null && WebViewSupport.isFull() && WebViewSupport.supportsFull()
-                && WebViewSupport.isOld(WebViewSupport.systemWebViewMajor(ctx));
+        return LoginEngineSelector.select(ctx) == LoginEngineSelector.Engine.GECKO;
     }
 
     public static void setListener(Listener l) {
