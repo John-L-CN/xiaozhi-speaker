@@ -79,7 +79,7 @@ copy(localStorage.userToken)
 该值以 Bearer Token 发送，**不是**官方开放平台 API Key；Rust 端会自动提取 value 并去掉 `Bearer ` 前缀。
 Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码。
 
-**实验性原生密码登录（开发中，未端到端验证）**：Rust 提供 `deepseek_web::login_password` 与 `deepseek_web_login` 命令，调用 `POST /api/v0/users/login` 用手机号/邮箱 + 密码换 `user.token`，不依赖 WebView；遇到 WAF（HTTP 202 / `x-amzn-waf-action`）、短信验证或接口错误时返回失败，由调用方回退内置登录页。
+**实验性原生密码登录（仅底层保留，非产品路径）**：Rust 提供 `deepseek_web::login_password` 与 `deepseek_web_login` 命令，调用 `POST /api/v0/users/login` 用手机号/邮箱 + 密码换 `user.token`，不依赖 WebView；遇到 WAF（HTTP 202 / `x-amzn-waf-action`）、短信验证或接口错误时返回失败。当前设置页已不暴露该入口，DeepSeek 登录统一走官方验证码登录页（可能触发二次验证），原生验证码发送/登录与 MFA 接入另行实现。
 
 ### 3.2 请求流程
 

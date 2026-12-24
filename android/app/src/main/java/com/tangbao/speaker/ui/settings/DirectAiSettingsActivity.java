@@ -378,11 +378,7 @@ public class DirectAiSettingsActivity extends Activity {
             @Override
             public void run() {
                 flushWrites();
-                if (shouldUseNativeDeepSeekLogin()) {
-                    showDeepSeekNativeLoginDialog();
-                } else {
-                    checkBrowser(REQ_DEEPSEEK_LOGIN);
-                }
+                checkBrowser(REQ_DEEPSEEK_LOGIN);
             }
         });
         refreshDsLoginVisibility();
@@ -1190,82 +1186,6 @@ public class DirectAiSettingsActivity extends Activity {
         return WebViewSupport.isOld(major) && !GeckoLoginBridge.useGecko(this);
     }
 
-    private boolean shouldUseNativeDeepSeekLogin() {
-        return needsNativeBrowserFallback();
-    }
-
-    /** 老 WebView 且没有 GeckoView 时的 DeepSeek 密码登录兜底（不依赖页面渲染）。 */
-    private void showDeepSeekNativeLoginDialog() {
-        LinearLayout box = Ui.column(this);
-        final EditText account = new EditText(this);
-        account.setHint("手机号（可带 +86）或邮箱");
-        account.setSingleLine(true);
-        account.setTextColor(Theme.TEXT);
-        account.setHintTextColor(Theme.TEXT_FAINT);
-        final EditText password = new EditText(this);
-        password.setHint("密码");
-        password.setSingleLine(true);
-        password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        password.setTextColor(Theme.TEXT);
-        password.setHintTextColor(Theme.TEXT_FAINT);
-        box.addView(account, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        box.addView(password, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        AppDialog.panel(this, "DeepSeek 原生密码登录", box,
-                "网页登录", new Runnable() {
-                    @Override
-                    public void run() {
-                        openLogin(REQ_DEEPSEEK_LOGIN);
-                    }
-                }, "登录", new Runnable() {
-                    @Override
-                    public void run() {
-                        String acct = account.getText().toString().trim();
-                        String pwd = password.getText().toString();
-                        if (acct.isEmpty() || pwd.isEmpty()) {
-                            Toast2.show(DirectAiSettingsActivity.this, "请填写手机号/邮箱和密码");
-                            showDeepSeekNativeLoginDialog();
-                            return;
-                        }
-                        String email = "";
-                        String mobile = "";
-                        String areaCode = "+86";
-                        if (acct.contains("@")) {
-                            email = acct;
-                        } else if (acct.startsWith("+")) {
-                            int sp = acct.indexOf(' ');
-                            if (sp > 0) {
-                                areaCode = acct.substring(0, sp).trim();
-                                mobile = acct.substring(sp + 1).trim();
-                            } else if (acct.startsWith("+86")) {
-                                mobile = acct.substring(3).trim();
-                            } else {
-                                mobile = acct;
-                            }
-                        } else {
-                            mobile = acct;
-                        }
-                        if (email.isEmpty() && mobile.isEmpty()) {
-                            Toast2.show(DirectAiSettingsActivity.this, "请填写有效的手机号或邮箱");
-                            showDeepSeekNativeLoginDialog();
-                            return;
-                        }
-                        try {
-                            JSONObject req = new JSONObject();
-                            req.put("cmd", "deepseek_web_login");
-                            req.put("email", email);
-                            req.put("mobile", mobile);
-                            req.put("areaCode", areaCode);
-                            req.put("password", pwd);
-                            sendCmdAsync(req.toString());
-                            Toast2.show(DirectAiSettingsActivity.this, "正在登录 DeepSeek…");
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                });
-    }
-
     private void showProviderPicker() {
         String curProv = Prefs.getString(this, "llm.provider", "doubao_web");
         AppDialog.pick(this, "选择 AI 大模型服务商", PROVIDER_LABELS, indexOf(PROVIDER_IDS, curProv),
@@ -1539,31 +1459,6 @@ public class DirectAiSettingsActivity extends Activity {
                             Prefs.setString(DirectAiSettingsActivity.this, "llm.model", chosen);
                         }
                     });
-        } else if ("deepseek_web_login".equals(cmd)) {
-            if (!ok) {
-                String msg = reply.isEmpty() ? "DeepSeek 登录失败，请改用网页登录" : reply;
-                if (llmTestResult != null) {
-                    llmTestResult.setText(msg);
-                    llmTestResult.setTextColor(Theme.RED);
-                }
-                Toast2.show(this, msg);
-                return;
-            }
-            String token = data.optString("token", "").trim();
-            if (token.isEmpty()) {
-                Toast2.show(this, "DeepSeek 登录未返回 Token");
-                return;
-            }
-            Prefs.setString(this, "llm.provider", "deepseek_web");
-            Prefs.setString(this, "llm.endpoint", "");
-            Prefs.setString(this, "llm.model", "deepseek-web");
-            Prefs.setString(this, "llm.apiKey", token);
-            if (llmEndpointEdit != null) llmEndpointEdit.setText("");
-            if (llmModelEdit != null) llmModelEdit.setText("deepseek-web");
-            if (llmApiKeyEdit != null) llmApiKeyEdit.setText(token);
-            if (providerRow != null) providerRow.subtitle("DeepSeek 网页版（逆向 · 一键登录自动获取）");
-            refreshDsLoginVisibility();
-            Toast2.show(this, "DeepSeek 登录成功，Token 已保存");
         } else if ("doubao_tts_qr_start".equals(cmd)) {
             if (!ok) {
                 if (qrStatusText != null) {
