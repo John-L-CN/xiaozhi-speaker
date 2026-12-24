@@ -658,8 +658,46 @@ fn qr_headers(cookie: &str, csrf: Option<&str>) -> Vec<(&'static str, String)> {
     h
 }
 
+fn seed_login_cookies(ttwid: &str) -> BTreeMap<String, String> {
+    let mut jar = BTreeMap::new();
+    let mut headers = vec![
+        (
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string(),
+        ),
+        (
+            "Accept-Language",
+            "zh-CN,zh;q=0.9,en;q=0.8".to_string(),
+        ),
+        ("User-Agent", chrome_ua()),
+    ];
+    let cookie = build_cookie_header(ttwid, &jar);
+    if !cookie.is_empty() {
+        headers.push(("Cookie", cookie));
+    }
+    if let Ok(resp) = http::get("https://www.doubao.com/", &headers, HTTP_TIMEOUT_MS) {
+        absorb_set_cookies(&mut jar, &resp.set_cookies());
+    }
+    if !jar.contains_key("passport_csrf_token") {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        let cookie = build_cookie_header(ttwid, &jar);
+        if !cookie.is_empty() {
+            headers.push(("Cookie", cookie));
+        }
+        if let Ok(resp) = http::get(
+            "https://www.doubao.com/passport/safe/csrf_token/?aid=497858",
+            &headers,
+            HTTP_TIMEOUT_MS,
+        ) {
+            absorb_set_cookies(&mut jar, &resp.set_cookies());
+        }
+    }
+    jar
+}
+
 pub fn qr_start(_files_dir: &Path) -> Result<QrStartResult, String> {
     let ttwid = ensure_ttwid();
+    let mut jar = seed_login_cookies(&ttwid);
     let ts = now_secs().to_string();
     let query = build_query(&[
         ("next", "https://www.doubao.com".to_string()),
@@ -674,12 +712,9 @@ pub fn qr_start(_files_dir: &Path) -> Result<QrStartResult, String> {
         ("account_sdk_source", "web".to_string()),
     ]);
     let url = format!("{}?{}", QR_GET_URL, query);
-    let cookie = if ttwid.is_empty() {
-        String::new()
-    } else {
-        format!("ttwid={}", ttwid)
-    };
-    let headers = qr_headers(&cookie, None);
+    let cookie = build_cookie_header(&ttwid, &jar);
+    let csrf = jar.get("passport_csrf_token").map(|s| s.as_str());
+    let headers = qr_headers(&cookie, csrf);
     let resp = http::get(&url, &headers, HTTP_TIMEOUT_MS)?;
     if resp.status != 200 {
         return Err(format!("获取豆包二维码失败：HTTP {}", resp.status));
@@ -714,7 +749,6 @@ pub fn qr_start(_files_dir: &Path) -> Result<QrStartResult, String> {
     };
     let expires_in = expires_at.saturating_sub(now).max(10);
 
-    let mut jar = BTreeMap::new();
     absorb_set_cookies(&mut jar, &resp.set_cookies());
 
     let session = QrSession {
@@ -1659,8 +1693,18 @@ mod tests {
     }
 
     #[test]
-    fn redirect_query_params_merge_into_cookie_jar_except_next() {
-        let mut jar = BTreeMap::new();
+    fn qr_headers_include_cookie_and_csrf_token() {
+        let headers = qr_headers("ttwid=abc; passport_csrf_token=csrf123", Some("csrf123"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| *k == "Cookie" && v.contains("ttwid=abc")));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| *k == "X-Tt-Passport-Csrf-Token" && v == "csrf123"));
+    }
+
+    #[test]
+    fn redirect_query_params_merge_into_cookie_jar_except_next() {        let mut jar = BTreeMap::new();
         jar.insert("keep".to_string(), "1".to_string());
         absorb_redirect_query(
             &mut jar,
