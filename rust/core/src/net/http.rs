@@ -188,7 +188,34 @@ pub fn get(url: &str, headers: &[(&str, String)], timeout_ms: u64) -> Result<Res
     }
 }
 
-fn resolve_redirect_url(base: &str, loc: &str) -> String {
+/// 同步 GET，不跟随重定向。返回的 3xx 响应保留 `Location` 与 `Set-Cookie`，
+/// 便于登录流程逐跳收集 Cookie。
+pub fn get_no_redirect(
+    url: &str,
+    headers: &[(&str, String)],
+    timeout_ms: u64,
+) -> Result<Resp, String> {
+    let t = Duration::from_millis(timeout_ms.max(1));
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(t)
+        .timeout(t)
+        .redirects(0);
+    if !has_header(headers, "user-agent") {
+        builder = builder.user_agent(USER_AGENT);
+    }
+    let ag = builder.build();
+    let mut req = ag.get(url);
+    for (k, v) in headers {
+        req = req.set(k, v.as_str());
+    }
+    match req.call() {
+        Ok(resp) => Ok(read_resp(resp)),
+        Err(ureq::Error::Status(_, resp)) => Ok(read_resp(resp)),
+        Err(e) => Err(transport_err(&e)),
+    }
+}
+
+pub(crate) fn resolve_redirect_url(base: &str, loc: &str) -> String {
     let l = loc.trim();
     if l.starts_with("http://") || l.starts_with("https://") {
         return l.to_string();
@@ -525,5 +552,49 @@ mod tests {
         let hs = [("Content-Type", "application/json".to_string())];
         assert!(has_header(&hs, "content-type"));
         assert!(!has_header(&[], "content-type"));
+    }
+
+    #[test]
+    fn resolve_redirect_url_handles_absolute_root_and_relative() {
+        assert_eq!(
+            resolve_redirect_url("https://a.example/x/y", "https://b.example/z"),
+            "https://b.example/z"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://a.example/x/y", "/z?q=1"),
+            "https://a.example/z?q=1"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://a.example/x/y", "z?q=1"),
+            "https://a.example/x/z?q=1"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://a.example/x/y", "//b.example/z"),
+            "https://b.example/z"
+        );
+    }
+
+    #[test]
+    fn get_no_redirect_preserves_redirect_headers() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: a=b; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let url = format!("http://{}/start", addr);
+        let resp = get_no_redirect(&url, &[], 5000).unwrap();
+        handle.join().unwrap();
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.header("location"), Some("/next"));
+        assert_eq!(resp.set_cookies(), vec!["a=b; Path=/".to_string()]);
     }
 }
