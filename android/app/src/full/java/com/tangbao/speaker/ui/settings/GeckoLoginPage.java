@@ -2,6 +2,7 @@ package com.tangbao.speaker.ui.settings;
 
 import android.app.Activity;
 import android.view.View;
+import android.webkit.ValueCallback;
 
 import org.mozilla.geckoview.GeckoRuntime;
 import org.mozilla.geckoview.GeckoSession;
@@ -57,6 +58,24 @@ final class GeckoLoginPage implements LoginPage {
         if (!destroyed) {
             session.reload();
         }
+    }
+
+    @Override
+    public void evaluateJavascript(String script, ValueCallback<String> callback) {
+        // 登录凭据由内置 WebExtension 回传；这里不做页面脚本注入。
+        if (callback != null) {
+            callback.onReceiveValue("");
+        }
+    }
+
+    @Override
+    public boolean canGoBack() {
+        return false;
+    }
+
+    @Override
+    public void goBack() {
+        // GeckoView 登录页当前不接管系统返回键的站内后退。
     }
 
     @Override
