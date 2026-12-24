@@ -5,7 +5,7 @@
 //!   1. `POST https://www.doubao.com/ttwid/register/` 注册 `ttwid`（缓存 6 小时）
 //!   2. `GET https://www.doubao.com/passport/web/get_qrcode/` 获取二维码 PNG 与 `token`
 //!   3. `GET https://www.doubao.com/passport/web/check_qrconnect/` 轮询状态，确认后合并
-//!      `Set-Cookie` 与 `redirect_url` query 参数落盘
+//!      `Set-Cookie`、逐跳跟随 `redirect_url` 收集 Cookie，并把 query 参数并入 Cookie jar 后落盘
 //! - 手动 Cookie 导入：清洗 `Cookie:` 前缀/换行、校验关键会话键后落盘
 //! - 凭据存储：`{files_dir}/doubao_credentials.json`（Unix `0600` 权限，不写入 `config_json`），
 //!   豆包逆向 LLM 与 TTS 共用同一份登录 Cookie（旧文件名 `doubao_tts_credentials.json` 自动迁移）
@@ -494,6 +494,73 @@ fn absorb_redirect_query(jar: &mut BTreeMap<String, String>, redirect_url: &str)
     }
 }
 
+fn is_doubao_host(url: &str) -> bool {
+    let rest = url
+        .trim()
+        .split_once("://")
+        .map(|(_, after)| after)
+        .or_else(|| url.trim().strip_prefix("//"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port.split('@').next_back().unwrap_or(host_port);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    host == "doubao.com" || host.ends_with(".doubao.com")
+}
+
+/// 登录确认后逐跳跟随 `redirect_url`，把每一跳 `Set-Cookie` 合入 `jar`。
+/// 只对豆包域名发送 Cookie / 吸收 Set-Cookie；最多 5 跳，失败时静默停止（保留已有 Cookie）。
+fn follow_confirm_redirect(start_url: &str, ttwid: &str, jar: &mut BTreeMap<String, String>) {
+    let mut cur = start_url.trim().to_string();
+    for _ in 0..=5 {
+        let lower = cur.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://"))
+            || !is_doubao_host(&cur)
+        {
+            return;
+        }
+        let mut headers = vec![
+            (
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string(),
+            ),
+            (
+                "Accept-Language",
+                "zh-CN,zh;q=0.9,en;q=0.8".to_string(),
+            ),
+            ("Referer", "https://www.doubao.com/".to_string()),
+            ("User-Agent", chrome_ua()),
+        ];
+        let doubao_host = is_doubao_host(&cur);
+        if doubao_host {
+            let cookie = build_cookie_header(ttwid, jar);
+            if !cookie.is_empty() {
+                headers.push(("Cookie", cookie));
+            }
+        }
+        let resp = match http::get_no_redirect(&cur, &headers, HTTP_TIMEOUT_MS) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        if doubao_host {
+            absorb_set_cookies(jar, &resp.set_cookies());
+        }
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp.header("Location") else {
+                return;
+            };
+            let next = http::resolve_redirect_url(&cur, loc);
+            if next.is_empty() || next == cur || !is_doubao_host(&next) {
+                return;
+            }
+            cur = next;
+            continue;
+        }
+        return;
+    }
+}
+
 fn build_cookie_header(ttwid: &str, jar: &BTreeMap<String, String>) -> String {
     let mut merged = jar.clone();
     if !ttwid.trim().is_empty() {
@@ -795,6 +862,7 @@ pub fn qr_poll(files_dir: &Path, token: &str) -> Result<QrPollResult, String> {
         "confirm" | "confirmed" => {
             if let Some(redir) = data["redirect_url"].as_str() {
                 absorb_redirect_query(&mut jar, redir);
+                follow_confirm_redirect(redir, &ttwid, &mut jar);
             }
             let full_cookie = build_cookie_header(&ttwid, &jar);
             let status = set_cookie_raw(files_dir, &full_cookie)?;
@@ -1576,6 +1644,32 @@ mod tests {
         assert!(!legacy.exists(), "迁移完成后旧文件应被清理");
         assert!(load_creds(&dir).is_some());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doubao_host_guard_matches_only_doubao_domains() {
+        assert!(is_doubao_host("https://www.doubao.com/passport/x?y=1"));
+        assert!(is_doubao_host("https://doubao.com"));
+        assert!(is_doubao_host("http://www.doubao.com:443/a"));
+        assert!(!is_doubao_host("https://doubao.com.evil.example/"));
+        assert!(!is_doubao_host("https://evil.example/?doubao.com"));
+        assert!(!is_doubao_host("//notdoubao.example/x"));
+        assert!(!is_doubao_host(""));
+        assert!(!is_doubao_host("/relative"));
+    }
+
+    #[test]
+    fn redirect_query_params_merge_into_cookie_jar_except_next() {
+        let mut jar = BTreeMap::new();
+        jar.insert("keep".to_string(), "1".to_string());
+        absorb_redirect_query(
+            &mut jar,
+            "https://www.doubao.com/passport/redirect?next=https%3A%2F%2Fwww.doubao.com&sessionid=abc&sid_tt=def#frag",
+        );
+        assert_eq!(jar.get("sessionid").map(String::as_str), Some("abc"));
+        assert_eq!(jar.get("sid_tt").map(String::as_str), Some("def"));
+        assert!(!jar.contains_key("next"));
+        assert_eq!(jar.get("keep").map(String::as_str), Some("1"));
     }
 
     #[test]
