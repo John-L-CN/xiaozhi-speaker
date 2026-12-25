@@ -4150,7 +4150,7 @@ mod tests {
 
     #[test]
     fn imports_lx_script_to_disk_and_resolves_via_runtime() {
-        let dir = std::env::temp_dir().join("xz-music-script-test");
+        let dir = std::env::temp_dir().join("tangbao-music-script-test");
         let _ = fs::remove_dir_all(&dir);
         let js = r#"
         /*!
@@ -4645,7 +4645,7 @@ mod tests {
         });
         cfg.active_source_id = "src-old".into();
 
-        let dir = std::env::temp_dir().join("xz-music-upgrade-test");
+        let dir = std::env::temp_dir().join("tangbao-music-upgrade-test");
         let _ = fs::remove_dir_all(&dir);
         let js = "/*!\n * @name 栖弦 Dev1.1.2蛊\n * @version 1.1.2\n */\nglobalThis.lx.on('request', async () => '');";
         let imported = import_lx_script(js, &dir, &cfg).unwrap();

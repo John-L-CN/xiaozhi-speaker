@@ -28,7 +28,7 @@
 
   const TAB_TITLES = {
     overview: "总览与遥控",
-    xiaozhi: "AI 对话服务",
+    ai: "AI 对话服务",
     wake: "唤醒与音频",
     dialog: "打断与对话",
     music: "音乐与技能",
@@ -39,12 +39,12 @@
     logs: "运行日志"
   };
 
-  function toast(msg) {
+  function toast(msg, durationMs) {
     const el = $("#toast");
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+    state.toastTimer = setTimeout(() => el.classList.add("hidden"), durationMs || 2600);
   }
 
   function esc(s) {
@@ -53,6 +53,451 @@
       .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
+  // ─── 统一弹窗：选择列表 / 确认框 / 日期时间选择器（苹果风圆角卡片） ───
+  const UI_ICON_CARET = '<svg viewBox="0 0 12 8" width="10" height="7" aria-hidden="true"><path d="M1 1.5l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  let uiModal = null;
+
+  function closeUiModal() {
+    if (!uiModal) return;
+    const old = uiModal;
+    uiModal = null;
+    if (old.parentNode) old.parentNode.removeChild(old);
+  }
+
+  function makeUiBackdrop(extraClass) {
+    const wrap = document.createElement("div");
+    wrap.className = "modal-backdrop ui-layer " + (extraClass || "");
+    wrap.addEventListener("click", (e) => {
+      if (e.target === wrap) closeUiModal();
+    });
+    return wrap;
+  }
+
+  function uiConfirm(message, onOk, opts = {}) {
+    closeUiModal();
+    const wrap = makeUiBackdrop("ui-confirm-backdrop");
+    const card = document.createElement("div");
+    card.className = "modal ui-confirm";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+
+    const title = document.createElement("div");
+    title.className = "ui-confirm-title";
+    title.textContent = opts.title || "请确认";
+    const msg = document.createElement("div");
+    msg.className = "ui-confirm-msg";
+    msg.textContent = message == null ? "" : String(message);
+
+    const actions = document.createElement("div");
+    actions.className = "ui-confirm-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn";
+    cancelBtn.textContent = opts.cancelText || "取消";
+    const okBtn = document.createElement("button");
+    okBtn.type = "button";
+    okBtn.className = "btn " + (opts.danger ? "btn-danger" : "btn-primary");
+    okBtn.textContent = opts.okText || (opts.danger ? "确定删除" : "确定");
+    cancelBtn.addEventListener("click", closeUiModal);
+    okBtn.addEventListener("click", () => {
+      closeUiModal();
+      if (typeof onOk === "function") onOk();
+    });
+    actions.appendChild(cancelBtn);
+    actions.appendChild(okBtn);
+    card.appendChild(title);
+    card.appendChild(msg);
+    card.appendChild(actions);
+    wrap.appendChild(card);
+    document.body.appendChild(wrap);
+    uiModal = wrap;
+    setTimeout(() => okBtn.focus(), 30);
+  }
+
+  function uiPicker(title, options, selectedIndex, onPick, opts = {}) {
+    closeUiModal();
+    const wrap = makeUiBackdrop("ui-picker-backdrop");
+    const card = document.createElement("div");
+    card.className = "modal ui-picker";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+
+    if (title) {
+      const h = document.createElement("div");
+      h.className = "ui-picker-title";
+      h.textContent = title;
+      card.appendChild(h);
+    }
+    const list = document.createElement("div");
+    list.className = "ui-picker-list";
+    let selectedEl = null;
+    options.forEach((opt, i) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ui-picker-item" + (i === selectedIndex ? " selected" : "");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", i === selectedIndex ? "true" : "false");
+      const label = document.createElement("span");
+      label.textContent = opt.label;
+      const check = document.createElement("span");
+      check.className = "ui-picker-check";
+      check.textContent = "✓";
+      btn.appendChild(label);
+      btn.appendChild(check);
+      btn.addEventListener("click", () => {
+        closeUiModal();
+        if (typeof onPick === "function") onPick(i, opt);
+      });
+      list.appendChild(btn);
+      if (i === selectedIndex) selectedEl = btn;
+    });
+    card.appendChild(list);
+
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "ui-picker-cancel";
+    cancel.textContent = opts.cancelText || "取消";
+    cancel.addEventListener("click", closeUiModal);
+    card.appendChild(cancel);
+
+    wrap.appendChild(card);
+    document.body.appendChild(wrap);
+    uiModal = wrap;
+    setTimeout(() => {
+      if (selectedEl) selectedEl.scrollIntoView({ block: "nearest" });
+    }, 20);
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function parseDateValue(raw) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw || "");
+    if (m) return { y: parseInt(m[1], 10), m: parseInt(m[2], 10), d: parseInt(m[3], 10) };
+    const now = new Date();
+    return { y: now.getFullYear(), m: now.getMonth() + 1, d: now.getDate() };
+  }
+
+  function parseTimeValue(raw) {
+    const m = /^(\d{2}):(\d{2})/.exec(raw || "");
+    if (m) return { h: parseInt(m[1], 10), mi: parseInt(m[2], 10) };
+    const now = new Date();
+    return { h: now.getHours(), mi: now.getMinutes() };
+  }
+
+  function daysInMonth(y, m) {
+    return new Date(y, m, 0).getDate();
+  }
+
+  function uiDateTimePicker(kind, rawValue, title, onPick) {
+    closeUiModal();
+    const wrap = makeUiBackdrop("ui-datetime-backdrop");
+    const card = document.createElement("div");
+    card.className = "modal ui-datetime";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+
+    const h = document.createElement("div");
+    h.className = "ui-datetime-title";
+    h.textContent = title || (kind === "time" ? "选择时间" : "选择日期");
+    card.appendChild(h);
+
+    const colsBox = document.createElement("div");
+    colsBox.className = "ui-datetime-cols";
+    card.appendChild(colsBox);
+
+    const state = kind === "time" ? parseTimeValue(rawValue) : parseDateValue(rawValue);
+    let pickedDay = kind === "date" ? state.d : 1;
+    const columns = [];
+
+    function addColumn(values, selectedIndex, format, onSelect) {
+      const col = document.createElement("div");
+      col.className = "ui-datetime-col";
+      const colState = { el: col, values, selected: selectedIndex, buttons: [] };
+      values.forEach((v, i) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ui-datetime-item" + (i === selectedIndex ? " selected" : "");
+        btn.textContent = format(v);
+        btn.addEventListener("click", () => {
+          if (colState.selected === i) return;
+          colState.selected = i;
+          colState.buttons.forEach((b, bi) => b.classList.toggle("selected", bi === i));
+          if (onSelect) onSelect(v, i);
+        });
+        col.appendChild(btn);
+        colState.buttons.push(btn);
+      });
+      columns.push(colState);
+      colsBox.appendChild(col);
+      return colState;
+    }
+
+    if (kind === "time") {
+      const hours = [];
+      for (let i = 0; i < 24; i++) hours.push(i);
+      const minutes = [];
+      for (let i = 0; i < 60; i++) minutes.push(i);
+      addColumn(hours, state.h, (v) => pad2(v) + " 时", (v) => { state.h = v; });
+      addColumn(minutes, state.mi, (v) => pad2(v) + " 分", (v) => { state.mi = v; });
+    } else {
+      const now = new Date();
+      const yearNow = now.getFullYear();
+      const years = [];
+      for (let y = yearNow - 2; y <= yearNow + 6; y++) years.push(y);
+      if (state.y < years[0]) years.unshift(state.y);
+      if (state.y > years[years.length - 1]) years.push(state.y);
+      const months = [];
+      for (let m = 1; m <= 12; m++) months.push(m);
+      let dayCol = null;
+
+      function buildDayColumn() {
+        if (dayCol) {
+          if (dayCol.el.parentNode) dayCol.el.parentNode.removeChild(dayCol.el);
+          const pos = columns.indexOf(dayCol);
+          if (pos >= 0) columns.splice(pos, 1);
+        }
+        const max = daysInMonth(state.y, state.m);
+        if (pickedDay > max) pickedDay = max;
+        if (pickedDay < 1) pickedDay = 1;
+        const days = [];
+        for (let d = 1; d <= max; d++) days.push(d);
+        dayCol = addColumn(days, pickedDay - 1, (v) => v + " 日", (v) => { pickedDay = v; });
+      }
+
+      addColumn(years, years.indexOf(state.y), (v) => v + " 年", (v) => {
+        state.y = v;
+        buildDayColumn();
+      });
+      addColumn(months, state.m - 1, (v) => pad2(v) + " 月", (v) => {
+        state.m = v;
+        buildDayColumn();
+      });
+      buildDayColumn();
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "ui-datetime-actions";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "btn";
+    cancel.textContent = "取消";
+    cancel.addEventListener("click", closeUiModal);
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.className = "btn btn-primary";
+    ok.textContent = "确定";
+    ok.addEventListener("click", () => {
+      const val = kind === "time"
+        ? pad2(state.h) + ":" + pad2(state.mi)
+        : state.y + "-" + pad2(state.m) + "-" + pad2(pickedDay);
+      closeUiModal();
+      if (typeof onPick === "function") onPick(val);
+    });
+    actions.appendChild(cancel);
+    actions.appendChild(ok);
+    card.appendChild(actions);
+
+    wrap.appendChild(card);
+    document.body.appendChild(wrap);
+    uiModal = wrap;
+    setTimeout(() => {
+      columns.forEach((c) => {
+        c.el.scrollTop = Math.max(0, c.selected * 39 - 80);
+      });
+    }, 20);
+  }
+
+  const SELECT_TITLES = {
+    "llm-provider-preset": "选择 AI 大模型服务商",
+    "llm-models-select": "选择对话模型",
+    "doubao-voice-select": "选择豆包播报声音",
+    "direct-asr-provider": "语音识别方式",
+    "direct-tts-engine": "播报声音来源",
+    "direct-search-provider": "搜索引擎来源",
+    "music-search-source": "选择搜索平台",
+    "am-ringtone": "选择铃声",
+    "am-time": "选择时间",
+    "am-fade": "渐强秒数",
+    "am-snooze": "贪睡分钟",
+    "am-maxring": "最长响铃时长",
+    "am-add-kind": "添加触发规则",
+    "log-level": "日志级别"
+  };
+  const CFG_TITLES = {
+    "llm.provider": "选择 AI 大模型服务商",
+    "llm.reasoningEffort": "选择 AI 思考深度",
+    "llm.webSearchMode": "选择联网搜索方式",
+    "llm.searchProvider": "搜索引擎来源",
+    "asr.provider": "语音识别方式",
+    "tts.engine": "播报声音来源",
+    "ui.screenOffMin": "息屏时间",
+    "album.transition": "相册切换特效",
+    "album.motion": "画面动效"
+  };
+
+  function controlTitle(el) {
+    if (el.id && SELECT_TITLES[el.id]) return SELECT_TITLES[el.id];
+    if (el.dataset && el.dataset.cfg && CFG_TITLES[el.dataset.cfg]) return CFG_TITLES[el.dataset.cfg];
+    if (el.classList && el.classList.contains("rule-bs-big")) return "大小周规则";
+    const field = el.closest ? el.closest(".field") : null;
+    if (field) {
+      const lb = field.querySelector(".field-label");
+      if (lb && lb.textContent.trim()) return lb.textContent.trim();
+    }
+    const row = el.closest ? el.closest(".row") : null;
+    if (row) {
+      const t = row.querySelector(".row-title");
+      if (t && t.textContent.trim()) return t.textContent.trim();
+    }
+    return "";
+  }
+
+  function syncWrapVisibility(el, wrap) {
+    const hide = el.classList.contains("hidden") || el.style.display === "none";
+    if (wrap.classList.contains("hidden") !== hide) wrap.classList.toggle("hidden", hide);
+  }
+
+  function refreshSelectTrigger(sel) {
+    const trigger = sel._uiTrigger;
+    if (!trigger) return;
+    const labelEl = trigger.querySelector(".select-label");
+    const opt = sel.options && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+    let text = opt ? String(opt.textContent || "").trim() : "";
+    if (!text) text = "请选择";
+    if (labelEl && labelEl.textContent !== text) labelEl.textContent = text;
+    const dis = !!sel.disabled;
+    if (trigger.disabled !== dis) trigger.disabled = dis;
+    if (sel._uiWrap) syncWrapVisibility(sel, sel._uiWrap);
+  }
+
+  function formatDateValue(raw) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw || "");
+    return m ? m[1] + "-" + m[2] + "-" + m[3] : "";
+  }
+
+  function formatTimeValue(raw) {
+    const m = /^(\d{2}):(\d{2})/.exec(raw || "");
+    return m ? m[1] + ":" + m[2] : "";
+  }
+
+  function refreshDateTimeTrigger(input) {
+    const trigger = input._uiTrigger;
+    if (!trigger) return;
+    const isTime = input.type === "time";
+    const val = isTime ? formatTimeValue(input.value) : formatDateValue(input.value);
+    const text = val || (isTime ? "选择时间" : "选择日期");
+    const labelEl = trigger.querySelector(".select-label");
+    if (labelEl && labelEl.textContent !== text) labelEl.textContent = text;
+    const dis = !!input.disabled;
+    if (trigger.disabled !== dis) trigger.disabled = dis;
+    if (input._uiWrap) syncWrapVisibility(input, input._uiWrap);
+  }
+
+  function fireChange(el) {
+    let ev;
+    try {
+      ev = new Event("change", { bubbles: true });
+    } catch (_) {
+      ev = document.createEvent("Event");
+      ev.initEvent("change", true, true);
+    }
+    el.dispatchEvent(ev);
+  }
+
+  function buildControlWrap(el, wrapClass, nativeClass, triggerClass) {
+    const wrap = document.createElement("span");
+    wrap.className = wrapClass;
+    const inlineW = el.style.width;
+    if (inlineW && inlineW !== "100%") {
+      if (inlineW === "auto") wrap.classList.add("auto");
+      else wrap.style.width = inlineW;
+    } else {
+      wrap.style.width = "100%";
+    }
+    ["minWidth", "marginTop", "marginBottom", "marginLeft", "marginRight"].forEach((k) => {
+      if (el.style[k]) wrap.style[k] = el.style[k];
+    });
+    el.parentNode.insertBefore(wrap, el);
+    wrap.appendChild(el);
+    el.classList.add(nativeClass);
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = triggerClass;
+    trigger.innerHTML = '<span class="select-label"></span><span class="select-caret">' + UI_ICON_CARET + '</span>';
+    wrap.appendChild(trigger);
+    el._uiWrap = wrap;
+    el._uiTrigger = trigger;
+    syncWrapVisibility(el, wrap);
+    return trigger;
+  }
+
+  function enhanceSelect(sel) {
+    if (!sel || sel._uiEnhanced || sel.multiple) return;
+    sel._uiEnhanced = true;
+    const trigger = buildControlWrap(sel, "select-wrap", "ui-native-select", "select-trigger");
+    refreshSelectTrigger(sel);
+    trigger.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const options = Array.from(sel.options).map((o) => ({ label: String(o.textContent || "").trim(), value: o.value }));
+      if (!options.length) return;
+      uiPicker(controlTitle(sel) || "请选择", options, sel.selectedIndex, (idx) => {
+        if (idx === sel.selectedIndex) return;
+        sel.selectedIndex = idx;
+        refreshSelectTrigger(sel);
+        fireChange(sel);
+      });
+    });
+    sel.addEventListener("change", () => refreshSelectTrigger(sel));
+  }
+
+  function enhanceDateTime(input) {
+    if (!input || input._uiEnhanced) return;
+    input._uiEnhanced = true;
+    const trigger = buildControlWrap(input, "dt-wrap", "ui-native-datetime", "dt-trigger");
+    refreshDateTimeTrigger(input);
+    trigger.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const kind = input.type === "time" ? "time" : "date";
+      uiDateTimePicker(kind, input.value, controlTitle(input) || (kind === "time" ? "选择时间" : "选择日期"), (val) => {
+        if (input.value === val) return;
+        input.value = val;
+        refreshDateTimeTrigger(input);
+        fireChange(input);
+      });
+    });
+    input.addEventListener("change", () => refreshDateTimeTrigger(input));
+  }
+
+  function enhanceAllControls() {
+    $$("select:not(.ui-native-select)").forEach(enhanceSelect);
+    $$('input[type="date"]:not(.ui-native-datetime), input[type="time"]:not(.ui-native-datetime)').forEach(enhanceDateTime);
+  }
+
+  function refreshAllTriggers() {
+    $$("select.ui-native-select").forEach(refreshSelectTrigger);
+    $$("input.ui-native-datetime").forEach(refreshDateTimeTrigger);
+  }
+
+  function installControlEnhancer() {
+    enhanceAllControls();
+    const obs = new MutationObserver(() => {
+      enhanceAllControls();
+      refreshAllTriggers();
+    });
+    obs.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "style", "disabled"]
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && uiModal) closeUiModal();
+    });
+  }
   async function api(url, opts = {}) {
     const o = Object.assign({ credentials: "same-origin" }, opts);
     if (o.json !== undefined) {
@@ -117,12 +562,12 @@
 
   // ─── 主题 & 导航 ───
   function initWebTheme() {
-    const saved = localStorage.getItem("xz_web_theme") || "light";
+    const saved = localStorage.getItem("tangbao_web_theme") || "light";
     document.documentElement.setAttribute("data-theme", saved);
     $("#btn-theme-web").addEventListener("click", () => {
       const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
       document.documentElement.setAttribute("data-theme", next);
-      localStorage.setItem("xz_web_theme", next);
+      localStorage.setItem("tangbao_web_theme", next);
     });
   }
 
@@ -138,7 +583,7 @@
       loadAlbumPhotos().catch(() => {});
     } else if (tab === "wake") {
       loadTemplates().catch(() => {});
-    } else if (tab === "xiaozhi") {
+    } else if (tab === "ai") {
       if (typeof window.loadMemories === "function") window.loadMemories();
     }
     if (tab === "logs") {
@@ -209,7 +654,7 @@
       if (path === "llm.reasoningEffort" && !String(val || "").trim()) {
         val = "none";
       } else if (path === "llm.provider" && !String(val || "").trim()) {
-        val = "deepseek";
+        val = "doubao_web";
       } else if (path === "llm.webSearchMode" && !String(val || "").trim()) {
         val = "auto";
       } else if (path === "llm.searchProvider" && !String(val || "").trim()) {
@@ -226,6 +671,9 @@
     }
     if (typeof updateAiModePanels === "function") {
       updateAiModePanels();
+    }
+    if (typeof refreshAllTriggers === "function") {
+      refreshAllTriggers();
     }
 
     $$("[data-seg]").forEach((seg) => {
@@ -287,7 +735,7 @@
     } else if (b.baseUrl) {
       el.textContent = "已保存地址（尚未启用语音开关），可点「测试连接」";
     } else {
-      el.textContent = "填好 ListenBook 地址即可让小智直接播放家庭绘本 MP3";
+      el.textContent = "填好 ListenBook 地址即可让糖包音箱直接播放家庭绘本 MP3";
     }
   }
 
@@ -349,10 +797,11 @@
         .then((r) => { state.cfg = r.config; syncConfigToDom(); toast("已更新音源状态"); })
         .catch((e) => toast(e.message))));
     $$(".ms-del", box).forEach((b) => b.addEventListener("click", () => {
-      if (!confirm("确定删除该音乐源？")) return;
-      api("/api/music/sources?id=" + encodeURIComponent(b.dataset.id), { method: "DELETE" })
-        .then((r) => { state.cfg = r.config; syncConfigToDom(); toast("已删除音源"); })
-        .catch((e) => toast(e.message));
+      uiConfirm("确定删除该音乐源？", () => {
+        api("/api/music/sources?id=" + encodeURIComponent(b.dataset.id), { method: "DELETE" })
+          .then((r) => { state.cfg = r.config; syncConfigToDom(); toast("已删除音源"); })
+          .catch((e) => toast(e.message));
+      }, { title: "删除音源", okText: "删除", danger: true });
     }));
   }
 
@@ -409,7 +858,11 @@
       if (el.type === "checkbox") {
         el.addEventListener("change", () => {
           // 保存失败（例如未授予相机权限）时把开关拨回配置里的真实值
-          patchConfig(buildPatch(path, el.checked)).catch((e) => {
+          patchConfig(buildPatch(path, el.checked)).then(() => {
+            if (path === "camera.allowPhoto" && el.checked) {
+              toast("支持逆向豆包、逆向 DeepSeek 直接识图，也可在高级设置配置自定义视觉模型", 4500);
+            }
+          }).catch((e) => {
             toast(e.message);
             syncConfigToDom();
           });
@@ -423,6 +876,19 @@
         el.addEventListener("change", () => {
           const v = path === "ui.screenOffMin" ? parseInt(el.value, 10) : el.value;
           patchConfig(buildPatch(path, v)).catch((e) => toast(e.message));
+        });
+      } else if (path.startsWith("book.")) {
+        el.addEventListener("change", () => {
+          let v = el.value;
+          if (path === "book.baseUrl") {
+            v = String(v || "").trim().replace(/\/+$/, "");
+            if (v && !/^https?:\/\/[^/\s]+/i.test(v)) {
+              toast("绘本服务地址需以 http:// 或 https:// 开头");
+              syncConfigToDom();
+              return;
+            }
+          }
+          patchConfig(buildPatch(path, v)).catch((e) => { toast(e.message); syncConfigToDom(); });
         });
       }
     });
@@ -459,7 +925,6 @@
     }
 
     const svc = st.service || {};
-    const xz = st.xiaozhi || {};
     const eng = st.engines || {};
     const mus = st.music || {};
     const vol = st.volume || {};
@@ -469,21 +934,27 @@
     $("#side-model").textContent = dev.model || "Web 后台管理";
     $("#side-url").textContent = web.primaryUrl || "";
 
-    // 顶栏状态胶囊
+    // 顶栏状态胶囊：糖包音箱云端已下线，显示本地服务是否在运行
     const vs = svc.voiceState || "sleep";
     $("#pill-voice-text").textContent = VOICE_LABELS[vs] || vs;
     $("#pill-voice-dot").className = "dot " + (vs === "sleep" ? "ok" : "live");
-    $("#pill-xz-text").textContent = xz.connected ? "小智已连接" : (xz.activation ? "待激活 " + xz.activation : "小智未连接");
-    $("#pill-xz-dot").className = "dot " + (xz.connected ? "ok" : xz.activation ? "warn" : "err");
+    if ($("#pill-xz-text")) {
+      $("#pill-xz-text").textContent = svc.running ? "直连 AI 运行中" : "直连 AI 待机";
+      $("#pill-xz-dot").className = "dot " + (svc.running ? "ok" : "err");
+    }
 
     // 总览页
     $("#ov-svc-switch").checked = !!(svc.enabled || svc.running);
     $("#ov-svc-state").textContent = svc.running ? "运行中" : (svc.enabled ? "已启用（启动中）" : "未开启");
     $("#ov-svc-sub").textContent = "录音权限：" + (svc.micPermission ? "已授予" : "未授予") + " · 相册权限：" + (svc.imagesPermission ? "已授予" : "未授予");
 
-    $("#ov-xz-state").textContent = xz.connected ? "已连接" : (xz.activation ? "等待激活" : "未连接");
-    $("#ov-xz-sub").textContent = xz.msg || (xz.enabled ? "云端对话通道" : "小智已停用");
-    $("#xz-conn-detail").textContent = (xz.connected ? "已连接" : (xz.state || "未连接")) + (xz.msg ? " · " + xz.msg : "");
+    if ($("#ov-xz-state")) {
+      const provName = { doubao_web: "豆包网页版", deepseek_web: "DeepSeek 网页版", deepseek: "DeepSeek 官方" }[
+        (state.cfg && getPath(state.cfg, "llm.provider", "doubao_web")) || "doubao_web"
+      ] || "自定义大模型";
+      $("#ov-xz-state").textContent = "直连 AI";
+      $("#ov-xz-sub").textContent = provName + " · 端侧直连大模型";
+    }
 
     $("#ov-vol-val").textContent = (vol.percent || 0) + "%" + (vol.muted ? "（静音）" : "");
     if (document.activeElement !== $("#ov-vol-slider")) {
@@ -522,11 +993,7 @@
       $("#ov-m-dur").textContent = durMs > 0 ? fmtMediaMs(durMs) : "--:--";
     }
 
-    // 激活码
-    const act = xz.activation || "";
-    $("#xz-act-code").textContent = act || "— — —";
-    $("#xz-act-hint").textContent = act ? "请登录 xiaozhi.me 输入此 6 位激活码绑定设备" : "设备已绑定或尚未申请激活码时此处为空";
-    $("#xz-pkt-stats").textContent = `音频包统计：上行 ${xz.upPackets || 0} · 下行 ${xz.downPackets || 0} · 异常 ${xz.codecFailures || 0}`;
+    // 糖包音箱 AI 官方云端已下线（相关 DOM 与操作已移除）
 
     // 引擎状态
     $("#wake-engine-sub").textContent = eng.kwsReady
@@ -548,10 +1015,10 @@
     const capBox = $("#ov-captions");
     const lines = [];
     (st.captions || []).forEach((c) => {
-      lines.push(`<div class="cap-item"><span class="cap-role ${esc(c.role)}">${c.role === "user" ? "我" : "小智"}</span><span>${esc(c.text)}</span></div>`);
+      lines.push(`<div class="cap-item"><span class="cap-role ${esc(c.role)}">${c.role === "user" ? "我" : "糖包音箱"}</span><span>${esc(c.text)}</span></div>`);
     });
     if (st.partialUser) lines.push(`<div class="cap-item"><span class="cap-role user">我…</span><span>${esc(st.partialUser)}</span></div>`);
-    if (st.partialReply) lines.push(`<div class="cap-item"><span class="cap-role assistant">小智…</span><span>${esc(st.partialReply)}</span></div>`);
+    if (st.partialReply) lines.push(`<div class="cap-item"><span class="cap-role assistant">糖包音箱…</span><span>${esc(st.partialReply)}</span></div>`);
     capBox.innerHTML = lines.length ? lines.join("") : '<div class="stat-sub">暂无对话记录</div>';
     capBox.scrollTop = capBox.scrollHeight;
 
@@ -574,6 +1041,14 @@
     $("#web-urls-list").innerHTML = "当前可访问地址：<br>" + (web.urls || []).map(esc).join("<br>")
       + `<br>mDNS：${esc(web.mdns || "")}`;
     $("#sys-device-info").innerHTML = `应用版本：${esc(dev.appVersion || "")}<br>型号：${esc(dev.model || "")}（${esc(dev.device || "")}）<br>系统：${esc(dev.android || "")} · ABI：${esc(dev.abi || "")}`;
+
+    const info = $("#sys-device-info");
+    info.appendChild(document.createElement("br"));
+    info.appendChild(document.createTextNode("音箱系统网页组件：" + (dev.webViewMajor ? "Chromium " + dev.webViewMajor : "版本未知")));
+    if (dev.webViewTip) {
+      info.appendChild(document.createElement("br"));
+      info.appendChild(document.createTextNode(dev.webViewTip));
+    }
 
     // 软件更新状态
     const upd = st.update || {};
@@ -701,36 +1176,10 @@
       });
     }
 
-    // 小智 AI
-    const xzConn = () => api("/api/xiaozhi/connect", { method: "POST" }).then(() => toast("正在连接小智 AI")).catch((e) => toast(e.message));
-    const xzDisc = () => api("/api/xiaozhi/disconnect", { method: "POST" }).then(() => toast("已断开小智")).catch((e) => toast(e.message));
-    $("#ov-xz-conn").addEventListener("click", xzConn);
-    $("#xz-btn-conn").addEventListener("click", xzConn);
-    $("#ov-xz-disc").addEventListener("click", xzDisc);
-    $("#xz-btn-disc").addEventListener("click", xzDisc);
-    $("#xz-copy-act").addEventListener("click", () => {
-      const code = $("#xz-act-code").textContent.trim();
-      if (!code || code.includes("—")) return toast("当前没有激活码");
-      navigator.clipboard && navigator.clipboard.writeText(code).then(() => toast("已复制 " + code));
-    });
-    $("#xz-regen-id").addEventListener("click", () => {
-      if (!confirm("重新生成 MAC 与 UUID 会清除旧绑定令牌并需要重新激活，确定继续？")) return;
-      api("/api/xiaozhi/regenerate-id", { method: "POST" }).then((r) => {
-        toast("已生成新设备标识 " + r.deviceMac);
-        return loadInitial();
-      }).catch((e) => toast(e.message));
-    });
-    $("#xz-send-test").addEventListener("click", () => {
-      const text = $("#xz-test-text").value.trim();
-      if (!text) return toast("请输入测试内容");
-      api("/api/xiaozhi/send", { method: "POST", json: { text } })
-        .then(() => toast("已发送，请查看设备回复与字幕"))
-        .catch((e) => toast(e.message));
-    });
-    $("#btn-save-xiaozhi").addEventListener("click", () => saveSectionFields("xiaozhi"));
-
-    // 直连模式快捷切换、按模式分屏显隐、LLM 预设（推荐 DeepSeek）与模型拉取、豆包 TTS 扫码/Cookie
+    // 直连模式：LLM 预设（默认逆向豆包，第二选项逆向 DeepSeek）与模型拉取、豆包 TTS 扫码/Cookie
     const LLM_PRESETS = {
+      doubao_web: { endpoint: "", model: "doubao-fast" },
+      deepseek_web: { endpoint: "", model: "deepseek-web" },
       deepseek: { endpoint: "https://api.deepseek.com/v1", model: "deepseek-chat" },
       qwen: { endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
       siliconflow: { endpoint: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
@@ -743,11 +1192,14 @@
       const presetSel = $("#llm-provider-preset");
       const epEl = $('[data-cfg="llm.endpoint"]');
       const mEl = $('[data-cfg="llm.model"]');
-      const prov = (presetSel && presetSel.value) || getPath(state.cfg, "llm.provider", "deepseek") || "deepseek";
+      const prov = (presetSel && presetSel.value) || getPath(state.cfg, "llm.provider", "doubao_web") || "doubao_web";
       const p = LLM_PRESETS[prov];
       if (!p) return;
       if (epEl && !epEl.value.trim() && p.endpoint) {
         epEl.value = p.endpoint;
+      }
+      if (prov.endsWith("_web") && epEl) {
+        epEl.value = "";
       }
       if (mEl && !mEl.value.trim() && p.model) {
         mEl.value = p.model;
@@ -756,15 +1208,8 @@
     window.ensureLlmEndpointPreset = ensureLlmEndpointPreset;
 
     function updateAiModePanels() {
-      const xzEnabled = !!(state.cfg && state.cfg.xiaozhi && state.cfg.xiaozhi.enabled !== false);
-      const pXz = $("#panel-mode-xiaozhi");
       const pDm = $("#panel-mode-direct");
-      const bXz = $("#btn-mode-xiaozhi");
-      const bDm = $("#btn-mode-direct");
-      if (pXz) pXz.classList.toggle("hidden", !xzEnabled);
-      if (pDm) pDm.classList.toggle("hidden", xzEnabled);
-      if (bXz) bXz.classList.toggle("btn-primary", xzEnabled);
-      if (bDm) bDm.classList.toggle("btn-primary", !xzEnabled);
+      if (pDm) pDm.classList.remove("hidden");
 
       const asrSel = $("#direct-asr-provider");
       const isDoubaoAsr = !asrSel || asrSel.value !== "openai";
@@ -795,20 +1240,20 @@
         if (!p) return;
         const epEl = $('[data-cfg="llm.endpoint"]');
         const mEl = $('[data-cfg="llm.model"]');
-        if (p.endpoint && epEl) epEl.value = p.endpoint;
+        if (presetSel.value.endsWith("_web")) {
+          if (epEl) epEl.value = "";
+        } else if (p.endpoint && epEl) {
+          epEl.value = p.endpoint;
+        }
         if (p.model && mEl) mEl.value = p.model;
         if (presetSel.value === "custom" && $("#direct-adv-details")) {
           $("#direct-adv-details").open = true;
         }
       });
     }
-    const switchMode = (direct) => api("/api/direct/mode", { method: "POST", json: { direct } })
-      .then((r) => {
-        toast(direct ? "已切入直连模式（已断开小智 WS）" : "已切回小智 AI 模式");
-        return loadInitial().then(() => { if (direct) loadMemories(); });
-      }).catch((e) => toast(e.message));
-    if ($("#btn-mode-direct")) $("#btn-mode-direct").addEventListener("click", () => switchMode(true));
-    if ($("#btn-mode-xiaozhi")) $("#btn-mode-xiaozhi").addEventListener("click", () => switchMode(false));
+    if ($("#btn-save-ai")) {
+      $("#btn-save-ai").addEventListener("click", () => saveSectionFields("ai"));
+    }
 
     // 长期记忆列表加载、删除、清空
     async function loadMemories() {
@@ -842,10 +1287,11 @@
     if ($("#btn-mem-refresh")) $("#btn-mem-refresh").addEventListener("click", loadMemories);
     if ($("#btn-mem-clear")) {
       $("#btn-mem-clear").addEventListener("click", () => {
-        if (!confirm("确定清空音箱记住的全部内容？此操作不可恢复。")) return;
-        api("/api/memory/clear", { method: "POST" })
-          .then(() => { toast("已清空全部记忆"); loadMemories(); })
-          .catch((e) => toast(e.message));
+        uiConfirm("确定清空音箱记住的全部内容？此操作不可恢复。", () => {
+          api("/api/memory/clear", { method: "POST" })
+            .then(() => { toast("已清空全部记忆"); loadMemories(); })
+            .catch((e) => toast(e.message));
+        }, { title: "清空长期记忆", okText: "清空", danger: true });
       });
     }
     loadMemories();
@@ -881,7 +1327,7 @@
     }
     if ($("#btn-test-asr")) {
       $("#btn-test-asr").addEventListener("click", async () => {
-        await saveSectionFields("xiaozhi");
+        await saveSectionFields("ai");
         toast("正在测试 ASR 连通性…");
         api("/api/direct/test-asr", { method: "POST", json: {} })
           .then((r) => toast(r.reply || "ASR 连通正常"))
@@ -890,15 +1336,15 @@
     }
     $("#btn-test-llm").addEventListener("click", async () => {
       ensureLlmEndpointPreset();
-      await saveSectionFields("xiaozhi");
+      await saveSectionFields("ai");
       toast("正在测试 LLM…");
       api("/api/direct/test-llm", { method: "POST" })
         .then((r) => toast("LLM 回复：" + (r.reply || "ok")))
         .catch((e) => toast(e.message));
     });
     $("#btn-test-tts").addEventListener("click", async () => {
-      await saveSectionFields("xiaozhi");
-      api("/api/direct/test-tts", { method: "POST", json: { text: "你好，我是小智，语音合成正常。" } })
+      await saveSectionFields("ai");
+      api("/api/direct/test-tts", { method: "POST", json: { text: "你好，我是糖包音箱，语音合成正常。" } })
         .then(() => toast("已发起测试播报"))
         .catch((e) => toast(e.message));
     });
@@ -938,10 +1384,36 @@
           .catch((e) => toast(e.message));
       });
     }
+    (function initDbCaptureHelp() {
+      const cmdEl = $("#db-capture-cmd");
+      const cmd = "powershell -ExecutionPolicy Bypass -File .\\capture-doubao-cookie.ps1 -Device " + location.origin;
+      if (cmdEl) cmdEl.textContent = cmd;
+      const copyBtn = $("#btn-db-capture-copy");
+      if (copyBtn) {
+        copyBtn.addEventListener("click", () => {
+          const done = () => toast("命令已复制，到下载目录执行即可");
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(cmd).then(done).catch(() => fallbackCopy(cmd, done));
+          } else {
+            fallbackCopy(cmd, done);
+          }
+        });
+      }
+      function fallbackCopy(text, done) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); done(); } catch (_) { toast("请手动选中命令复制"); }
+        document.body.removeChild(ta);
+      }
+    })();
     if ($("#btn-db-cookie-save")) {
       $("#btn-db-cookie-save").addEventListener("click", () => {
         const raw = ($("#db-cookie-input") || {}).value || "";
-        if (!raw.trim()) return toast("请粘贴豆包 Cookie");
+        if (!raw.trim()) return toast("请粘贴豆包 Cookie 或浏览器 Copy as cURL 文本");
         api("/api/doubao/tts/cookie", { method: "POST", json: { cookie: raw.trim() } })
           .then((r) => {
             $("#db-cookie-input").value = "";
@@ -996,7 +1468,7 @@
     // 唤醒词与音频
     $$(".wake-preset").forEach((cb) => cb.addEventListener("change", () => {
       const cur = $("#wake-words-text").value.split(/[,，\n;；]/).map((s) => s.trim()).filter(Boolean);
-      const custom = cur.filter((w) => !["小智小智", "小智同学", "你好小智", "小智你好"].includes(w));
+      const custom = cur.filter((w) => !["糖包糖包", "你好糖包", "糖包你好"].includes(w));
       const presets = $$(".wake-preset").filter((x) => x.checked).map((x) => x.value);
       $("#wake-words-text").value = presets.concat(custom).join(",");
     }));
@@ -1036,8 +1508,9 @@
     $("#btn-asr-install").addEventListener("click", () =>
       api("/api/asr-model/install", { method: "POST" }).then((r) => toast(r.msg || "已触发")).catch((e) => toast(e.message)));
     $("#btn-asr-delete").addEventListener("click", () => {
-      if (!confirm("确定删除本地 43MB 离线识别模型？")) return;
-      api("/api/asr-model/delete", { method: "POST" }).then((r) => toast(r.msg)).catch((e) => toast(e.message));
+      uiConfirm("确定删除本地 43MB 离线识别模型？", () => {
+        api("/api/asr-model/delete", { method: "POST" }).then((r) => toast(r.msg)).catch((e) => toast(e.message));
+      }, { title: "删除端侧模型", okText: "删除", danger: true });
     });
 
     // 家庭绘本馆（ListenBook）
@@ -1053,6 +1526,7 @@
     });
     $("#btn-book-refresh").addEventListener("click", async () => {
       try {
+        await patchConfig(collectPrefixPatch("book"), true);
         const res = await api("/api/book/list?limit=30");
         const books = res.books || [];
         const box = $("#book-list");
@@ -1074,15 +1548,25 @@
         toast(e.message);
       }
     });
-    $("#btn-book-random").addEventListener("click", () =>
-      api("/api/book/play", { method: "POST", json: { random: true } })
-        .then((r) => toast(r.reply || "已随机开始播放"))
-        .catch((e) => toast(e.message)));
-    $("#btn-book-play").addEventListener("click", () => {
+    async function saveBookBeforePlay() {
+      const p = collectPrefixPatch("book");
+      if (p.book && p.book.baseUrl) p.book.enabled = true;
+      await patchConfig(p, true);
+    }
+    $("#btn-book-random").addEventListener("click", async () => {
+      try {
+        await saveBookBeforePlay();
+        const r = await api("/api/book/play", { method: "POST", json: { random: true } });
+        toast(r.reply || "已随机开始播放");
+      } catch (e) { toast(e.message); }
+    });
+    $("#btn-book-play").addEventListener("click", async () => {
       const query = $("#book-play-kw").value.trim();
-      api("/api/book/play", { method: "POST", json: { query, random: !query } })
-        .then((r) => toast(r.reply || "开始播放绘本"))
-        .catch((e) => toast(e.message));
+      try {
+        await saveBookBeforePlay();
+        const r = await api("/api/book/play", { method: "POST", json: { query, random: !query } });
+        toast(r.reply || "开始播放绘本");
+      } catch (e) { toast(e.message); }
     });
 
     // 音乐
@@ -1411,17 +1895,18 @@
       }
       e.target.value = "";
     });
-    $("#btn-config-reset").addEventListener("click", async () => {
-      if (!confirm("确定恢复默认配置？（保留设备绑定与 Web 后台配置）")) return;
-      const res = await api("/api/config/reset", { method: "POST" });
-      state.cfg = res.config;
-      syncConfigToDom();
-      toast("已恢复默认设置");
+    $("#btn-config-reset").addEventListener("click", () => {
+      uiConfirm("确定恢复默认配置？（保留设备绑定与 Web 后台配置）", async () => {
+        const res = await api("/api/config/reset", { method: "POST" });
+        state.cfg = res.config;
+        syncConfigToDom();
+        toast("已恢复默认设置");
+      }, { title: "恢复默认配置", okText: "恢复默认", danger: true });
     });
   }
 
   async function saveSectionFields(tabPaneName) {
-    if (tabPaneName === "xiaozhi" && typeof window.ensureLlmEndpointPreset === "function") {
+    if (tabPaneName === "ai" && typeof window.ensureLlmEndpointPreset === "function") {
       window.ensureLlmEndpointPreset();
     }
     const pane = $(`.tab-pane[data-pane="${tabPaneName}"]`);
@@ -1488,9 +1973,10 @@
       api("/api/alarms/skip", { method: "POST", json: { id: b.dataset.id } })
         .then(() => loadAlarms()).catch((e) => toast(e.message))));
     $$(".al-del", box).forEach((b) => b.addEventListener("click", () => {
-      if (!confirm("确定删除这条闹钟？")) return;
-      api("/api/alarms?id=" + encodeURIComponent(b.dataset.id), { method: "DELETE" })
-        .then(() => { toast("已删除闹钟"); loadAlarms(); }).catch((e) => toast(e.message));
+      uiConfirm("确定删除这条闹钟？", () => {
+        api("/api/alarms?id=" + encodeURIComponent(b.dataset.id), { method: "DELETE" })
+          .then(() => { toast("已删除闹钟"); loadAlarms(); }).catch((e) => toast(e.message));
+      }, { title: "删除闹钟", okText: "删除", danger: true });
     }));
   }
 
@@ -1537,6 +2023,9 @@
     $("#am-skip").checked = !!a.skipNext;
     $("#am-preview").textContent = "";
     renderAlarmRules();
+    if (typeof refreshAllTriggers === "function") {
+      refreshAllTriggers();
+    }
     $("#alarm-modal").classList.remove("hidden");
   }
 
@@ -1644,6 +2133,7 @@
     if (!e.target.value) return;
     state.editingAlarm.rules.push(defaultRule(e.target.value));
     e.target.value = "";
+    if (typeof refreshAllTriggers === "function") refreshAllTriggers();
     renderAlarmRules();
   });
   $("#btn-am-preview").addEventListener("click", () => {
@@ -1857,7 +2347,7 @@
       }
       const blob = await resp.blob();
       const d = new Date();
-      const name = "xiaozhi-log-" + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate())
+      const name = "tangbao-log-" + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate())
         + "-" + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds())
         + "." + (format === "zip" ? "zip" : "txt");
       const url = URL.createObjectURL(blob);
@@ -1880,17 +2370,18 @@
     $("#btn-log-export-txt").addEventListener("click", exportTxt);
     $("#btn-log-export-zip").addEventListener("click", exportZip);
     $("#btn-backup-log").addEventListener("click", exportTxt);
-    $("#btn-log-clear").addEventListener("click", async () => {
-      if (!confirm("清空设备上的运行日志（内存与落盘文件）？已导出的文件不受影响。")) return;
-      try {
-        const r = await api("/api/logs/clear", { method: "POST" });
-        state.logs = [];
-        state.logSeq = 0;
-        renderLogs();
-        toast("已清空 " + (r.cleared || 0) + " 条设备日志");
-      } catch (e) {
-        toast(e.message);
-      }
+    $("#btn-log-clear").addEventListener("click", () => {
+      uiConfirm("清空设备上的运行日志（内存与落盘文件）？已导出的文件不受影响。", async () => {
+        try {
+          const r = await api("/api/logs/clear", { method: "POST" });
+          state.logs = [];
+          state.logSeq = 0;
+          renderLogs();
+          toast("已清空 " + (r.cleared || 0) + " 条设备日志");
+        } catch (e) {
+          toast(e.message);
+        }
+      }, { title: "清空运行日志", okText: "清空", danger: true });
     });
     $("#btn-log-clear-view").addEventListener("click", () => {
       state.logs = [];
@@ -1911,6 +2402,7 @@
 
   // ─── 启动 ───
   initWebTheme();
+  installControlEnhancer();
   $$("#nav .nav-item").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   bindConfigControls();
   bindActions();

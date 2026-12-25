@@ -1,11 +1,11 @@
-//! 豆包输入法 ASR（独立于小智云端链路，只负责「录音 → 文本」）。
+//! 豆包输入法 ASR（端侧直连链路，只负责「录音 → 文本」）。
 //!
 //! 协议来自 `John-L-CN/doubaoime-asr-reverse` 对豆包输入法 1.5.10 APK 的逆向：
 //! 1. `POST log.snssdk.com/service/2/device_register/` 匿名注册 → `device_id`
 //! 2. `POST is.snssdk.com/service/settings/v3/` 取 `asr_config.app_key` 当 token
 //! 3. `wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws?aid=401734&device_id=…`
 //!    Protobuf 二进制帧；`audio_info.format = "pcm"` 时直接上传 16 kHz / 单声道 /
-//!    i16 PCM（20 ms 帧 = 320 采样 = 640 字节），无需 Opus 编码。
+//!    i16 PCM（20 ms 帧 = 320 采样 = 640 字节），无需额外压缩编码。
 //!
 //! 凭据（匿名设备 + token）存 `{files_dir}/doubao_asr_credentials.json`，不入库、不上报。
 
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::net::http;
-use crate::xiaozhi::ws::{WsConn, WsEvent};
+use crate::net::ws::{WsConn, WsEvent};
 
 // ───────────────────────── 协议常量 ─────────────────────────
 

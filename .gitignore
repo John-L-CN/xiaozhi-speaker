@@ -1,6 +1,12 @@
 # ── 构建产物 ──
 android/build/
 android/app/build/
+android/cookie-helper/build/
+android/cookie-helper/.gradle/
+android/remote/build/
+android/remote/.gradle/
+/dist/
+/Tangbao-20261225/
 android/.gradle/
 android/local.properties
 rust/core/target/
@@ -10,7 +16,7 @@ tools/
 
 # 本机工具链（不是项目内容）
 # Rust 交叉编译产物按 ABI 生成，只有它会被忽略；jniLibs 里 vendored 的第三方 .so 要入库
-android/app/src/main/jniLibs/**/libxiaozhi_core.so
+android/app/src/main/jniLibs/**/libtangbao_core.so
 
 # 模型（体积大，构建期由 scripts/fetch-models.sh 拉取）
 android/app/src/main/assets/asr/

@@ -1,4 +1,4 @@
-//! 配置模型：与 Java `SharedPreferences("xiaozhi")/config_json` 完全同构。
+//! 配置模型：与 Android `SharedPreferences("tangbao")/config_json` 完全同构。
 //! 字段语义见 docs/CONFIG.md。
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ pub struct Config {
     pub music: MusicConfig,
     pub book: BookConfig,
     pub skills: SkillsCfg,
-    pub xiaozhi: XiaozhiCfg,
+    pub camera: CameraCfg,
     /// Android 端自动更新开关（由 Java UpdateManager 读取；Rust 只负责保留字段）
     pub update: UpdateCfg,
     pub web: WebCfg,
@@ -43,22 +43,18 @@ pub struct WebCfg {
     pub show_hint: bool,
 }
 
-/// 小智 AI 云端（官方 OTA + WebSocket 协议）。
+/// 摄像头能力开关：直连多模态模型拍照时使用。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct XiaozhiCfg {
-    pub enabled: bool,
-    pub ota_url: String,
-    pub ws_url: String,
-    pub token: String,
-    pub device_mac: String,
-    pub client_id: String,
-    /// auto / manual / realtime（`listen_mode()` 决定实际下发行的值）
-    pub mode: String,
-    /// "local"（端侧 ASR 出文本后 detect）| "cloud"（上行 Opus 由云端识别）
-    pub asr_mode: String,
-    /// 是否允许小智调用本机相机拍照并把照片上传到视觉服务（默认关闭）
+pub struct CameraCfg {
+    /// 是否允许 AI 调用本机相机拍照并交给多模态模型理解（默认关闭）。
     pub allow_photo: bool,
+}
+
+impl Default for CameraCfg {
+    fn default() -> Self {
+        CameraCfg { allow_photo: false }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,6 +152,7 @@ pub struct DialogCfg {
 #[serde(default, rename_all = "camelCase")]
 pub struct AudioCfg {
     pub input_gain: f32,
+    #[serde(rename = "dynamicsOn")]
     pub auto_gain: bool,
     pub aec: bool,
     pub sample_rate: u32,
@@ -164,7 +161,7 @@ pub struct AudioCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AsrCfg {
-    /// "doubao"（默认，豆包输入法 ASR，内置免配置）| "openai"（小智云端/端侧或 OpenAI 兼容端点）
+    /// "doubao"（默认，豆包输入法 ASR，内置免配置）| "openai"（OpenAI 兼容端点）
     pub provider: String,
     /// 豆包 ASR 定稿后再调「智能文字整理 / 智能纠错」做二次处理（失败沿用原始识别文本）
     pub doubao_organize: bool,
@@ -177,7 +174,8 @@ pub struct AsrCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LlmCfg {
-    /// UI 提供商预设标识："tokenrhythm" | "deepseek" | "qwen" | "siliconflow" | "ark" | "openai" | "custom"
+    /// 服务商标识："doubao_web"（默认，逆向豆包网页，Cookie 与 TTS 共用）| "deepseek_web"（逆向 DeepSeek 网页）
+    /// | "tokenrhythm" | "deepseek" | "qwen" | "siliconflow" | "ark" | "openai" | "custom"
     pub provider: String,
     pub endpoint: String,
     pub api_key: String,
@@ -270,39 +268,6 @@ pub struct AlbumCfg {
     pub dim: f32,
 }
 
-impl XiaozhiCfg {
-    /// 实际发给服务端的 `listen` mode。
-    ///
-    /// 设备端始终自己跑 VAD 并在收尾时发 `listen stop`：`auto` 会让服务端用它的 VAD
-    /// 在用户句间停顿时提前出 STT（表现为「话还没说完、稍微一停顿助手就抢答」），
-    /// 所以 `auto`/空值统一按 `manual` 下发；显式 `realtime` 原样透传（需服务端支持）。
-    pub fn listen_mode(&self) -> &'static str {
-        if self.mode.trim() == "realtime" {
-            "realtime"
-        } else {
-            "manual"
-        }
-    }
-}
-
-impl Default for XiaozhiCfg {
-    fn default() -> Self {
-        XiaozhiCfg {
-            enabled: true,
-            ota_url: "https://api.tenclass.net/xiaozhi/ota/".into(),
-            ws_url: String::new(),
-            token: String::new(),
-            device_mac: String::new(),
-            client_id: String::new(),
-            // 默认 manual：本地 VAD 决定句尾，服务端不在停顿处抢先断句
-            mode: "manual".into(),
-            // 默认小智云端识别（上行 Opus）；端侧引擎负责内置 4 组唤醒词与自定义词
-            asr_mode: "cloud".into(),
-            allow_photo: false,
-        }
-    }
-}
-
 impl Default for SkillsCfg {
     fn default() -> Self {
         SkillsCfg {
@@ -344,7 +309,7 @@ impl Default for Config {
             music: MusicConfig::default(),
             book: BookConfig::default(),
             skills: SkillsCfg::default(),
-            xiaozhi: XiaozhiCfg::default(),
+            camera: CameraCfg::default(),
             update: UpdateCfg::default(),
             web: WebCfg::default(),
         }
@@ -362,10 +327,9 @@ impl Default for WakeCfg {
             kws_threshold: 0.15,
             kws_score: 2.5,
             words: vec![
-                "小智小智".to_string(),
-                "小智同学".to_string(),
-                "你好小智".to_string(),
-                "小智你好".to_string(),
+                "糖包糖包".to_string(),
+                "你好糖包".to_string(),
+                "糖包你好".to_string(),
             ],
         }
     }
@@ -400,7 +364,7 @@ impl Default for AudioCfg {
 impl Default for AsrCfg {
     fn default() -> Self {
         AsrCfg {
-            provider: "openai".to_string(),
+            provider: "doubao".to_string(),
             doubao_organize: true,
             endpoint: String::new(),
             api_key: String::new(),
@@ -413,12 +377,14 @@ impl Default for AsrCfg {
 impl Default for LlmCfg {
     fn default() -> Self {
         LlmCfg {
-            provider: "deepseek".to_string(),
-            endpoint: "https://api.deepseek.com/v1".to_string(),
+            // 默认走逆向豆包网页通道（与豆包 TTS 共用登录 Cookie，无需 API Key / endpoint）；
+            // 第二选项为逆向 DeepSeek 网页，官方 API 等其余 provider 全部保留，可在设置里切换。
+            provider: "doubao_web".to_string(),
+            endpoint: String::new(),
             api_key: String::new(),
-            model: "deepseek-chat".to_string(),
+            model: "doubao-fast".to_string(),
             system_prompt:
-                "你是小智，一台智能音箱。回答口语化、简洁，控制在两句以内，不要使用 Markdown。"
+                "你是这台智能音箱的语音助手。回答口语化、简洁，控制在两句以内，不要使用 Markdown。"
                     .to_string(),
             max_tokens: 300,
             temperature: 0.6,
@@ -439,7 +405,7 @@ impl Default for LlmCfg {
 impl Default for TtsCfg {
     fn default() -> Self {
         TtsCfg {
-            engine: "system".to_string(),
+            engine: "doubao".to_string(),
             endpoint: String::new(),
             api_key: String::new(),
             model: "tts-1".to_string(),
@@ -529,10 +495,19 @@ impl Config {
         (0.74 - 0.22 * self.wake.effective_sensitivity()).clamp(0.35, 0.95)
     }
 
-    /// 是否具备云端语音链路
+    /// 是否具备对话链路：逆向网页 provider 不需要 endpoint，其余 OpenAI 兼容 provider 需填地址。
     pub fn cloud_ready(&self) -> bool {
         let asr_ready = self.asr.provider.eq_ignore_ascii_case("doubao") || !self.asr.endpoint.is_empty();
-        asr_ready && !self.llm.endpoint.is_empty()
+        let llm_ready = self.llm_is_reverse() || !self.llm.endpoint.is_empty();
+        asr_ready && llm_ready
+    }
+
+    /// 当前 LLM 是否为逆向网页通道（豆包 / DeepSeek 共用本地登录态）。
+    pub fn llm_is_reverse(&self) -> bool {
+        matches!(
+            self.llm.provider.trim().to_ascii_lowercase().as_str(),
+            "doubao_web" | "deepseek_web"
+        )
     }
 }
 
@@ -572,12 +547,13 @@ mod tests {
         assert_eq!(c2.album.scale_mode, "cover");
         assert_eq!(c2.album.transition, "fade");
         assert_eq!(c2.album.motion, "ken_burns");
-        assert_eq!(c2.wake.words.len(), 4);
+        assert_eq!(c2.wake.words.len(), 3);
         assert!(c2.web.enabled);
         assert_eq!(c2.web.port, 8080);
         assert!(c2.web.pin.is_empty());
         assert!(c2.web.show_hint);
         assert!(c2.update.enabled);
+        assert!(!c2.camera.allow_photo);
     }
 
     #[test]
@@ -607,41 +583,28 @@ mod tests {
     }
 
     #[test]
-    fn xiaozhi_listen_mode_is_manual() {
-        let mut x = XiaozhiCfg::default();
-        assert_eq!(x.mode, "manual");
-        assert_eq!(x.listen_mode(), "manual");
-        // 老配置里仍是 auto：实际下发强制 manual，避免服务端 VAD 抢答
-        x.mode = "auto".into();
-        assert_eq!(x.listen_mode(), "manual");
-        x.mode = String::new();
-        assert_eq!(x.listen_mode(), "manual");
-        x.mode = "realtime".into();
-        assert_eq!(x.listen_mode(), "realtime");
-    }
-
-    #[test]
     fn asr_provider_defaults_and_doubao_needs_no_endpoint() {
         let mut c = Config::default();
-        assert_eq!(c.asr.provider, "openai");
+        assert_eq!(c.asr.provider, "doubao");
         assert!(!c.skills.enabled);
         assert!(c.asr.doubao_organize);
-        // 默认 llm.endpoint 已有 DeepSeek 官方地址，但 openai provider 仍需 asr.endpoint
-        assert!(!c.llm.endpoint.is_empty());
-        assert!(!c.cloud_ready());
-        // 切到 doubao 后不需要 asr.endpoint，默认 DeepSeek 地址下即可就绪
-        c.apply_json(r#"{"asr":{"provider":"doubao"}}"#);
-        assert_eq!(c.asr.provider, "doubao");
+        // 默认 LLM 是逆向豆包网页通道：无需 endpoint/API Key 即视为就绪
+        assert!(c.llm.endpoint.is_empty());
+        assert!(c.llm_is_reverse());
         assert!(c.cloud_ready());
-        // 清空 llm.endpoint 后不再就绪
+        // 默认豆包 ASR 不需要 asr.endpoint
+        c.llm.endpoint = "https://api.x/v1".into();
+        c.llm.provider = "custom".into();
+        assert!(c.cloud_ready());
+        // 清空 openAI 兼容 endpoint 后不再就绪
         c.llm.endpoint.clear();
         assert!(!c.cloud_ready());
         c.llm.endpoint = "https://api.x/v1".into();
         assert!(c.cloud_ready());
-        // 老配置无 provider 字段 → 默认 openai
+        // 老配置无 provider 字段 → 默认豆包识别
         let c2 = Config::from_json(r#"{"asr":{"endpoint":"https://api.x/v1"}}"#);
-        assert_eq!(c2.asr.provider, "openai");
-        // 部分补丁改回 openai 时需要 asr.endpoint
+        assert_eq!(c2.asr.provider, "doubao");
+        // 切到 openai 需要 asr.endpoint
         c.apply_json(r#"{"asr":{"provider":"openai"}}"#);
         assert_eq!(c.asr.provider, "openai");
         assert!(!c.cloud_ready());
@@ -704,10 +667,12 @@ mod tests {
     #[test]
     fn direct_mode_llm_and_tts_fields_roundtrip() {
         let mut c = Config::default();
-        assert_eq!(c.llm.provider, "deepseek");
-        assert_eq!(c.llm.endpoint, "https://api.deepseek.com/v1");
-        assert_eq!(c.llm.model, "deepseek-chat");
+        assert_eq!(c.llm.provider, "doubao_web");
+        assert!(c.llm.endpoint.is_empty());
+        assert_eq!(c.llm.model, "doubao-fast");
         assert_eq!(c.llm.reasoning_effort, "none");
+        assert_eq!(c.tts.engine, "doubao");
+        assert!(!c.camera.allow_photo);
         assert!(c.llm.memory_enabled);
         assert!(c.llm.web_search_enabled);
         assert_eq!(c.llm.web_search_mode, "auto");
@@ -720,7 +685,7 @@ mod tests {
 
         c.apply_json(
             r#"{
-                "xiaozhi":{"enabled":false},
+                "camera":{"allowPhoto":true},
                 "asr":{"provider":"doubao"},
                 "llm":{
                     "provider":"tokenrhythm",
@@ -735,7 +700,7 @@ mod tests {
                 }
             }"#,
         );
-        assert!(!c.xiaozhi.enabled);
+        assert!(c.camera.allow_photo);
         assert!(c.cloud_ready());
         assert_eq!(c.llm.provider, "tokenrhythm");
         assert_eq!(c.llm.vision_model, "gpt-4o");

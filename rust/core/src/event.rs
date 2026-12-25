@@ -85,22 +85,6 @@ pub enum Event {
         samples: u64,
         sample_rate: u32,
     },
-    /// 小智连接状态（connecting/handshake/activating/connected/disconnected/error）
-    XiaozhiStatus {
-        state: String,
-        #[serde(default)]
-        msg: String,
-        #[serde(default)]
-        activation: String,
-    },
-    /// 小智握手完成（session/下行采样率）
-    XiaozhiHello {
-        #[serde(default)]
-        session_id: String,
-        sample_rate: u32,
-    },
-    /// 是否要让 Java 把麦克风编码成 Opus 上行
-    XiaozhiUplink { on: bool },
     /// 异步命令结果（test_llm / test_tts / weather_refresh …），data 字段展开到顶层
     CmdResult {
         cmd: String,

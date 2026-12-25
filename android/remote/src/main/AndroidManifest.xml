@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="false"
+        android:usesCleartextTraffic="true"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="portrait">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".CredentialsActivity"
+            android:exported="false"
+            android:label="Cookie 与 Token"
+            android:screenOrientation="portrait" />
+
+        <activity
+            android:name=".LoginCaptureActivity"
+            android:exported="false"
+            android:label="登录抓取凭据"
+            android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".RemoteAiSettingsActivity"
+            android:exported="false"
+            android:label="AI 对话服务"
+            android:screenOrientation="portrait" />
+
+        <activity
+            android:name=".RemoteVoiceSettingsActivity"
+            android:exported="false"
+            android:label="语音与唤醒"
+            android:screenOrientation="portrait" />
+
+        <activity
+            android:name=".RemoteMusicSettingsActivity"
+            android:exported="false"
+            android:label="音乐与技能"
+            android:screenOrientation="portrait" />
+
+        <activity
+            android:name=".RemoteDisplaySettingsActivity"
+            android:exported="false"
+            android:label="显示、天气与后台"
+            android:screenOrientation="portrait" />
+
+        <activity
+            android:name=".RemoteWebActivity"
+            android:exported="false"
+            android:label="网页后台"
+            android:screenOrientation="portrait" />
+    </application>
+</manifest>

@@ -196,7 +196,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "xz_memory_test_{}_{}",
+            "tangbao_memory_test_{}_{}",
             tag,
             MEM_SEQ.fetch_add(1, Ordering::Relaxed)
         ));

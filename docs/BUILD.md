@@ -32,7 +32,7 @@ cargo ndk -t armeabi-v7a -t arm64-v8a -t x86 -t x86_64 \
           -o ../../android/app/src/main/jniLibs build --release
 ```
 
-产物：`android/app/src/main/jniLibs/<abi>/libxiaozhi_core.so`（release 配置开了 `lto`、`strip`、`panic=abort`）。
+产物：`android/app/src/main/jniLibs/<abi>/libtangbao_core.so`（release 配置开了 `lto`、`strip`、`panic=abort`）。
 
 ## 1.5 端侧模型（构建期拉取，产物自带）
 
@@ -43,7 +43,7 @@ bash scripts/fetch-models.sh          # 幂等；--force 重下
 - `assets/models/kws/`：KWS 唤醒词模型（zh-en 3M 2025-12-20：fp32 encoder 约 12 MB + decoder 0.74 MB + joiner 0.33 MB + tokens，共约 13 MB）
 - `assets/models/asr/`：离线识别模型（int8 zipformer，40 MB，4 文件，HF + hf-mirror 双源）
 
-Gradle 的 `preBuild` 挂了 `fetchXiaozhiModels`：缺模型时自动跑脚本，已有则跳过。
+Gradle 的 `preBuild` 挂了 `fetchTangbaoModels`：缺模型时自动跑脚本，已有则跳过。
 模型不进 git（`.gitignore` 里 `assets/models/`），所以**新克隆第一次构建需要联网**；
 装进 APK 后，设备端不再下载（`AsrModelManager.installFromAssets()` 直接拷）。
 
@@ -53,18 +53,23 @@ Gradle 的 `preBuild` 挂了 `fetchXiaozhiModels`：缺模型时自动跑脚本�
 cd android
 export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
 export ANDROID_HOME=/home/AIcode/android-sdk
-gradle :app:assembleDebug      # 或 assembleRelease
+gradle :app:assembleDebug :app:assembleRelease              # 音箱（不再分 Lite / Full，不打包 GeckoView）
+gradle :remote:assembleDebug :remote:assembleRelease  # 配套「糖包遥控器」
 ```
 
 产物：
 
-- `android/app/build/outputs/apk/debug/app-debug.apk`
-- `android/app/build/outputs/apk/release/app-release.apk`（`release` 用 debug 签名，可直接安装；上架请换自己的 keystore）
+- 音箱（Android 4.4+，统一精简版）：`android/app/build/outputs/apk/{debug,release}/app-<abi>.apk` 与 `app-universal.apk`（debug 文件名带 `-debug` 后缀）。包名与签名在 debug/release 间规则与旧版一致；当前 release 使用 debug 签名，上架请换自己的 keystore。
+- 遥控器（Android 8.0 / API 26+，零第三方运行库、只用系统 WebView）：`android/remote/build/outputs/apk/{debug,release}/remote[-debug].apk`（约几十 KB 级，无浏览器内核、无模型与原生库）。
+- 对外发布/交付时文件名需带版本号（版本来源为 git tag），例如 `tangbao-speaker-vX.Y.Z-armeabi-v7a.apk` 与 `tangbao-remote-v0.1.0.apk`。
 
 ## 3. 安装
 
 ```bash
-adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+# 音箱（按设备 ABI 选择）
+adb install -r android/app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk
+# 现代手机上的 遥控器
+adb install -r android/remote/build/outputs/apk/debug/remote-debug.apk
 ```
 
 Android 4.4 设备用 `adb install` 或直接把 APK 拷进设备点击安装（需允许“未知来源”）。
@@ -72,12 +77,11 @@ Android 4.4 设备用 `adb install` 或直接把 APK 拷进设备点击安装（
 ## 4. 首次配置
 
 1. 允许麦克风权限（6.0+ 会弹窗；4.4 安装即授权）。
-2. 「设置 → 语音服务」填三样东西（OpenAI 兼容即可）：
-   - ASR：`https://api.openai.com/v1`、模型 `whisper-1`
-   - LLM：同上、模型 `gpt-4o-mini`
-   - TTS：`system`（离线，用系统语音）或 `cloud` + `tts-1`
-3. 「语音与唤醒 → 录制唤醒词」录 3 次「小智小智」（安静环境、正常语速）。
-4. 回主页，说「小智小智」→ 听到应答后直接说问题。
+2. 获取 Cookie / Token（两种方式任选）：
+   - **手机 遥控器自动推送（推荐）**：在现代手机安装「糖包遥控器」→ 自动扫描局域网音箱（或手动输入音箱 IP）→ 点「WebView 登录抓取」在系统 WebView 官方页完成登录 → 自动推送给勾选音箱；也可一键复制 Cookie 手动粘贴。若音箱设了后台密码，在助手里填上密码（作为 `X-Admin-Pin` 发送）。详见 [`REMOTE.md`](REMOTE.md)。
+   - **音箱本机粘贴**：在「设置 → AI 对话服务」点第 2 步「粘贴 Cookie」粘贴豆包 Cookie（支持 Cookie 请求头 / Copy as cURL 整段文本），或选「DeepSeek 网页版」后点「粘贴 DeepSeek Token」粘贴 `userToken`；也可在 Web 后台网页粘贴。也可选官方 OpenAI 兼容 API。
+   - 识别默认豆包输入法 ASR，无需额外配置；播报声音来源也可在高级设置改用系统 TTS / 自定义接口。
+3. 回主页，说「糖包糖包」→ 听到应答后直接说问题（唤醒词可在「语音与唤醒」里自定义或改用内置离线 KWS）。
 
 ## 5. 单元测试（不需要设备）
 

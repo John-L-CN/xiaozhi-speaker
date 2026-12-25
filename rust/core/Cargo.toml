@@ -1,12 +1,12 @@
 [package]
-name = "xiaozhi_core"
-version = "1.8.0"
+name = "tangbao_core"
+version = "1.12.27"
 edition = "2021"
-description = "小智音箱 Rust 核心：唤醒词 / VAD / 打断仲裁 / 语音服务编排"
+description = "糖包音箱 Rust 核心：唤醒词 / VAD / 打断仲裁 / 语音服务编排"
 license = "MIT"
 
 [lib]
-name = "xiaozhi_core"
+name = "tangbao_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

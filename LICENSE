@@ -2,18 +2,6 @@ MIT License
 
 Copyright (c) 2026 John-L-CN
 
-ATTRIBUTION NOTICE:
-This license applies ONLY to the original code of this project.
-Code, functionality, and data identified in README.md ("代码来源与署名声明")
-as translated, rewritten, or otherwise derived from workdayAlarmClockAndroid /
-workdayAlarmClockGo are NOT covered by this license. Copyright in those
-portions belongs to zanjie1999 (https://github.com/zanjie1999). The original
-author has forgiven this project's use of them and permits it to remain
-open-sourced on condition that the original author is credited; this is NOT a
-formal license grant. Any use, modification, or distribution MUST retain the
-original author's attribution, links to the original projects, and the
-attribution notice in README.md.
-
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -31,3 +19,11 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+THIRD-PARTY LICENSES
+
+This project integrates third-party open-source software and models. Their
+copyrights and licenses remain with their respective authors; see
+THIRD_PARTY_NOTICES.md for the component list, source repositories, and full
+license names. Nothing in this MIT License grants rights to third-party
+components beyond the terms of their own licenses.

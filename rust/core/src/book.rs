@@ -8,6 +8,11 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use crate::music::{is_valid_http_url, url_encode, Track};
 use crate::net::http;
@@ -48,12 +53,19 @@ impl BookConfig {
         } else {
             vec![
                 ("Authorization", format!("Bearer {}", tok)),
+                // ListenBook 外部服务端约定的自定义鉴权头，保留该协议名。
                 ("X-MCP-Token", tok.to_string()),
             ]
         }
     }
 
     pub fn build_stream_url(&self, chapter_id: u64) -> String {
+        if self.normalized_base().to_ascii_lowercase().starts_with("https://") {
+            remember_proxy_cfg(self);
+            if let Some(url) = proxy_stream_url(chapter_id) {
+                return url;
+            }
+        }
         let base = self.normalized_base();
         let tok = self.token.trim();
         if tok.is_empty() {
@@ -67,6 +79,196 @@ impl BookConfig {
             )
         }
     }
+}
+
+// ─────────────────────────── HTTPS 本机回环流代理 ───────────────────────────
+// 老系统（如 Android 7.0）CA 库缺 ISRG Root X1，MediaPlayer 直连 Let's Encrypt
+// 新证书链会报 Trust anchor not found；Rust 侧 ureq 自带 webpki-roots 可正常握手，
+// 因此把 HTTPS 流交给 127.0.0.1 本地代理转发给 MediaPlayer（支持 Range 拖动/连播）。
+
+static PROXY_PORT: OnceLock<Option<u16>> = OnceLock::new();
+static PROXY_CFG: OnceLock<Mutex<BookConfig>> = OnceLock::new();
+
+fn proxy_cfg_slot() -> &'static Mutex<BookConfig> {
+    PROXY_CFG.get_or_init(|| Mutex::new(BookConfig::default()))
+}
+
+fn remember_proxy_cfg(cfg: &BookConfig) {
+    let mut guard = proxy_cfg_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = cfg.clone();
+}
+
+fn current_proxy_cfg() -> BookConfig {
+    proxy_cfg_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn proxy_stream_url(chapter_id: u64) -> Option<String> {
+    let port = (*PROXY_PORT.get_or_init(start_proxy_server)).as_ref()?;
+    Some(format!("http://127.0.0.1:{}/stream/{}", port, chapter_id))
+}
+
+fn start_proxy_server() -> Option<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    thread::Builder::new()
+        .name("book-stream-proxy".into())
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                match incoming {
+                    Ok(stream) => {
+                        let _ = thread::Builder::new()
+                            .name("book-proxy-conn".into())
+                            .spawn(move || {
+                                let _ = handle_proxy_conn(stream, current_proxy_cfg());
+                            });
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        })
+        .ok()?;
+    Some(port)
+}
+
+fn write_proxy_error(out: &mut TcpStream, method: &str, status: u16, reason: &str, msg: &str) {
+    let bytes = msg.as_bytes();
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        reason,
+        bytes.len()
+    );
+    let _ = out.write_all(head.as_bytes());
+    if method != "HEAD" {
+        let _ = out.write_all(bytes);
+    }
+    let _ = out.flush();
+}
+
+fn handle_proxy_conn(stream: TcpStream, cfg: BookConfig) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(());
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+
+    let mut range: Option<String> = None;
+    for _ in 0..64 {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") {
+                range = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    let mut out = stream;
+    let path_only = path.split('?').next().unwrap_or("");
+    let chapter_id = path_only
+        .strip_prefix("/stream/")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if (method != "GET" && method != "HEAD") || chapter_id == 0 {
+        write_proxy_error(&mut out, &method, 400, "Bad Request", "bad book stream path");
+        return Ok(());
+    }
+    if !is_valid_http_url(&cfg.base_url) {
+        write_proxy_error(&mut out, &method, 503, "Service Unavailable", "book base url not configured");
+        return Ok(());
+    }
+
+    let connect_t = Duration::from_millis(cfg.timeout_ms.clamp(1_000, 60_000));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(connect_t)
+        .timeout_read(Duration::from_secs(60))
+        .timeout_write(Duration::from_secs(30))
+        .user_agent(http::USER_AGENT)
+        .build();
+    let upstream = format!(
+        "{}/api/open/chapters/{}/stream",
+        cfg.normalized_base(),
+        chapter_id
+    );
+    let mut req = agent.get(&upstream).set("Accept-Encoding", "identity");
+    for (k, v) in cfg.headers() {
+        req = req.set(k, &v);
+    }
+    if let Some(r) = range.as_deref() {
+        if !r.is_empty() {
+            req = req.set("Range", r);
+        }
+    }
+
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => {
+            write_proxy_error(&mut out, &method, 502, "Bad Gateway", &format!("upstream error: {}", e));
+            return Ok(());
+        }
+    };
+    let status = resp.status();
+    let ok = (200..300).contains(&status);
+    let reason = match status {
+        200 => "OK",
+        206 => "Partial Content",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ if ok => "OK",
+        _ => "Error",
+    };
+    let content_type = resp.header("Content-Type").unwrap_or("audio/mpeg");
+    let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\n", status, reason, content_type);
+    if ok {
+        if let Some(len) = resp.header("Content-Length") {
+            head.push_str(&format!("Content-Length: {}\r\n", len));
+        }
+        if let Some(cr) = resp.header("Content-Range") {
+            head.push_str(&format!("Content-Range: {}\r\n", cr));
+        }
+        let ar = resp.header("Accept-Ranges").unwrap_or("bytes");
+        head.push_str(&format!("Accept-Ranges: {}\r\n", ar));
+    } else {
+        head.push_str("Content-Length: 0\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    out.write_all(head.as_bytes())?;
+    if !ok || method == "HEAD" {
+        let _ = out.flush();
+        return Ok(());
+    }
+
+    let mut rdr = resp.into_reader();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match rdr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = out.flush();
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -504,5 +706,102 @@ mod tests {
         assert_eq!(play.tracks.len(), 2);
         assert_eq!(play.tracks[0].id, "book-ch-101");
         assert_eq!(play.tracks[1].id, "book-ch-102");
+    }
+
+    #[test]
+    fn https_streams_use_loopback_proxy_and_http_stays_direct() {
+        let https_cfg = BookConfig {
+            enabled: true,
+            base_url: "https://ts.niuj.de5.net:18443/".into(),
+            token: String::new(),
+            timeout_ms: 5000,
+        };
+        let u = https_cfg.build_stream_url(42);
+        assert!(u.starts_with("http://127.0.0.1:"), "unexpected proxy url: {}", u);
+        assert!(u.ends_with("/stream/42"), "unexpected proxy path: {}", u);
+
+        let http_cfg = BookConfig {
+            base_url: "http://192.168.1.50:3002".into(),
+            ..https_cfg
+        };
+        assert_eq!(
+            http_cfg.build_stream_url(42),
+            "http://192.168.1.50:3002/api/open/chapters/42/stream"
+        );
+    }
+
+    #[test]
+    fn proxy_handler_forwards_stream_and_range() {
+        let payload = b"0123456789abcdefghij";
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+
+        let up_handle = thread::spawn(move || {
+            for is_range in [false, true] {
+                let (mut s, _) = upstream_listener.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                r.read_line(&mut first).unwrap();
+                let mut has_range = false;
+                loop {
+                    let mut l = String::new();
+                    r.read_line(&mut l).unwrap();
+                    if l.trim().is_empty() {
+                        break;
+                    }
+                    if l.to_ascii_lowercase().starts_with("range:") {
+                        has_range = true;
+                    }
+                }
+                assert_eq!(has_range, is_range);
+                assert!(first.contains("/api/open/chapters/55/stream"));
+                let head = if is_range {
+                    format!("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nContent-Length: 10\r\nContent-Range: bytes 10-19/20\r\n\r\n")
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 20\r\n\r\n")
+                };
+                s.write_all(head.as_bytes()).unwrap();
+                s.write_all(&payload[if is_range { 10 } else { 0 }..if is_range { 20 } else { payload.len() }]).unwrap();
+                let _ = s.flush();
+            }
+        });
+
+        let cfg = BookConfig {
+            enabled: true,
+            base_url: upstream_base,
+            token: String::new(),
+            timeout_ms: 5000,
+        };
+
+        for (req_head, expect_status, expect_body) in [
+            (
+                "GET /stream/55 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                "200",
+                &payload[..],
+            ),
+            (
+                "GET /stream/55 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=10-19\r\n\r\n",
+                "206",
+                &payload[10..20],
+            ),
+        ] {
+            let local_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let local_addr = local_listener.local_addr().unwrap();
+            let cfg2 = cfg.clone();
+            let h = thread::spawn(move || {
+                let (s, _) = local_listener.accept().unwrap();
+                handle_proxy_conn(s, cfg2).unwrap();
+            });
+            let mut client = TcpStream::connect(local_addr).unwrap();
+            client.write_all(req_head.as_bytes()).unwrap();
+            let mut resp_bytes = Vec::new();
+            client.read_to_end(&mut resp_bytes).unwrap();
+            h.join().unwrap();
+            let raw = String::from_utf8_lossy(&resp_bytes);
+            assert!(raw.starts_with(&format!("HTTP/1.1 {}", expect_status)), "raw: {}", raw);
+            let body_start = raw.find("\r\n\r\n").unwrap() + 4;
+            assert_eq!(&resp_bytes[body_start..], expect_body);
+        }
+        up_handle.join().unwrap();
     }
 }

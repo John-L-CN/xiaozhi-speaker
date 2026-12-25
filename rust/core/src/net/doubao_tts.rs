@@ -5,9 +5,10 @@
 //!   1. `POST https://www.doubao.com/ttwid/register/` 注册 `ttwid`（缓存 6 小时）
 //!   2. `GET https://www.doubao.com/passport/web/get_qrcode/` 获取二维码 PNG 与 `token`
 //!   3. `GET https://www.doubao.com/passport/web/check_qrconnect/` 轮询状态，确认后合并
-//!      `Set-Cookie` 与 `redirect_url` query 参数落盘
+//!      `Set-Cookie`、逐跳跟随 `redirect_url` 收集 Cookie，并把 query 参数并入 Cookie jar 后落盘
 //! - 手动 Cookie 导入：清洗 `Cookie:` 前缀/换行、校验关键会话键后落盘
-//! - 凭据存储：`{files_dir}/doubao_tts_credentials.json`（Unix `0600` 权限，不写入 `config_json`）
+//! - 凭据存储：`{files_dir}/doubao_credentials.json`（Unix `0600` 权限，不写入 `config_json`），
+//!   豆包逆向 LLM 与 TTS 共用同一份登录 Cookie（旧文件名 `doubao_tts_credentials.json` 自动迁移）
 //! - 合成：`wss://ws-samantha.doubao.com/samantha/audio/tts` 接收 ADTS AAC（兼容 MP3/WAV），
 //!   使用纯 Rust `symphonia` 内存解码为 16-bit 单声道 PCM（`TtsPcm`）。
 
@@ -40,7 +41,10 @@ use crate::net::wav;
 // ───────────────────────── 协议常量 ─────────────────────────
 
 pub const DEFAULT_VOICE: &str = "zh_female_wenroutaozi_uranus_bigtts";
-const CRED_FILE_NAME: &str = "doubao_tts_credentials.json";
+/// 豆包登录态（网页 LLM 与 TTS 共用）。
+const CRED_FILE_NAME: &str = "doubao_credentials.json";
+/// 旧版只给 TTS 用的凭据文件名，读取时自动迁移到 [`CRED_FILE_NAME`]。
+const LEGACY_CRED_FILE_NAME: &str = "doubao_tts_credentials.json";
 
 const WS_URL: &str = "wss://ws-samantha.doubao.com/samantha/audio/tts";
 const TTWID_URL: &str = "https://www.doubao.com/ttwid/register/";
@@ -322,21 +326,42 @@ fn mask_tail(val: &str) -> String {
     }
 }
 
+fn legacy_cred_path(files_dir: &Path) -> PathBuf {
+    files_dir.join(LEGACY_CRED_FILE_NAME)
+}
+
+/// 读取共享豆包登录态。优先新文件；若只有旧版 `doubao_tts_credentials.json`，
+/// 读出后自动写入新文件名并清理旧文件，保证 LLM 与 TTS 始终共用同一份 Cookie。
 pub fn load_creds(files_dir: &Path) -> Option<DoubaoTtsCreds> {
-    let p = cred_path(files_dir);
-    let text = fs::read_to_string(p).ok()?;
-    let creds: DoubaoTtsCreds = serde_json::from_str(&text).ok()?;
-    if creds.cookie.trim().is_empty() {
-        return None;
+    for (p, is_legacy) in [(cred_path(files_dir), false), (legacy_cred_path(files_dir), true)] {
+        let Ok(text) = fs::read_to_string(&p) else { continue };
+        let Ok(creds) = serde_json::from_str::<DoubaoTtsCreds>(&text) else { continue };
+        if creds.cookie.trim().is_empty() {
+            continue;
+        }
+        if is_legacy {
+            let _ = save_creds(files_dir, &creds);
+            let _ = fs::remove_file(&p);
+        }
+        return Some(creds);
     }
-    Some(creds)
+    None
+}
+
+/// 供豆包逆向 LLM 复用的 Cookie 请求头；与 TTS 共用同一份登录态。
+pub fn cookie_header(files_dir: &Path) -> Result<String, String> {
+    let creds = load_creds(files_dir)
+        .ok_or_else(|| "豆包账号尚未登录，请先在 AI 对话设置里点「豆包网页登录」或粘贴 Cookie".to_string())?;
+    clean_and_validate_cookie(&creds.cookie)
+        .map(|(cookie, _)| cookie)
+        .map_err(|e| format!("豆包登录态无效：{}", e))
 }
 
 pub fn save_creds(files_dir: &Path, creds: &DoubaoTtsCreds) -> Result<(), String> {
     fs::create_dir_all(files_dir).map_err(|e| format!("创建凭据目录失败：{}", e))?;
     let p = cred_path(files_dir);
     let data = serde_json::to_vec_pretty(creds).map_err(|e| format!("序列化凭据失败：{}", e))?;
-    fs::write(&p, data).map_err(|e| format!("保存豆包 TTS 凭据失败：{}", e))?;
+    fs::write(&p, data).map_err(|e| format!("保存豆包登录凭据失败：{}", e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -346,9 +371,10 @@ pub fn save_creds(files_dir: &Path, creds: &DoubaoTtsCreds) -> Result<(), String
 }
 
 pub fn clear_creds(files_dir: &Path) -> Result<(), String> {
-    let p = cred_path(files_dir);
-    if p.exists() {
-        fs::remove_file(&p).map_err(|e| format!("删除豆包 TTS 凭据失败：{}", e))?;
+    for p in [cred_path(files_dir), legacy_cred_path(files_dir)] {
+        if p.exists() {
+            fs::remove_file(&p).map_err(|e| format!("删除豆包登录凭据失败：{}", e))?;
+        }
     }
     Ok(())
 }
@@ -468,6 +494,73 @@ fn absorb_redirect_query(jar: &mut BTreeMap<String, String>, redirect_url: &str)
     }
 }
 
+fn is_doubao_host(url: &str) -> bool {
+    let rest = url
+        .trim()
+        .split_once("://")
+        .map(|(_, after)| after)
+        .or_else(|| url.trim().strip_prefix("//"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port.split('@').next_back().unwrap_or(host_port);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    host == "doubao.com" || host.ends_with(".doubao.com")
+}
+
+/// 登录确认后逐跳跟随 `redirect_url`，把每一跳 `Set-Cookie` 合入 `jar`。
+/// 只对豆包域名发送 Cookie / 吸收 Set-Cookie；最多 5 跳，失败时静默停止（保留已有 Cookie）。
+fn follow_confirm_redirect(start_url: &str, ttwid: &str, jar: &mut BTreeMap<String, String>) {
+    let mut cur = start_url.trim().to_string();
+    for _ in 0..=5 {
+        let lower = cur.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://"))
+            || !is_doubao_host(&cur)
+        {
+            return;
+        }
+        let mut headers = vec![
+            (
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string(),
+            ),
+            (
+                "Accept-Language",
+                "zh-CN,zh;q=0.9,en;q=0.8".to_string(),
+            ),
+            ("Referer", "https://www.doubao.com/".to_string()),
+            ("User-Agent", chrome_ua()),
+        ];
+        let doubao_host = is_doubao_host(&cur);
+        if doubao_host {
+            let cookie = build_cookie_header(ttwid, jar);
+            if !cookie.is_empty() {
+                headers.push(("Cookie", cookie));
+            }
+        }
+        let resp = match http::get_no_redirect(&cur, &headers, HTTP_TIMEOUT_MS) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        if doubao_host {
+            absorb_set_cookies(jar, &resp.set_cookies());
+        }
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp.header("Location") else {
+                return;
+            };
+            let next = http::resolve_redirect_url(&cur, loc);
+            if next.is_empty() || next == cur || !is_doubao_host(&next) {
+                return;
+            }
+            cur = next;
+            continue;
+        }
+        return;
+    }
+}
+
 fn build_cookie_header(ttwid: &str, jar: &BTreeMap<String, String>) -> String {
     let mut merged = jar.clone();
     if !ttwid.trim().is_empty() {
@@ -565,8 +658,46 @@ fn qr_headers(cookie: &str, csrf: Option<&str>) -> Vec<(&'static str, String)> {
     h
 }
 
+fn seed_login_cookies(ttwid: &str) -> BTreeMap<String, String> {
+    let mut jar = BTreeMap::new();
+    let mut headers = vec![
+        (
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string(),
+        ),
+        (
+            "Accept-Language",
+            "zh-CN,zh;q=0.9,en;q=0.8".to_string(),
+        ),
+        ("User-Agent", chrome_ua()),
+    ];
+    let cookie = build_cookie_header(ttwid, &jar);
+    if !cookie.is_empty() {
+        headers.push(("Cookie", cookie));
+    }
+    if let Ok(resp) = http::get("https://www.doubao.com/", &headers, HTTP_TIMEOUT_MS) {
+        absorb_set_cookies(&mut jar, &resp.set_cookies());
+    }
+    if !jar.contains_key("passport_csrf_token") {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        let cookie = build_cookie_header(ttwid, &jar);
+        if !cookie.is_empty() {
+            headers.push(("Cookie", cookie));
+        }
+        if let Ok(resp) = http::get(
+            "https://www.doubao.com/passport/safe/csrf_token/?aid=497858",
+            &headers,
+            HTTP_TIMEOUT_MS,
+        ) {
+            absorb_set_cookies(&mut jar, &resp.set_cookies());
+        }
+    }
+    jar
+}
+
 pub fn qr_start(_files_dir: &Path) -> Result<QrStartResult, String> {
     let ttwid = ensure_ttwid();
+    let mut jar = seed_login_cookies(&ttwid);
     let ts = now_secs().to_string();
     let query = build_query(&[
         ("next", "https://www.doubao.com".to_string()),
@@ -581,12 +712,9 @@ pub fn qr_start(_files_dir: &Path) -> Result<QrStartResult, String> {
         ("account_sdk_source", "web".to_string()),
     ]);
     let url = format!("{}?{}", QR_GET_URL, query);
-    let cookie = if ttwid.is_empty() {
-        String::new()
-    } else {
-        format!("ttwid={}", ttwid)
-    };
-    let headers = qr_headers(&cookie, None);
+    let cookie = build_cookie_header(&ttwid, &jar);
+    let csrf = jar.get("passport_csrf_token").map(|s| s.as_str());
+    let headers = qr_headers(&cookie, csrf);
     let resp = http::get(&url, &headers, HTTP_TIMEOUT_MS)?;
     if resp.status != 200 {
         return Err(format!("获取豆包二维码失败：HTTP {}", resp.status));
@@ -621,7 +749,6 @@ pub fn qr_start(_files_dir: &Path) -> Result<QrStartResult, String> {
     };
     let expires_in = expires_at.saturating_sub(now).max(10);
 
-    let mut jar = BTreeMap::new();
     absorb_set_cookies(&mut jar, &resp.set_cookies());
 
     let session = QrSession {
@@ -726,7 +853,7 @@ pub fn qr_poll(files_dir: &Path, token: &str) -> Result<QrPollResult, String> {
             qr_manager().lock().unwrap().sessions.remove(tok);
             return Ok(QrPollResult {
                 status: "failed".to_string(),
-                message: "豆包触发账号安全二次验证（2046），纯扫码暂不支持，请改用「手动输入 Cookie」".to_string(),
+                message: "豆包触发账号安全二次认证（2046），请改用设置页「豆包网页登录」在官方页面完成验证，或粘贴 Cookie".to_string(),
                 account_hint: None,
                 token: None,
                 qr_image: None,
@@ -769,6 +896,7 @@ pub fn qr_poll(files_dir: &Path, token: &str) -> Result<QrPollResult, String> {
         "confirm" | "confirmed" => {
             if let Some(redir) = data["redirect_url"].as_str() {
                 absorb_redirect_query(&mut jar, redir);
+                follow_confirm_redirect(redir, &ttwid, &mut jar);
             }
             let full_cookie = build_cookie_header(&ttwid, &jar);
             let status = set_cookie_raw(files_dir, &full_cookie)?;
@@ -1392,7 +1520,7 @@ pub fn synthesize(
     interrupt: Option<&AtomicBool>,
 ) -> Result<TtsPcm, String> {
     let creds = load_creds(files_dir)
-        .ok_or_else(|| "豆包语音尚未登录，请先扫码登录或手动输入 Cookie".to_string())?;
+        .ok_or_else(|| "豆包语音尚未登录，请先点「豆包网页登录」或手动输入 Cookie".to_string())?;
     let segments = split_text_segments(text, MAX_SEGMENT_CHARS);
     if segments.is_empty() {
         return Err("没有要合成的文本".to_string());
@@ -1486,7 +1614,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "xz_doubao_tts_test_{}_{}",
+            "tangbao_doubao_tts_test_{}_{}",
             tag,
             next_u64()
         ));
@@ -1532,6 +1660,60 @@ mod tests {
         clear_creds(&dir).unwrap();
         assert!(!status_summary(&dir).logged_in);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_tts_credentials_to_shared_file_for_llm_and_tts() {
+        let dir = temp_dir("legacy_creds");
+        let legacy = legacy_cred_path(&dir);
+        fs::write(
+            &legacy,
+            r#"{"cookie":"sessionid=legacy-shared-token; ttwid=123","accountHint":"legacy","updatedAtMs":1}"#,
+        )
+        .unwrap();
+        assert!(!cred_path(&dir).exists());
+        let cookie = cookie_header(&dir).unwrap();
+        assert!(cookie.contains("sessionid=legacy-shared-token"));
+        assert!(cred_path(&dir).exists(), "读取旧文件后应写入共享新文件");
+        assert!(!legacy.exists(), "迁移完成后旧文件应被清理");
+        assert!(load_creds(&dir).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doubao_host_guard_matches_only_doubao_domains() {
+        assert!(is_doubao_host("https://www.doubao.com/passport/x?y=1"));
+        assert!(is_doubao_host("https://doubao.com"));
+        assert!(is_doubao_host("http://www.doubao.com:443/a"));
+        assert!(!is_doubao_host("https://doubao.com.evil.example/"));
+        assert!(!is_doubao_host("https://evil.example/?doubao.com"));
+        assert!(!is_doubao_host("//notdoubao.example/x"));
+        assert!(!is_doubao_host(""));
+        assert!(!is_doubao_host("/relative"));
+    }
+
+    #[test]
+    fn qr_headers_include_cookie_and_csrf_token() {
+        let headers = qr_headers("ttwid=abc; passport_csrf_token=csrf123", Some("csrf123"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| *k == "Cookie" && v.contains("ttwid=abc")));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| *k == "X-Tt-Passport-Csrf-Token" && v == "csrf123"));
+    }
+
+    #[test]
+    fn redirect_query_params_merge_into_cookie_jar_except_next() {        let mut jar = BTreeMap::new();
+        jar.insert("keep".to_string(), "1".to_string());
+        absorb_redirect_query(
+            &mut jar,
+            "https://www.doubao.com/passport/redirect?next=https%3A%2F%2Fwww.doubao.com&sessionid=abc&sid_tt=def#frag",
+        );
+        assert_eq!(jar.get("sessionid").map(String::as_str), Some("abc"));
+        assert_eq!(jar.get("sid_tt").map(String::as_str), Some("def"));
+        assert!(!jar.contains_key("next"));
+        assert_eq!(jar.get("keep").map(String::as_str), Some("1"));
     }
 
     #[test]

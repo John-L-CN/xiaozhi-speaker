@@ -1,6 +1,6 @@
-# 小智音箱 · Rust 核心接口契约（唯一真相）
+# 糖包音箱 · Rust 核心接口契约（唯一真相）
 
-crate 名 `xiaozhi_core`，产物 `libxiaozhi_core.so`（cdylib + rlib）。
+crate 名 `tangbao_core`，产物 `libtangbao_core.so`（cdylib + rlib）。
 纯 Rust 依赖只允许：`jni`、`serde`、`serde_json`、`ureq`(rustls)。**禁止**引入 tokio/async-std/onnx/fftw/ring 之外的重型依赖；FFT 必须手写。
 
 音频约定：麦克风一律 16 kHz / 单声道 / i16；一帧 = 20 ms = 320 采样；KWS 内部 hop 10 ms = 160 采样。
@@ -178,7 +178,7 @@ impl Resp {
   - `memory_add`（`text`）：新增或去重更新一条长期记忆
   - `memory_delete`（`id` 或 `keyword`）：按 ID 或关键词删除记忆
   - `memory_clear`：清空全部长期记忆
-- 直连模式专属工具（仅在 `openai_tools_schema` 暴露，不影响小智 MCP 工具清单）：
+- 端侧直连工具（由 `tools.rs` 的数据驱动注册表按配置挂载）：
   - `self_memory_save` / `self_memory_delete`：模型在对话中按需记住或忘掉用户偏好
   - `self_web_search`：联网搜索（支持内置免 Key Bing/DDG/Wiki 及博查/Tavily/SearXNG）；通义千问在 `auto` 模式下优先走原生 `enable_search: true` 透传
 - 异步命令（排入工作线程，完成推 `Event::CmdResult`）：
@@ -276,7 +276,7 @@ pub fn describe_code(code: u32) -> &'static str;
 ## 12. 构建
 
 `scripts/build-rust.sh` 用 cargo-ndk 交叉编译 4 个 ABI，产物拷到
-`android/app/src/main/jniLibs/<abi>/libxiaozhi_core.so`。
+`android/app/src/main/jniLibs/<abi>/libtangbao_core.so`。
 host 端单测：`cd rust/core && cargo test`（不依赖 Android）。
 
 ## 13. JNI 导出（供 Java `CoreBridge` 调用）
@@ -285,12 +285,17 @@ host 端单测：`cd rust/core && cargo test`（不依赖 Android）。
 nativeInit(String filesDir, String configJson) -> boolean
 nativeStart() -> boolean
 nativeStop()
-nativePushPcm(short[] buf, int len)        // 任意线程，内部转 f32 + 重采样
+nativePushPcm(short[] buf, int len)          // 兼容入口：直接送入识别流水线
+nativeProcessAndPushPcm(short[] buf, int len) // 原地动态增益 + 送入 VAD/回声门/录音
+nativeSetMicGainState(boolean dynamicsOn, boolean frozen, boolean resetGain)
 nativeSetConfig(String json)
-nativeRequest(String json) -> String       // 同步命令，返回 JSON
-nativePollEvent() -> String                // 无事件返回 null
-nativeTtsPcmRead(byte[] dst) -> int        // 播放线程拉取 TTS PCM
+nativeRequest(String json) -> String         // 同步命令，返回 JSON
+nativePollEvent() -> String                  // 无事件返回 null
+nativeTakeUtterance(short[] dst) -> int      // 取走端侧识别录音
+nativeTtsPcmRead(byte[] dst) -> int          // 播放线程拉取 TTS PCM
 nativeTtsPcmAvailable() -> int
 nativeTtsPcmClear()
-nativeNotifyPlayback(boolean playing)      // 本地 TTS 播报开始/结束（回声门标定）
+nativeNotifyPlayback(boolean playing)        // 本地 TTS 播报开始/结束（回声门标定）
 ```
+
+音频动态增益（`rust/core/src/dsp/dynamics.rs`）的 `DynamicsProcessor` 在 `nativeProcessAndPushPcm` 内原地处理 PCM 并写回 Java 帧，再由 Java 交给端侧 KWS；播报/背景音乐切换通过 `nativeSetMicGainState` 同步冻结与清零请求。

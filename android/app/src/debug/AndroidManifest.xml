@@ -5,7 +5,7 @@
             android:name=".debug.DebugReceiver"
             android:exported="true">
             <intent-filter>
-                <action android:name="com.xiaozhi.speaker.DEBUG" />
+                <action android:name="com.tangbao.speaker.DEBUG" />
             </intent-filter>
         </receiver>
     </application>

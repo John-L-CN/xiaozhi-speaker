@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use xiaozhi_core::config::Config;
-use xiaozhi_core::engine::Engine;
-use xiaozhi_core::event::Event;
+use tangbao_core::config::Config;
+use tangbao_core::engine::Engine;
+use tangbao_core::event::Event;
 
 const SR: u32 = 16000;
 
@@ -70,7 +70,7 @@ fn drain(engine: &mut Engine) -> Vec<Event> {
 
 fn tmp_dir() -> PathBuf {
     let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let p = std::env::temp_dir().join(format!("xiaozhi-test-{}", n));
+    let p = std::env::temp_dir().join(format!("tangbao-test-{}", n));
     std::fs::create_dir_all(&p).unwrap();
     p
 }
@@ -81,20 +81,20 @@ fn enroll_wake_and_finish_utterance() {
     let mut cfg = Config::default();
     cfg.wake.enabled = true;
     cfg.wake.sensitivity = 0.5;
-    cfg.asr.endpoint = String::new(); // 故意不配置，验证错误路径
-    cfg.xiaozhi.enabled = false;       // 关掉小智，走本地 ASR 分支才能验证「未配置」提示
+    cfg.asr.provider = "openai".to_string();
+    cfg.asr.endpoint = String::new(); // 故意不配置，验证 OpenAI 兼容 ASR 的错误路径
     let mut engine = Engine::new(cfg, dir.clone());
     assert!(engine.start());
 
     // 1) 录制模板（模拟设置页的 3 次录制里的第 1 次）
     let word = synth_word(7);
-    let r = engine.request(r#"{"cmd":"enroll_start","name":"小智小智"}"#);
+    let r = engine.request(r#"{"cmd":"enroll_start","name":"糖包糖包"}"#);
     assert!(r.contains("\"ok\":true"), "enroll_start: {}", r);
     push(&mut engine, &word);
     let r = engine.request(r#"{"cmd":"enroll_stop"}"#);
     assert!(r.contains("\"saved\":true"), "enroll_stop: {}", r);
     let r = engine.request(r#"{"cmd":"templates"}"#);
-    assert!(r.contains("小智小智"), "templates: {}", r);
+    assert!(r.contains("糖包糖包"), "templates: {}", r);
     sleep(Duration::from_millis(50));
     drain(&mut engine);
 
@@ -196,7 +196,7 @@ fn enroll_three_takes_auto_finishes() {
     let mut engine = Engine::new(Config::default(), dir.clone());
     engine.start();
     let word = synth_word(11);
-    assert!(engine.request(r#"{"cmd":"enroll_start","name":"你好小智"}"#).contains("\"ok\":true"));
+    assert!(engine.request(r#"{"cmd":"enroll_start","name":"你好糖包"}"#).contains("\"ok\":true"));
 
     let mut stages: Vec<String> = Vec::new();
     for _ in 0..3 {
@@ -215,7 +215,7 @@ fn enroll_three_takes_auto_finishes() {
 
     // 三遍都要落成模板，且同名
     let t = engine.request(r#"{"cmd":"templates"}"#);
-    assert!(t.contains("你好小智"), "templates: {}", t);
+    assert!(t.contains("你好糖包"), "templates: {}", t);
     assert!(t.contains("\"ready\":true"));
 
     // enroll_stop 在完成后不应再报 fail

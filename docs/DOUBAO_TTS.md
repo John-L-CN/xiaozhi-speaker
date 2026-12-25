@@ -2,7 +2,7 @@
 
 本文档记录直连模式下「逆向豆包 TTS」与「豆包扫码登录」的协议细节，作为 `rust/core/src/net/doubao_tts.rs` 的实现基线。
 
-> 安全声明：本文档不包含任何真实私人 Cookie、会话 Token 或账号信息。运行时凭据单独存储于 `{files_dir}/doubao_tts_credentials.json`（Unix 权限 `0600`），不写入普通 `config_json`。
+> 安全声明：本文档不包含任何真实私人 Cookie、会话 Token 或账号信息。运行时凭据单独存储于 `{files_dir}/doubao_credentials.json`（Unix 权限 `0600`），不写入普通 `config_json`。
 
 ---
 
@@ -67,17 +67,44 @@
   - `"confirm"` / `"confirmed"` → `confirmed`（登录成功）
     - 吸收本次响应的 `Set-Cookie`（含 `sessionid` / `sid_tt` / `uid_tt` 等会话 Cookie）；
     - 若响应包含 `data.redirect_url`，将其 query 参数（除 `next` 外）合并进 `cookieJar`；
-    - 与全局 `ttwid` 合并去重，生成规范的 `k1=v1; k2=v2` 字符串并落盘至 `{files_dir}/doubao_tts_credentials.json`。
+    - 与全局 `ttwid` 合并去重，生成规范的 `k1=v1; k2=v2` 字符串并落盘至 `{files_dir}/doubao_credentials.json`。
   - `"expired"` → 若响应同时附带新的 `data.qrcode` 与 `data.token`，原地续期并返回 `refreshed`（附新二维码与过期时间）；否则返回 `expired`。
 - **风控与特殊错误码**：
-  - `data.error_code == 2046`（`account_flow=verify`，提示“为保证账号安全，暂不支持此操作”）：触发豆包网页二次验证风控，纯 HTTP 轮询无法绕过，返回明确提示引导用户改用「手动输入 Cookie」方式导入。
+  - `data.error_code == 2046`（`account_flow=verify`，提示“为保证账号安全，暂不支持此操作”）：触发豆包网页二次验证风控，纯 HTTP 轮询无法绕过，提示用户改用「糖包遥控器」手机官方网页登录（支持二次认证后自动推送）或手动粘贴 Cookie。
   - 二维码超过 `expire_time` 后保留 150 秒宽限期（手机确认可能晚于 60 秒显示倒计时），宽限期内若返回业务错误再按 `expired` 处理。
 
 ---
 
+### 1.4 配套手机「糖包遥控器」抓取与推送（推荐，支持二次认证）
+
+> 2026-12-25 起音箱本体移除内置登录页（`DoubaoLoginActivity` / `DeepSeekLoginActivity`）与 GeckoView，App 内只保留「粘贴 Cookie」，避免打包几十 MB 以上的浏览器内核。
+
+- 实现：`android/remote/`（独立模块 `:remote`，包名 `com.tangbao.remote`）。
+- 手机（现代 Android 系统 WebView）打开官方 `https://www.doubao.com/login`，用户用手机号验证码 / 扫码 / 抖音授权登录；遇到 2046 二次认证也在官方页面内完成。
+- 登录成功后从 `CookieManager` 汇总 `doubao.com` 下 Cookie（含 HttpOnly），自动返回主界面并经局域网 `POST /api/doubao/tts/cookie` 推送到勾选的音箱；音箱端复用原有 `doubao_tts_set_cookie` 命令写入 `{files_dir}/doubao_credentials.json`，豆包网页 LLM 与豆包 TTS 共用这份 Cookie。
+- 抓取成功后清理助手内 WebView 的 Cookie / localStorage，方便下次换号；也支持一键复制 Cookie 供手动粘贴。详见 [`REMOTE.md`](REMOTE.md)。
+
+### 1.5 老设备 WebView 与电脑浏览器抓取 Cookie
+
+- 音箱保留 `minSdk=19`（Android 4.4），但不再承担网页登录任务，因此老设备系统 WebView 过旧（如 LGT31 Chromium 55）完全不影响登录拿 Cookie。
+- 登录抓取全部交给现代手机的「糖包遥控器」（系统 WebView）或电脑浏览器，把结果粘贴/推送进音箱即可。
+- 电脑端路径 —— **电脑浏览器抓取 Cookie**（Web 后台）：
+  - Web 后台「第 2 步 · 豆包账号登录」新增「电脑浏览器抓取 Cookie」说明：
+    1. 电脑浏览器打开 `https://www.doubao.com/login` 登录；
+    2. 一键脚本：下载 `/capture-doubao-cookie.ps1`（APK 资产 `web/capture-doubao-cookie.ps1`），
+       执行 `powershell -ExecutionPolicy Bypass -File .\capture-doubao-cookie.ps1 -Device http://<设备IP>:8080`。
+       脚本用独立临时用户目录拉起 Chrome/Edge（`--remote-debugging-port`），登录后经 CDP
+       `Network.getAllCookies` 读取含 HttpOnly 的 `.doubao.com` Cookie，校验到登录态键后
+       `POST /api/doubao/tts/cookie` 写入设备（带 Web 密码时脚本会提示输入，作为 `X-Admin-Pin` 发送）。
+    3. 手工：DevTools → Network → 任意 `www.doubao.com` 请求右键 Copy → Copy as cURL，
+       整段粘贴到 Web 后台输入框或 App「粘贴 Cookie」即可（后端自动提取 `cookie:` 头）。
+  - 后端 `data/DoubaoCookieParser.java` 支持：纯 Cookie、`Cookie:` 请求头、Chrome/Edge
+    `Copy as cURL`（bash 的 `\` 续行与 cmd 的 `^` 续行）、`curl -b/--cookie` 与 Copy as fetch；
+    输入显然是命令却找不到 Cookie 时返回空串并提示，不会把整段命令当 Cookie。
+
 ## 2. 手动 Cookie 导入与凭据管理
 
-- **存储路径**：`{files_dir}/doubao_tts_credentials.json`（Unix 权限 `0600`）。
+- **存储路径**：`{files_dir}/doubao_credentials.json`（Unix 权限 `0600`）。
 - **清洗规则**：
   - 去除首尾空白、回车换行（`\r`/`\n`）；
   - 若以 `Cookie:`（大小写不敏感）开头，剥离前缀；
