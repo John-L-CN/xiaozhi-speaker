@@ -877,6 +877,19 @@
           const v = path === "ui.screenOffMin" ? parseInt(el.value, 10) : el.value;
           patchConfig(buildPatch(path, v)).catch((e) => toast(e.message));
         });
+      } else if (path.startsWith("book.")) {
+        el.addEventListener("change", () => {
+          let v = el.value;
+          if (path === "book.baseUrl") {
+            v = String(v || "").trim().replace(/\/+$/, "");
+            if (v && !/^https?:\/\/[^/\s]+/i.test(v)) {
+              toast("绘本服务地址需以 http:// 或 https:// 开头");
+              syncConfigToDom();
+              return;
+            }
+          }
+          patchConfig(buildPatch(path, v)).catch((e) => { toast(e.message); syncConfigToDom(); });
+        });
       }
     });
 
@@ -1513,6 +1526,7 @@
     });
     $("#btn-book-refresh").addEventListener("click", async () => {
       try {
+        await patchConfig(collectPrefixPatch("book"), true);
         const res = await api("/api/book/list?limit=30");
         const books = res.books || [];
         const box = $("#book-list");
@@ -1534,15 +1548,25 @@
         toast(e.message);
       }
     });
-    $("#btn-book-random").addEventListener("click", () =>
-      api("/api/book/play", { method: "POST", json: { random: true } })
-        .then((r) => toast(r.reply || "已随机开始播放"))
-        .catch((e) => toast(e.message)));
-    $("#btn-book-play").addEventListener("click", () => {
+    async function saveBookBeforePlay() {
+      const p = collectPrefixPatch("book");
+      if (p.book && p.book.baseUrl) p.book.enabled = true;
+      await patchConfig(p, true);
+    }
+    $("#btn-book-random").addEventListener("click", async () => {
+      try {
+        await saveBookBeforePlay();
+        const r = await api("/api/book/play", { method: "POST", json: { random: true } });
+        toast(r.reply || "已随机开始播放");
+      } catch (e) { toast(e.message); }
+    });
+    $("#btn-book-play").addEventListener("click", async () => {
       const query = $("#book-play-kw").value.trim();
-      api("/api/book/play", { method: "POST", json: { query, random: !query } })
-        .then((r) => toast(r.reply || "开始播放绘本"))
-        .catch((e) => toast(e.message));
+      try {
+        await saveBookBeforePlay();
+        const r = await api("/api/book/play", { method: "POST", json: { query, random: !query } });
+        toast(r.reply || "开始播放绘本");
+      } catch (e) { toast(e.message); }
     });
 
     // 音乐
