@@ -130,6 +130,10 @@ fn model_profile(model: &str) -> ModelProfile {
 }
 
 fn completion_url(cookie: &str, tab_id: &str) -> String {
+    format!("{}/chat/completion?{}", BASE_URL, desktop_query(cookie, tab_id))
+}
+
+fn desktop_query(cookie: &str, tab_id: &str) -> String {
     let web_id = {
         let v = cookie_value(cookie, "web_id");
         if v.is_empty() { stable_web_id(cookie) } else { v }
@@ -175,12 +179,11 @@ fn completion_url(cookie: &str, tab_id: &str) -> String {
     if !ms_token.is_empty() {
         pairs.push(("msToken", ms_token));
     }
-    let query = pairs
+    pairs
         .iter()
         .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
         .collect::<Vec<_>>()
-        .join("&");
-    format!("{}/chat/completion?{}", BASE_URL, query)
+        .join("&")
 }
 
 fn build_request_body(prompt: &str, model: &str) -> Value {
@@ -550,29 +553,14 @@ fn main_loop(parser: &mut DoubaoParser, line: &str, sink: &mut dyn FnMut(&str) -
     true
 }
 
-/// 豆包网页版对话：`prompt` 为扁平化后的完整上下文；正文增量交给 `sink`。
-pub fn chat(
-    files_dir: &Path,
-    model: &str,
-    prompt: &str,
-    timeout_ms: u64,
-    sink: &mut dyn FnMut(&str) -> bool,
-) -> Result<String, String> {
-    if prompt.trim().is_empty() {
-        return Err("没有要说的话".to_string());
-    }
-    let cookie = doubao_tts::cookie_header(files_dir)?;
-    let tab_id = uuid_v4();
-    let url = completion_url(&cookie, &tab_id);
-    let body = serde_json::to_vec(&build_request_body(prompt, model))
-        .map_err(|e| format!("豆包请求体序列化失败：{}", e))?;
+fn desktop_headers(cookie: &str, accept: &str) -> Vec<(&'static str, String)> {
     let flow_trace = format!(
         "{}{}-01",
         uuid_v4().replace('-', ""),
         uuid_v4().replace('-', "")
     );
-    let headers: Vec<(&str, String)> = vec![
-        ("Accept", "text/event-stream".to_string()),
+    vec![
+        ("Accept", accept.to_string()),
         ("Accept-Language", "zh-CN,zh;q=0.9".to_string()),
         ("Content-Type", "application/json".to_string()),
         ("Cache-Control", "no-cache".to_string()),
@@ -589,14 +577,24 @@ pub fn chat(
         ("agw-js-conv", "str".to_string()),
         ("x-flow-trace", flow_trace),
         ("last-event-id", "undefined".to_string()),
-        ("Cookie", cookie),
-    ];
+        ("Cookie", cookie.to_string()),
+    ]
+}
 
+fn post_completion_sse(
+    url: &str,
+    headers: &[(&'static str, String)],
+    body: &Value,
+    timeout_ms: u64,
+    sink: &mut dyn FnMut(&str) -> bool,
+) -> Result<String, String> {
+    let payload = serde_json::to_vec(body)
+        .map_err(|e| format!("豆包请求体序列化失败：{}", e))?;
     let mut parser = DoubaoParser::default();
     let status = http::post_stream(
-        &url,
-        &headers,
-        &body,
+        url,
+        headers,
+        &payload,
         timeout_ms.max(60_000),
         &mut |line| main_loop(&mut parser, line, sink),
     )?;
@@ -619,6 +617,223 @@ pub fn chat(
         return Err(e);
     }
     Ok(parser.emitted)
+}
+
+/// 豆包网页版对话：`prompt` 为扁平化后的完整上下文；正文增量交给 `sink`。
+pub fn chat(
+    files_dir: &Path,
+    model: &str,
+    prompt: &str,
+    timeout_ms: u64,
+    sink: &mut dyn FnMut(&str) -> bool,
+) -> Result<String, String> {
+    if prompt.trim().is_empty() {
+        return Err("没有要说的话".to_string());
+    }
+    let cookie = doubao_tts::cookie_header(files_dir)?;
+    let tab_id = uuid_v4();
+    let url = completion_url(&cookie, &tab_id);
+    let headers = desktop_headers(&cookie, "text/event-stream");
+    let body = build_request_body(prompt, model);
+    post_completion_sse(&url, &headers, &body, timeout_ms, sink)
+}
+
+// ───────────────────────── 图片上传与识图 ─────────────────────────
+
+const UPLOAD_IMAGE_PATH: &str = "/samantha/pages/upload_image";
+const GET_FILE_URL_PATH: &str = "/alice/message/get_file_url";
+
+fn check_doubao_json(status: u16, text: &str, label: &str) -> Result<Value, String> {
+    if status == 401 || status == 403 {
+        return Err("豆包登录已过期或 Cookie 无效，请重新扫码登录或更新 Cookie".to_string());
+    }
+    if status >= 400 {
+        return Err(format!("{} HTTP {}", label, status));
+    }
+    let v: Value = serde_json::from_str(text)
+        .map_err(|_| format!("{}返回非 JSON：{}", label, text.chars().take(120).collect::<String>()))?;
+    let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
+    if code != 0 {
+        let msg = v.get("msg").and_then(|x| x.as_str())
+            .or_else(|| v.get("error_msg").and_then(|x| x.as_str())).unwrap_or("");
+        return Err(login_hint(code, msg));
+    }
+    Ok(v)
+}
+
+/// 读取 JPEG SOF 段的 (width, height)，非 JPEG 或无有效 SOF 时返回 None。
+fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 3 < data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7
+                | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
+            let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn build_request_body_with_image(
+    prompt: &str,
+    model: &str,
+    uri: &str,
+    cdn_url: &str,
+    width: u32,
+    height: u32,
+) -> Value {
+    let mut body = build_request_body(prompt, model);
+    let cid = uuid_v4();
+    body["option"]["collect_id"] = Value::String(cid.clone());
+    body["ext"]["collection_id"] = Value::String(cid);
+    let att_block = json!({
+        "block_type": 10052,
+        "content": {
+            "attachment_block": {
+                "attachments": [{
+                    "type": 1,
+                    "identifier": uuid_v4(),
+                    "image": {
+                        "name": "photo.jpg",
+                        "uri": uri,
+                        "image_ori": {
+                            "url": cdn_url,
+                            "width": width,
+                            "height": height,
+                            "format": "jpg",
+                            "url_formats": {}
+                        }
+                    },
+                    "parse_state": 1,
+                    "review_state": 1,
+                    "upload_status": 1,
+                    "progress": 100,
+                    "src": ""
+                }]
+            },
+            "pc_event_block": ""
+        },
+        "block_id": uuid_v4(),
+        "parent_id": "",
+        "meta_info": [],
+        "append_fields": []
+    });
+    if let Some(blocks) = body["messages"][0]["content_block"].as_array_mut() {
+        blocks.insert(0, att_block);
+    }
+    body
+}
+
+fn upload_image_bytes(cookie: &str, tab_id: &str, jpeg: &[u8], timeout_ms: u64) -> Result<(String, String), String> {
+    let base_qs = desktop_query(cookie, tab_id);
+    let upload_url = format!("{}{}?{}", BASE_URL, UPLOAD_IMAGE_PATH, base_qs);
+    let mut up_headers = desktop_headers(cookie, "*/*");
+    let csrf = {
+        let c1 = cookie_value(cookie, "passport_csrf_token");
+        if c1.is_empty() { cookie_value(cookie, "passport_csrf_token_default") } else { c1 }
+    };
+    if !csrf.is_empty() {
+        up_headers.push(("x-tt-passport-csrf-token", csrf));
+    }
+    let fields = vec![("file_type", "jpg".to_string())];
+    let resp = http::post_multipart(
+        &upload_url,
+        &up_headers,
+        &fields,
+        Some(("data", "photo.jpg", jpeg)),
+        timeout_ms.max(60_000),
+    )?;
+    let up_text = resp.text();
+    let up_obj = check_doubao_json(resp.status, &up_text, "豆包图片上传")?;
+    let raw_uri = up_obj.pointer("/data/uri").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if raw_uri.is_empty() {
+        return Err("豆包图片上传未返回 uri".to_string());
+    }
+
+    let g_url = format!("{}{}?{}", BASE_URL, GET_FILE_URL_PATH, desktop_query(cookie, tab_id));
+    let g_body = json!({
+        "uris": [raw_uri],
+        "type": "image",
+        "format": "jpg",
+        "expire_second": 3600
+    });
+    let g_payload = serde_json::to_vec(&g_body).map_err(|e| format!("豆包换链参数序列化失败：{}", e))?;
+    let g_headers = desktop_headers(cookie, "*/*");
+    let g_resp = http::post_json(&g_url, &g_headers, &g_payload, timeout_ms.max(30_000))?;
+    let g_obj = check_doubao_json(g_resp.status, &g_resp.text(), "豆包图片换取链接")?;
+    let info = g_obj.pointer("/data/file_urls/0");
+    let uri = info
+        .and_then(|f| f.get("uri")).and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty()).unwrap_or(raw_uri).to_string();
+    let cdn_url = info
+        .and_then(|f| f.get("main_url").or_else(|| f.get("url"))).and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| up_obj.pointer("/data/url").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string();
+    Ok((uri, cdn_url))
+}
+
+/// 豆包网页版识图：两步上传图片拿到 uri 与 CDN URL，再随 `10052` 图片块发送 `/chat/completion`。
+pub fn describe_image(
+    files_dir: &Path,
+    model: &str,
+    question: &str,
+    jpeg: &[u8],
+    timeout_ms: u64,
+) -> Result<String, String> {
+    if jpeg.is_empty() {
+        return Err("照片数据为空".to_string());
+    }
+    let prompt = if question.trim().is_empty() {
+        "请用简洁自然的中文描述这张画面里的主要内容。"
+    } else {
+        question.trim()
+    };
+    let cookie = doubao_tts::cookie_header(files_dir)?;
+    let tab_id = uuid_v4();
+    let (uri, cdn_url) = upload_image_bytes(&cookie, &tab_id, jpeg, timeout_ms)?;
+    let (w, h) = jpeg_dimensions(jpeg).unwrap_or((1024, 1024));
+    let url = completion_url(&cookie, &tab_id);
+    let headers = desktop_headers(&cookie, "text/event-stream");
+    let body = build_request_body_with_image(prompt, model, &uri, &cdn_url, w, h);
+    post_completion_sse(&url, &headers, &body, timeout_ms, &mut |_| true)
 }
 
 #[cfg(test)]
@@ -657,6 +872,41 @@ mod tests {
         let e = p.error.unwrap();
         assert!(e.contains("重新扫码登录"));
         assert!(e.contains("Cookie 无效"));
+    }
+
+    #[test]
+    fn jpeg_dimensions_reads_sof0_and_sof2() {
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0x2C, 0x03, 0x84];
+        jpg.resize(10 + 17, 0);
+        assert_eq!(jpeg_dimensions(&jpg), Some((900, 300)));
+
+        let mut prog = vec![0xFF, 0xD8, 0xFF, 0xC2, 0x00, 0x11, 0x08, 0x02, 0x58, 0x05, 0x00];
+        prog.resize(4 + 17, 0);
+        assert_eq!(jpeg_dimensions(&prog), Some((1280, 600)));
+        assert_eq!(jpeg_dimensions(b"not jpeg"), None);
+        assert_eq!(jpeg_dimensions(&[0xFF, 0xD8]), None);
+    }
+
+    #[test]
+    fn image_body_prepends_10052_attachment_and_sets_collect_id() {
+        let body = build_request_body_with_image(
+            "看看桌上有什么", "doubao-fast", "tos-uri-1", "https://cdn.example.com/x.jpg", 1280, 960,
+        );
+        assert_eq!(body["option"]["collect_id"], body["ext"]["collection_id"]);
+        assert!(body["option"]["collect_id"].as_str().unwrap().len() >= 32);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        let blocks = body["messages"][0]["content_block"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["block_type"], 10052);
+        let att = &blocks[0]["content"]["attachment_block"]["attachments"][0];
+        assert_eq!(att["type"], 1);
+        assert_eq!(att["image"]["uri"], "tos-uri-1");
+        assert_eq!(att["image"]["image_ori"]["url"], "https://cdn.example.com/x.jpg");
+        assert_eq!(att["image"]["image_ori"]["width"], 1280);
+        assert_eq!(att["image"]["image_ori"]["height"], 960);
+        assert_eq!(blocks[1]["block_type"], 10000);
+        assert_eq!(blocks[1]["content"]["text_block"]["text"], "看看桌上有什么");
     }
 
     #[test]

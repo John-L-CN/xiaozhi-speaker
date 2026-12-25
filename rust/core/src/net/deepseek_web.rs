@@ -190,9 +190,20 @@ fn headers(token: &str, extra: &[(&'static str, String)]) -> Vec<(&'static str, 
 }
 
 fn post_json(path: &str, token: &str, body: &Value, timeout_ms: u64) -> Result<Value, String> {
+    post_json_with(path, token, body, &[], timeout_ms, true)
+}
+
+fn post_json_with(
+    path: &str,
+    token: &str,
+    body: &Value,
+    extra: &[(&'static str, String)],
+    timeout_ms: u64,
+    check_biz: bool,
+) -> Result<Value, String> {
     let url = format!("{}{}", BASE_URL, path);
     let payload = serde_json::to_vec(body).map_err(|e| format!("DeepSeek 请求序列化失败：{}", e))?;
-    let h = headers(token, &[]);
+    let h = headers(token, extra);
     let resp = http::post_json(&url, &h, &payload, timeout_ms.max(15_000))?;
     let text = resp.text();
     if resp.status == 401 || resp.status == 403 {
@@ -203,7 +214,9 @@ fn post_json(path: &str, token: &str, body: &Value, timeout_ms: u64) -> Result<V
         return Err(format!("DeepSeek HTTP {}：{}", resp.status, msg));
     }
     let v: Value = serde_json::from_str(&text).map_err(|_| format!("DeepSeek 返回非 JSON：{}", shorten(&text)))?;
-    check_api_error(&v)?;
+    if check_biz {
+        check_api_error(&v)?;
+    }
     Ok(v)
 }
 
@@ -245,11 +258,11 @@ fn new_session(token: &str, timeout_ms: u64) -> Result<String, String> {
     Ok(id.to_string())
 }
 
-fn new_pow_challenge(token: &str, timeout_ms: u64) -> Result<Value, String> {
+fn new_pow_challenge(token: &str, target_path: &str, timeout_ms: u64) -> Result<Value, String> {
     let v = post_json(
         "/api/v0/chat/create_pow_challenge",
         token,
-        &json!({ "target_path": TARGET_PATH }),
+        &json!({ "target_path": target_path }),
         timeout_ms,
     )?;
     biz_data(&v)
@@ -689,24 +702,61 @@ pub fn chat(
         return Err("没有要说的话".to_string());
     }
     let session_id = new_session(&token, timeout_ms)?;
-    let challenge = new_pow_challenge(&token, timeout_ms)?;
-    let pow = pow_header(&challenge, TARGET_PATH)?;
+    completion_stream(
+        &token,
+        &session_id,
+        prompt,
+        thinking,
+        search,
+        "default",
+        &[],
+        timeout_ms,
+        sink,
+    )
+}
 
-    let url = format!("{}{}", BASE_URL, TARGET_PATH);
-    let body = json!({
+fn build_completion_body(
+    session_id: &str,
+    prompt: &str,
+    thinking: bool,
+    search: bool,
+    model_type: &str,
+    ref_file_ids: &[String],
+) -> Value {
+    let refs: Vec<Value> = ref_file_ids.iter().map(|id| Value::String(id.clone())).collect();
+    json!({
         "chat_session_id": session_id,
         "parent_message_id": null,
-        "model_type": "default",
+        "model_type": model_type,
         "prompt": prompt,
-        "ref_file_ids": [],
+        "ref_file_ids": refs,
         "thinking_enabled": thinking,
         "search_enabled": search,
         "action": null,
         "preempt": false
-    });
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn completion_stream(
+    token: &str,
+    session_id: &str,
+    prompt: &str,
+    thinking: bool,
+    search: bool,
+    model_type: &str,
+    ref_file_ids: &[String],
+    timeout_ms: u64,
+    sink: &mut dyn FnMut(&str) -> bool,
+) -> Result<String, String> {
+    let challenge = new_pow_challenge(token, TARGET_PATH, timeout_ms)?;
+    let pow = pow_header(&challenge, TARGET_PATH)?;
+
+    let url = format!("{}{}", BASE_URL, TARGET_PATH);
+    let body = build_completion_body(session_id, prompt, thinking, search, model_type, ref_file_ids);
     let payload = serde_json::to_vec(&body).map_err(|e| format!("DeepSeek 请求序列化失败：{}", e))?;
     let h = headers(
-        &token,
+        token,
         &[
             ("Accept", "*/*".to_string()),
             ("Referer", format!("{}/a/chat/s/{}", BASE_URL, session_id)),
@@ -738,6 +788,209 @@ pub fn chat(
         return Err(e);
     }
     Ok(parser.emitted)
+}
+
+// ───────────────────────── Vision 图片上传与识图 ─────────────────────────
+
+const TARGET_UPLOAD_PATH: &str = "/api/v0/file/upload_file";
+const TARGET_FORK_PATH: &str = "/api/v0/file/fork_file_task";
+const TARGET_FETCH_FILES_PATH: &str = "/api/v0/file/fetch_files";
+
+fn query_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn upload_file_id(v: &Value) -> Option<String> {
+    ["/data/biz_data/id", "/data/biz_data/file_id", "/data/id"]
+        .iter()
+        .filter_map(|p| v.pointer(p).and_then(|x| x.as_str()))
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn upload_model_kind(v: &Value) -> String {
+    v.pointer("/data/biz_data/model_kind")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase()
+}
+
+fn should_fork_to_vision(model_kind: &str) -> bool {
+    !model_kind.trim().is_empty() && !model_kind.trim().eq_ignore_ascii_case("VISION")
+}
+
+/// fork 响应返回应使用的 file_id；若服务端判定 `biz_code=2 (model kind satisfied)` 则复用原 id。
+fn resolve_fork_file_id(orig_id: &str, resp: &Value) -> Result<String, String> {
+    let code = resp.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
+    let data = resp.get("data");
+    let biz_code = data.and_then(|d| d.get("biz_code")).and_then(|x| x.as_i64()).unwrap_or(0);
+    if biz_code == 2 {
+        return Ok(orig_id.to_string());
+    }
+    if code != 0 || biz_code != 0 {
+        check_api_error(resp)?;
+    }
+    let next = data
+        .and_then(|d| d.get("biz_data"))
+        .and_then(|b| b.get("id").or_else(|| b.get("file_id")))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    Ok(if next.is_empty() { orig_id.to_string() } else { next.to_string() })
+}
+
+/// 在 `fetch_files` 响应里找指定文件的 `(status, 附加错误说明)`。
+fn file_status_of(v: &Value, file_id: &str) -> Option<(String, String)> {
+    let files = v.pointer("/data/biz_data/files").and_then(|x| x.as_array())
+        .or_else(|| v.pointer("/data/files").and_then(|x| x.as_array()))?;
+    let found = files
+        .iter()
+        .find(|f| {
+            let fid = f.get("id").or_else(|| f.get("file_id")).and_then(|x| x.as_str()).unwrap_or("");
+            fid == file_id
+        })
+        .or_else(|| files.first())?;
+    let status = found.get("status").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_uppercase();
+    let detail = found
+        .get("error_msg")
+        .or_else(|| found.get("error_code"))
+        .map(|x| if x.is_string() { x.as_str().unwrap_or("").to_string() } else { x.to_string() })
+        .filter(|s| !s.trim().is_empty() && s != "null")
+        .unwrap_or_default();
+    Some((status, detail))
+}
+
+fn is_file_ready(status: &str) -> bool {
+    matches!(status, "SUCCESS" | "COMPLETED")
+}
+
+fn is_file_failed(status: &str) -> bool {
+    matches!(status, "FAILED" | "ERROR" | "PARSE_FAILED" | "CONTENT_EMPTY")
+}
+
+fn upload_vision_image(token: &str, session_id: &str, jpeg: &[u8], timeout_ms: u64) -> Result<String, String> {
+    let challenge = new_pow_challenge(token, TARGET_UPLOAD_PATH, timeout_ms)?;
+    let pow = pow_header(&challenge, TARGET_UPLOAD_PATH)?;
+    let h = headers(
+        token,
+        &[
+            ("Referer", format!("{}/a/chat/s/{}", BASE_URL, session_id)),
+            ("x-ds-pow-response", pow),
+        ],
+    );
+    let url = format!("{}{}", BASE_URL, TARGET_UPLOAD_PATH);
+    let fields: Vec<(&str, String)> = Vec::new();
+    let resp = http::post_multipart(&url, &h, &fields, Some(("file", "photo.jpg", jpeg)), timeout_ms.max(60_000))?;
+    let text = resp.text();
+    if resp.status == 401 || resp.status == 403 {
+        return Err(DEEPSEEK_AUTH_INVALID.to_string());
+    }
+    if resp.status >= 400 {
+        return Err(format!("DeepSeek 图片上传 HTTP {}：{}", resp.status, shorten(&text)));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|_| format!("DeepSeek 图片上传返回非 JSON：{}", shorten(&text)))?;
+    check_api_error(&v)?;
+    let file_id = upload_file_id(&v).ok_or_else(|| format!("DeepSeek 图片上传响应缺少 file_id：{}", shorten(&text)))?;
+
+    if !should_fork_to_vision(&upload_model_kind(&v)) {
+        return Ok(file_id);
+    }
+    let session_ref = format!("{}/a/chat/s/{}", BASE_URL, session_id);
+    let forked: Value = post_json_with(
+        TARGET_FORK_PATH,
+        token,
+        &json!({ "file_id": file_id, "to_model_type": "vision" }),
+        &[("Referer", session_ref)],
+        timeout_ms,
+        false,
+    )?;
+    resolve_fork_file_id(&file_id, &forked)
+}
+
+fn wait_vision_file_ready(token: &str, session_id: &str, file_id: &str, timeout_ms: u64) -> Result<(), String> {
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(timeout_ms.clamp(15_000, 45_000));
+    let url = format!(
+        "{}{}?file_ids={}",
+        BASE_URL,
+        TARGET_FETCH_FILES_PATH,
+        query_encode(file_id)
+    );
+    let h = headers(token, &[("Referer", format!("{}/a/chat/s/{}", BASE_URL, session_id))]);
+    loop {
+        let resp = http::get(&url, &h, 15_000)?;
+        let text = resp.text();
+        if resp.status == 401 || resp.status == 403 {
+            return Err(DEEPSEEK_AUTH_INVALID.to_string());
+        }
+        if resp.status >= 400 {
+            return Err(format!("DeepSeek 查询图片解析状态 HTTP {}：{}", resp.status, shorten(&text)));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|_| format!("DeepSeek 解析状态返回非 JSON：{}", shorten(&text)))?;
+        check_api_error(&v)?;
+        if let Some((status, detail)) = file_status_of(&v, file_id) {
+            if is_file_ready(&status) {
+                return Ok(());
+            }
+            if is_file_failed(&status) {
+                return Err(if detail.is_empty() {
+                    format!("DeepSeek 图片解析失败（{}）", status)
+                } else {
+                    format!("DeepSeek 图片解析失败（{}）：{}", status, detail)
+                });
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("DeepSeek 图片解析超时，请稍后重试".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// DeepSeek 网页 Vision 识图：上传 JPEG（自动带上传 PoW）→ 等待解析 → `model_type="vision"` 对话。
+/// 与网页版一致：图片上传后服务端直接标为 `model_kind=VISION`，无需额外 fork。
+pub fn describe_image(
+    token: &str,
+    question: &str,
+    jpeg: &[u8],
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let token = normalize_token(token);
+    if token.is_empty() {
+        return Err("未填写 DeepSeek 登录 Token，请先粘贴 userToken".to_string());
+    }
+    if jpeg.is_empty() {
+        return Err("照片数据为空".to_string());
+    }
+    let prompt = if question.trim().is_empty() {
+        "请用简洁自然的中文描述这张画面里的主要内容。"
+    } else {
+        question.trim()
+    };
+    let session_id = new_session(&token, timeout_ms)?;
+    let file_id = upload_vision_image(&token, &session_id, jpeg, timeout_ms)?;
+    wait_vision_file_ready(&token, &session_id, &file_id, timeout_ms)?;
+    completion_stream(
+        &token,
+        &session_id,
+        prompt,
+        false,
+        false,
+        "vision",
+        std::slice::from_ref(&file_id),
+        timeout_ms,
+        &mut |_| true,
+    )
 }
 
 // ───────────────────────── 原生密码登录（实验） ─────────────────────────
@@ -1202,6 +1455,66 @@ mod tests {
         assert_eq!(p.feed(r#"data: {"p":"response/content","o":"APPEND","v":"你好"}"#), "你好");
         assert_eq!(p.feed(r#"data: {"o":"APPEND","v":"呀"}"#), "呀");
         assert_eq!(p.emitted, "你好呀");
+    }
+
+    #[test]
+    fn vision_body_and_fork_decision_match_protocol() {
+        let refs = vec!["file-abc".to_string()];
+        let vb = build_completion_body("s1", "看图", false, false, "vision", &refs);
+        assert_eq!(vb["model_type"], "vision");
+        assert_eq!(vb["ref_file_ids"], json!(["file-abc"]));
+        assert_eq!(vb["thinking_enabled"], false);
+        assert_eq!(vb["search_enabled"], false);
+
+        let tb = build_completion_body("s1", "纯文字", true, true, "default", &[]);
+        assert_eq!(tb["model_type"], "default");
+        assert_eq!(tb["ref_file_ids"], json!([]));
+
+        assert!(!should_fork_to_vision("VISION"));
+        assert!(!should_fork_to_vision("vision"));
+        assert!(!should_fork_to_vision(""));
+        assert!(should_fork_to_vision("DOCUMENT"));
+
+        assert_eq!(
+            resolve_fork_file_id("file-orig", &json!({
+                "code": 0, "data": {"biz_code": 2, "biz_msg": "model kind satisfied", "biz_data": null}
+            })).unwrap(),
+            "file-orig"
+        );
+        assert_eq!(
+            resolve_fork_file_id("file-orig", &json!({
+                "code": 0, "data": {"biz_code": 0, "biz_data": {"id": "file-forked"}}
+            })).unwrap(),
+            "file-forked"
+        );
+        assert!(resolve_fork_file_id("file-orig", &json!({
+            "code": 0, "data": {"biz_code": 9, "biz_msg": "denied"}
+        })).is_err());
+    }
+
+    #[test]
+    fn vision_upload_id_and_fetch_status_parse_real_shapes() {
+        let up = json!({
+            "code": 0,
+            "data": {"biz_code": 0, "biz_data": {"id": "file-66593a4d", "model_kind": "VISION", "status": "PENDING"}}
+        });
+        assert_eq!(upload_file_id(&up).as_deref(), Some("file-66593a4d"));
+        assert_eq!(upload_model_kind(&up), "VISION");
+        assert!(upload_file_id(&json!({"data":{"biz_data":{}}})).is_none());
+
+        let poll = json!({
+            "code": 0,
+            "data": {"biz_code": 0, "biz_data": {"files": [
+                {"id": "file-other", "status": "PARSING"},
+                {"id": "file-66593a4d", "status": "SUCCESS", "width": 640, "height": 400}
+            ]}}
+        });
+        let (st, _) = file_status_of(&poll, "file-66593a4d").unwrap();
+        assert_eq!(st, "SUCCESS");
+        assert!(is_file_ready(&st));
+        assert!(!is_file_failed(&st));
+        assert!(is_file_failed("PARSE_FAILED"));
+        assert_eq!(query_encode("file-abc 1"), "file-abc%201");
     }
 
     #[test]

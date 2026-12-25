@@ -453,6 +453,10 @@ public class DirectAiSettingsActivity extends Activity {
                     return;
                 }
                 Prefs.setBool(DirectAiSettingsActivity.this, "camera.allowPhoto", checked);
+                if (checked) {
+                    AppDialog.message(DirectAiSettingsActivity.this, "AI 拍照识图",
+                            LlmConfig.PHOTO_INPUT_NOTICE, "知道了", null);
+                }
             }
         });
         sec.row(IconDraw.PHOTO, "允许 AI 拍照看画面", "开启后可问「你看到了什么」，需相机权限", false)
@@ -1285,7 +1289,9 @@ public class DirectAiSettingsActivity extends Activity {
                 syncingPhoto = false;
             }
             Prefs.setBool(this, "camera.allowPhoto", ok);
-            if (!ok) {
+            if (ok) {
+                AppDialog.message(this, "AI 拍照识图", LlmConfig.PHOTO_INPUT_NOTICE, "知道了", null);
+            } else {
                 Toast2.show(this, "未授予相机权限，无法开启 AI 拍照");
             }
         }

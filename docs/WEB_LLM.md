@@ -140,6 +140,13 @@ Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码
 - 逆向豆包 / 逆向 DeepSeek 自带联网：`web_search_mode=auto`（默认且联网开关开启）时
   不向它们挂载本地 `web_search` 工具，避免本地搜索与网页端自带搜索重复；
   只有用户显式选「仅使用内置搜索工具」才会挂载本地搜索。
+- 拍照识图（`camera_describe`）：显式配置 `llm.visionEndpoint` 时优先走自定义 OpenAI 兼容视觉接口；
+  留空时逆向通道直接走网页原生图片上传识图（均已实测可用）：
+  - `doubao_web`：`/samantha/pages/upload_image`（multipart `file_type`+`data`）→ `/alice/message/get_file_url`
+    换 CDN URL → `/chat/completion` 同一消息内按 `[10052 图片附件块, 10000 文本块]` 发送，桌面身份免 `a_bogus`。
+  - `deepseek_web`：上传 PoW（`target_path=/api/v0/file/upload_file`）→ `POST /api/v0/file/upload_file`
+    返回 `model_kind=VISION` 的 `file_id`（已是视觉文件，无需 `fork_file_task`）→ 轮询 `fetch_files` 到 `SUCCESS`
+    → completion 以 `model_type="vision"` + `ref_file_ids` 对话。
 
 ## 5. 与历史云端代码的关系
 
