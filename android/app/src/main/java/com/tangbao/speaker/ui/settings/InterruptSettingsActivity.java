@@ -12,12 +12,7 @@ import com.tangbao.speaker.ui.kit.SettingsRow;
 import com.tangbao.speaker.ui.kit.SettingsSection;
 import com.tangbao.speaker.ui.kit.Theme;
 
-/**
- * 打断与对话：只保留连续对话、等待时长三档（短/中/长）与「允许说话打断」总开关。
- *
- * <p>打断模式、回声门倍数、确认时长与起播静默期均由算法自适应管理，界面不再暴露微调参数
- * （JSON 配置字段保留兼容旧配置）。
- */
+/** 连续对话与播报打断方式。 */
 public class InterruptSettingsActivity extends Activity {
 
     private static final int[] FOLLOWUP_MS = {4000, 6000, 10000};
@@ -37,8 +32,7 @@ public class InterruptSettingsActivity extends Activity {
         buildDialogSection();
         buildBargeSection();
 
-        page.note("「允许说话打断」打开后，播报中说话即可打断它；设备检测到外放回声很强且当前采集链路"
-                + "没有硬件 AEC 时，会自动改为喊唤醒词才打断，避免被自己的声音反复打断。");
+        page.note("唤醒词模式下可以把唤醒词和指令连着说。实时模式下直接说新指令即可，强回声时可能自动退回唤醒词模式。");
     }
 
     // ---------------------------------------------------------------- 连续对话
@@ -79,20 +73,12 @@ public class InterruptSettingsActivity extends Activity {
         return 1;
     }
 
-    // ---------------------------------------------------------------- 打断（唯一总开关）
-
     private void buildBargeSection() {
-        SettingsSection sec = page.section("打断");
+        SettingsSection sec = page.section("播报打断");
         String mode = Prefs.getString(this, "dialog.bargeIn", "keyword");
-        boolean on = !"off".equals(mode);
-        sec.switchRow(IconDraw.BOLT, "允许说话打断",
-                "播报中说话即可打断；无 AEC 强回声时自动切换为喊唤醒词打断",
-                on, new IOSSwitch.OnCheckedChange() {
-                    @Override
-                    public void onChanged(boolean checked) {
-                        Prefs.setString(InterruptSettingsActivity.this, "dialog.bargeIn",
-                                checked ? "auto" : "off");
-                    }
-                });
+        int selected = "off".equals(mode) ? 0 : ("auto".equals(mode) || "any".equals(mode)) ? 2 : 1;
+        String[] values = {"off", "keyword", "auto"};
+        sec.segmentRow(IconDraw.BOLT, "打断方式", new String[]{"关闭", "唤醒词", "实时说话"},
+                selected, index -> Prefs.setString(this, "dialog.bargeIn", values[index]));
     }
 }

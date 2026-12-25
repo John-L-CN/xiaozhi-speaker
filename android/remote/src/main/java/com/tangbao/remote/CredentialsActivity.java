@@ -43,7 +43,6 @@ public class CredentialsActivity extends Activity {
     private SettingsSection speakerSec;
     private boolean autoPush = true;
     private boolean applyProvider = true;
-    private boolean pushAfterScan;
     private boolean pushing;
 
     @Override
@@ -154,7 +153,7 @@ public class CredentialsActivity extends Activity {
         Ui.clickable(scanRow, new Runnable() {
             @Override
             public void run() {
-                startScan(false, null);
+                startScan();
             }
         });
         SettingsRow manualAdd = netSec.row(IconDraw.PLUS, "手动添加音箱 IP", null, true);
@@ -315,7 +314,7 @@ public class CredentialsActivity extends Activity {
         });
     }
 
-    private void startScan(final boolean pushWhenDone, final String kindAfter) {
+    private void startScan() {
         if (scanner != null) scanner.cancel();
         scanRowText = "正在扫描局域网音箱…";
         Toast2.show(this, "开始扫描局域网音箱");
@@ -328,6 +327,7 @@ public class CredentialsActivity extends Activity {
             @Override
             public void onFound(LanSpeaker speaker) {
                 if (!pushSpeakers.containsKey(speaker.key())) {
+                    speaker.selected = false;
                     pushSpeakers.put(speaker.key(), speaker);
                     ui.post(new Runnable() {
                         @Override
@@ -340,7 +340,7 @@ public class CredentialsActivity extends Activity {
 
             @Override
             public void onFinished(int totalFound) {
-                if (pushWhenDone) pushCredentials(kindAfter, true);
+                // 扫描只更新列表，由用户选择目标。
             }
         });
     }
@@ -370,8 +370,7 @@ public class CredentialsActivity extends Activity {
         List<LanSpeaker> targets = new ArrayList<>();
         for (LanSpeaker sp : pushSpeakers.values()) if (sp.selected) targets.add(sp);
         if (targets.isEmpty()) {
-            if (autoTriggered) startScan(true, kindFilter);
-            else Toast2.show(this, "请先勾选至少一台目标音箱");
+            Toast2.show(this, "请先勾选至少一台目标音箱");
             return;
         }
         final String cookie = kindFilter == null || "doubao".equals(kindFilter)

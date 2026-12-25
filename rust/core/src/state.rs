@@ -235,7 +235,7 @@ impl EchoGate {
         if self.echo_is_strong() {
             self.min_ms.max(CONSERVATIVE_MIN_MS)
         } else {
-            self.min_ms.max(300)
+            self.min_ms
         }
     }
 
@@ -278,6 +278,10 @@ impl EchoGate {
 
     /// 每 20ms 喂一次输入电平；返回 true 表示“检测到打断”。
     pub fn feed(&mut self, rms_db: f32, now: u64) -> bool {
+        self.feed_with_aec(rms_db, now, false)
+    }
+
+    pub fn feed_with_aec(&mut self, rms_db: f32, now: u64, aec: bool) -> bool {
         if !self.speaking {
             return false;
         }
@@ -298,20 +302,26 @@ impl EchoGate {
             return false;
         }
 
-        let threshold_before = self.threshold_db();
+        // 回声较弱且采集已走 AEC 时允许正常说话，保留强回声保护。
+        let clean = aec && !self.echo_is_strong();
+        let threshold_before = if clean {
+            (self.echo_peak_db + (20.0 * self.ratio.log10()).max(5.0)).max(-50.0)
+        } else {
+            self.threshold_db()
+        };
         if !self.candidate {
             let jump_db = rms_db - self.echo_peak_db;
             // 安静环境里突然出现比环境高 25dB 的声音：这是 TTS 刚开始外放，
             // 不是人声（人声要这么响得贴着麦克风喊）。直接判为强回声，
             // 让上层降级成唤醒词打断，避免“轻起播后第一声重音”自激。
-            if rms_db - self.noise_db >= 25.0 && self.echo_peak_db - self.noise_db < 12.0 {
+            if !aec && rms_db - self.noise_db >= 25.0 && self.echo_peak_db - self.noise_db < 12.0 {
                 self.strong_echo = true;
                 self.echo_peak_db = rms_db;
                 self.quiet_ms = 0;
                 self.paused = false;
                 return false;
             }
-            if jump_db >= VOICE_JUMP_DB && rms_db > threshold_before {
+            if (clean || jump_db >= VOICE_JUMP_DB) && rms_db > threshold_before {
                 // 突然高出回声包络 6dB 以上：人声候选。候选期间不抬包络，
                 // 否则真人说话会把自己的门限顶上去，永远打不断。
                 self.candidate = true;
@@ -330,7 +340,7 @@ impl EchoGate {
         }
 
         // 包络跟随之后重新算门限：小幅回声跳变抬高包络后，不应该再用旧门限判成候选
-        let threshold = self.threshold_db();
+        let threshold = if clean { threshold_before } else { self.threshold_db() };
         if rms_db > threshold {
             if !self.candidate {
                 // 走到这里说明候选已在上面建立；这里只兜底（例如包络/门限变化）
@@ -350,7 +360,7 @@ impl EchoGate {
         } else if self.candidate {
             // 回落到门限下：可能是回声脉冲。快速退候选，并把候选峰值并进包络，
             // 避免同一段回声在下一秒反复触发。
-            self.above_ms = self.above_ms.saturating_sub(40);
+            self.above_ms = self.above_ms.saturating_sub(if clean { 10 } else { 40 });
             if self.above_ms == 0 {
                 self.candidate = false;
                 self.echo_peak_db = self.echo_peak_db.max(self.candidate_peak_db - 2.0);

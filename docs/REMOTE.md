@@ -23,7 +23,7 @@
 1. **遥控**
    - 顶部设备大卡：自动显示绑定的音箱型号、局域网地址、语音状态（待机/正在聆听/思考中/正在播报/追问聆听中）与正在播放的音乐。
    - 快捷控制：常驻语音服务开关、麦克风静音开关（对应 `/api/service`、`/api/mic`）、大音量滑块（对应 `/api/volume`，滑动停止自动下发）、上一首 / 播放暂停 / 下一首 / 停止（对应 `/api/music/control`）。
-   - 功能入口直达「对话」「音乐」与「Cookie 与 Token 凭据工具」。
+   - 首页可直接「导入豆包 Cookie」。对话和音乐使用底栏入口。
    - 未绑定音箱时自动扫描局域网并自动绑定第一台；右上角「换台」可随时切换其它音箱。
 
 2. **对话（文字 + 语音）**
@@ -45,13 +45,13 @@
    - **绑定音箱**：查看当前绑定、重新扫描局域网音箱、手动输入 `IP[:端口]` 绑定。
    - **音箱原生设置（局域网实时同步音箱配置）**：直接读写音箱 `GET /api/config` 与 `POST /api/config`（局部补丁深合并、`Prefs.patch` 实时下发 Rust 核心），全部使用原生 `ui/kit` 控件并自动跟随遥控器深浅色：
      - `AI 对话服务`（`RemoteAiSettingsActivity`）：服务商切换（与音箱设置同款预设 endpoint/model）、API Key/Token、模型、思考深度、长期记忆、联网搜索、向音箱测试对话、一键把助手抓到的 Cookie/Token 推到此音箱或手动粘贴、退出豆包；
-     - `语音与唤醒`（`RemoteVoiceSettingsActivity`）：唤醒开关、唤醒灵敏度滑块、连续对话、追问时长、打断方式（keyword/any/auto/off）、播报来源（豆包/自定义/系统）、在线拉取豆包声音列表选择、语速滑块、试听播报；
+     - `语音与唤醒`（`RemoteVoiceSettingsActivity`）：唤醒开关、保守 / 标准 / 灵敏三档唤醒、连续对话、追问时长、打断方式（关闭 / 唤醒词 / 实时说话）、播报来源（豆包/自定义/系统）、在线拉取豆包声音列表选择、语速滑块、试听播报；
      - `音乐与技能`（`RemoteMusicSettingsActivity`）与 WebUI「音乐与技能」对齐：可开关绘本直连、填写/修改绘本服务地址（`book.baseUrl`）、访问 Token 与超时，测试连接、刷新书库点选播放、随机/搜索播放绘本；支持粘贴 `.js`/`.json` 内容或从手机文件导入洛雪音源、手动添加 API/直链音源，并对已导入音源执行设为首选、上移/下移、测试、启停与删除；也可切换默认音源、默认平台、优先音质以及本地技能与歌名播报；
      - `显示、天气与后台密码`（`RemoteDisplaySettingsActivity`）：字幕/24小时制/常亮开关、屏幕亮度滑块、音箱屏幕主题（light/dark）、天气城市修改与刷新天气、修改或清除音箱后台访问密码（改完遥控器自动切新密码继续连接）。
-   - **凭据与网页工具**：
-     - `Cookie 与 Token 工具`（`CredentialsActivity`）：原 Cookie 抓取小工具完整收纳在此——系统 WebView 抓豆包 Cookie / DeepSeek Token（每次打开清空旧会话防串号）、一键复制到剪贴板、剪贴板粘贴、手动编辑、局域网多选音箱推送（支持自动推送与 PIN 头）；抓到的凭据同时存入 `RemoteSession` 供「AI 对话服务」一键推给绑定音箱。
+   - **账号登录与高级管理**：
+     - `导入豆包 Cookie`（`CredentialsActivity`）：原 Cookie 抓取小工具完整收纳在此——系统 WebView 抓豆包 Cookie / DeepSeek Token（每次打开清空旧会话防串号）、一键复制到剪贴板、剪贴板粘贴、手动编辑、局域网多选音箱推送（默认开启自动推送，点击“WebView 登录抓取”并登录后自动发送到当前选中的音箱，扫描新增设备需手动勾选）；抓到的凭据同时存入 `RemoteSession` 供「AI 对话服务」一键推给绑定音箱。
      - `全屏网页后台`（`RemoteWebActivity`）：`Toolbar` + 100% 剩余全屏 WebView 加载 `http://音箱IP:端口/`，每次加载完自动注入 `localStorage.tangbao_web_theme` 与 `data-theme`，使网页深浅色与遥控器一致；实现 `onShowFileChooser` 调起系统文件选择器，网页里的「选择 .js / .json 文件」可直接导入音源；打开前若遥控器已保存后台密码，会先调 `/api/auth/login` 换取 `xz_session` Cookie 写入 `CookieManager`，自动免登进入后台（失败回退网页手动登录）。
-   - **深色模式切换不跳页**：当前标签页索引（`last_tab`）持久化在 SharedPreferences，主题切换 `recreate()` 后恢复同一标签页；聊天与音乐输入草稿通过 `onSaveInstanceState` 保留。
+   - **深浅切换**：首次启动默认浅色，各标签页共用顶栏左上角的月亮或太阳按钮，切换后记住选择。当前标签页索引（`last_tab`）持久化在 SharedPreferences，主题切换 `recreate()` 后恢复同一标签页；聊天与音乐输入草稿通过 `onSaveInstanceState` 保留。
 
 ## 音箱侧新增接口与核心命令
 
