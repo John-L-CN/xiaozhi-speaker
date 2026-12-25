@@ -59,6 +59,13 @@ public class MusicPlayerModeTest {
     }
 
     @Test
+    public void bookFailureNeverFallsBackToMusicSearch() {
+        assertEquals(false, MusicPlayer.allowsMusicSearchFallback(MusicPlayer.KIND_BOOK));
+        assertEquals(true, MusicPlayer.allowsMusicSearchFallback(MusicPlayer.KIND_SINGLE));
+        assertEquals(true, MusicPlayer.allowsMusicSearchFallback(MusicPlayer.KIND_PLAYLIST));
+    }
+
+    @Test
     public void shufflePlaysAllTracksWithoutRepeatingUntilCycleCompletes() {
         List<Integer> bag = new ArrayList<Integer>();
         List<Integer> history = new ArrayList<Integer>();

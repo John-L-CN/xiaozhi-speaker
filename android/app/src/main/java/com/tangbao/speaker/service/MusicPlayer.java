@@ -283,6 +283,11 @@ public final class MusicPlayer {
         return KIND_SINGLE;
     }
 
+    /** 绘本播失败只报绘本错误，绝不拿绘本名去音乐源搜歌兜底。 */
+    static boolean allowsMusicSearchFallback(int kind) {
+        return kind != KIND_BOOK;
+    }
+
     /**
      * 自动播完当前曲目后的动作：
      * - 绘本：按章节顺序播完整个专辑后停止，绝不循环；
@@ -1253,7 +1258,7 @@ public final class MusicPlayer {
             resolveCurrent();
             return;
         }
-        if (queue.size() == 1 && !singleFallbackTried && trackName != null && trackName.trim().length() > 0) {
+        if (allowsMusicSearchFallback(queueKind) && queue.size() == 1 && !singleFallbackTried && trackName != null && trackName.trim().length() > 0) {
             if (msg != null && (msg.contains("授权") || msg.contains("需更新")
                     || msg.contains("APP_UPGRADE_REQUIRED") || msg.contains("HTTP 401"))) {
                 fail(msg);
