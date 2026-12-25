@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "tangbao_core"
-version = "1.8.0"
+version = "1.12.27"
 dependencies = [
  "base64",
  "jni",

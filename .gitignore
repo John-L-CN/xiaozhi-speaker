@@ -6,6 +6,7 @@ android/cookie-helper/.gradle/
 android/remote/build/
 android/remote/.gradle/
 /dist/
+/Tangbao-20261225/
 android/.gradle/
 android/local.properties
 rust/core/target/

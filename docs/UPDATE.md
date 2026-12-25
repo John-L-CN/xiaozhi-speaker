@@ -49,7 +49,7 @@
 
 镜像只做 HTTPS 转发，不保存私有凭据。Release 元数据与 APK 都可能经过第三方镜像，因此最终信任锚是 Android 签名校验：APK 的签名证书必须与当前安装包一致，且包名相同、versionCode 更高。
 
-自取消内置 GeckoView / Lite-Full 分版的版本起，Release 只发布统一后缀的精简包（`糖包-vX.Y.Z-<abi>.apk` 与 `糖包-vX.Y.Z-universal.apk`），不再发布 `-full` 包。已安装旧版 Full 的设备也可通过 OTA 直接升级到统一精简包（包名与签名不变，`UpdatePolicy` 自动忽略 `-full` 资产）。遥控器单独按 `tangbao-remote-vX.Y.Z.apk` 命名发布，不参与音箱 OTA。
+自取消内置 GeckoView / Lite-Full 分版的版本起，Release 只发布统一后缀的精简包（`tangbao-speaker-vX.Y.Z-<abi>.apk` 与 `tangbao-speaker-vX.Y.Z-universal.apk`），不再发布 `-full` 包。已安装旧版 Full 的设备也可通过 OTA 直接升级到统一精简包（包名与签名不变，`UpdatePolicy` 自动忽略 `-full` 资产）。遥控器单独按 `tangbao-remote-vX.Y.Z.apk` 命名发布，不参与音箱 OTA。
 
 ## 测试
 
