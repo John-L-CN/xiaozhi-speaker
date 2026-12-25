@@ -89,4 +89,12 @@ public class LlmConfigTest {
         assertTrue(LlmConfig.isConfigured(
                 llm("custom", "http://192.168.1.50:8000/v1", ""), tmp.getRoot()));
     }
+
+    @Test
+    public void photoInputNoticeReflectsBothReverseVisionChannels() {
+        assertTrue(LlmConfig.PHOTO_INPUT_NOTICE.contains("逆向豆包"));
+        assertTrue(LlmConfig.PHOTO_INPUT_NOTICE.contains("DeepSeek"));
+        assertTrue(LlmConfig.PHOTO_INPUT_NOTICE.contains("自定义视觉模型"));
+        assertFalse(LlmConfig.PHOTO_INPUT_NOTICE.contains("不支持照片输入"));
+    }
 }

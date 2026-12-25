@@ -39,12 +39,12 @@
     logs: "运行日志"
   };
 
-  function toast(msg) {
+  function toast(msg, durationMs) {
     const el = $("#toast");
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+    state.toastTimer = setTimeout(() => el.classList.add("hidden"), durationMs || 2600);
   }
 
   function esc(s) {
@@ -858,7 +858,11 @@
       if (el.type === "checkbox") {
         el.addEventListener("change", () => {
           // 保存失败（例如未授予相机权限）时把开关拨回配置里的真实值
-          patchConfig(buildPatch(path, el.checked)).catch((e) => {
+          patchConfig(buildPatch(path, el.checked)).then(() => {
+            if (path === "camera.allowPhoto" && el.checked) {
+              toast("支持逆向豆包、逆向 DeepSeek 直接识图，也可在高级设置配置自定义视觉模型", 4500);
+            }
+          }).catch((e) => {
             toast(e.message);
             syncConfigToDom();
           });

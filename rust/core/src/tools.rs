@@ -548,6 +548,35 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhotoVisionRoute {
+    DeepseekWeb,
+    DoubaoWeb,
+    OpenAiCompatible,
+}
+
+impl PhotoVisionRoute {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DeepseekWeb => "deepseek_web",
+            Self::DoubaoWeb => "doubao_web",
+            Self::OpenAiCompatible => "openai_compatible",
+        }
+    }
+}
+
+/// 显式配置了独立视觉地址时优先走自定义 OpenAI 兼容视觉；否则逆向通道走各自网页原生识图。
+fn photo_vision_route(provider: &str, vision_endpoint: &str) -> PhotoVisionRoute {
+    if !vision_endpoint.trim().is_empty() {
+        return PhotoVisionRoute::OpenAiCompatible;
+    }
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "deepseek_web" => PhotoVisionRoute::DeepseekWeb,
+        "doubao_web" => PhotoVisionRoute::DoubaoWeb,
+        _ => PhotoVisionRoute::OpenAiCompatible,
+    }
+}
+
 fn mount_enabled(mount: Mount, book_ready: bool, allow_photo: bool, llm: &LlmCfg) -> bool {
     match mount {
         Mount::Always => true,
@@ -1151,29 +1180,15 @@ pub fn execute_tool(
             };
             let question = pick_str(args, &["question", "query", "prompt"]);
             let camera = pick_i32(args, &["camera", "camera_index", "cameraId"], 0);
-            let v_ep = if cfg.llm.vision_endpoint.trim().is_empty() {
-                cfg.llm.endpoint.clone()
-            } else {
-                cfg.llm.vision_endpoint.clone()
-            };
-            let v_key = if cfg.llm.vision_api_key.trim().is_empty() {
-                cfg.llm.api_key.clone()
-            } else {
-                cfg.llm.vision_api_key.clone()
-            };
-            let v_model = if cfg.llm.vision_model.trim().is_empty() {
-                cfg.llm.model.clone()
-            } else {
-                cfg.llm.vision_model.clone()
-            };
-            if v_ep.trim().is_empty() {
-                let msg = "未配置多模态视觉模型地址，请在直连设置中填写 LLM 或视觉模型地址";
-                shared.push_event(Event::error("camera", msg));
-                return ToolExecResult::err(json!({ "ok": false, "error": msg }));
-            }
+            let route = photo_vision_route(&cfg.llm.provider, &cfg.llm.vision_endpoint);
             log_info(
                 shared,
-                &format!("直连模式调用拍照工具：camera={} question={}", camera, short_text(&question)),
+                &format!(
+                    "直连模式调用拍照工具：camera={} question={} vision={}",
+                    camera,
+                    short_text(&question),
+                    route.label()
+                ),
             );
             let jpeg = match camera::capture_jpeg(camera, capture) {
                 Ok(b) => b,
@@ -1182,22 +1197,60 @@ pub fn execute_tool(
                     return ToolExecResult::err(json!({ "ok": false, "error": e }));
                 }
             };
-            let v_cfg = LlmConfig {
-                provider: "custom".to_string(),
-                files_dir: std::path::PathBuf::new(),
-                endpoint: v_ep,
-                api_key: v_key,
-                model: v_model,
-                system_prompt: String::new(),
-                max_tokens: cfg.llm.max_tokens.max(300),
-                temperature: 0.3,
-                reasoning_effort: "default".to_string(),
-                enable_native_search: false,
-                timeout_ms: 45_000,
+            let vision_res = match route {
+                PhotoVisionRoute::DeepseekWeb => crate::net::deepseek_web::describe_image(
+                    &cfg.llm.api_key,
+                    &question,
+                    &jpeg,
+                    90_000,
+                ),
+                PhotoVisionRoute::DoubaoWeb => crate::net::doubao_llm::describe_image(
+                    &shared.files_dir(),
+                    &cfg.llm.model,
+                    &question,
+                    &jpeg,
+                    90_000,
+                ),
+                PhotoVisionRoute::OpenAiCompatible => {
+                    let v_ep = if cfg.llm.vision_endpoint.trim().is_empty() {
+                        cfg.llm.endpoint.clone()
+                    } else {
+                        cfg.llm.vision_endpoint.clone()
+                    };
+                    if v_ep.trim().is_empty() {
+                        let msg = "未配置多模态视觉模型地址，请在直连设置中填写自定义视觉模型，或切换到逆向 DeepSeek / 逆向豆包";
+                        shared.push_event(Event::error("camera", msg));
+                        return ToolExecResult::err(json!({ "ok": false, "error": msg }));
+                    }
+                    let v_key = if cfg.llm.vision_api_key.trim().is_empty() {
+                        cfg.llm.api_key.clone()
+                    } else {
+                        cfg.llm.vision_api_key.clone()
+                    };
+                    let v_model = if cfg.llm.vision_model.trim().is_empty() {
+                        cfg.llm.model.clone()
+                    } else {
+                        cfg.llm.vision_model.clone()
+                    };
+                    let v_cfg = LlmConfig {
+                        provider: "custom".to_string(),
+                        files_dir: std::path::PathBuf::new(),
+                        endpoint: v_ep,
+                        api_key: v_key,
+                        model: v_model,
+                        system_prompt: String::new(),
+                        max_tokens: cfg.llm.max_tokens.max(300),
+                        temperature: 0.3,
+                        reasoning_effort: "default".to_string(),
+                        enable_native_search: false,
+                        timeout_ms: 45_000,
+                    };
+                    llm::describe_image(&v_cfg, &jpeg, &question)
+                }
             };
-            match llm::describe_image(&v_cfg, &jpeg, &question) {
+            match vision_res {
                 Ok(description) => ToolExecResult::ok(
-                    json!({ "ok": true, "description": description }),
+                    json!({ "ok": true, "description": description, "visionSource": route.label() }),
                     false,
                 ),
                 Err(e) => {
@@ -1611,7 +1664,7 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.camera.allow_photo = true;
-        cfg.llm.endpoint = format!("http://{}/v1", addr);
+        cfg.llm.vision_endpoint = format!("http://{}/v1", addr);
         cfg.llm.model = "gpt-4o-mini".into();
         let (shared, audio) = test_ctx(cfg);
 
@@ -1625,5 +1678,30 @@ mod tests {
         let _ = srv.join();
         assert!(!res.is_error, "unexpected error: {:?}", res.content);
         assert_eq!(res.content["description"], "画面里有一台智能音箱");
+        assert_eq!(res.content["visionSource"], "openai_compatible");
+    }
+
+    #[test]
+    fn camera_vision_route_prefers_custom_then_reverse_native() {
+        assert_eq!(
+            photo_vision_route("deepseek_web", ""),
+            PhotoVisionRoute::DeepseekWeb
+        );
+        assert_eq!(
+            photo_vision_route(" DouBao_Web ", "  "),
+            PhotoVisionRoute::DoubaoWeb
+        );
+        assert_eq!(
+            photo_vision_route("deepseek_web", "https://vision.example.com/v1"),
+            PhotoVisionRoute::OpenAiCompatible
+        );
+        assert_eq!(
+            photo_vision_route("doubao_web", "https://vision.example.com/v1"),
+            PhotoVisionRoute::OpenAiCompatible
+        );
+        assert_eq!(
+            photo_vision_route("custom", ""),
+            PhotoVisionRoute::OpenAiCompatible
+        );
     }
 }

@@ -66,7 +66,7 @@
 
 | 字段 | 取值 | 说明 |
 |---|---|---|
-| `allowPhoto` | `false`（默认）/ `true` | 允许直连多模态模型在对话中调用 `camera_describe` 拍照；需同时授予系统相机权限，关闭时工具不会挂载。 |
+| `allowPhoto` | `false`（默认）/ `true` | 允许直连多模态模型在对话中调用 `camera_describe` 拍照；需同时授予系统相机权限，关闭时工具不会挂载。App / Web 后台开启开关时会提示可用的识图通路（逆向豆包、逆向 DeepSeek 直接识图，或自定义视觉模型）。 |
 
 旧配置若仍带 `xiaozhi.allowPhoto`，启动迁移时会一次性搬到 `camera.allowPhoto` 并删除旧 `xiaozhi` 节点。
 
@@ -91,7 +91,7 @@
 | `llm.apiKey` | `""` | 官方 API Key；`provider=deepseek_web` 时保存 DeepSeek 网页 Token（App「粘贴 DeepSeek Token」手动填入，或由「糖包遥控器」推送；支持粘贴 `localStorage.userToken` / 整段 JSON / `Bearer ...`，Rust 端自动规范化；`doubao_web` 不使用，走豆包共享 Cookie） |
 | `llm.model` | `"doubao-fast"` | 默认 LLM 的模型标识；`doubao_web` 可选 `doubao-fast` / `doubao-turbo` / `doubao-pro` / `doubao-lite` / `doubao-auto` / `doubao-think`；`deepseek_web` 为 `deepseek-web` |
 | `llm.reasoningEffort` | `"none"` | 思考等级（OpenAI 兼容 `reasoning_effort`）：`"none"`（默认关闭思考，语音最快）/ `"default"`（不传，按模型默认）/ `"minimal"` / `"low"` / `"medium"` / `"high"` |
-| `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置；官方 API 模式留空时复用主 `llm`，逆向网页通道需单独填写 OpenAI 兼容视觉接口；由「允许 AI 拍照」开关控制 |
+| `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置（OpenAI 兼容视觉接口）。拍照识图优先规则：显式填写 `visionEndpoint` 时优先走自定义视觉接口；留空时 `doubao_web` 走豆包网页原生图片上传识图（两步上传 + `10052` 图片块）、`deepseek_web` 走 DeepSeek 网页 Vision 原生识图（上传 PoW + `upload_file` + `fetch_files` + `model_type="vision"`，返回工具结果 `visionSource` 标明实际通路）；其它官方 API 通道留空复用主 `llm` 的 `endpoint`/`apiKey`/`model` |
 | `llm.memoryEnabled` | `true` | 直连模式长期记忆总开关；持久化保存在 `{files_dir}/direct_memory.json`（最多 60 条，单条 ≤ 200 字） |
 | `llm.webSearchEnabled` | `true` | 直连模式联网搜索总开关 |
 | `llm.webSearchMode` | `"auto"` | `"auto"`（逆向豆包 `doubao_web`、逆向 DeepSeek `deepseek_web` 与通义千问走自带联网、不挂载本地 `web_search` 工具，其余接口自动挂载 `web_search`）/ `"native"` / `"tool"` |

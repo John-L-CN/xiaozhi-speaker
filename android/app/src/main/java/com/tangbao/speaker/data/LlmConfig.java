@@ -26,6 +26,10 @@ public final class LlmConfig {
     public static final String PROVIDER_DOUBAO_WEB = "doubao_web";
     public static final String PROVIDER_DEEPSEEK_WEB = "deepseek_web";
 
+    /** 开启 AI 拍照时展示的识图通路说明（逆向豆包 / DeepSeek 原生识图均已实测支持）。 */
+    public static final String PHOTO_INPUT_NOTICE =
+            "支持逆向豆包、逆向 DeepSeek 直接识图，也可在高级设置配置自定义视觉模型";
+
     /** 豆包共享登录凭据文件名，见 rust/core/src/net/doubao_tts.rs。 */
     static final String CRED_FILE = "doubao_credentials.json";
     /** 旧版只给 TTS 用的凭据文件名（读取时兼容）。 */
