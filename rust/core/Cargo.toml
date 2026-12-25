@@ -1,6 +1,6 @@
 [package]
 name = "tangbao_core"
-version = "1.12.27"
+version = "1.12.28"
 edition = "2021"
 description = "糖包音箱 Rust 核心：唤醒词 / VAD / 打断仲裁 / 语音服务编排"
 license = "MIT"
