@@ -1475,17 +1475,26 @@ pub fn execute_tool(
                 timeout_ms: 12_000,
             };
             log_info(shared, &format!("直连模式联网搜索：{}", short_text(&query)));
-            match search::web_search(&scfg, &query, count) {
-                Ok(hits) => ToolExecResult::ok(
-                    json!({
-                        "ok": true,
-                        "query": query,
-                        "count": hits.len(),
-                        "results": hits
-                    }),
-                    false,
-                ),
-                Err(e) => ToolExecResult::err(json!({ "ok": false, "error": e })),
+            let search_started = std::time::Instant::now();
+            let res = search::web_search(&scfg, &query, count);
+            let elapsed_ms = search_started.elapsed().as_millis();
+            match res {
+                Ok(hits) => {
+                    log_info(shared, &format!("联网搜索完成：{} 条，用时 {}ms", hits.len(), elapsed_ms));
+                    ToolExecResult::ok(
+                        json!({
+                            "ok": true,
+                            "query": query,
+                            "count": hits.len(),
+                            "results": hits
+                        }),
+                        false,
+                    )
+                }
+                Err(e) => {
+                    log_info(shared, &format!("联网搜索失败（{}ms）：{}", elapsed_ms, short_text(&e)));
+                    ToolExecResult::err(json!({ "ok": false, "error": e }))
+                }
             }
         }
         other => ToolExecResult::err(json!({ "ok": false, "error": format!("unknown tool: {}", other) })),
