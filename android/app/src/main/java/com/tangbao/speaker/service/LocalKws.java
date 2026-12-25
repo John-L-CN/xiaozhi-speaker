@@ -97,6 +97,7 @@ public final class LocalKws {
     private volatile float loadedBoost = -1f;
     private volatile float loadedSensitivity = -1f;
     private volatile String loadedLevel = "";
+    private final WakeEvidence evidence = new WakeEvidence();
     private volatile long lastHitAtMs;
     private volatile int reported = -1;
 
@@ -326,9 +327,11 @@ public final class LocalKws {
                 }
                 if (resetPending) {
                     resetPending = false;
+                    evidence.clear();
                     k.reset(s);
                 }
-                s.acceptWaveform(buf, 16000);
+                evidence.push(pcm, len);
+                s.acceptWaveform(buf.length == len ? buf : Arrays.copyOf(buf, len), 16000);
                 boolean rdy = k.isReady(s);
                 while (rdy) {
                     decodes++;
@@ -338,6 +341,12 @@ public final class LocalKws {
                     if (hit.length() > 0) {
                         Logs.i(TAG, "raw hit=" + hit);
                         k.reset(s);
+                        boolean accepted = evidence.supportsHit(WakeWords.LEVEL_SENSITIVE.equals(inputLevel()));
+                        evidence.clear();
+                        if (!accepted) {
+                            Logs.i(TAG, "忽略缺少连续能量变化的唤醒候选");
+                            return null;
+                        }
                         long now = android.os.SystemClock.elapsedRealtime();
                         if (now - lastHitAtMs >= HIT_COOLDOWN_MS) {
                             lastHitAtMs = now;
@@ -375,13 +384,12 @@ public final class LocalKws {
         ensureWorker();
         short[] copy = Arrays.copyOf(pcm, len);
         if (!decodeQueue.offer(copy)) {
-            // 队列已满：丢掉最旧一帧并标记在下一帧解码前重置引擎。
+            // 队列已满：清除积压音频并标记在下一帧解码前重置引擎。
             // 旧实现只丢帧不重置，sherpa 会把断档前后硬拼成一段“新语音”，
             // 播放/思考时 CPU 一忙就再也拼不出完整唤醒词（远场/打断识别率骤降）。
-            decodeQueue.poll();
+            resetStream();
             decodeQueue.offer(copy);
-            resetPending = true;
-            droppedFrames = droppedFrames + 1;
+            droppedFrames += QUEUE_FRAMES;
             long now = SystemClock.elapsedRealtime();
             if (now - lastOverflowLogMs > 5000L) {
                 lastOverflowLogMs = now;
@@ -412,7 +420,7 @@ public final class LocalKws {
                                 continue;
                             }
                             String hit = feed(pcm, pcm.length);
-                            if (hit != null) {
+                            if (hit != null && !resetPending && ready && !paused) {
                                 dispatchHit(hit);
                             }
                         } catch (InterruptedException e) {
@@ -444,6 +452,7 @@ public final class LocalKws {
 
     /** 采集链路切换或重开时标记重置流，避免把前后不同增益/有缺口的音频拼在一起。 */
     public void resetStream() {
+        decodeQueue.clear();
         resetPending = true;
     }
 
@@ -573,6 +582,7 @@ public final class LocalKws {
                 oldS = stream;
                 oldK = spotter;
                 stream = builtS;
+                evidence.clear();
                 spotter = builtK;
                 loadedWordsInput = wordsInput;
                 loadedThreshold = thr;

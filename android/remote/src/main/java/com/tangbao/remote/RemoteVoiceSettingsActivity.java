@@ -1,7 +1,6 @@
 package com.tangbao.remote;
 
 import android.os.Bundle;
-import android.text.InputType;
 
 import com.tangbao.remote.ui.kit.AppDialog;
 import com.tangbao.remote.ui.kit.IconDraw;
@@ -25,14 +24,13 @@ import java.util.Locale;
 /** 远程音箱「语音与唤醒」原生设置页。 */
 public class RemoteVoiceSettingsActivity extends RemoteBaseActivity {
 
-    private static final String[] BARGE_IDS = {"keyword", "any", "auto", "off"};
-    private static final String[] BARGE_LABELS = {"仅唤醒词打断（默认）", "任意声音打断", "智能自动打断", "关闭打断"};
+    private static final String[] BARGE_IDS = {"off", "keyword", "auto"};
+    private static final String[] BARGE_LABELS = {"关闭", "唤醒词（默认）", "实时说话（强回声时自动回退）"};
     private static final String[] ENGINE_IDS = {"doubao", "cloud", "system"};
     private static final String[] ENGINE_LABELS = {"豆包语音", "自定义接口", "系统自带"};
 
     private SettingsSection wakeSec;
     private SettingsSection ttsSec;
-    private float pendingSens = -1f;
     private float pendingSpeed = -1f;
 
     @Override
@@ -71,7 +69,7 @@ public class RemoteVoiceSettingsActivity extends RemoteBaseActivity {
                 });
             }
         });
-        p.note("灵敏度与语速滑动停止约 0.35 秒后自动写入音箱；开关直接对应音箱实时配置。");
+        p.note("容易误唤醒时选「保守」，远处叫不醒时选「灵敏」。播报时可连着说唤醒词和新指令。");
         loadConfig(null);
     }
 
@@ -91,15 +89,20 @@ public class RemoteVoiceSettingsActivity extends RemoteBaseActivity {
                         } catch (Throwable ignored) {}
                     }
                 });
-        wakeSec.sliderRow(IconDraw.WAVE, "唤醒灵敏度 " + String.format(Locale.US, "%.2f", wake.optDouble("sensitivity", 0.62)),
-                (float) wake.optDouble("sensitivity", 0.62), new IOSSlider.OnValueChange() {
-                    @Override
-                    public void onChanged(float value, boolean fromUser) {
-                        if (!fromUser || binding) return;
-                        pendingSens = value;
-                        scheduleSensPatch();
-                    }
-                });
+        String[] levels = {"conservative", "standard", "sensitive"};
+        String[] labels = {"保守", "标准", "灵敏"};
+        double sensitivity = wake.optDouble("sensitivity", 0.62);
+        int known = java.util.Arrays.asList(levels).indexOf(wake.optString("level", ""));
+        int selected = known >= 0 ? known : sensitivity >= 0.735 ? 2 : sensitivity <= 0.46 ? 0 : 1;
+        SettingsRow sensitivityRow = wakeSec.row(IconDraw.WAVE, "唤醒灵敏度",
+                known >= 0 ? labels[selected] : "自定义（接近" + labels[selected] + "）", true);
+        Ui.clickable(sensitivityRow, () -> AppDialog.pick(this, "唤醒灵敏度", labels, selected, index -> {
+            try {
+                patchConfig("wake", new JSONObject().put("level", levels[index]), "唤醒灵敏度已更新");
+            } catch (org.json.JSONException e) {
+                handleError(e, null);
+            }
+        }));
         wakeSec.switchRow(IconDraw.CLOCK, "连续对话追问", "播报结束后继续听下一句", dlg.optBoolean("continuous", true),
                 new IOSSwitch.OnCheckedChange() {
                     @Override
@@ -111,34 +114,26 @@ public class RemoteVoiceSettingsActivity extends RemoteBaseActivity {
                 });
         SettingsRow followMsRow = wakeSec.row(IconDraw.INFO, "追问等待时长",
                 (dlg.optInt("followupMs", 6000) / 1000) + " 秒 · 点击修改", true);
-        Ui.clickable(followMsRow, new Runnable() {
-            @Override
-            public void run() {
-                final int cur = sectionOf(cfg, "dialog").optInt("followupMs", 6000);
-                AppDialog.input(RemoteVoiceSettingsActivity.this, "追问等待毫秒", "建议 3000–12000 毫秒",
-                        "6000", String.valueOf(cur), InputType.TYPE_CLASS_NUMBER, 0, false, "保存",
-                        new AppDialog.OnSubmit() {
-                            @Override
-                            public boolean onSubmit(String text) {
-                                try {
-                                    int ms = Math.max(1000, Math.min(12000, Integer.parseInt(text.trim())));
-                                    patchConfig("dialog", new JSONObject().put("followupMs", ms), "已保存");
-                                    return true;
-                                } catch (Exception e) {
-                                    return false;
-                                }
-                            }
-                        });
-            }
-        });
-        final String curBarge = dlg.optString("bargeIn", "keyword");
+        int wait = dlg.optInt("followupMs", 6000);
+        Ui.clickable(followMsRow, () -> AppDialog.pick(this, "追问等待时长",
+                new String[]{"短 · 4 秒", "标准 · 6 秒", "长 · 10 秒"},
+                wait <= 5000 ? 0 : wait >= 8000 ? 2 : 1, index -> {
+                    try {
+                        patchConfig("dialog", new JSONObject().put("followupMs",
+                                new int[]{4000, 6000, 10000}[index]), "已保存");
+                    } catch (org.json.JSONException e) {
+                        handleError(e, null);
+                    }
+                }));
+        String mode = dlg.optString("bargeIn", "keyword");
+        final String curBarge = "any".equals(mode) ? "auto" : mode;
         String bLabel = "仅唤醒词打断";
         for (int i = 0; i < BARGE_IDS.length; i++) if (BARGE_IDS[i].equals(curBarge)) bLabel = BARGE_LABELS[i];
         SettingsRow bRow = wakeSec.row(IconDraw.INTERRUPT, "打断方式", bLabel, true);
         Ui.clickable(bRow, new Runnable() {
             @Override
             public void run() {
-                String cur = sectionOf(cfg, "dialog").optString("bargeIn", "keyword");
+                String cur = curBarge;
                 int sel = 0;
                 for (int i = 0; i < BARGE_IDS.length; i++) if (BARGE_IDS[i].equals(cur)) sel = i;
                 AppDialog.pick(RemoteVoiceSettingsActivity.this, "打断方式", BARGE_LABELS, sel, new AppDialog.OnPick() {
@@ -185,21 +180,6 @@ public class RemoteVoiceSettingsActivity extends RemoteBaseActivity {
                     }
                 });
     }
-
-    private void scheduleSensPatch() {
-        ui.removeCallbacks(sensTask);
-        ui.postDelayed(sensTask, 350);
-    }
-
-    private final Runnable sensTask = new Runnable() {
-        @Override
-        public void run() {
-            if (pendingSens < 0) return;
-            try {
-                patchConfig("wake", new JSONObject().put("sensitivity", Math.round(pendingSens * 1000) / 1000.0), null);
-            } catch (Throwable ignored) {}
-        }
-    };
 
     private void scheduleSpeedPatch() {
         ui.removeCallbacks(speedTask);

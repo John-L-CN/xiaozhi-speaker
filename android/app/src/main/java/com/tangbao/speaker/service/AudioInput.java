@@ -58,6 +58,7 @@ public final class AudioInput {
     /** 本地正在播放媒体：同样走通话采集链路，让 HAL AEC 拿到外放参考信号。 */
     private volatile boolean mediaActive;
     private volatile boolean speaking;
+    private volatile boolean acceptingCommands;
     private volatile boolean aecPathAvailable;
     private long mediaHoldUntilMs;
     private long lastMediaPollMs;
@@ -247,9 +248,20 @@ public final class AudioInput {
         muteUntilMs = android.os.SystemClock.elapsedRealtime() + Math.max(0L, ms);
     }
 
+    /** 正在录指令或播放应答音时，不让本轮的词跨到下一轮触发打断。 */
+    public void setAcceptingCommands(boolean active) {
+        if (acceptingCommands != active) {
+            acceptingCommands = active;
+            LocalKws.get().resetStream();
+        }
+    }
+
     /** 是否喂端侧唤醒词引擎（「语音唤醒」开关）。 */
     public void setKws(boolean on) {
-        kwsOn = on;
+        if (kwsOn != on) {
+            kwsOn = on;
+            LocalKws.get().resetStream();
+        }
     }
 
     /**
@@ -378,7 +390,7 @@ public final class AudioInput {
                         // 单次 JNI：Rust 原地做动态增益并写回同一帧，同时送入 VAD/EchoGate/录音缓冲。
                         bridge.processAndPushPcm(frame, FRAME);
                         // 随后 KWS 吃到的就是 Rust 已处理并回写的同一帧。
-                        if (kwsOn) {
+                        if (kwsOn && !acceptingCommands) {
                             LocalKws.get().feedAndDispatch(frame, FRAME);
                         }
                         updateLevel(FRAME);

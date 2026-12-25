@@ -1078,8 +1078,7 @@ public class SpeakerService extends Service {
                         || "followup".equals(curState)) {
                     a.setVoiceSession(true);
                 }
-                // 端侧 KWS 不再在 listening 时静音：聆听中命中由核心忽略，
-                // 但流保持连续，进入 thinking/speaking 后能立刻用于唤醒词打断。
+                a.setAcceptingCommands("listening".equals(curState) || "waked".equals(curState));
                 a.setSpeaking(speaking || "speaking".equals(curState));
             }
             if ("listening".equals(curState) && !micMuted) {
@@ -1101,11 +1100,7 @@ public class SpeakerService extends Service {
             if (micMuted) {
                 return;
             }
-            // 唤醒词打断：喊唤醒词让正在播报的音箱停下时，先退出通话模式再播报「我在」，
-            // 播完后由 onWakeAckDone 通知核心正式进入聆听。
-            if ("keyword".equals(json.optString("mode", ""))) {
-                playWakeAckAndListen();
-            }
+            // 核心已保留打断语句，不能播放应答音或静音采集。
             broadcastEvent(type, json.toString(), null);
             return;
         }

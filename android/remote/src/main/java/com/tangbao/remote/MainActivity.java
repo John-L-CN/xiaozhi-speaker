@@ -158,6 +158,17 @@ public class MainActivity extends Activity {
         // 不用 fitsSystemWindows，改由 WindowInsets 精确抬升底栏与内容区避开手势导航条
 
         topBar = new Toolbar(this, TAB_TITLES[0]);
+        // 主标签没有上级页面，左侧固定切换主题，右侧留给当前页面的操作。
+        topBar.hideBack();
+        FrameLayout themeButton = new FrameLayout(this);
+        themeButton.setContentDescription(Theme.isDark() ? "切换到浅色模式" : "切换到深色模式");
+        themeButton.setTooltipText(themeButton.getContentDescription());
+        themeButton.setFocusable(true);
+        TabIcon themeIcon = new TabIcon(this, Theme.isDark() ? IconDraw.SUN : IconDraw.MOON);
+        themeButton.addView(themeIcon, new FrameLayout.LayoutParams(Ui.dp(26), Ui.dp(26), Gravity.CENTER));
+        Ui.clickable(themeButton, this::toggleTheme);
+        topBar.addView(themeButton, new FrameLayout.LayoutParams(Ui.dp(48), Ui.dp(48),
+                Gravity.START | Gravity.CENTER_VERTICAL));
         FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(52), Gravity.TOP);
         root.addView(topBar, topLp);
@@ -318,15 +329,8 @@ public class MainActivity extends Activity {
                     doVoiceAction("stop_speak");
                 }
             });
-        } else if (currentTab == 2) {
-            topBar.action("", null);
         } else {
-            topBar.action(Theme.isDark() ? "切浅色" : "切深色", new Runnable() {
-                @Override
-                public void run() {
-                    toggleTheme();
-                }
-            });
+            topBar.action("", null);
         }
         // 切标签立刻刷一次状态，让界面秒变实时
         refreshStatusAsync();
@@ -358,6 +362,13 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- Tab 0：遥控总览
 
+    private void addLoginShortcut(SettingsPage page) {
+        SettingsRow row = page.section("账号登录").row(IconDraw.KEY, "导入豆包 Cookie",
+                "登录抓取后自动发送到选中音箱，也支持 DeepSeek Token", true);
+        row.iconColor(Theme.GREEN);
+        Ui.clickable(row, () -> startActivity(new Intent(this, CredentialsActivity.class)));
+    }
+
     private View buildHomeTab() {
         SettingsPage p = new SettingsPage(this, "");
         p.toolbar().setVisibility(View.GONE);
@@ -386,6 +397,7 @@ public class MainActivity extends Activity {
         marginHolder.setPadding(Ui.dp(16), 0, Ui.dp(16), 0);
         marginHolder.addView(heroWrap);
         p.custom(marginHolder);
+        addLoginShortcut(p);
 
         SettingsSection ctrlSec = p.section("快捷控制");
         serviceSw = addSwitchWithRef(ctrlSec, IconDraw.SPEAKER, "常驻语音服务", "关闭后音箱不再监听唤醒词", false, new IOSSwitch.OnCheckedChange() {
@@ -462,27 +474,6 @@ public class MainActivity extends Activity {
         btnRow.addView(stopB, blp);
         ctrlSec.addFull(btnRow);
 
-        SettingsSection quickSec = p.section("随身遥控功能");
-        SettingsRow chatRow = quickSec.row(IconDraw.MIC, "对话：发文字 / 发语音", "打字或对着手机说话，音箱回答", true);
-        chatRow.iconColor(Theme.ACCENT);
-        Ui.clickable(chatRow, new Runnable() {
-            @Override
-            public void run() { selectTab(1, true); }
-        });
-        SettingsRow musicRow = quickSec.row(IconDraw.MUSIC, "音乐点播与歌单", "搜歌名、搜歌单，一键在音箱播放", true);
-        musicRow.iconColor(Theme.PURPLE);
-        Ui.clickable(musicRow, new Runnable() {
-            @Override
-            public void run() { selectTab(2, true); }
-        });
-        SettingsRow credRow = quickSec.row(IconDraw.KEY, "Cookie / Token 凭据工具", "抓取豆包 Cookie 或 DeepSeek Token 并推给音箱", true);
-        credRow.iconColor(Theme.GREEN);
-        Ui.clickable(credRow, new Runnable() {
-            @Override
-            public void run() {
-                startActivity(new Intent(MainActivity.this, CredentialsActivity.class));
-            }
-        });
         p.note("遥控器直接通过局域网连接音箱，不占用音箱屏幕。文字和语音对话会由音箱端识别、回答并从音箱喇叭播报。");
         return p;
     }
@@ -1351,7 +1342,7 @@ public class MainActivity extends Activity {
         SettingsPage p = new SettingsPage(this, "");
         p.toolbar().setVisibility(View.GONE);
 
-        SettingsSection bindSec = p.section("绑定音箱（遥控、对话、音乐均作用于这台）");
+        SettingsSection bindSec = p.section("我的音箱");
         targetRow = bindSec.row(IconDraw.SPEAKER, "当前遥控音箱", null, true);
         targetRow.iconColor(Theme.ACCENT);
         Ui.clickable(targetRow, new Runnable() {
@@ -1382,7 +1373,9 @@ public class MainActivity extends Activity {
             }
         });
 
-        SettingsSection rsSec = p.section("音箱原生设置（局域网实时同步）");
+        addLoginShortcut(p);
+
+        SettingsSection rsSec = p.section("音箱设置");
         SettingsRow aiRow = rsSec.row(IconDraw.WAVE, "AI 对话服务", "服务商、Token、豆包 Cookie、思考与联网", true);
         aiRow.iconColor(Theme.ACCENT);
         Ui.clickable(aiRow, new Runnable() {
@@ -1405,14 +1398,8 @@ public class MainActivity extends Activity {
             public void run() { openRemoteActivity(RemoteDisplaySettingsActivity.class); }
         });
 
-        SettingsSection toolSec = p.section("凭据与网页工具");
-        SettingsRow credRow = toolSec.row(IconDraw.KEY, "Cookie 与 Token 工具", "抓取豆包 Cookie / DeepSeek Token 并推送", true);
-        credRow.iconColor(Theme.GREEN);
-        Ui.clickable(credRow, new Runnable() {
-            @Override
-            public void run() { startActivity(new Intent(MainActivity.this, CredentialsActivity.class)); }
-        });
-        SettingsRow webRow = toolSec.row(IconDraw.LIST, "全屏网页后台（WebUI）", "网页占满全屏并跟随深浅色主题", true);
+        SettingsSection toolSec = p.section("高级管理");
+        SettingsRow webRow = toolSec.row(IconDraw.LIST, "打开音箱网页后台", "管理音源、脚本与其他高级选项", true);
         webRow.iconColor(Theme.TEXT_DIM);
         Ui.clickable(webRow, new Runnable() {
             @Override
@@ -1426,7 +1413,7 @@ public class MainActivity extends Activity {
                 if (checked != Theme.isDark()) toggleTheme();
             }
         });
-        p.note("「糖包遥控器」直接连接音箱局域网接口；底部正中间的大麦克风在任意页面按住都能说话；Cookie 工具只在你需要更新登录凭据时使用。");
+        p.note("音箱设置会同步到当前设备。遥控器外观只影响这部手机。");
         updateTargetRow();
         return p;
     }
