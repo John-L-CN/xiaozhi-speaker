@@ -94,7 +94,7 @@
 | `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置（OpenAI 兼容视觉接口）。拍照识图优先规则：显式填写 `visionEndpoint` 时优先走自定义视觉接口；留空时 `doubao_web` 走豆包网页原生图片上传识图（两步上传 + `10052` 图片块）、`deepseek_web` 走 DeepSeek 网页 Vision 原生识图（上传 PoW + `upload_file` + `fetch_files` + `model_type="vision"`，返回工具结果 `visionSource` 标明实际通路）；其它官方 API 通道留空复用主 `llm` 的 `endpoint`/`apiKey`/`model` |
 | `llm.memoryEnabled` | `true` | 直连模式长期记忆总开关；持久化保存在 `{files_dir}/direct_memory.json`（最多 60 条，单条 ≤ 200 字） |
 | `llm.webSearchEnabled` | `true` | 直连模式联网搜索总开关 |
-| `llm.webSearchMode` | `"auto"` | `"auto"`（逆向豆包 `doubao_web`、逆向 DeepSeek `deepseek_web` 与通义千问走自带联网、不挂载本地 `web_search` 工具，其余接口自动挂载 `web_search`）/ `"native"` / `"tool"` |
+| `llm.webSearchMode` | `"auto"` | `"auto"`（通义千问走自带联网 `enable_search`，其余接口（含逆向豆包 / 逆向 DeepSeek）自动挂载本地 `web_search` 工具）/ `"native"` / `"tool"` |
 | `llm.searchProvider` | `"builtin"` | `"builtin"`（内置免费搜索，免 Key）/ `"bocha"` / `"tavily"` / `"searxng"` |
 | `llm.searchEndpoint` / `llm.searchApiKey` | `""` | 仅自定义搜索源使用；`searchApiKey` 自动脱敏不外泄 |
 | `tts.engine` | `"doubao"` | `"doubao"`（默认，逆向豆包 TTS）/ `"cloud"`（自定义 OpenAI `/audio/speech`）/ `"system"`（Android 系统 TTS）；云端或豆包异常时自动回退系统 TTS |

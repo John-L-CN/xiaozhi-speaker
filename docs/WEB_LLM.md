@@ -96,8 +96,10 @@ Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码
 
 默认参数：`reasoning_effort` 为 `none` / `default` / `minimal` 时 `thinking_enabled=false`
 （选 low / medium / high 才开启思考，设置页可改）；联网搜索开关默认开启，
-`web_search_mode=auto` 时逆向通路按自带联网处理，`search_enabled=true`，不再挂载本地
-`web_search` 工具（选「仅使用内置搜索工具」时才挂载）。
+`web_search_mode=auto` 时与官方 API 接口一样挂载本地 `web_search` 工具（网页端自带联网
+不稳定：豆包请求体没有联网开关，DeepSeek 仅在模型自行判断时才搜索），只有显式选
+「仅使用模型自带联网」才走 `search_enabled=true` 原生联网，原生联网返回的
+`[citation:N]` 角标会被剥离后再交给播报。
 
 ### 3.3 DeepSeekHashV1（PoW）
 
@@ -137,9 +139,9 @@ Token 存入 `config_json` 的 `llm.apiKey`，Web 读取时由既有逻辑打码
 - 非工具 JSON 或普通文本原样作为回复；
 - 工具调用轮缓冲整段输出（避免把 JSON 念出来），普通对话逐字流式；
 - 这是提示词层适配，稳定性低于官方 Function Calling；解析失败时会当普通文本回答。
-- 逆向豆包 / 逆向 DeepSeek 自带联网：`web_search_mode=auto`（默认且联网开关开启）时
-  不向它们挂载本地 `web_search` 工具，避免本地搜索与网页端自带搜索重复；
-  只有用户显式选「仅使用内置搜索工具」才会挂载本地搜索。
+- 逆向豆包 / 逆向 DeepSeek 在 `web_search_mode=auto`（默认且联网开关开启）时与官方
+  API 接口一致挂载本地 `web_search` 工具，由模型通过 JSON 工具调用触发搜索；
+  只有用户显式选「仅使用模型自带联网」才依赖网页端自带联网。
 - 拍照识图（`camera_describe`）：显式配置 `llm.visionEndpoint` 时优先走自定义 OpenAI 兼容视觉接口；
   留空时逆向通道直接走网页原生图片上传识图（均已实测可用）：
   - `doubao_web`：`/samantha/pages/upload_image`（multipart `file_type`+`data`）→ `/alice/message/get_file_url`
