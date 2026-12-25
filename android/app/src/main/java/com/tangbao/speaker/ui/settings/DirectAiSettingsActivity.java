@@ -112,7 +112,7 @@ public class DirectAiSettingsActivity extends Activity {
 
     private static final String[] SEARCH_MODE_IDS = {"auto", "native", "tool"};
     private static final String[] SEARCH_MODE_LABELS = {
-            "自动选择（逆向豆包/DeepSeek 与通义用自带联网，其余用内置搜索）",
+            "自动选择（通义千问用自带联网，其余用内置搜索工具）",
             "仅使用模型自带联网",
             "仅使用内置搜索工具"
     };

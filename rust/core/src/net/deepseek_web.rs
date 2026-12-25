@@ -419,6 +419,42 @@ struct DeepseekParser {
     raw: String,
 }
 
+/// 去掉 DeepSeek 联网搜索插入在正文里的 `[citation:1][citation:3]` 角标，
+/// 否则流式 TTS 会把「citation 1」念出来。末尾尚未闭合的半截角标先扣住不发，
+/// 等下一块补齐后再判断，避免把 `[citation:` 当成正文播出去。
+fn strip_citations(s: &str) -> String {
+    const TAG: &str = "[citation:";
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find(TAG) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + TAG.len()..];
+        if let Some(end) = after.find(']') {
+            let inner = &after[..end];
+            if !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == ',' || c == ' ')
+            {
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push_str(TAG);
+        rest = after;
+    }
+    out.push_str(rest);
+    if let Some(pos) = out.rfind('[') {
+        let tail = &out[pos + 1..];
+        if !tail.contains(']')
+            && (TAG[1..].starts_with(tail) || tail.starts_with(&TAG[1..]))
+        {
+            out.truncate(pos);
+        }
+    }
+    out
+}
+
 impl DeepseekParser {
     fn current_text(&self) -> String {
         if self.has_state {
@@ -436,7 +472,7 @@ impl DeepseekParser {
                         continue;
                     }
                     if let Some(c) = f.get("content").and_then(|x| x.as_str()) {
-                        out.push_str(c);
+                        out.push_str(&strip_citations(c));
                     }
                 }
                 if !out.is_empty() {
@@ -449,11 +485,11 @@ impl DeepseekParser {
                 .and_then(|x| x.as_str())
             {
                 if !c.is_empty() {
-                    return c.to_string();
+                    return strip_citations(c);
                 }
             }
         }
-        self.legacy_answer.clone()
+        strip_citations(&self.legacy_answer)
     }
 
     fn emit_if_new(&mut self) {
@@ -1394,6 +1430,29 @@ mod tests {
         assert_eq!(p.emitted, "你好！我是 DeepSeek");
         p.feed(r#"data: {"p":"response/status","o":"SET","v":"FINISHED"}"#);
         assert!(p.finished);
+    }
+
+    #[test]
+    fn strips_search_citation_markers_from_streamed_text() {
+        assert_eq!(strip_citations("金价约782元[citation:1][citation:3]。"), "金价约782元。");
+        assert_eq!(strip_citations("保留[citation:abc]原文"), "保留[citation:abc]原文");
+        assert_eq!(strip_citations("没有角标"), "没有角标");
+
+        let mut p = DeepseekParser::default();
+        let mut out = String::new();
+        out.push_str(&p.feed(r#"data: {"v":{"response":{"fragments":[{"type":"RESPONSE","content":"今天金价[citation:1]"}]}}}"#));
+        out.push_str(&p.feed(r#"data: {"p":"response/fragments/-1/content","o":"APPEND","v":"，约782元[citation:2]"}"#));
+        out.push_str(&p.feed(r#"data: {"v":"[citation:3]。"}"#));
+        assert_eq!(out, "今天金价，约782元。");
+        assert_eq!(p.emitted, "今天金价，约782元。");
+
+        // 角标被拆在两个流式块之间时，也不能把半截 `[citation:` 播出去
+        let mut q = DeepseekParser::default();
+        let a = q.feed(r#"data: {"v":{"response":{"fragments":[{"type":"RESPONSE","content":"金价[cita"}]}}}"#);
+        assert_eq!(a, "金价");
+        let b = q.feed(r#"data: {"p":"response/fragments/-1/content","o":"APPEND","v":"tion:1]企稳"}"#);
+        assert_eq!(b, "企稳");
+        assert_eq!(q.emitted, "金价企稳");
     }
 
     #[test]
