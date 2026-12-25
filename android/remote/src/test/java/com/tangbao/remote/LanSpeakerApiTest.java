@@ -108,6 +108,76 @@ public class LanSpeakerApiTest {
         }
     }
 
+    @Test
+    public void musicImportSourceOpsBookAndSessionCookieHitExpectedEndpoints() throws Exception {
+        server = new ServerSocket(0);
+        pool = Executors.newCachedThreadPool();
+        final int port = server.getLocalPort();
+        pool.execute(new Runnable() {
+            @Override
+            public void run() {
+                while (!server.isClosed()) {
+                    try {
+                        final Socket s = server.accept();
+                        pool.execute(new Runnable() {
+                            @Override public void run() { handle(s); }
+                        });
+                    } catch (Exception e) {
+                        break;
+                    }
+                }
+            }
+        });
+
+        LanSpeakerApi api = new LanSpeakerApi("127.0.0.1", port, "1234");
+        JSONObject imp = api.importMusic("const source = 'kw';");
+        assertEquals(2, imp.getInt("count"));
+        api.deleteMusicSource("src/1");
+        api.moveMusicSource("src/1", -1);
+        api.toggleMusicSource("src/1");
+        JSONObject test = api.testMusicSource("src/1");
+        assertEquals("音源正常", test.getString("reply"));
+
+        JSONObject bt = api.bookTest("http://192.168.1.21:3002", "tok");
+        assertEquals("连接成功，共 12 本绘本", bt.getString("reply"));
+        JSONObject list = api.bookList("alice 1", 5);
+        assertEquals(7, list.getJSONArray("books").getJSONObject(0).getInt("id"));
+        JSONObject play = api.bookPlay(new JSONObject().put("albumId", 7).put("resume", true));
+        assertEquals("开始播放 小红帽", play.getString("reply"));
+
+        String cookie = api.loginForSessionCookie();
+        assertTrue(cookie.startsWith("xz_session="));
+
+        boolean sawImport = false, sawDelete = false, sawMove = false, sawToggle = false;
+        boolean sawBookTest = false, sawBookList = false, sawBookPlay = false;
+        for (String line : received) {
+            if (line.startsWith("POST /api/music/import ")) {
+                assertEquals("const source = 'kw';",
+                        new JSONObject(line.substring(line.indexOf('{'))).getString("content"));
+                sawImport = true;
+            } else if (line.startsWith("DELETE /api/music/sources?id=src%2F1 ")) {
+                sawDelete = true;
+            } else if (line.startsWith("POST /api/music/sources/move ")) {
+                JSONObject b = new JSONObject(line.substring(line.indexOf('{')));
+                assertEquals("src/1", b.getString("id"));
+                assertEquals(-1, b.getInt("delta"));
+                sawMove = true;
+            } else if (line.startsWith("POST /api/music/sources/toggle ")) {
+                sawToggle = true;
+            } else if (line.startsWith("POST /api/book/test ")) {
+                assertTrue(line.contains("192.168.1.21:3002"));
+                sawBookTest = true;
+            } else if (line.startsWith("GET /api/book/list?limit=5&keyword=alice+1 ")) {
+                sawBookList = true;
+            } else if (line.startsWith("POST /api/book/play ")) {
+                assertTrue(line.contains("\"albumId\":7"));
+                sawBookPlay = true;
+            }
+        }
+        assertTrue(sawImport && sawDelete && sawMove && sawToggle
+                && sawBookTest && sawBookList && sawBookPlay);
+    }
+
     private void handle(Socket s) {
         try {
             InputStream is = s.getInputStream();
@@ -123,6 +193,7 @@ public class LanSpeakerApiTest {
             }
             String head = new String(hb.toByteArray(), StandardCharsets.ISO_8859_1);
             String line = head.split("\r\n")[0];
+            String method = line.split(" ")[0];
             String path = line.split(" ")[1];
             String pin = "";
             int len = 0;
@@ -141,8 +212,12 @@ public class LanSpeakerApiTest {
             }
 
             String resp;
+            String extraHeader = "";
             int code = 200;
-            if (!"1234".equals(pin)) {
+            if (path.equals("/api/auth/login")) {
+                extraHeader = "Set-Cookie: xz_session=tok123; Path=/; HttpOnly\r\n";
+                resp = "{\"ok\":true,\"authenticated\":true}";
+            } else if (!"1234".equals(pin)) {
                 code = 401;
                 resp = "{\"ok\":false,\"msg\":\"未登录或密码错误\"}";
             } else if (path.startsWith("/api/music/search")) {
@@ -150,13 +225,25 @@ public class LanSpeakerApiTest {
             } else if (path.equals("/api/voice/audio")) {
                 received.add(path + " len=" + len);
                 resp = "{\"ok\":true}";
+            } else if (path.equals("/api/music/import")) {
+                received.add(method + " " + path + " " + new String(body, StandardCharsets.UTF_8));
+                resp = "{\"ok\":true,\"count\":2,\"config\":{}}";
+            } else if (path.startsWith("/api/music/sources")) {
+                received.add(method + " " + path + " " + new String(body, StandardCharsets.UTF_8));
+                if (path.startsWith("/api/music/sources/test")) resp = "{\"ok\":true,\"reply\":\"音源正常\"}";
+                else resp = "{\"ok\":true,\"config\":{}}";
+            } else if (path.startsWith("/api/book/")) {
+                received.add(method + " " + path + " " + new String(body, StandardCharsets.UTF_8));
+                if (path.startsWith("/api/book/test")) resp = "{\"ok\":true,\"reply\":\"连接成功，共 12 本绘本\"}";
+                else if (path.startsWith("/api/book/list")) resp = "{\"ok\":true,\"books\":[{\"id\":7,\"title\":\"小红帽\"}]}";
+                else resp = "{\"ok\":true,\"reply\":\"开始播放 小红帽\"}";
             } else {
                 received.add(path + " " + new String(body, StandardCharsets.UTF_8));
                 resp = "{\"ok\":true}";
             }
             byte[] rb = resp.getBytes(StandardCharsets.UTF_8);
             OutputStream os = s.getOutputStream();
-            os.write(("HTTP/1.0 " + code + " OK\r\nContent-Type: application/json\r\nContent-Length: " + rb.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+            os.write(("HTTP/1.0 " + code + " OK\r\nContent-Type: application/json\r\nContent-Length: " + rb.length + "\r\n" + extraHeader + "Connection: close\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
             os.write(rb);
             os.flush();
             s.shutdownOutput();

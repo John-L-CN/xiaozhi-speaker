@@ -7,6 +7,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 
 /** 智能音箱局域网 REST API 完整客户端（遥控器专用）。 */
@@ -69,6 +70,85 @@ public final class LanSpeakerApi {
 
     public JSONObject setVolumePercent(int percent) throws ApiException {
         return req("POST", "/api/volume", jsonOf("percent", percent), null, 8000);
+    }
+
+    public JSONObject selectMusicSource(String id) throws ApiException {
+        return req("POST", "/api/music/sources/select", jsonOf("id", id), null, 12000);
+    }
+
+    public JSONObject importMusic(String content) throws ApiException {
+        return req("POST", "/api/music/import", jsonOf("content", content), null, 30000);
+    }
+
+    public JSONObject saveMusicSource(JSONObject source) throws ApiException {
+        return req("POST", "/api/music/sources", jsonOf("source", source), null, 20000);
+    }
+
+    public JSONObject toggleMusicSource(String id) throws ApiException {
+        return req("POST", "/api/music/sources/toggle", jsonOf("id", id), null, 12000);
+    }
+
+    public JSONObject moveMusicSource(String id, int delta) throws ApiException {
+        return req("POST", "/api/music/sources/move", jsonOf("id", id, "delta", delta), null, 12000);
+    }
+
+    public JSONObject testMusicSource(String id) throws ApiException {
+        return req("POST", "/api/music/sources/test", jsonOf("id", id), null, 25000);
+    }
+
+    public JSONObject deleteMusicSource(String id) throws ApiException {
+        return req("DELETE", "/api/music/sources?id=" + urlEnc(id), null, null, 15000);
+    }
+
+    public JSONObject bookTest(String baseUrl, String token) throws ApiException {
+        return req("POST", "/api/book/test", jsonOf("baseUrl", baseUrl, "token", token), null, 20000);
+    }
+
+    public JSONObject bookList(String keyword, int limit) throws ApiException {
+        String path = "/api/book/list?limit=" + limit + "&keyword=" + urlEnc(keyword == null ? "" : keyword);
+        return req("GET", path, null, null, 20000);
+    }
+
+    public JSONObject bookPlay(JSONObject body) throws ApiException {
+        return req("POST", "/api/book/play", body == null ? new JSONObject() : body, null, 25000);
+    }
+
+    /** 用当前 PIN 换取 Web 后台会话 Cookie（xz_session），失败时返回空串以便网页手动登录。 */
+    public String loginForSessionCookie() {
+        HttpURLConnection c = null;
+        try {
+            URL u = new URL(baseUrl() + "/api/auth/login");
+            c = (HttpURLConnection) u.openConnection();
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(5000);
+            c.setUseCaches(false);
+            c.setDoOutput(true);
+            byte[] body = jsonOf("pin", pin).toString().getBytes(StandardCharsets.UTF_8);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            c.setRequestProperty("Accept", "application/json");
+            c.setFixedLengthStreamingMode(body.length);
+            OutputStream os = c.getOutputStream();
+            os.write(body);
+            os.close();
+            int code = c.getResponseCode();
+            if (code >= 200 && code < 300) {
+                String cookie = c.getHeaderField("Set-Cookie");
+                if (cookie != null && cookie.indexOf('=') > 0) return cookie.trim();
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.disconnect();
+        }
+        return "";
+    }
+
+    private static String urlEnc(String s) {
+        try {
+            return URLEncoder.encode(s == null ? "" : s, "UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     public JSONObject music(String action) throws ApiException {
@@ -187,6 +267,14 @@ public final class LanSpeakerApi {
     private static JSONObject jsonOf(String key, Object val) {
         try {
             return new JSONObject().put(key, val);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private static JSONObject jsonOf(String k1, Object v1, String k2, Object v2) {
+        try {
+            return new JSONObject().put(k1, v1).put(k2, v2);
         } catch (Exception e) {
             return new JSONObject();
         }

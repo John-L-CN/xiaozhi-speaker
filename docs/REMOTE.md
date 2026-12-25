@@ -46,10 +46,11 @@
    - **音箱原生设置（局域网实时同步音箱配置）**：直接读写音箱 `GET /api/config` 与 `POST /api/config`（局部补丁深合并、`Prefs.patch` 实时下发 Rust 核心），全部使用原生 `ui/kit` 控件并自动跟随遥控器深浅色：
      - `AI 对话服务`（`RemoteAiSettingsActivity`）：服务商切换（与音箱设置同款预设 endpoint/model）、API Key/Token、模型、思考深度、长期记忆、联网搜索、向音箱测试对话、一键把助手抓到的 Cookie/Token 推到此音箱或手动粘贴、退出豆包；
      - `语音与唤醒`（`RemoteVoiceSettingsActivity`）：唤醒开关、唤醒灵敏度滑块、连续对话、追问时长、打断方式（keyword/any/auto/off）、播报来源（豆包/自定义/系统）、在线拉取豆包声音列表选择、语速滑块、试听播报；
+     - `音乐与技能`（`RemoteMusicSettingsActivity`）与 WebUI「音乐与技能」对齐：可开关绘本直连、填写/修改绘本服务地址（`book.baseUrl`）、访问 Token 与超时，测试连接、刷新书库点选播放、随机/搜索播放绘本；支持粘贴 `.js`/`.json` 内容或从手机文件导入洛雪音源、手动添加 API/直链音源，并对已导入音源执行设为首选、上移/下移、测试、启停与删除；也可切换默认音源、默认平台、优先音质以及本地技能与歌名播报；
      - `显示、天气与后台密码`（`RemoteDisplaySettingsActivity`）：字幕/24小时制/常亮开关、屏幕亮度滑块、音箱屏幕主题（light/dark）、天气城市修改与刷新天气、修改或清除音箱后台访问密码（改完遥控器自动切新密码继续连接）。
    - **凭据与网页工具**：
      - `Cookie 与 Token 工具`（`CredentialsActivity`）：原 Cookie 抓取小工具完整收纳在此——系统 WebView 抓豆包 Cookie / DeepSeek Token（每次打开清空旧会话防串号）、一键复制到剪贴板、剪贴板粘贴、手动编辑、局域网多选音箱推送（支持自动推送与 PIN 头）；抓到的凭据同时存入 `RemoteSession` 供「AI 对话服务」一键推给绑定音箱。
-     - `全屏网页后台`（`RemoteWebActivity`）：`Toolbar` + 100% 剩余全屏 WebView 加载 `http://音箱IP:端口/`，每次加载完自动注入 `localStorage.tangbao_web_theme` 与 `data-theme`，使网页深浅色与遥控器一致。
+     - `全屏网页后台`（`RemoteWebActivity`）：`Toolbar` + 100% 剩余全屏 WebView 加载 `http://音箱IP:端口/`，每次加载完自动注入 `localStorage.tangbao_web_theme` 与 `data-theme`，使网页深浅色与遥控器一致；实现 `onShowFileChooser` 调起系统文件选择器，网页里的「选择 .js / .json 文件」可直接导入音源；打开前若遥控器已保存后台密码，会先调 `/api/auth/login` 换取 `xz_session` Cookie 写入 `CookieManager`，自动免登进入后台（失败回退网页手动登录）。
    - **深色模式切换不跳页**：当前标签页索引（`last_tab`）持久化在 SharedPreferences，主题切换 `recreate()` 后恢复同一标签页；聊天与音乐输入草稿通过 `onSaveInstanceState` 保留。
 
 ## 音箱侧新增接口与核心命令
@@ -84,5 +85,5 @@ tangbao-speaker-vX.Y.Z-armeabi-v7a.apk
 ## 常见排查
 
 - **语音发送返回「没有识别到语音」**：说明手机录音已传到音箱、豆包 ASR 也已正常返回，只是录音环境太安静或没人说话；靠近麦克风 1–3 秒清晰说话即可。
-- **音箱响铃/音乐源**：音乐搜索依赖音箱「音乐设置」里已配置/导入的洛雪音源；未配置音源时搜索返回空列表属正常，可先在音箱设置或全屏网页后台里导入音源。
+- **音箱响铃/音乐源**：音乐搜索依赖音箱「音乐设置」里已配置/导入的洛雪音源；未配置音源时搜索返回空列表属正常，可在遥控器「设置 → 音乐与技能」直接导入（粘贴或选文件），或使用全屏网页后台导入（已支持文件选择）。
 - **后台密码**：音箱设了 Web 后台密码时遥控器首次访问会弹窗要求输入密码，或在「设置 → 后台端口与密码 / 修改音箱后台访问密码」里维护。

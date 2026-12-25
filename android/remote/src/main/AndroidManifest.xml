@@ -54,6 +54,12 @@
             android:screenOrientation="portrait" />
 
         <activity
+            android:name=".RemoteMusicSettingsActivity"
+            android:exported="false"
+            android:label="音乐与技能"
+            android:screenOrientation="portrait" />
+
+        <activity
             android:name=".RemoteDisplaySettingsActivity"
             android:exported="false"
             android:label="显示、天气与后台"

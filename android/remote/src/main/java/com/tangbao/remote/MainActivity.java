@@ -1395,6 +1395,9 @@ public class MainActivity extends Activity {
             @Override
             public void run() { openRemoteActivity(RemoteVoiceSettingsActivity.class); }
         });
+        SettingsRow skills = rsSec.row(IconDraw.MUSIC, "音乐与技能", "绘本馆、导入音源、默认音质与本地技能", true);
+        skills.iconColor(Theme.GREEN);
+        Ui.clickable(skills, () -> openRemoteActivity(RemoteMusicSettingsActivity.class));
         SettingsRow dispRow = rsSec.row(IconDraw.SUN, "显示、天气与后台密码", "屏幕、字幕、天气与后台访问密码", true);
         dispRow.iconColor(Theme.ORANGE);
         Ui.clickable(dispRow, new Runnable() {
