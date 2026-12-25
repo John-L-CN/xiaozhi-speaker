@@ -2,7 +2,12 @@ package com.tangbao.remote;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -64,11 +69,31 @@ public class LoginCaptureActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private WebView web;
+    private Toolbar bar;
     private TextView tip;
     private String kind = KIND_DOUBAO;
     private String pageState = "";
     private boolean done;
+    private boolean loadFailed;
+    private long lastAutoRetryMs;
     private String candidateCookie = "";
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private boolean networkCallbackRegistered;
+
+    private final Runnable networkRecoveryTick = new Runnable() {
+        @Override
+        public void run() {
+            if (done || !loadFailed || web == null) return;
+            long now = System.currentTimeMillis();
+            if (!LoginPagePolicy.shouldAutoRetry(loadFailed, now, lastAutoRetryMs)) {
+                ui.postDelayed(this, LoginPagePolicy.NETWORK_SETTLE_DELAY_MS);
+                return;
+            }
+            lastAutoRetryMs = now;
+            retryLoad();
+        }
+    };
 
     private final Runnable pollTick = new Runnable() {
         @Override
@@ -95,7 +120,7 @@ public class LoginCaptureActivity extends Activity {
         LinearLayout root = Ui.column(this);
         root.setBackgroundColor(Theme.BG);
 
-        Toolbar bar = new Toolbar(this, KIND_DEEPSEEK.equals(kind) ? "登录 DeepSeek 取 Token" : "登录豆包取 Cookie");
+        bar = new Toolbar(this, KIND_DEEPSEEK.equals(kind) ? "登录 DeepSeek 取 Token" : "登录豆包取 Cookie");
         bar.action("清空换号", new Runnable() {
             @Override
             public void run() {
@@ -117,7 +142,24 @@ public class LoginCaptureActivity extends Activity {
         Ui.pad(tip, Theme.PAGE_PAD, Ui.dp(10), Theme.PAGE_PAD, Ui.dp(10));
         root.addView(tip);
 
-        // 主操作按钮（蓝色胶囊，与 SettingsPage.primaryButton 一致）
+        // 主操作行：「重试加载」保留会话仅刷新页面 + 「我已完成登录，立即读取」蓝色胶囊
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        TextView retryBtn = Ui.text(this, "重试加载", Theme.T_BODY, Theme.TEXT, Theme.medium());
+        retryBtn.setGravity(Gravity.CENTER);
+        retryBtn.setPadding(0, Ui.dp(13), 0, Ui.dp(13));
+        Ui.pressable(retryBtn, 14, Theme.CARD, Theme.mix(Theme.CARD, 0xFF000000, 0.08f));
+        Ui.clickable(retryBtn, new Runnable() {
+            @Override
+            public void run() {
+                retryLoad();
+            }
+        });
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.3f);
+        rlp.rightMargin = Ui.dp(10);
+        btnRow.addView(retryBtn, rlp);
+
         TextView manualBtn = Ui.text(this, "我已完成登录，立即读取", Theme.T_BODY, 0xFFFFFFFF, Theme.medium());
         manualBtn.setGravity(Gravity.CENTER);
         manualBtn.setPadding(0, Ui.dp(13), 0, Ui.dp(13));
@@ -132,11 +174,13 @@ public class LoginCaptureActivity extends Activity {
                 }
             }
         });
+        btnRow.addView(manualBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.7f));
+
         LinearLayout.LayoutParams blp = Ui.llp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blp.leftMargin = Ui.dp(Theme.PAGE_PAD);
         blp.rightMargin = Ui.dp(Theme.PAGE_PAD);
         blp.bottomMargin = Ui.dp(12);
-        root.addView(manualBtn, blp);
+        root.addView(btnRow, blp);
 
         FrameLayout webCard = new FrameLayout(this);
         webCard.setBackground(Ui.round(Theme.CARD, Theme.R_CARD));
@@ -148,6 +192,7 @@ public class LoginCaptureActivity extends Activity {
         root.addView(webCard, wlp);
 
         setContentView(root);
+        connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         initWebView(webCard);
         // 每次新打开都清空上一次会话的 Cookie 与 localStorage，避免直接抓到旧账号残留 Token
         if (savedInstanceState == null) {
@@ -192,11 +237,21 @@ public class LoginCaptureActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                if (loadFailed) loadFailed = false;
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 if (done) return;
+                if (loadFailed || LoginPagePolicy.isErrorPageUrl(url)) {
+                    loadFailed = true;
+                    return;
+                }
                 pageState = "已加载：" + url + "（" + view.getTitle() + "）";
-                tip.setText(tip.getText().toString().split("\n")[0] + "\n" + pageState);
+                tip.setText(LoginPagePolicy.loadedTip(KIND_DEEPSEEK.equals(kind), url, view.getTitle()));
                 if (KIND_DEEPSEEK.equals(kind)) {
                     readDeepSeekToken(false);
                 } else {
@@ -207,9 +262,10 @@ public class LoginCaptureActivity extends Activity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (Build.VERSION.SDK_INT >= 23 && request != null && !request.isForMainFrame()) return;
+                loadFailed = true;
                 String desc = error != null ? String.valueOf(error.getDescription()) : "网络错误";
                 pageState = "加载异常：" + desc;
-                tip.setText("登录页加载异常：" + desc + "。可点「清空换号」或下拉刷新重试，也可返回手动粘贴。");
+                tip.setText(LoginPagePolicy.errorTip(KIND_DEEPSEEK.equals(kind), desc));
             }
         });
         web.setWebChromeClient(new WebChromeClient());
@@ -217,10 +273,36 @@ public class LoginCaptureActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String k = intent != null ? intent.getStringExtra(EXTRA_KIND) : null;
+        if (done || k == null || k.equals(kind)) return;
+        if (!KIND_DEEPSEEK.equals(k) && !KIND_DOUBAO.equals(k)) return;
+        kind = k;
+        bar.title(KIND_DEEPSEEK.equals(kind) ? "登录 DeepSeek 取 Token" : "登录豆包取 Cookie");
+        clearLoginState();
+        loadStartUrl();
+    }
+
     private void loadStartUrl() {
         if (web != null) {
+            tip.setText(LoginPagePolicy.loadingTip(KIND_DEEPSEEK.equals(kind)));
             web.loadUrl(KIND_DEEPSEEK.equals(kind) ? DEEPSEEK_LOGIN_URL : DOUBAO_LOGIN_URL);
         }
+    }
+
+    private void retryLoad() {
+        if (done || web == null) return;
+        loadFailed = false;
+        web.stopLoading();
+        loadStartUrl();
+    }
+
+    private void scheduleNetworkRecoveryRetry() {
+        ui.removeCallbacks(networkRecoveryTick);
+        if (!loadFailed) return;
+        ui.postDelayed(networkRecoveryTick, LoginPagePolicy.NETWORK_SETTLE_DELAY_MS);
     }
 
     private String collectDoubaoCookie() {
@@ -303,6 +385,8 @@ public class LoginCaptureActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        registerNetworkCallback();
+        if (loadFailed) scheduleNetworkRecoveryRetry();
         ui.removeCallbacks(pollTick);
         ui.postDelayed(pollTick, 1500);
     }
@@ -310,7 +394,51 @@ public class LoginCaptureActivity extends Activity {
     @Override
     protected void onPause() {
         ui.removeCallbacks(pollTick);
+        ui.removeCallbacks(networkRecoveryTick);
+        unregisterNetworkCallback();
         super.onPause();
+    }
+
+    private void registerNetworkCallback() {
+        if (networkCallbackRegistered || connectivityManager == null) return;
+        if (networkCallback == null) {
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    scheduleNetworkRecoveryRetry();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+                    if (capabilities != null
+                            && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        scheduleNetworkRecoveryRetry();
+                    }
+                }
+
+                @Override
+                public void onBlockedStatusChanged(Network network, boolean blocked) {
+                    if (!blocked) scheduleNetworkRecoveryRetry();
+                }
+            };
+        }
+        try {
+            connectivityManager.registerNetworkCallback(
+                    new android.net.NetworkRequest.Builder()
+                            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            .build(), networkCallback, ui);
+            networkCallbackRegistered = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        if (!networkCallbackRegistered || connectivityManager == null) return;
+        try {
+            connectivityManager.unregisterNetworkCallback(networkCallback);
+        } catch (Throwable ignored) {
+        }
+        networkCallbackRegistered = false;
     }
 
     @Override
@@ -325,6 +453,8 @@ public class LoginCaptureActivity extends Activity {
     @Override
     protected void onDestroy() {
         ui.removeCallbacks(pollTick);
+        ui.removeCallbacks(networkRecoveryTick);
+        unregisterNetworkCallback();
         if (web != null) {
             try {
                 ViewGroup p = (ViewGroup) web.getParent();
