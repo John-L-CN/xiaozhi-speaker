@@ -61,6 +61,19 @@ public class UpdatePolicyTest {
     }
 
     @Test
+    public void picksTangbaoNamedReleaseAssets() throws Exception {
+        JSONArray assets = new JSONArray();
+        assets.put(new JSONObject().put("name", "tangbao-speaker-v1.12.27-arm64-v8a.apk"));
+        assets.put(new JSONObject().put("name", "tangbao-speaker-v1.12.27-universal.apk"));
+        JSONObject arm64 = UpdatePolicy.pickAsset(assets, new String[]{"arm64-v8a"});
+        assertNotNull(arm64);
+        assertEquals("tangbao-speaker-v1.12.27-arm64-v8a.apk", arm64.getString("name"));
+        JSONObject fallback = UpdatePolicy.pickAsset(assets, new String[]{"mips"});
+        assertNotNull(fallback);
+        assertEquals("tangbao-speaker-v1.12.27-universal.apk", fallback.getString("name"));
+    }
+
+    @Test
     public void picksUniversalWhenDeviceAbiHasNoDedicatedAsset() throws Exception {
         JSONArray assets = new JSONArray();
         assets.put(new JSONObject().put("name", "xiaozhi-speaker-1.13.0-arm64-v8a.apk"));
