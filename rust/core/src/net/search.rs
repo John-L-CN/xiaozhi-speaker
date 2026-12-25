@@ -352,27 +352,34 @@ fn search_builtin(query: &str, count: usize, timeout_ms: u64) -> Result<Vec<Sear
         ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8".to_string()),
         ("Accept", "text/html,application/xhtml+xml,*/*".to_string()),
     ];
+    let mut reasons: Vec<String> = Vec::new();
 
     // 主源：Bing 中文搜索网页版（国内直连可达）
     let bing_url = format!("https://cn.bing.com/search?q={}&count={}&setlang=zh-Hans", q_enc, count + 2);
-    if let Ok(resp) = http::get(&bing_url, &headers, timeout_ms) {
-        if resp.status == 200 {
+    match http::get(&bing_url, &headers, timeout_ms) {
+        Ok(resp) if resp.status == 200 => {
             let hits = parse_bing_html(&resp.text(), count);
             if !hits.is_empty() {
                 return Ok(hits);
             }
+            reasons.push(format!("bing 200 解析 0 条（{} 字节）", resp.body.len()));
         }
+        Ok(resp) => reasons.push(format!("bing HTTP {}", resp.status)),
+        Err(e) => reasons.push(format!("bing {}", e)),
     }
 
     // 备用 1：DuckDuckGo HTML 精简版
     let ddg_url = format!("https://html.duckduckgo.com/html/?q={}", q_enc);
-    if let Ok(resp) = http::get(&ddg_url, &headers, timeout_ms) {
-        if resp.status == 200 {
+    match http::get(&ddg_url, &headers, timeout_ms) {
+        Ok(resp) if resp.status == 200 => {
             let hits = parse_ddg_html(&resp.text(), count);
             if !hits.is_empty() {
                 return Ok(hits);
             }
+            reasons.push(format!("ddg 200 解析 0 条（{} 字节）", resp.body.len()));
         }
+        Ok(resp) => reasons.push(format!("ddg HTTP {}", resp.status)),
+        Err(e) => reasons.push(format!("ddg {}", e)),
     }
 
     // 备用 2：中文维基百科 OpenSearch API
@@ -380,8 +387,8 @@ fn search_builtin(query: &str, count: usize, timeout_ms: u64) -> Result<Vec<Sear
         "https://zh.wikipedia.org/w/api.php?action=opensearch&search={}&limit={}&format=json",
         q_enc, count
     );
-    if let Ok(resp) = http::get(&wiki_url, &headers, timeout_ms) {
-        if resp.status == 200 {
+    match http::get(&wiki_url, &headers, timeout_ms) {
+        Ok(resp) if resp.status == 200 => {
             if let Ok(Value::Array(arr)) = resp.json() {
                 if arr.len() >= 4 {
                     let titles = arr[1].as_array();
@@ -407,10 +414,16 @@ fn search_builtin(query: &str, count: usize, timeout_ms: u64) -> Result<Vec<Sear
                     }
                 }
             }
+            reasons.push("wiki 200 0 条".to_string());
         }
+        Ok(resp) => reasons.push(format!("wiki HTTP {}", resp.status)),
+        Err(e) => reasons.push(format!("wiki {}", e)),
     }
 
-    Err("暂时无法获取联网搜索结果，请检查网络连接或稍后再试".to_string())
+    Err(format!(
+        "暂时无法获取联网搜索结果，请检查网络连接或稍后再试（{}）",
+        reasons.join("；")
+    ))
 }
 
 /// 统一联网搜索入口。
