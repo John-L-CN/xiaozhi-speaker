@@ -1843,6 +1843,28 @@ impl Brain {
         }
     }
 
+    /// 去掉识别文本开头的唤醒词（打断场景预录缓存会带上唤醒词）。
+    fn strip_wake_words(text: &str, words: &[String]) -> String {
+        let trim = |t: &str| {
+            t.trim_start_matches(|c: char| c.is_whitespace() || "，。！？、,.!?".contains(c))
+                .to_string()
+        };
+        let mut t = trim(text);
+        loop {
+            let before = t.clone();
+            for w in words {
+                let w = w.trim();
+                if !w.is_empty() && t.starts_with(w) {
+                    t = trim(&t[w.len()..]);
+                }
+            }
+            if t == before {
+                break;
+            }
+        }
+        t
+    }
+
     /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 端侧直连 LLM。
     fn handle_text(&self, text: String, turn_id: u64) {
         if turn_id == 0 || !self.shared.is_turn(turn_id) {
@@ -1852,6 +1874,12 @@ impl Brain {
         // 任何来源的有效识别结果都说明用户确实说了话，撤销打断后的回声观察。
         self.audio.lock().unwrap().clear_barge_suspect();
         let cfg = self.cfg();
+        let text = Self::strip_wake_words(&text, &cfg.wake.words);
+        if text.is_empty() {
+            // 只喊了唤醒词/打断词：不再把唤醒词交给 LLM 编回答，回到等待追问/待机。
+            self.after_turn(&cfg);
+            return;
+        }
         self.shared.push_event(Event::AsrFinal {
             text: text.clone(),
             turn_id,
@@ -5002,6 +5030,52 @@ mod barge_tests {
         assert_eq!(skills, 3, "暂停/音量/倒计时应直接命中本地技能");
         drop(e);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wake_words_are_stripped_from_recognized_text() {
+        let words = vec!["糖包糖包".to_string(), "小智小智".to_string()];
+        assert_eq!(super::Brain::strip_wake_words("糖包糖包 放首歌", &words), "放首歌");
+        assert_eq!(super::Brain::strip_wake_words("糖包糖包，音量调到30", &words), "音量调到30");
+        assert_eq!(super::Brain::strip_wake_words("小智小智", &words), "");
+        assert_eq!(super::Brain::strip_wake_words("糖包糖包！糖包糖包 暂停", &words), "暂停");
+        assert_eq!(super::Brain::strip_wake_words("今天天气", &words), "今天天气");
+    }
+
+    #[test]
+    fn keyword_barge_preroll_is_bounded_and_keeps_following_command() {
+        let mut a = endpoint_audio_path("preroll-command");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.state = State::Speaking;
+        // 1.4s 以上的外放/唤醒词缓存，只应保留最近 1.4s
+        for i in 0..90 {
+            a.on_frame(&frame(-34.0), i * 20, &shared, &tx);
+        }
+        assert_eq!(a.preroll.len(), SR as usize * 14 / 10);
+        a.external_wake(&shared, "糖包糖包", 1.0);
+        let preroll_ms = a.utterance_preroll_ms;
+        assert!(preroll_ms <= 1400 && preroll_ms >= 1200, "preroll_ms={preroll_ms}");
+        // 唤醒词之后紧接的真实指令继续追加到同一录音
+        let mut now = 90 * 20 + 20;
+        for _ in 0..15 {
+            a.on_frame(&speech_frame(0), now, &shared, &tx);
+            now += 20;
+        }
+        for _ in 0..85 {
+            a.on_frame(&frame(-78.0), now, &shared, &tx);
+            now += 20;
+        }
+        let job = rx.try_recv().expect("应按端点提交录音");
+        match job {
+            Job::Utterance(pcm, _, _) => {
+                let total_ms = pcm.len() * 1000 / SR as usize;
+                let voiced_ms = a.utterance_voiced_ms;
+                assert!(total_ms > preroll_ms as usize, "应包含后续指令");
+                let _ = voiced_ms;
+            }
+            _ => panic!("unexpected job"),
+        }
     }
 
     #[test]
