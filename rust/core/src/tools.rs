@@ -569,6 +569,72 @@ impl PhotoVisionRoute {
     }
 }
 
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    }
+}
+
+/// 解析 URL 的 (协议, 主机, 端口)，忽略路径与查询串；只接受 http/https。
+fn url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = raw.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(v6) = host_port.strip_prefix('[') {
+        let end = v6.find(']')?;
+        let host = format!("[{}]", v6[..end].to_ascii_lowercase());
+        let after = &v6[end + 1..];
+        let port = if after.is_empty() {
+            default_port(&scheme)?
+        } else {
+            after.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        Some((scheme, host, port))
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        Some((
+            scheme,
+            host.to_ascii_lowercase(),
+            port.parse::<u16>().ok()?,
+        ))
+    } else {
+        let port = default_port(&scheme)?;
+        Some((scheme, host_port.to_ascii_lowercase(), port))
+    }
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    matches!((url_origin(a), url_origin(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// 独立视觉接口的凭据：
+/// - 显式填写 `vision_api_key` 时始终只用它；
+/// - 留空且视觉地址与主模型同源（协议 + 主机 + 端口一致）时才复用主密钥；
+/// - 跨来源时不携带主密钥，免密视觉服务可以正常调用，需要鉴权的服务直接返回 401。
+fn vision_api_key(llm: &LlmCfg, vision_endpoint: &str) -> String {
+    if !llm.vision_api_key.trim().is_empty() {
+        return llm.vision_api_key.trim().to_string();
+    }
+    let target = if vision_endpoint.trim().is_empty() {
+        llm.endpoint.as_str()
+    } else {
+        vision_endpoint
+    };
+    if !llm.api_key.trim().is_empty() && same_origin(target, &llm.endpoint) {
+        llm.api_key.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// 显式配置了独立视觉地址时优先走自定义 OpenAI 兼容视觉；否则逆向通道走各自网页原生识图。
 fn photo_vision_route(provider: &str, vision_endpoint: &str) -> PhotoVisionRoute {
     if !vision_endpoint.trim().is_empty() {
@@ -1267,11 +1333,7 @@ pub fn execute_tool(
                         shared.push_event(Event::error("camera", msg));
                         return ToolExecResult::err(json!({ "ok": false, "error": msg }));
                     }
-                    let v_key = if cfg.llm.vision_api_key.trim().is_empty() {
-                        cfg.llm.api_key.clone()
-                    } else {
-                        cfg.llm.vision_api_key.clone()
-                    };
+                    let v_key = vision_api_key(&cfg.llm, &v_ep);
                     let v_model = if cfg.llm.vision_model.trim().is_empty() {
                         cfg.llm.model.clone()
                     } else {
@@ -1787,6 +1849,158 @@ mod tests {
         assert_eq!(
             photo_vision_route("custom", ""),
             PhotoVisionRoute::OpenAiCompatible
+        );
+    }
+
+    fn mock_vision_server(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+            let mut buf = [0u8; 4096];
+            let mut req = Vec::new();
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"
+
+") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            String::from_utf8_lossy(&req).to_string()
+        });
+        (format!("http://{}/v1", addr), handle)
+    }
+
+    fn request_header(req: &str, name: &str) -> Option<String> {
+        req.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+    }
+
+    #[test]
+    fn vision_origin_rules_separate_keys() {
+        assert!(same_origin(
+            "https://api.x.com/v1",
+            "https://API.x.com:443/vision/v1"
+        ));
+        assert!(!same_origin(
+            "https://api.x.com/v1",
+            "http://api.x.com/v1"
+        ));
+        assert!(!same_origin(
+            "https://api.x.com/v1",
+            "https://api.x.com:8443/v1"
+        ));
+        assert!(!same_origin(
+            "https://api.x.com/v1",
+            "https://vision.x.com/v1"
+        ));
+        assert!(same_origin("http://[::1]:8080/a", "http://[::1]:8080/b"));
+    }
+
+    #[test]
+    fn cross_origin_vision_does_not_send_main_key() {
+        let (vision_url, srv) = mock_vision_server(
+            r#"{"choices":[{"message":{"content":"画面里有一台智能音箱"}}]}"#,
+        );
+        let mut cfg = Config::default();
+        cfg.camera.allow_photo = true;
+        cfg.llm.endpoint = "http://127.0.0.1:9/v1".into();
+        cfg.llm.api_key = "sk-main-secret".into();
+        cfg.llm.vision_endpoint = vision_url;
+        cfg.llm.vision_api_key = String::new();
+        cfg.llm.model = "gpt-4o-mini".into();
+        let (shared, audio) = test_ctx(cfg);
+        let res = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看到了什么","camera":0}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        let req = srv.join().unwrap();
+        assert!(!res.is_error, "unexpected error: {:?}", res.content);
+        assert!(
+            request_header(&req, "authorization").is_none(),
+            "跨来源不应把主密钥发给视觉服务: {}",
+            req
+        );
+    }
+
+    #[test]
+    fn same_origin_vision_reuses_main_key_and_explicit_key_wins() {
+        let (vision_url, srv) = mock_vision_server(
+            r#"{"choices":[{"message":{"content":"同源复用"}}]}"#,
+        );
+        let mut cfg = Config::default();
+        cfg.camera.allow_photo = true;
+        cfg.llm.endpoint = vision_url.clone();
+        cfg.llm.api_key = "sk-main".into();
+        cfg.llm.vision_endpoint = format!("{}/vision", vision_url.trim_end_matches("/v1"));
+        cfg.llm.model = "gpt-4o-mini".into();
+        let (shared, audio) = test_ctx(cfg);
+        let res = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看到了什么","camera":0}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        let req = srv.join().unwrap();
+        assert!(!res.is_error, "unexpected error: {:?}", res.content);
+        assert_eq!(
+            request_header(&req, "authorization").as_deref(),
+            Some("Bearer sk-main")
+        );
+
+        let (vision_url, srv2) = mock_vision_server(
+            r#"{"choices":[{"message":{"content":"独立密钥"}}]}"#,
+        );
+        let mut cfg = Config::default();
+        cfg.camera.allow_photo = true;
+        cfg.llm.endpoint = "http://127.0.0.1:9/v1".into();
+        cfg.llm.api_key = "sk-main".into();
+        cfg.llm.vision_endpoint = vision_url;
+        cfg.llm.vision_api_key = "sk-vision".into();
+        cfg.llm.model = "gpt-4o-mini".into();
+        let (shared, audio) = test_ctx(cfg);
+        let res = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看到了什么","camera":0}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        let req = srv2.join().unwrap();
+        assert!(!res.is_error, "unexpected error: {:?}", res.content);
+        assert_eq!(
+            request_header(&req, "authorization").as_deref(),
+            Some("Bearer sk-vision")
         );
     }
 }

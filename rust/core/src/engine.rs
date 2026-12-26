@@ -299,6 +299,10 @@ pub struct AudioPath {
     voice_idle_ms: u32,
     /// 本轮聆听中连续高于人声门槛的毫秒数（需持续够久才置 had_speech，滤掉切音源瞬间的爆音）
     voice_run_ms: u32,
+    /// 本轮录音中累计高于人声门槛的有效人声毫秒数（不含预录缓存与尾部静音）
+    utterance_voiced_ms: u32,
+    /// 打断时带入录音的预录缓存毫秒数
+    utterance_preroll_ms: u32,
     /// 聆听/追问中的近期帧 RMS（dBFS），用于识别并重新标定稳态环境噪声
     listen_rms: VecDeque<f32>,
     /// 本轮已确认人声的峰值 RMS（dBFS），用于区分「仍在说话」和「说完后抬高的底噪」
@@ -337,7 +341,7 @@ pub struct AudioPath {
     /// 连续疑似回声误打断次数（60s 内）
     false_barge_count: u32,
     last_false_barge_ms: u64,
-    /// 实时打断后这一轮录到的语音时长（0 = 没录到人声）
+    /// 实时打断后这一轮录到的有效人声时长（不含预录缓存和尾部静音；0 = 没录到人声）
     barge_last_utterance_ms: u32,
     pub server_ended_turn: bool,
     pub end_after_playback: bool,
@@ -392,6 +396,8 @@ impl AudioPath {
             listen_ambient_db: -60.0,
             voice_idle_ms: 0,
             voice_run_ms: 0,
+            utterance_voiced_ms: 0,
+            utterance_preroll_ms: 0,
             listen_rms: VecDeque::new(),
             listen_speech_peak_db: -90.0,
             listen_speech_ref_db: -90.0,
@@ -571,6 +577,8 @@ impl AudioPath {
             self.voice_run_ms = 0;
             self.voice_idle_ms = 0;
             self.rec.clear();
+            self.utterance_voiced_ms = 0;
+            self.utterance_preroll_ms = 0;
             if self.listen_reanchor_frames == 0 && self.listen_reanchor_count > 0 {
                 let avg = self.listen_reanchor_sum_db / self.listen_reanchor_count as f32;
                 self.listen_ambient_db = avg;
@@ -770,6 +778,7 @@ impl AudioPath {
         let voiced = self.ambient_ready && rms_db > thr_db;
         if voiced {
             self.voice_run_ms = self.voice_run_ms.saturating_add(frame_ms);
+            self.utterance_voiced_ms = self.utterance_voiced_ms.saturating_add(frame_ms);
             if self.voice_run_ms >= VOICE_CONFIRM_MS {
                 self.had_speech = true;
                 // 清掉开口前累计的静音，避免较晚开口时被静默占比判据立即截断。
@@ -897,6 +906,8 @@ impl AudioPath {
             self.had_speech = false;
             self.listen_speech_peak_db = -90.0;
             self.rec.clear();
+            self.utterance_voiced_ms = 0;
+            self.utterance_preroll_ms = 0;
             self.listen_rms.clear();
             shared.push_event(Event::Log {
                 level: "debug".into(),
@@ -1047,6 +1058,7 @@ impl AudioPath {
         }
         self.begin_listen(shared, now);
         self.rec.extend(prefix);
+        self.utterance_preroll_ms = (self.rec.len() * 1000 / SR as usize) as u32;
         // 异步关键词解码返回时，短指令可能已经说完。让缓存也参与端点判定。
         self.had_speech = self.rec.len() >= SR as usize / 5;
         if mode == "any" {
@@ -1149,6 +1161,8 @@ impl AudioPath {
         self.had_speech = false;
         self.voice_idle_ms = 0;
         self.voice_run_ms = 0;
+        self.utterance_voiced_ms = 0;
+        self.utterance_preroll_ms = 0;
         self.listen_rms.clear();
         self.listen_speech_peak_db = -90.0;
         self.listen_speech_ref_db = -90.0;
@@ -1178,13 +1192,18 @@ impl AudioPath {
     fn finalize_utterance(&mut self, shared: &Shared, tx: &Sender<Job>, _now: u64) {
         let pcm = std::mem::take(&mut self.rec);
         let ms = pcm.len() * 1000 / SR as usize;
+        // 把总时长拆成有效人声、预录缓存和尾部静音，回声疑似判定只认有效人声，
+        // 避免短促回声加上 1.6s 收尾静音后被当成「说了超过 2 秒」而漏计。
+        let voiced_ms = std::mem::take(&mut self.utterance_voiced_ms);
+        let preroll_ms = std::mem::take(&mut self.utterance_preroll_ms);
+        let tail_ms = self.voice_idle_ms;
         if ms < 250 || !self.had_speech {
             self.set_state(shared, State::Sleep);
             return;
         }
         self.had_speech = false;
         if self.barge_suspect_until_ms > 0 {
-            self.barge_last_utterance_ms = ms as u32;
+            self.barge_last_utterance_ms = voiced_ms;
         }
         shared.interrupt.store(false, Ordering::SeqCst);
         // 端侧识别：把录音留给 Java 取走，等 asr_result 回来
@@ -1202,7 +1221,10 @@ impl AudioPath {
             });
             shared.push_event(Event::Log {
                 level: "debug".into(),
-                msg: format!("录音 {} ms 交给端侧识别", ms),
+                msg: format!(
+                    "录音 {} ms（人声 {} ms、预录 {} ms、尾部静音 {} ms）交给端侧识别",
+                    ms, voiced_ms, preroll_ms, tail_ms
+                ),
             });
             return;
         }
@@ -1210,7 +1232,10 @@ impl AudioPath {
         self.set_state(shared, State::Thinking);
         shared.push_event(Event::Log {
             level: "debug".into(),
-            msg: format!("录音 {} ms，送去识别 followup={} idle={}ms", ms, self.followup_recording_started, self.voice_idle_ms),
+            msg: format!(
+                "录音 {} ms（人声 {} ms、预录 {} ms、尾部静音 {} ms），送去识别 followup={} idle={}ms",
+                ms, voiced_ms, preroll_ms, tail_ms, self.followup_recording_started, tail_ms
+            ),
         });
         let _ = tx.send(Job::Utterance(pcm, self.followup_recording_started));
     }
@@ -1700,6 +1725,8 @@ impl Brain {
     /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 端侧直连 LLM。
     fn handle_text(&self, text: String) {
         self.shared.interrupt.store(false, Ordering::SeqCst);
+        // 任何来源的有效识别结果都说明用户确实说了话，撤销打断后的回声观察。
+        self.audio.lock().unwrap().clear_barge_suspect();
         let cfg = self.cfg();
         self.shared.push_event(Event::AsrFinal { text: text.clone() });
 
@@ -4302,6 +4329,106 @@ mod barge_tests {
             rx.try_recv().is_err(),
             "稳态噪声不应被送去识别"
         );
+    }
+
+    #[test]
+    fn short_echo_plus_tail_silence_is_counted_by_voiced_ms() {
+        let mut a = endpoint_audio_path("barge-suspect-voiced");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -60.0;
+        a.begin_listen(&shared, 1000);
+        a.barge_suspect_until_ms = 5500;
+        let mut now = 1020u64;
+        // 400ms 短促回声（带起伏，避免被判为稳态噪声）
+        for i in 0..20 {
+            let db = if i % 2 == 0 { -24.0 } else { -29.0 };
+            a.on_frame(&frame(db), now, &shared, &tx);
+            now += 20;
+        }
+        // 1.6s 尾部静音：总录音超过 2s，但有效人声只有 400ms
+        for _ in 0..85 {
+            a.on_frame(&frame(-78.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert!(matches!(rx.try_recv(), Ok(Job::Utterance(..))));
+        assert_eq!(a.barge_last_utterance_ms, 400);
+        let log = collect(&shared).into_iter().find_map(|e| match e {
+            Event::Log { msg, .. } if msg.contains("人声 400 ms") && msg.contains("尾部静音") => Some(msg),
+            _ => None,
+        });
+        assert!(log.is_some(), "收尾日志应分别记录人声、预录与尾部静音");
+        // 观察窗过后没有识别结果：短回声应累计一次疑似误打断，不能因总时长超过 2s 被跳过
+        a.state = State::Sleep;
+        a.on_frame(&frame(-80.0), 5520, &shared, &tx);
+        assert_eq!(a.false_barge_count, 1);
+    }
+
+    #[test]
+    fn two_short_false_barges_downgrade_and_setting_change_restores() {
+        let mut a = endpoint_audio_path("barge-fallback");
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -60.0;
+        let mut start = 1000u64;
+        for round in 1..=2 {
+            a.begin_listen(&shared, start);
+            a.barge_suspect_until_ms = start + 4500;
+            let mut now = start + 20;
+            for i in 0..20 {
+                let db = if i % 2 == 0 { -24.0 } else { -29.0 };
+                a.on_frame(&frame(db), now, &shared, &tx);
+                now += 20;
+            }
+            for _ in 0..85 {
+                a.on_frame(&frame(-78.0), now, &shared, &tx);
+                now += 20;
+            }
+            a.state = State::Sleep;
+            a.on_frame(&frame(-80.0), start + 4600, &shared, &tx);
+            assert_eq!(a.false_barge_count, round);
+            start += 8000;
+        }
+        assert!(a.force_keyword_barge, "连续两次短回声后应降级为唤醒词打断");
+        let notice = collect(&shared)
+            .into_iter()
+            .any(|e| matches!(e, Event::Notice { .. }));
+        assert!(notice, "降级时应提示用户");
+
+        // 修改无关设置不能清掉降级状态
+        let mut cfg = a.cfg.clone();
+        cfg.dialog.followup_ms = cfg.dialog.followup_ms.saturating_add(100);
+        a.apply_cfg(cfg);
+        assert!(a.force_keyword_barge && a.false_barge_count == 2);
+
+        // 修改打断设置后恢复实时打断
+        let mut cfg = a.cfg.clone();
+        cfg.dialog.barge_auto_fallback = !cfg.dialog.barge_auto_fallback;
+        a.apply_cfg(cfg);
+        assert!(!a.force_keyword_barge && a.false_barge_count == 0);
+    }
+
+    #[test]
+    fn recognized_text_cancels_echo_suspect() {
+        let mut a = endpoint_audio_path("barge-recognized");
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -60.0;
+        a.begin_listen(&shared, 1000);
+        a.barge_suspect_until_ms = 5500;
+        a.barge_last_utterance_ms = 300;
+        // 用户只说“停”且被识别：撤销观察，不再计为误打断
+        a.clear_barge_suspect();
+        a.state = State::Sleep;
+        a.on_frame(&frame(-80.0), 5520, &shared, &tx);
+        assert_eq!(a.false_barge_count, 0);
+        assert!(!a.force_keyword_barge);
+        assert!(!collect(&shared)
+            .into_iter()
+            .any(|e| matches!(e, Event::Notice { .. })));
     }
 
     #[test]

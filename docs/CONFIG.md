@@ -91,7 +91,7 @@
 | `llm.apiKey` | `""` | 官方 API Key；`provider=deepseek_web` 时保存 DeepSeek 网页 Token（App「粘贴 DeepSeek Token」手动填入，或由「糖包遥控器」推送；支持粘贴 `localStorage.userToken` / 整段 JSON / `Bearer ...`，Rust 端自动规范化；`doubao_web` 不使用，走豆包共享 Cookie） |
 | `llm.model` | `"doubao-fast"` | 默认 LLM 的模型标识；`doubao_web` 可选 `doubao-fast` / `doubao-turbo` / `doubao-pro` / `doubao-lite` / `doubao-auto` / `doubao-think`；`deepseek_web` 为 `deepseek-web` |
 | `llm.reasoningEffort` | `"none"` | 思考等级（OpenAI 兼容 `reasoning_effort`）：`"none"`（默认关闭思考，语音最快）/ `"default"`（不传，按模型默认）/ `"minimal"` / `"low"` / `"medium"` / `"high"` |
-| `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置（OpenAI 兼容视觉接口）。拍照识图优先规则：显式填写 `visionEndpoint` 时优先走自定义视觉接口；留空时 `doubao_web` 走豆包网页原生图片上传识图（两步上传 + `10052` 图片块）、`deepseek_web` 走 DeepSeek 网页 Vision 原生识图（上传 PoW + `upload_file` + `fetch_files` + `model_type="vision"`，返回工具结果 `visionSource` 标明实际通路）；其它官方 API 通道留空复用主 `llm` 的 `endpoint`/`apiKey`/`model` |
+| `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置（OpenAI 兼容视觉接口）。拍照识图优先规则：显式填写 `visionEndpoint` 时优先走自定义视觉接口；留空时 `doubao_web` 走豆包网页原生图片上传识图（两步上传 + `10052` 图片块）、`deepseek_web` 走 DeepSeek 网页 Vision 原生识图（上传 PoW + `upload_file` + `fetch_files` + `model_type="vision"`，返回工具结果 `visionSource` 标明实际通路）；其它官方 API 通道留空复用主 `llm` 的 `endpoint`/`apiKey`/`model`。视觉密钥隔离：显式填写 `visionApiKey` 时只使用它；留空且视觉地址与主 `llm.endpoint` 协议+主机+端口同源时才复用主 `apiKey`，跨来源不发送主密钥（免密服务可省略 Authorization，需要鉴权时会收到 401） |
 | `llm.memoryEnabled` | `true` | 直连模式长期记忆总开关；持久化保存在 `{files_dir}/direct_memory.json`（最多 60 条，单条 ≤ 200 字） |
 | `llm.webSearchEnabled` | `true` | 直连模式联网搜索总开关 |
 | `llm.webSearchMode` | `"auto"` | `"auto"`（通义千问走自带联网 `enable_search`，其余接口（含逆向豆包 / 逆向 DeepSeek）自动挂载本地 `web_search` 工具）/ `"native"` / `"tool"` |
