@@ -3933,6 +3933,9 @@ impl Engine {
             }
             "music_import" => {
                 let raw = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                if raw.len() > music::MUSIC_IMPORT_MAX_BYTES {
+                    return json!({ "ok": false, "msg": "导入文件超过 4MB 上限，未做任何修改" }).to_string();
+                }
                 let mut cfg = self.audio.lock().unwrap().cfg.clone();
                 let res = if music::is_lx_js_script(raw) {
                     music::import_lx_script(raw, &self.files_dir.join("music_scripts"), &cfg.music)

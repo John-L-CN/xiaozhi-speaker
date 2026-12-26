@@ -341,7 +341,8 @@ public final class HttpServer {
                 }
             }
             int limit = path.startsWith("/api/background/upload") ? MAX_BG_UPLOAD_BODY
-                    : (path.startsWith("/api/album/upload") ? MAX_UPLOAD_BODY : DEFAULT_MAX_BODY);
+                    : ((path.startsWith("/api/album/upload") || path.startsWith("/api/music/import"))
+                        ? MAX_UPLOAD_BODY : DEFAULT_MAX_BODY);
             if (contentLen < 0 || contentLen > limit) {
                 writeResponse(out, Response.json(413, "{\"ok\":false,\"msg\":\"请求体过大\"}"));
                 return;

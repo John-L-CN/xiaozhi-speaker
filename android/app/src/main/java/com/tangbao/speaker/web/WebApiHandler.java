@@ -1295,6 +1295,9 @@ public final class WebApiHandler implements HttpServer.Handler {
         if (content.length() == 0) {
             return error(400, "音源 JSON 内容不能为空");
         }
+        if (content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4 * 1024 * 1024) {
+            return error(400, "音源内容超过 4MB 上限，未做任何修改");
+        }
         ensureCoreNonMic();
         String raw = CoreBridge.request(new JSONObject()
                 .put("cmd", "music_import")
