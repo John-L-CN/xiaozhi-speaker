@@ -8,6 +8,7 @@ pub mod doubao_tts;
 pub mod http;
 pub mod llm;
 pub mod reverse_llm;
+pub(crate) mod web_dialog;
 pub mod search;
 pub mod sse;
 pub mod tts;

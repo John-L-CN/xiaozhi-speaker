@@ -442,6 +442,13 @@ impl AudioPath {
     }
 
     pub fn set_state(&mut self, shared: &Shared, s: State) {
+        // 轮数只限制一次连续追问，独立于本地历史和网页服务端的请求计数。
+        if self.state == State::Sleep && matches!(s, State::Waked | State::Listening | State::Thinking) {
+            self.session.turns = 0;
+        }
+        if s != State::Thinking {
+            self.pending_utterance = None;
+        }
         if s == State::Thinking {
             self.thinking_since_ms = now_ms();
         }
@@ -1428,6 +1435,7 @@ pub enum Job {
 }
 
 struct Brain {
+    web: std::cell::RefCell<crate::net::web_dialog::WebDialog>,
     shared: Arc<Shared>,
     audio: Arc<Mutex<AudioPath>>,
     /// 应用私有目录：豆包 ASR/LLM/TTS 的凭据与长期记忆写在这里
@@ -1776,7 +1784,15 @@ impl Brain {
     fn handle_direct_llm(&self, cfg: &Config, user_text: String) {
         const MAX_TOOL_ROUNDS: usize = 5;
 
-        let history: Vec<(String, String)> = self.audio.lock().unwrap().session.history.clone();
+        let history = {
+            let audio = self.audio.lock().unwrap();
+            let history = &audio.session.history;
+            if crate::net::reverse_llm::is_reverse_provider(&cfg.llm.provider) {
+                history[history.len().saturating_sub(2)..].to_vec()
+            } else {
+                history.clone()
+            }
+        };
         let tools_schema = tools::openai_tools_schema(&self.audio);
 
         let now_epoch_ms = std::time::SystemTime::now()
@@ -1793,6 +1809,7 @@ impl Brain {
             mm,
             today.weekday_cn()
         );
+        sys_prompt.push_str("\n普通回复将直接朗读。用自然口语概述信息，省略网址、引用编号、代码、模板变量和内部字段名。工具调用仍严格遵循工具格式。");
         if cfg.llm.memory_enabled {
             let mem_block = memory::format_for_system_prompt(&self.files_dir);
             if !mem_block.is_empty() {
@@ -1859,6 +1876,7 @@ impl Brain {
 
         for round in 0..MAX_TOOL_ROUNDS {
             if self.shared.interrupt.load(Ordering::SeqCst) {
+                self.web.borrow_mut().clear();
                 drop(tts_tx);
                 self.shared.tts_clear();
                 return;
@@ -1890,9 +1908,26 @@ impl Brain {
                 true
             };
 
-            let turn = match llm::stream_chat_with_tools(&lcfg, &messages, &tools_schema, &mut sink) {
+            let result = if crate::net::reverse_llm::is_reverse_provider(&lcfg.provider) {
+                let mut web = self.web.borrow_mut();
+                let result = crate::net::reverse_llm::dialog_turn(
+                    &mut web, &lcfg, &messages, &tools_schema, &mut sink,
+                );
+                if let Some((mode, bytes)) = web.last_route {
+                    self.shared.push_event(Event::Log {
+                        level: "info".into(),
+                        msg: format!("[WebDialog] mode={} prompt_bytes={} ok={}", mode, bytes, result.is_ok()),
+                    });
+                }
+                result
+            } else {
+                self.web.borrow_mut().clear();
+                llm::stream_chat_with_tools(&lcfg, &messages, &tools_schema, &mut sink)
+            };
+            let turn = match result {
                 Ok(t) => t,
                 Err(e) => {
+                    self.web.borrow_mut().clear();
                     drop(tts_tx);
                     if self.shared.interrupt.load(Ordering::SeqCst) {
                         self.shared.tts_clear();
@@ -1906,6 +1941,7 @@ impl Brain {
             };
 
             if self.shared.interrupt.load(Ordering::SeqCst) {
+                self.web.borrow_mut().clear();
                 drop(tts_tx);
                 self.shared.tts_clear();
                 return;
@@ -1937,6 +1973,7 @@ impl Brain {
             let capture = crate::camera::photo_capture();
             for tc in &turn.tool_calls {
                 if self.shared.interrupt.load(Ordering::SeqCst) {
+                    self.web.borrow_mut().clear();
                     drop(tts_tx);
                     self.shared.tts_clear();
                     return;
@@ -1969,6 +2006,7 @@ impl Brain {
         // 关闭唯一 TTS 通道；若已被打断，立即清缓冲并返回，绝不 join 阻塞 Brain 线程
         drop(tts_tx);
         if self.shared.interrupt.load(Ordering::SeqCst) {
+            self.web.borrow_mut().clear();
             self.shared.tts_clear();
             return;
         }
@@ -1983,11 +2021,15 @@ impl Brain {
         }
 
         if self.shared.interrupt.load(Ordering::SeqCst) {
+            self.web.borrow_mut().clear();
             self.shared.tts_clear();
             return;
         }
 
         let reply = final_reply.trim().to_string();
+        if any_end_conv || reply.is_empty() {
+            self.web.borrow_mut().clear();
+        }
         if reply.is_empty() {
             if any_end_conv {
                 self.to_sleep();
@@ -2025,7 +2067,14 @@ impl Brain {
             self.shared.push_event(Event::error("tts", err));
         }
 
-        self.speak_system(cfg, &reply);
+        let mut speech = SentenceSplitter::new();
+        let mut parts = speech.push(&reply);
+        parts.extend(speech.finish());
+        if parts.is_empty() {
+            self.to_sleep();
+        } else {
+            self.speak_system(cfg, &parts.join(" "));
+        }
     }
 
     fn speak_system(&self, cfg: &Config, text: &str) {
@@ -3093,6 +3142,7 @@ impl Engine {
         let audio = Arc::new(Mutex::new(AudioPath::new(cfg.clone(), wake_dir)));
         let (tx, rx) = channel();
         let brain = Brain {
+            web: Default::default(),
             shared: shared.clone(),
             audio: audio.clone(),
             files_dir: files_dir.clone(),
@@ -3367,45 +3417,29 @@ impl Engine {
                 self.audio.lock().unwrap().asr_local_ready = ready;
                 json!({ "ok": true, "ready": ready }).to_string()
             }
-            "asr_result" => {
-                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                let id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0) as u64;
+            "asr_result" | "asr_failed" => {
+                let id = v.get("id").and_then(Value::as_u64).filter(|id| *id != 0);
                 let mut a = self.audio.lock().unwrap();
-                let ok = match &a.pending_utterance {
-                    Some((pid, _)) => id == 0 || *pid == id,
-                    None => false,
-                };
-                if ok {
-                    a.pending_utterance = None;
-                }
-                drop(a);
-                if !ok {
+                if a.state != State::Thinking || id.is_none()
+                    || a.pending_utterance.as_ref().map(|(pid, _)| *pid) != id
+                {
                     return json!({ "ok": false, "msg": "没有待识别的录音" }).to_string();
                 }
-                if text.is_empty() {
-                    self.shared.push_event(Event::error("asr", "没听清，请再说一次"));
-                    let shared = self.shared.clone();
-                    let mut a = self.audio.lock().unwrap();
-                    a.set_state(&shared, State::Sleep);
-                    return json!({ "ok": false }).to_string();
+                a.pending_utterance = None;
+                let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                let failed = cmd == "asr_failed";
+                if failed || text.is_empty() {
+                    let reason = if failed {
+                        v.get("reason").and_then(Value::as_str).unwrap_or("端侧识别失败")
+                    } else {
+                        "没听清，请再说一次"
+                    };
+                    self.shared.push_event(Event::error("asr", reason));
+                    a.set_state(&self.shared, State::Sleep);
+                    return json!({ "ok": failed }).to_string();
                 }
-                {
-                    let mut a = self.audio.lock().unwrap();
-                    a.clear_barge_suspect();
-                }
-                let _ = self.tx.send(Job::AsrText(text));
-                json!({ "ok": true }).to_string()
-            }
-            "asr_failed" => {
-                let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("端侧识别失败");
-                {
-                    let mut a = self.audio.lock().unwrap();
-                    a.pending_utterance = None;
-                }
-                self.shared.push_event(Event::error("asr", reason.to_string()));
-                let shared = self.shared.clone();
-                let mut a = self.audio.lock().unwrap();
-                a.set_state(&shared, State::Sleep);
+                a.clear_barge_suspect();
+                let _ = self.tx.send(Job::AsrText(text.to_owned()));
                 json!({ "ok": true }).to_string()
             }
             "asr_status" => {
@@ -3518,6 +3552,7 @@ impl Engine {
                     {
                         let shared = self.shared.clone();
                         let mut a = self.audio.lock().unwrap();
+                        a.pending_utterance = None;
                         a.set_state(&shared, State::Thinking);
                     }
                     let _ = self.tx.send(Job::AsrText(text));
@@ -3780,6 +3815,7 @@ pub(crate) fn clean_for_tts(raw: &str) -> String {
 
 /// 中文流式分句器：首句在 >= 12 字遇逗号即可提前切出以压低首音延迟，后续按强标点或 60 字阈值切分。
 pub(crate) struct SentenceSplitter {
+    filter: crate::speech::SpeechFilter,
     buf: String,
     first_emitted: bool,
 }
@@ -3787,6 +3823,7 @@ pub(crate) struct SentenceSplitter {
 impl SentenceSplitter {
     pub fn new() -> Self {
         Self {
+            filter: Default::default(),
             buf: String::new(),
             first_emitted: false,
         }
@@ -3794,7 +3831,7 @@ impl SentenceSplitter {
 
     pub fn push(&mut self, delta: &str) -> Vec<String> {
         let mut emitted = Vec::new();
-        for ch in delta.chars() {
+        for ch in self.filter.push(delta).chars() {
             self.buf.push(ch);
             let strong = matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '\n');
             let soft = matches!(ch, '，' | ',' | '、' | '：' | ':');
@@ -3821,6 +3858,7 @@ impl SentenceSplitter {
     }
 
     pub fn finish(&mut self) -> Option<String> {
+        self.buf.push_str(&self.filter.finish());
         let piece = std::mem::take(&mut self.buf);
         let cleaned = clean_for_tts(&piece);
         if cleaned.is_empty() {
@@ -4223,6 +4261,67 @@ mod barge_tests {
     }
 
     #[test]
+    fn fresh_wake_restores_followup_without_erasing_history() {
+        let shared = Shared::new();
+        let mut a = endpoint_audio_path("fresh-wake");
+        a.cfg.wake.enabled = true;
+        a.session.push("user", "北京天气");
+        a.session.turns = a.cfg.dialog.max_turns;
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        assert_eq!(a.state, State::Sleep);
+        a.external_wake(&shared, "糖包糖包", 1.0);
+        assert_eq!(a.state, State::Waked);
+        assert_eq!(a.session.turns, 0);
+        assert_eq!(a.session.history.len(), 1);
+        a.session.turns = 1;
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        assert_eq!(a.state, State::Followup);
+        a.begin_listen(&shared, now_ms());
+        assert_eq!(a.session.turns, 1);
+        a.set_state(&shared, State::Sleep);
+        a.begin_listen(&shared, now_ms());
+        assert_eq!(a.session.turns, 0);
+    }
+
+    #[test]
+    fn only_current_asr_callback_can_consume_recording() {
+        let dir = std::env::temp_dir().join(format!("tangbao-asr-{}", now_ms()));
+        let mut e = Engine::new(Config::default(), dir.clone());
+        {
+            let mut a = e.audio.lock().unwrap();
+            a.state = State::Thinking;
+            a.pending_utterance = Some((222, vec![0.5]));
+        }
+        collect(&e.shared);
+        for cmd in ["asr_failed", "asr_result"] {
+            for id in [json!(111), json!(0), Value::Null, json!(-1)] {
+                let reply = e.request(&json!({"cmd": cmd, "id": id, "text":"旧指令"}).to_string());
+                assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], false);
+                let a = e.audio.lock().unwrap();
+                assert_eq!(a.pending_utterance.as_ref().unwrap().0, 222);
+                assert_eq!(a.state, State::Thinking);
+            }
+        }
+        assert!(collect(&e.shared).is_empty());
+        let failed = r#"{"cmd":"asr_failed","id":222}"#;
+        assert!(e.request(failed).contains("\"ok\":true"));
+        assert_eq!(e.audio.lock().unwrap().state, State::Sleep);
+        assert!(e.request(failed).contains("\"ok\":false"));
+        {
+            let mut a = e.audio.lock().unwrap();
+            a.state = State::Thinking;
+            a.pending_utterance = Some((333, vec![0.5]));
+        }
+        e.request(r#"{"cmd":"start_listen"}"#);
+        e.request(r#"{"cmd":"asr_failed","id":333}"#);
+        assert_eq!(e.audio.lock().unwrap().state, State::Listening);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn playback_started_command_wired() {
         let mut cfg = Config::default();
         cfg.wake.enabled = false;
@@ -4534,6 +4633,16 @@ mod barge_tests {
         let end_idx = types.iter().position(|t| t == "speak_end").expect("missing speak_end");
         let barge_idx = types.iter().position(|t| t == "barge_in").expect("missing barge_in");
         assert!(end_idx < barge_idx, "speak_end 应先于 barge_in 发出: {:?}", types);
+    }
+
+    #[test]
+    fn long_url_never_reaches_a_sentence_even_when_split_per_character() {
+        let mut sp = SentenceSplitter::new();
+        let mut parts = Vec::new();
+        let input = format!("今天的结果可以在这里查看https://a.cn/{}?q=secret。气温25度！", "x".repeat(200));
+        for ch in input.chars() { parts.extend(sp.push(&ch.to_string())); }
+        parts.extend(sp.finish());
+        assert_eq!(parts.concat(), "今天的结果可以在这里查看。气温25度！");
     }
 
     #[test]
