@@ -747,7 +747,13 @@ impl AudioPath {
         } else {
             -120.0
         };
-        let thr_db = noise_thr.max(rel_thr);
+        // 通话降噪会把追问窗口的 p20 压到数字静音，残余底噪也能越过相对门限。
+        // 只复用 VAD 绝对下限，避免冷启动时再加一次噪声余量而漏掉轻声。
+        let thr_db = if self.state == State::Followup {
+            noise_thr.max(VadConfig::default().abs_floor_db)
+        } else {
+            noise_thr.max(rel_thr)
+        };
         let voiced = self.ambient_ready && rms_db > thr_db;
         if voiced {
             self.voice_run_ms = self.voice_run_ms.saturating_add(frame_ms);
@@ -4266,6 +4272,54 @@ mod barge_tests {
             rx.try_recv().is_err(),
             "稳态噪声不应被送去识别"
         );
+    }
+
+    #[test]
+    fn followup_digital_silence_and_noise_bursts_never_submit() {
+        let mut a = endpoint_audio_path("followup-silence");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -100.0;
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        let start = a.followup_guard_until_ms;
+        for i in 0..=(a.followup_deadline - start) / 20 + 1 {
+            let db = match i % 60 {
+                0..=29 => -120.0,
+                30..=44 => -78.0,
+                45..=47 => -41.0,
+                _ => -94.0,
+            };
+            a.on_frame(&frame(db), start + i * 20, &shared, &tx);
+            assert_ne!(a.state, State::Listening, "frame {i}");
+        }
+        assert_eq!(a.state, State::Sleep);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn quiet_followup_keeps_first_syllable_at_different_delays() {
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        for delay in [0, 1000, 3000, 5000] {
+            let mut a = endpoint_audio_path("followup-quiet");
+            a.ambient_ready = true;
+            a.ambient_db = -82.0;
+            a.state = State::Speaking;
+            a.on_playback_end(&shared);
+            let start = a.followup_guard_until_ms;
+            for i in 0..delay / 20 {
+                a.on_frame(&frame(-85.0), start + i * 20, &shared, &tx);
+            }
+            let onset = frame(-53.0);
+            for i in 0..10 {
+                a.on_frame(&onset, start + delay + i * 20, &shared, &tx);
+            }
+            assert_eq!(a.state, State::Listening);
+            assert!(a.rec.ends_with(&onset.repeat(10)));
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
