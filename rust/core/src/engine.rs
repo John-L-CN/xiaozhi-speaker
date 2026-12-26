@@ -39,8 +39,8 @@ use crate::turn::{execute_tool_once, stage_budget_ms, strip_wake_words, ASR_BUDG
 use crate::speech::{clean_for_tts, run_sentence_tts_worker, SentenceSplitter};
 
 const FRAME: usize = 320; // 20ms @16k
-const HOP: usize = 160; // 10ms @16k
-const SR: u32 = 16000;
+pub(crate) const HOP: usize = 160; // 10ms @16k
+pub(crate) const SR: u32 = 16000;
 /// 播报排空后进入追问窗口的额外静音保护（Java 侧 OnDrained 已等过硬件缓冲，80ms 足够）。
 const FOLLOWUP_GUARD_MS: u64 = 80;
 /// 单轮录音的硬上限（防录音失控）：按本轮总录音长度计，超过才强制收尾。
@@ -140,6 +140,10 @@ impl Shared {
 
     pub(crate) fn interrupted(&self) -> bool {
         self.interrupt.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_interrupt(&self, value: bool) {
+        self.interrupt.store(value, Ordering::SeqCst);
     }
 
     pub(crate) fn interrupt_flag(&self) -> &std::sync::atomic::AtomicBool {
@@ -343,8 +347,8 @@ impl Stream {
 
 pub struct AudioPath {
     pub cfg: Config,
-    vad: Vad,
-    kws: Kws,
+    pub(crate) vad: Vad,
+    pub(crate) kws: Kws,
     /// 远场动态范围处理器（线性域，输入 16 kHz PCM）。
     dynamics: DynamicsProcessor,
     /// 运行时自动增益开关（由配置与 Java 状态同步共同维护）。
@@ -352,7 +356,7 @@ pub struct AudioPath {
     stream: Stream,
     pending: Vec<f32>,
     pub rec: Vec<f32>,
-    preroll: VecDeque<f32>,
+    pub(crate) preroll: VecDeque<f32>,
     pub had_speech: bool,
     /// 独立于 VAD 内部噪声底的「真实环境底噪」：VAD 在持续高环境声时会把噪声底冻结在
     /// 旧值（本机增益后底噪约 -30dBFS，冷启动时 VAD 初值却是 -56），于是永久判「说话中」。
@@ -369,7 +373,7 @@ pub struct AudioPath {
     /// 本轮录音中累计高于人声门槛的有效人声毫秒数（不含预录缓存与尾部静音）
     utterance_voiced_ms: u32,
     /// 打断时带入录音的预录缓存毫秒数
-    utterance_preroll_ms: u32,
+    pub(crate) utterance_preroll_ms: u32,
     /// 聆听/追问中的近期帧 RMS（dBFS），用于识别并重新标定稳态环境噪声
     listen_rms: VecDeque<f32>,
     /// 本轮已确认人声的峰值 RMS（dBFS），用于区分「仍在说话」和「说完后抬高的底噪」
@@ -394,32 +398,32 @@ pub struct AudioPath {
     /// 唤醒应答「我在」兜底截止时间（0 = 未在应答中）
     waked_deadline: u64,
     pub followup_deadline: u64,
-    followup_guard_until_ms: u64,
+    pub(crate) followup_guard_until_ms: u64,
     /// 追问窗口内本轮录音缓存是否已初始化。
     followup_recording_started: bool,
     last_wake_ms: u64,
-    gate: EchoGate,
+    pub(crate) gate: EchoGate,
     pub(crate) state: State,
-    thinking_since_ms: u64,
+    pub(crate) thinking_since_ms: u64,
     /// 强回声下退回关键词打断。
-    force_keyword_barge: bool,
+    pub(crate) force_keyword_barge: bool,
     /// 实时打断后的观察窗口：窗口内没有有效识别结果就记一次「疑似回声误打断」
-    barge_suspect_until_ms: u64,
+    pub(crate) barge_suspect_until_ms: u64,
     /// 连续疑似回声误打断次数（60s 内）
-    false_barge_count: u32,
-    last_false_barge_ms: u64,
+    pub(crate) false_barge_count: u32,
+    pub(crate) last_false_barge_ms: u64,
     /// 实时打断后这一轮录到的有效人声时长（不含预录缓存和尾部静音；0 = 没录到人声）
-    barge_last_utterance_ms: u32,
+    pub(crate) barge_last_utterance_ms: u32,
     pub server_ended_turn: bool,
     pub end_after_playback: bool,
-    level_db: f32,
+    pub(crate) level_db: f32,
     pub session: Session,
     /// 端侧 ASR：本轮录音留在这里等 Java 取走识别
     pub pending_utterance: Option<(u64, Vec<f32>)>,
     /// 当前聆听/对话轮次 ID（0 = 未分配）
-    turn_id: u64,
+    pub(crate) turn_id: u64,
     /// 端侧待识别录音所属轮次 ID
-    pending_turn: u64,
+    pub(crate) pending_turn: u64,
     /// 端侧 ASR 引擎是否可用（Java 上报）
     pub asr_local_ready: bool,
     /// 端侧唤醒词引擎（sherpa-onnx KWS）是否可用：可用时唤醒/唤醒词打断都由 Java 判定，
@@ -436,7 +440,7 @@ pub struct AudioPath {
     enroll_speech: bool,
     enroll_silent_ms: u32,
     templates: Vec<Template>,
-    wake_dir: PathBuf,
+    pub(crate) wake_dir: PathBuf,
     last_weather_ms: u64,
     /// 最近一次模糊搜索命中的歌单列表（用于「播放第二个」等多轮选播）
     pub last_playlists: Vec<music::Playlist>,
@@ -1047,150 +1051,6 @@ impl AudioPath {
         }
     }
 
-    /// 播报期间的人声打断仲裁；返回 true 表示已触发打断。
-    fn handle_barge_in(&mut self, frame: &[f32], vf: &crate::dsp::vad::VadFrame, now: u64, shared: &Shared) -> bool {
-        let configured = BargeMode::parse(&self.cfg.dialog.barge_in);
-        if configured == BargeMode::Off {
-            return false;
-        }
-        // 已因无 AEC 降级：按唤醒词模式继续走（KWS 可用时由 Java 的 wake_hit 触发，
-        // 不可用时走下面的 MFCC/DTW 关键词路径），而不是直接放弃打断。
-        let mode = if self.force_keyword_barge && configured == BargeMode::Any {
-            BargeMode::Keyword
-        } else {
-            configured
-        };
-        // 回声门始终在跑：既是判据，也用于标定回声基线
-        let gate_hit = self.gate.feed_with_aec(vf.rms_db, now, self.aec_path);
-
-        match mode {
-            BargeMode::Any => {
-                // 没有硬件 AEC 的设备：外放回声和真人说话在能量上无法可靠区分。
-                // 这里自动降级成「唤醒词打断」，宁可少打断，也不要反复被自己打断。
-                if !self.force_keyword_barge
-                    && self.cfg.dialog.barge_auto_fallback
-                    && self.gate.echo_is_strong()
-                    && !self.aec_path
-                {
-                    self.force_keyword_barge = true;
-                    let msg = format!(
-                        "检测到强回声（比环境底高 {:.0}dB）且当前采集链路未启用 AEC，实时打断已自动降级为唤醒词打断",
-                        self.gate.baseline_db() - self.vad.noise_db()
-                    );
-                    shared.push_event(Event::Log { level: "warn".into(), msg: msg.clone() });
-                    shared.push_event(Event::Notice { level: "warn".into(), msg });
-                    return false;
-                }
-                if gate_hit {
-                    self.interrupt(shared, "any", 1.0, now);
-                    return true;
-                }
-            }
-            BargeMode::Keyword => {
-                if self.kws_external {
-                    // 唤醒词打断由 Java 的 KWS 判定（命令 wake_hit），这里只保留回声门标定
-                    let _ = gate_hit;
-                    return false;
-                }
-                // 关键词打断：既要命中唤醒词，又要明显高于回声基线，
-                // 避免外放被自己的 TTS 触发（无 AEC 设备的关键防线）。
-                let over_echo = vf.rms_db > self.gate.baseline_db() + 6.0;
-                if over_echo {
-                    for chunk in frame.chunks(HOP) {
-                        if let Some(hit) = self.kws.push(chunk) {
-                            self.interrupt(shared, "keyword", hit.score, now);
-                            return true;
-                        }
-                    }
-                }
-                let _ = gate_hit;
-            }
-            BargeMode::Off => {}
-        }
-        false
-    }
-
-    fn interrupt(&mut self, shared: &Shared, mode: &str, score: f32, now: u64) {
-        let baseline = self.gate.baseline_db();
-        let thr = self.gate.threshold_db();
-        shared.interrupt.store(true, Ordering::SeqCst);
-        shared.tts_clear();
-        shared.playing.store(false, Ordering::SeqCst);
-        self.gate.end();
-        shared.push_event(Event::Log {
-            level: "info".into(),
-            msg: format!(
-                "触发打断({})：level={:.1}dB baseline={:.1}dB thr={:.1}dB",
-                mode, self.level_db, baseline, thr
-            ),
-        });
-        // 先停止旧音轨，直接接续输入。关键词解码有延迟，保留较长的上下文。
-        shared.push_event(Event::SpeakEnd {
-            interrupted: true,
-            turn_id: self.turn_id,
-        });
-        shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
-        self.pending_utterance = None;
-        let mut prefix = std::mem::take(&mut self.preroll);
-        if mode == "any" {
-            let keep_ms = self.cfg.dialog.barge_min_ms.clamp(400, 1200) as usize + 180;
-            let skip = prefix.len().saturating_sub(keep_ms * SR as usize / 1000);
-            prefix.drain(..skip);
-        }
-        self.begin_listen(shared, now);
-        self.rec.extend(prefix);
-        self.utterance_preroll_ms = (self.rec.len() * 1000 / SR as usize) as u32;
-        // 异步关键词解码返回时，短指令可能已经说完。让缓存也参与端点判定。
-        self.had_speech = self.rec.len() >= SR as usize / 5;
-        if mode == "any" {
-            // 实时打断后 4.5s 内没有任何有效识别：大概率是外放回声误触发
-            self.barge_suspect_until_ms = now + 4500;
-        }
-    }
-
-    /// 收到有效识别结果：本次打断是真人说话，撤销「疑似回声」观察。
-    pub fn clear_barge_suspect(&mut self) {
-        self.barge_suspect_until_ms = 0;
-        self.barge_last_utterance_ms = 0;
-    }
-
-    /// 实时打断后迟迟没有识别结果：累计误打断次数，连续两次就降级为唤醒词打断。
-    fn check_barge_suspect(&mut self, shared: &Shared, now: u64) {
-        if self.barge_suspect_until_ms == 0 || now <= self.barge_suspect_until_ms {
-            return;
-        }
-        self.barge_suspect_until_ms = 0;
-        let heard_ms = self.barge_last_utterance_ms;
-        self.barge_last_utterance_ms = 0;
-        // 用户只是打断让它闭嘴、并没有说话：这是正常用法，不算误触发。
-        // 只有「录到一小段声音但没有识别出文字」才像外放回声。
-        if heard_ms == 0 || heard_ms >= 600 {
-            return;
-        }
-        if now.saturating_sub(self.last_false_barge_ms) > 60_000 {
-            self.false_barge_count = 0;
-        }
-        self.false_barge_count = self.false_barge_count.saturating_add(1);
-        self.last_false_barge_ms = now;
-        shared.push_event(Event::Log {
-            level: "warn".into(),
-            msg: format!(
-                "实时打断后 4.5s 内没有识别结果（第 {} 次），疑似外放回声自激",
-                self.false_barge_count
-            ),
-        });
-        if self.false_barge_count >= 2
-            && !self.force_keyword_barge
-            && self.cfg.dialog.barge_auto_fallback
-            && !self.aec_path
-        {
-            self.force_keyword_barge = true;
-            let msg = "连续两次打断后没有识别到人声，已自动把实时打断降级为唤醒词打断".to_string();
-            shared.push_event(Event::Log { level: "warn".into(), msg: msg.clone() });
-            shared.push_event(Event::Notice { level: "warn".into(), msg });
-        }
-    }
-
     /// 端侧 KWS 命中唤醒词（Java 发来的 `wake_hit`）。
     ///
     /// - 待机 / 追问窗口：正常唤醒，进入聆听；
@@ -1235,7 +1095,7 @@ impl AudioPath {
         self.set_state(shared, State::Waked);
     }
 
-    fn begin_listen(&mut self, shared: &Shared, now: u64) {
+    pub(crate) fn begin_listen(&mut self, shared: &Shared, now: u64) {
         self.turn_id = shared.new_turn();
         self.pending_turn = 0;
         self.waked_deadline = 0;

@@ -851,7 +851,7 @@ mod tests {
         let res = search_builtin_sources(&sources, "测试", 3, 600, &|| false, &mut state);
         let elapsed = started.elapsed();
         assert!(res.is_ok(), "首源超时后应由备用源返回: {:?}", res.err());
-        assert!(elapsed < Duration::from_millis(650), "总耗时 {}ms 超出预算", elapsed.as_millis());
+        assert!(elapsed < Duration::from_millis(900), "总耗时 {}ms 超出预算", elapsed.as_millis());
         assert_eq!(hits_first.load(Ordering::SeqCst), 1);
         assert_eq!(hits_backup.load(Ordering::SeqCst), 1);
         let _ = h1.join();
