@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -88,6 +89,44 @@ impl BookConfig {
 
 static PROXY_PORT: OnceLock<Option<u16>> = OnceLock::new();
 static PROXY_CFG: OnceLock<Mutex<BookConfig>> = OnceLock::new();
+/// 本机绘本流代理最大并发连接数，避免连续切章/拖动累积大量线程与上游连接。
+const MAX_PROXY_CONNS: usize = 4;
+/// 客户端写超时：网络很慢或已断开时及时释放线程和上游连接。
+const PROXY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+static PROXY_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct ProxySlot;
+
+impl ProxySlot {
+    fn try_acquire() -> Option<ProxySlot> {
+        let mut current = PROXY_ACTIVE.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_PROXY_CONNS {
+                return None;
+            }
+            match PROXY_ACTIVE.compare_exchange(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(ProxySlot),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ProxySlot {
+    fn drop(&mut self) {
+        PROXY_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+fn proxy_active_conns() -> usize {
+    PROXY_ACTIVE.load(Ordering::Acquire)
+}
 
 fn proxy_cfg_slot() -> &'static Mutex<BookConfig> {
     PROXY_CFG.get_or_init(|| Mutex::new(BookConfig::default()))
@@ -120,10 +159,22 @@ fn start_proxy_server() -> Option<u16> {
         .spawn(move || {
             for incoming in listener.incoming() {
                 match incoming {
-                    Ok(stream) => {
+                    Ok(mut stream) => {
+                        let Some(slot) = ProxySlot::try_acquire() else {
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            write_proxy_error(
+                                &mut stream,
+                                "GET",
+                                503,
+                                "Service Unavailable",
+                                "too many book streams",
+                            );
+                            continue;
+                        };
                         let _ = thread::Builder::new()
                             .name("book-proxy-conn".into())
                             .spawn(move || {
+                                let _slot = slot;
                                 let _ = handle_proxy_conn(stream, current_proxy_cfg());
                             });
                     }
@@ -152,6 +203,7 @@ fn write_proxy_error(out: &mut TcpStream, method: &str, status: u16, reason: &st
 
 fn handle_proxy_conn(stream: TcpStream, cfg: BookConfig) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(PROXY_WRITE_TIMEOUT));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
@@ -803,5 +855,34 @@ mod tests {
             assert_eq!(&resp_bytes[body_start..], expect_body);
         }
         up_handle.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_connection_slots_are_bounded_and_released() {
+        let base = proxy_active_conns();
+        let mut slots = Vec::new();
+        for _ in 0..MAX_PROXY_CONNS {
+            slots.push(ProxySlot::try_acquire().expect("slot available"));
+        }
+        assert_eq!(proxy_active_conns(), base + MAX_PROXY_CONNS);
+        assert!(ProxySlot::try_acquire().is_none(), "超过并发上限应拒绝");
+        slots.pop();
+        assert_eq!(proxy_active_conns(), base + MAX_PROXY_CONNS - 1);
+        let again = ProxySlot::try_acquire().expect("released slot reusable");
+        drop(again);
+        drop(slots);
+        assert_eq!(proxy_active_conns(), base);
+    }
+
+    #[test]
+    fn proxy_write_timeout_is_bounded() {
+        assert!(PROXY_WRITE_TIMEOUT <= Duration::from_secs(15));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || TcpStream::connect(addr).unwrap());
+        let (server, _) = listener.accept().unwrap();
+        let _ = server.set_write_timeout(Some(PROXY_WRITE_TIMEOUT));
+        assert_eq!(server.write_timeout().unwrap(), Some(PROXY_WRITE_TIMEOUT));
+        let _ = client.join();
     }
 }
