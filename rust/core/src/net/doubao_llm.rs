@@ -650,7 +650,7 @@ pub fn chat(
         return Err("没有要说的话".to_string());
     }
     let cookie = doubao_tts::cookie_header(files_dir)?;
-    chat_in_session(&cookie, model, prompt, timeout_ms, sink, &mut None)
+    chat_in_session(&cookie, model, prompt, timeout_ms, sink, &mut None, &mut false)
 }
 
 fn session_body(prompt: &str, model: &str, cursor: Option<&str>) -> Value {
@@ -670,12 +670,28 @@ pub(super) fn chat_in_session(
     timeout_ms: u64,
     sink: &mut dyn FnMut(&str) -> bool,
     cursor: &mut Option<String>,
+    replaced: &mut bool,
 ) -> Result<String, String> {
     let tab_id = uuid_v4();
     let url = completion_url(&cookie, &tab_id);
     let headers = desktop_headers(&cookie, "text/event-stream");
+    let requested = cursor.clone();
     let body = session_body(prompt, model, cursor.as_deref());
-    post_completion_sse(&url, &headers, &body, timeout_ms, sink, cursor)
+    let out = post_completion_sse(&url, &headers, &body, timeout_ms, sink, cursor);
+    *replaced = out.is_ok() && server_replaced_session(&requested, cursor);
+    out
+}
+
+/// 续聊请求发出旧会话标识，服务端却返回了另一条会话 ID。
+/// 此时新会话收到的只是增量提示词，用户手册和工具定义并未送达。
+fn server_replaced_session(requested: &Option<String>, cursor: &mut Option<String>) -> bool {
+    match (requested.as_deref(), cursor.as_deref()) {
+        (Some(old), Some(new)) if old != new => {
+            *cursor = None;
+            true
+        }
+        _ => false,
+    }
 }
 
 // ───────────────────────── 图片上传与识图 ─────────────────────────
@@ -968,4 +984,17 @@ fn only_server_conversation_ids_can_resume() {
     let b = session_body("继续", "", p.conversation.as_deref());
     assert_eq!(b["client_meta"]["conversation_id"], "789");
     assert_eq!(b["option"]["need_create_conversation"], false);
+}
+
+#[test]
+fn server_replacement_drops_cursor_so_next_turn_is_complete() {
+    let mut cursor = Some("new".to_string());
+    assert!(server_replaced_session(&Some("old".to_string()), &mut cursor));
+    assert!(cursor.is_none());
+    let mut same = Some("old".to_string());
+    assert!(!server_replaced_session(&Some("old".to_string()), &mut same));
+    assert_eq!(same.as_deref(), Some("old"));
+    let mut fresh = Some("new".to_string());
+    assert!(!server_replaced_session(&None, &mut fresh));
+    assert_eq!(fresh.as_deref(), Some("new"));
 }

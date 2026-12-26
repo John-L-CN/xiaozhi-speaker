@@ -1829,26 +1829,32 @@ impl Brain {
             .unwrap_or(0);
         let (today, min_of_day) = civil::local_parts(now_epoch_ms, 480);
         let (hh, mm) = (min_of_day / 60, min_of_day % 60);
-        let mut sys_prompt = format!(
-            "{}\n当前本机时间：{} {:02}:{:02}（{}）。如需控制音箱（音量、亮度、亮灭屏、打开/关闭应用、播歌、歌单、设闹钟、绘本、拍照等），请直接调用对应工具，完成后用简短自然的口语告知用户。",
-            cfg.llm.system_prompt.trim(),
+        // 用户手册：人设、设备能力与长期记忆。每分钟变化的当前时间单独拼在末尾，
+        // 不计入手册指纹，避免时间变化被误判成手册修改而反复重建会话。
+        let mut manual = format!(
+            "{}\n如需控制音箱（音量、亮度、亮灭屏、打开/关闭应用、播歌、歌单、设闹钟、绘本、拍照等），请直接调用对应工具，完成后用简短自然的口语告知用户。",
+            cfg.llm.system_prompt.trim()
+        );
+        manual.push_str("\n普通回复将直接朗读。用自然口语概述信息，省略网址、引用编号、代码、模板变量和内部字段名。工具调用仍严格遵循工具格式。");
+        if cfg.llm.memory_enabled {
+            let mem_block = memory::format_for_system_prompt(&self.files_dir);
+            if !mem_block.is_empty() {
+                manual.push('\n');
+                manual.push_str(&mem_block);
+            }
+            manual.push_str("\n如果用户明确让你记住某件事，或提到重要的长期偏好、家人信息、习惯，可调用 memory_save 保存；如果让你忘掉某件事，可调用 memory_delete。");
+        }
+        if tools::should_mount_search_tool(&cfg.llm) {
+            manual.push_str("\n遇到今天的新闻、实时价格、近期事件、赛事结果或你不确定的最新信息时，请主动调用 web_search 联网查询后再用简短口语回答。");
+        }
+        let sys_prompt = format!(
+            "{}\n当前本机时间：{} {:02}:{:02}（{}）。",
+            manual,
             today.iso(),
             hh,
             mm,
             today.weekday_cn()
         );
-        sys_prompt.push_str("\n普通回复将直接朗读。用自然口语概述信息，省略网址、引用编号、代码、模板变量和内部字段名。工具调用仍严格遵循工具格式。");
-        if cfg.llm.memory_enabled {
-            let mem_block = memory::format_for_system_prompt(&self.files_dir);
-            if !mem_block.is_empty() {
-                sys_prompt.push('\n');
-                sys_prompt.push_str(&mem_block);
-            }
-            sys_prompt.push_str("\n如果用户明确让你记住某件事，或提到重要的长期偏好、家人信息、习惯，可调用 memory_save 保存；如果让你忘掉某件事，可调用 memory_delete。");
-        }
-        if tools::should_mount_search_tool(&cfg.llm) {
-            sys_prompt.push_str("\n遇到今天的新闻、实时价格、近期事件、赛事结果或你不确定的最新信息时，请主动调用 web_search 联网查询后再用简短口语回答。");
-        }
 
         let mut messages: Vec<llm::ChatMessage> = Vec::with_capacity(history.len() + 6);
         messages.push(llm::ChatMessage::system(sys_prompt));
@@ -1939,7 +1945,7 @@ impl Brain {
             let result = if crate::net::reverse_llm::is_reverse_provider(&lcfg.provider) {
                 let mut web = self.web.borrow_mut();
                 let result = crate::net::reverse_llm::dialog_turn(
-                    &mut web, &lcfg, &messages, &tools_schema, &mut sink,
+                    &mut web, &lcfg, &manual, &messages, &tools_schema, &mut sink,
                 );
                 if let Some((mode, bytes)) = web.last_route {
                     self.shared.push_event(Event::Log {

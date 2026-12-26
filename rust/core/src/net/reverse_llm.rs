@@ -228,11 +228,12 @@ pub fn stream_chat_with_tools(
 pub(crate) fn dialog_turn(
     dialog: &mut super::web_dialog::WebDialog,
     cfg: &LlmConfig,
+    manual: &str,
     messages: &[ChatMessage],
     tools: &[Value],
     sink: &mut dyn FnMut(&str) -> bool,
 ) -> Result<ChatTurnResult, String> {
-    route_reply(tools, sink, |forward| dialog.request(cfg, messages, tools, forward))
+    route_reply(tools, sink, |forward| dialog.request(cfg, manual, messages, tools, forward))
 }
 
 // 只有以 JSON 对象或代码围栏开头的回复可能是工具调用。
