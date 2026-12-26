@@ -971,6 +971,10 @@
         + " · 麦克风 " + (rt.micMuted ? "静音" : "正常")
         + " · " + aec + " · " + (rt.playing ? "播报/播放中" : "空闲")
         + " · 更新 " + upd
+        + " · 唤醒候选 " + (eng.kwsCandidates || 0) + "（通过 " + (eng.kwsAccepted || 0)
+        + " / 拒绝 " + (eng.kwsRejected || 0) + " / 丢帧 " + (eng.kwsDroppedFrames || 0)
+        + (eng.lastWakeLatencyMs >= 0 ? " / 唤醒耗时 " + eng.lastWakeLatencyMs + "ms" : "")
+        + " · 追问误触发 " + ((svc && svc.falseBargeCount) || 0) + "）"
         + (rt.lastError ? " · 最近错误：" + rt.lastError : "");
     }
 

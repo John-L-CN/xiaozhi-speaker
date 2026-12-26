@@ -63,6 +63,8 @@ public class SpeakerService extends Service {
     private static volatile SpeakerService INSTANCE;
     private static volatile boolean RUNNING;
     private static volatile long STARTED_AT_ELAPSED = 0L;
+    private static volatile long WAKE_AT_ELAPSED = 0L;
+    private static volatile long LAST_WAKE_LATENCY_MS = -1L;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<String> pendingCmds = new ArrayList<>();
@@ -207,6 +209,10 @@ public class SpeakerService extends Service {
     public static long uptimeMs() {
         long started = STARTED_AT_ELAPSED;
         return started > 0 ? Math.max(0L, android.os.SystemClock.elapsedRealtime() - started) : 0L;
+    }
+
+    public static long lastWakeLatencyMs() {
+        return LAST_WAKE_LATENCY_MS;
     }
 
     public static boolean isSpeaking() {
@@ -1079,6 +1085,13 @@ public class SpeakerService extends Service {
         }
         if ("state".equals(type)) {
             curState = json.optString("state", "");
+            long nowWake = android.os.SystemClock.elapsedRealtime();
+            if ("waked".equals(curState)) {
+                WAKE_AT_ELAPSED = nowWake;
+            } else if ("listening".equals(curState) && WAKE_AT_ELAPSED > 0) {
+                LAST_WAKE_LATENCY_MS = Math.max(0L, nowWake - WAKE_AT_ELAPSED);
+                WAKE_AT_ELAPSED = 0L;
+            }
             AudioInput a = audio;
             if (a != null) {
                 // sleep / waked 保持待机采集（VOICE_RECOGNITION），避免切 IN_COMMUNICATION 掐断「我在」；

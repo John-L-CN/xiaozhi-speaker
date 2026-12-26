@@ -108,6 +108,10 @@ public final class LocalKws {
     /** 推理跟不上、丢弃过旧帧时必须重置 sherpa 流，不能把有缺口的两段音频硬拼在一起。 */
     private volatile boolean resetPending;
     private volatile int droppedFrames;
+    private volatile int kwsCandidates;
+    private volatile int kwsAccepted;
+    private volatile int kwsRejected;
+    private volatile long lastDecodeMs;
     private volatile long lastOverflowLogMs;
     /** 单次推理异常不再永久停用 KWS：先重置流重试，连续多次才判定引擎不可用。 */
     private volatile int consecutiveErrors;
@@ -153,6 +157,11 @@ public final class LocalKws {
     public int droppedFrames() {
         return droppedFrames;
     }
+
+    public int candidateCount() { return kwsCandidates; }
+    public int acceptedCount() { return kwsAccepted; }
+    public int rejectedCount() { return kwsRejected; }
+    public long lastDecodeMs() { return lastDecodeMs; }
 
     /** 当前待解码帧数（诊断用）。 */
     public int queuedFrames() {
@@ -341,12 +350,15 @@ public final class LocalKws {
                     if (hit.length() > 0) {
                         Logs.i(TAG, "raw hit=" + hit);
                         k.reset(s);
+                        kwsCandidates++;
                         boolean accepted = evidence.supportsHit(WakeWords.LEVEL_SENSITIVE.equals(inputLevel()));
                         evidence.clear();
                         if (!accepted) {
+                            kwsRejected++;
                             Logs.i(TAG, "忽略缺少连续能量变化的唤醒候选");
                             return null;
                         }
+                        kwsAccepted++;
                         long now = android.os.SystemClock.elapsedRealtime();
                         if (now - lastHitAtMs >= HIT_COOLDOWN_MS) {
                             lastHitAtMs = now;
@@ -419,7 +431,9 @@ public final class LocalKws {
                             if (!ready || paused) {
                                 continue;
                             }
+                            long t0 = System.nanoTime();
                             String hit = feed(pcm, pcm.length);
+                            lastDecodeMs = (System.nanoTime() - t0) / 1000000L;
                             if (hit != null && !resetPending && ready && !paused) {
                                 dispatchHit(hit);
                             }

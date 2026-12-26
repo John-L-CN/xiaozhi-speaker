@@ -591,6 +591,17 @@ public final class WebApiHandler implements HttpServer.Handler {
         svc.put("aecEffectApi", aecEffectApi);
         svc.put("aecPathActive", aecPathActive);
         svc.put("audioPath", SpeakerService.audioDiagnostics());
+        try {
+            if (CoreBridge.get().isInited()) {
+                JSONObject coreDiag = new JSONObject(CoreBridge.request("{\"cmd\":\"diag\"}"));
+                svc.put("ambientDb", coreDiag.optDouble("ambient_db", -120.0));
+                svc.put("noiseDb", coreDiag.optDouble("noise_db", -120.0));
+                svc.put("echoBaselineDb", coreDiag.optDouble("echo_baseline_db", -120.0));
+                svc.put("falseBargeCount", coreDiag.optInt("false_barge_count", 0));
+                svc.put("forceKeywordBarge", coreDiag.optBoolean("force_keyword_barge", false));
+            }
+        } catch (Throwable ignored) {
+        }
         root.put("service", svc);
         try {
             root.put("update", updateJson());
@@ -603,6 +614,13 @@ public final class WebApiHandler implements HttpServer.Handler {
         engines.put("kwsReason", LocalKws.get().reason());
         engines.put("kwsWords", LocalKws.get().activeWords());
         engines.put("kwsThreshold", LocalKws.get().threshold());
+        engines.put("kwsCandidates", LocalKws.get().candidateCount());
+        engines.put("kwsAccepted", LocalKws.get().acceptedCount());
+        engines.put("kwsRejected", LocalKws.get().rejectedCount());
+        engines.put("kwsDroppedFrames", LocalKws.get().droppedFrames());
+        engines.put("kwsQueuedFrames", LocalKws.get().queuedFrames());
+        engines.put("kwsLastDecodeMs", LocalKws.get().lastDecodeMs());
+        engines.put("lastWakeLatencyMs", SpeakerService.lastWakeLatencyMs());
         engines.put("bootTrace", BootTrace.dump(app));
         boolean asrReady = LocalAsr.get().isReady();
         String asrReason = LocalAsr.get().reason();
@@ -972,6 +990,13 @@ public final class WebApiHandler implements HttpServer.Handler {
         JSONObject o = new JSONObject(raw);
         o.put("serviceRunning", SpeakerService.isRunning());
         o.put("micDb", SpeakerService.lastMicDb());
+        o.put("kwsCandidates", LocalKws.get().candidateCount());
+        o.put("kwsAccepted", LocalKws.get().acceptedCount());
+        o.put("kwsRejected", LocalKws.get().rejectedCount());
+        o.put("kwsDroppedFrames", LocalKws.get().droppedFrames());
+        o.put("kwsQueuedFrames", LocalKws.get().queuedFrames());
+        o.put("kwsLastDecodeMs", LocalKws.get().lastDecodeMs());
+        o.put("lastWakeLatencyMs", SpeakerService.lastWakeLatencyMs());
         o.put("device", deviceInfoJson());
         // 播放期性能诊断：壁纸视频逐帧间隔 + 音乐播放时主线程帧间隔
         o.put("videoCadence", PerfDiag.lastVideoSummary());
