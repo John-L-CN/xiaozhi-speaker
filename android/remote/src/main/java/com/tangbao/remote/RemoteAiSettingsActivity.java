@@ -45,6 +45,8 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
     private SettingsRow modelRow;
     private SettingsSection paramSec;
     private SettingsRow doubaoStatusRow;
+    private SettingsRow visionStatusRow;
+    private String visionLabel = "";
     private SettingsRow testLlmRow;
     private boolean doubaoLoggedIn;
     private String doubaoHint = "";
@@ -162,6 +164,10 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
             }
         });
 
+        SettingsSection visionSec = p.section("图片接收服务");
+        visionStatusRow = visionSec.row(IconDraw.PHOTO, "实际图片接收服务", "查询中…", false);
+        p.note("显示照片实际发送到的服务；在音箱或网页关闭「允许 AI 拍照」后不会再上传。");
+
         testLlmRow = p.section("连通性测试").row(IconDraw.BOLT, "测试能否对话", "向音箱当前大模型发一句「你好」", true);
         testLlmRow.iconColor(Theme.ACCENT);
         Ui.clickable(testLlmRow, new Runnable() {
@@ -180,6 +186,29 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
     protected void bindRows() {
         refreshStatusTexts();
         refreshParamSection();
+        refreshVisionStatus();
+    }
+
+    private void refreshVisionStatus() {
+        bg.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject v = api.getVisionStatus();
+                    visionLabel = v.optString("label", "");
+                } catch (Throwable t) {
+                    visionLabel = "无法读取图片接收服务状态";
+                }
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (visionStatusRow != null) {
+                            visionStatusRow.subtitle(visionLabel.isEmpty() ? "未知" : visionLabel);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     private void refreshStatusTexts() {

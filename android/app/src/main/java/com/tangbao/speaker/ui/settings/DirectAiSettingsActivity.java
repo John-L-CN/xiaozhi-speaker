@@ -150,6 +150,8 @@ public class DirectAiSettingsActivity extends Activity {
     // Step 3: 常用功能
     private SettingsRow memoryManageRow;
     private IOSSwitch photoSwitch;
+    private SettingsRow visionStatusRow;
+    private Prefs.Listener prefsListener;
     private boolean syncingPhoto;
     private boolean photoPermPending;
 
@@ -183,8 +185,16 @@ public class DirectAiSettingsActivity extends Activity {
 
         page.note("使用指南：音箱本体只负责粘贴/接收凭据，不再内置登录浏览器。第 1 步默认豆包网页版（对话与语音共用同一份 Cookie），在第 2 步「粘贴 Cookie」填入，或用手机安装「糖包遥控器」登录后自动扫描本机并推送；选 DeepSeek 网页版可点「粘贴 Token」填入 userToken，或由 遥控器一键推送并自动切换。");
         registerEvents();
+        prefsListener = new Prefs.Listener() {
+            @Override
+            public void onConfigChanged(JSONObject cfg) {
+                refreshVisionStatus();
+            }
+        };
+        Prefs.addListener(prefsListener);
         refreshDoubaoStatusAsync();
         refreshMemoryCountAsync();
+        refreshVisionStatus();
     }
 
     private void ensureDefaultEndpoint() {
@@ -209,6 +219,10 @@ public class DirectAiSettingsActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (prefsListener != null) {
+            Prefs.removeListener(prefsListener);
+            prefsListener = null;
+        }
         unregisterEvents();
         bg.shutdownNow();
         super.onDestroy();
@@ -461,6 +475,7 @@ public class DirectAiSettingsActivity extends Activity {
         });
         sec.row(IconDraw.PHOTO, "允许 AI 拍照看画面", "开启后可问「你看到了什么」，需相机权限", false)
                 .right(photoSwitch);
+        visionStatusRow = sec.row(IconDraw.PHOTO, "实际图片接收服务", "读取中…", false);
 
         SettingsRow moreRow = sec.row(IconDraw.INTERRUPT, "打断与追问设置", "调节连续对话等待时长与说话打断方式", true);
         Ui.clickable(moreRow, new Runnable() {
@@ -634,6 +649,23 @@ public class DirectAiSettingsActivity extends Activity {
             advancedToggleRow.subtitle(advancedOpen
                     ? "点击收起进阶设置"
                     : "语音识别、声音来源、接口地址、思考深度、人设与搜索源");
+        }
+    }
+
+    private void refreshVisionStatus() {
+        if (visionStatusRow == null) return;
+        try {
+            if (!CoreBridge.get().isInited()) {
+                CoreBridge.get().ensureInit(getApplicationContext());
+            }
+            JSONObject v = new JSONObject(CoreBridge.request("{\"cmd\":\"vision_status\"}"));
+            String label = v.optString("label", "");
+            if (v.optBoolean("enabled", false) && !Perms.hasCamera(this)) {
+                label = label + "（系统未授予相机权限，暂时无法拍照）";
+            }
+            visionStatusRow.subtitle(label.isEmpty() ? "未知" : label);
+        } catch (Throwable t) {
+            visionStatusRow.subtitle("无法读取图片接收服务状态");
         }
     }
 

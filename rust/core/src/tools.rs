@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::book::{self, BookPlayRequest};
 use crate::camera::{self, PhotoCapture};
-use crate::config::LlmCfg;
+use crate::config::{Config, LlmCfg};
 use crate::engine::{AudioPath, Shared};
 use crate::event::Event;
 use crate::memory;
@@ -644,6 +644,104 @@ fn photo_vision_route(provider: &str, vision_endpoint: &str) -> PhotoVisionRoute
         "deepseek_web" => PhotoVisionRoute::DeepseekWeb,
         "doubao_web" => PhotoVisionRoute::DoubaoWeb,
         _ => PhotoVisionRoute::OpenAiCompatible,
+    }
+}
+
+/// 去掉 URL 中的查询串与用户信息，只保留展示用的协议、主机、端口与路径。
+fn sanitize_endpoint(raw: &str) -> String {
+    let text = raw.trim();
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return text.split(['?', '#']).next().unwrap_or("").to_string();
+    };
+    let clean = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match clean.find('/') {
+        Some(i) => (&clean[..i], &clean[i..]),
+        None => (clean, ""),
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{}://{}{}", scheme, host_port, path)
+}
+
+/// 展示“实际图片接收服务”：与拍照调用使用同一套路由与凭据规则，返回可读标签和元数据。
+/// 不包含任何密钥或 Cookie 内容。
+pub fn vision_status_json(cfg: &Config) -> Value {
+    let llm = &cfg.llm;
+    if !cfg.camera.allow_photo {
+        return json!({
+            "ok": true,
+            "enabled": false,
+            "route": "off",
+            "service": "",
+            "model": "",
+            "credential": "none",
+            "label": "未开启 · 照片不会发送",
+        });
+    }
+    match photo_vision_route(&llm.provider, &llm.vision_endpoint) {
+        PhotoVisionRoute::DoubaoWeb => json!({
+            "ok": true,
+            "enabled": true,
+            "route": "doubao_web",
+            "service": "www.doubao.com",
+            "model": llm.model,
+            "credential": "cookie",
+            "label": "豆包网页版原生识图（www.doubao.com，使用豆包登录 Cookie）",
+        }),
+        PhotoVisionRoute::DeepseekWeb => json!({
+            "ok": true,
+            "enabled": true,
+            "route": "deepseek_web",
+            "service": "chat.deepseek.com",
+            "model": "deepseek-web",
+            "credential": "token",
+            "label": "DeepSeek 网页版原生识图（chat.deepseek.com，使用 DeepSeek 登录 Token）",
+        }),
+        PhotoVisionRoute::OpenAiCompatible => {
+            let target = if llm.vision_endpoint.trim().is_empty() {
+                llm.endpoint.trim().to_string()
+            } else {
+                llm.vision_endpoint.trim().to_string()
+            };
+            if target.is_empty() {
+                return json!({
+                    "ok": true,
+                    "enabled": true,
+                    "route": "unconfigured",
+                    "service": "",
+                    "model": "",
+                    "credential": "none",
+                    "label": "已开启拍照但未配置视觉服务地址（无法识图）",
+                });
+            }
+            let model = if llm.vision_model.trim().is_empty() {
+                llm.model.trim().to_string()
+            } else {
+                llm.vision_model.trim().to_string()
+            };
+            let (credential, cred_label) = if !llm.vision_api_key.trim().is_empty() {
+                ("vision_key", "使用独立视觉密钥")
+            } else if same_origin(&target, &llm.endpoint) {
+                if llm.api_key.trim().is_empty() {
+                    ("none", "未携带密钥（免密）")
+                } else {
+                    ("main_key_same_origin", "与主模型同源，复用主密钥")
+                }
+            } else if llm.api_key.trim().is_empty() {
+                ("none", "未携带密钥（免密）")
+            } else {
+                ("none", "跨来源不复用主密钥，不携带密钥")
+            };
+            let shown = sanitize_endpoint(&target);
+            json!({
+                "ok": true,
+                "enabled": true,
+                "route": "openai_compatible",
+                "service": shown,
+                "model": model,
+                "credential": credential,
+                "label": format!("自定义视觉服务（{}，模型 {}，{}）", shown, if model.is_empty() { "未指定" } else { &model }, cred_label),
+            })
+        }
     }
 }
 
@@ -2002,5 +2100,104 @@ Connection: close
             request_header(&req, "authorization").as_deref(),
             Some("Bearer sk-vision")
         );
+    }
+
+    #[test]
+    fn vision_status_reports_actual_receiver() {
+        let mut cfg = Config::default();
+        assert_eq!(vision_status_json(&cfg)["route"], "off");
+        cfg.camera.allow_photo = true;
+        cfg.llm.provider = "doubao_web".into();
+        let v = vision_status_json(&cfg);
+        assert_eq!(v["route"], "doubao_web");
+        assert!(v["label"].as_str().unwrap().contains("www.doubao.com"));
+        cfg.llm.provider = "deepseek_web".into();
+        assert_eq!(vision_status_json(&cfg)["route"], "deepseek_web");
+        cfg.llm.provider = "openai".into();
+        cfg.llm.endpoint = "https://api.openai.com/v1".into();
+        cfg.llm.api_key = "sk-main".into();
+        cfg.llm.model = "gpt-4o-mini".into();
+        let v = vision_status_json(&cfg);
+        assert_eq!(v["route"], "openai_compatible");
+        assert_eq!(v["service"], "https://api.openai.com/v1");
+        assert_eq!(v["credential"], "main_key_same_origin");
+        assert!(!serde_json::to_string(&v).unwrap().contains("sk-main"));
+        cfg.llm.vision_endpoint = "https://vision.example.com/v1?key=secret".into();
+        let v = vision_status_json(&cfg);
+        assert_eq!(v["service"], "https://vision.example.com/v1");
+        assert_eq!(v["credential"], "none");
+        assert!(v["label"].as_str().unwrap().contains("跨来源"));
+        assert!(!serde_json::to_string(&v).unwrap().contains("secret"));
+        cfg.llm.vision_api_key = "sk-vision".into();
+        assert_eq!(vision_status_json(&cfg)["credential"], "vision_key");
+        cfg.llm.vision_endpoint = String::new();
+        cfg.llm.endpoint = String::new();
+        assert_eq!(vision_status_json(&cfg)["route"], "unconfigured");
+    }
+
+    #[test]
+    fn switching_vision_service_or_disabling_photo_drops_old_credentials() {
+        let (url_a, srv_a) =
+            mock_vision_server(r#"{"choices":[{"message":{"content":"A"}}]}"#);
+        let (url_b, srv_b) =
+            mock_vision_server(r#"{"choices":[{"message":{"content":"B"}}]}"#);
+        let mut cfg = Config::default();
+        cfg.camera.allow_photo = true;
+        cfg.llm.endpoint = "http://127.0.0.1:9/v1".into();
+        cfg.llm.model = "gpt-4o-mini".into();
+        cfg.llm.vision_endpoint = url_a;
+        cfg.llm.vision_api_key = "key-a".into();
+        let (shared, audio) = test_ctx(cfg);
+        let r1 = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看"}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        let req_a = srv_a.join().unwrap();
+        assert!(!r1.is_error);
+        assert_eq!(
+            request_header(&req_a, "authorization").as_deref(),
+            Some("Bearer key-a")
+        );
+
+        {
+            let mut a = audio.lock().unwrap();
+            a.cfg.llm.vision_endpoint = url_b;
+            a.cfg.llm.vision_api_key = "key-b".into();
+        }
+        let r2 = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看"}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        let req_b = srv_b.join().unwrap();
+        assert!(!r2.is_error);
+        assert_eq!(
+            request_header(&req_b, "authorization").as_deref(),
+            Some("Bearer key-b")
+        );
+        assert!(!req_b.contains("key-a"));
+
+        {
+            let mut a = audio.lock().unwrap();
+            a.cfg.camera.allow_photo = false;
+        }
+        let r3 = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看"}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        assert!(r3.is_error);
+        let names: Vec<String> = openai_tools_schema(&audio)
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(!names.iter().any(|n| n == "camera_describe"));
     }
 }

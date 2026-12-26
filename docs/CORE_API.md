@@ -178,6 +178,7 @@ impl Resp {
   - `memory_add`（`text`）：新增或去重更新一条长期记忆
   - `memory_delete`（`id` 或 `keyword`）：按 ID 或关键词删除记忆
   - `memory_clear`：清空全部长期记忆
+  - `vision_status`：返回 `{ ok, enabled, route, service, model, credential, label }`，按当前配置说明照片实际发送到的视觉服务（不含任何密钥）
 - 端侧直连工具（由 `tools.rs` 的数据驱动注册表按配置挂载）：
   - `self_memory_save` / `self_memory_delete`：模型在对话中按需记住或忘掉用户偏好
   - `self_web_search`：联网搜索（支持内置免 Key Bing/DDG/Wiki 及博查/Tavily/SearXNG）；通义千问在 `auto` 模式下优先走原生 `enable_search: true` 透传

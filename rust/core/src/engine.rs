@@ -3630,6 +3630,7 @@ impl Engine {
                 }
                 json!({ "ok": true, "local": handled_local }).to_string()
             }
+            "vision_status" => tools::vision_status_json(&self.audio.lock().unwrap().cfg).to_string(),
             "diag" => {
                 let a = self.audio.lock().unwrap();
                 json!({

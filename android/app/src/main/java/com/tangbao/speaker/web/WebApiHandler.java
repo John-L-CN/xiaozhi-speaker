@@ -135,6 +135,9 @@ public final class WebApiHandler implements HttpServer.Handler {
             if ("/api/diag".equals(path) && isGet(req)) {
                 return handleDiag();
             }
+            if ("/api/vision/status".equals(path) && isGet(req)) {
+                return handleVisionStatus();
+            }
             if ("/api/update".equals(path) && isGet(req)) {
                 return ok(new JSONObject().put("update", updateJson()));
             }
@@ -1091,6 +1094,20 @@ public final class WebApiHandler implements HttpServer.Handler {
         }
         SpeakerService.command(app, new JSONObject().put("cmd", action).toString());
         return ok(new JSONObject().put("action", action));
+    }
+
+    /** 当前照片实际会发送到的视觉服务，供网页与遥控器展示。 */
+    private HttpServer.Response handleVisionStatus() throws JSONException {
+        ensureCoreNonMic();
+        JSONObject v = new JSONObject(CoreBridge.request("{\"cmd\":\"vision_status\"}"));
+        if (v.optBoolean("enabled", false)) {
+            boolean camOk = Perms.hasCamera(app);
+            v.put("cameraPermission", camOk);
+            if (!camOk) {
+                v.put("label", v.optString("label", "") + "（系统未授予相机权限，暂时无法拍照）");
+            }
+        }
+        return ok(v);
     }
 
     private HttpServer.Response handleSimulateText(HttpServer.Request req) throws JSONException {

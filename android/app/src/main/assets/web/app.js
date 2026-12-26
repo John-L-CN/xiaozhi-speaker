@@ -546,6 +546,18 @@
     return p;
   }
 
+  async function refreshVisionStatus() {
+    const el = $("#vision-actual");
+    if (!el) return;
+    try {
+      const r = await api("/api/vision/status");
+      el.textContent = r.label || "未知";
+      el.dataset.route = r.route || "";
+    } catch (e) {
+      el.textContent = "无法读取（" + e.message + "）";
+    }
+  }
+
   async function patchConfig(patchObj, quiet = false) {
     const res = await api("/api/config", { method: "PATCH", json: patchObj });
     state.cfg = res.config;
@@ -675,6 +687,7 @@
     if (typeof refreshAllTriggers === "function") {
       refreshAllTriggers();
     }
+    refreshVisionStatus();
 
     $$("[data-seg]").forEach((seg) => {
       const path = seg.dataset.seg;
