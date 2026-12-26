@@ -965,6 +965,17 @@ where
 /// - 缓存凭据遇鉴权/配额/风控错误：重新注册一次再试；
 /// - 服务端正常结束但无语音：直接返回，不重试也不重注册。
 pub fn transcribe(files_dir: &Path, pcm: &[i16]) -> Result<String, String> {
+    transcribe_turn(files_dir, pcm, false)
+}
+
+fn normalize_followup(result: Result<String, AsrError>, followup: bool) -> Result<String, AsrError> {
+    match result {
+        Err(AsrError::NoSpeech) if followup => Ok(String::new()),
+        other => other,
+    }
+}
+
+pub(crate) fn transcribe_turn(files_dir: &Path, pcm: &[i16], followup: bool) -> Result<String, String> {
     if pcm.is_empty() {
         return Err("没有识别到语音".to_string());
     }
@@ -978,7 +989,7 @@ pub fn transcribe(files_dir: &Path, pcm: &[i16]) -> Result<String, String> {
     run_with_retry(
         creds,
         from_cache,
-        |c| transcribe_once(c, pcm),
+        |c| normalize_followup(transcribe_once(c, pcm), followup),
         || register_and_fetch(&path),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
     )
@@ -1137,6 +1148,14 @@ mod tests {
         assert_eq!(calls, vec!["d1", "d1", "d1"]);
         assert_eq!(rereg, 0);
         assert_eq!(sleeps, vec![350, 900]);
+    }
+
+    #[test]
+    fn only_automatic_followup_allows_no_speech() {
+        assert_eq!(normalize_followup(Err(AsrError::NoSpeech), true).unwrap(), "");
+        assert!(normalize_followup(Err(AsrError::NoSpeech), false).is_err());
+        assert!(normalize_followup(Err(AsrError::Transient("网络错误".into())), true).is_err());
+        assert_eq!(normalize_followup(Ok("下一首".into()), true).unwrap(), "下一首");
     }
 
     #[test]

@@ -65,9 +65,11 @@ const NOISE_MARGIN_DB: f32 = 7.0;
 const SPEECH_REL_DROP_DB: f32 = 14.0;
 /// 静音收尾防抖：说话确认后，偶发 < 120ms 的噪声尖峰不重置静音计时。
 const VOICE_DEBOUNCE_MS: u32 = 120;
+/// 开口确认和静默占比计时必须使用相同的人声时长。
+const VOICE_CONFIRM_MS: u32 = 160;
 /// 滚动 2s 窗口（100 帧）用第 20 百分位（p20）追踪真实环境底噪。
 const LISTEN_FLOOR_WINDOW: usize = 100;
-/// 滚动 2.5s 静默占比兜底：若最近 2.5s 内 >= 80% 为非人声且 >= 1.6s 没有持续 >= 200ms 开口，
+/// 滚动 2.5s 静默占比兜底：若最近 2.5s 内 >= 80% 为非人声且 >= 1.6s 没有确认开口，
 /// 即使中间夹杂偶发噪声尖峰也收尾结束聆听。
 const QUIET_WINDOW_FRAMES: usize = 125;
 const QUIET_WINDOW_RATIO: f32 = 0.80;
@@ -307,7 +309,7 @@ pub struct AudioPath {
     listen_floor_win: VecDeque<f32>,
     /// 滚动 2.5s 是否有声历史（抗周期性短噪声的静默占比兜底）
     listen_voiced_hist: VecDeque<bool>,
-    /// 距上次持续 >= 200ms 人声的毫秒数
+    /// 距上次确认人声的毫秒数
     ms_since_sustained_speech: u32,
     /// 上次打印聆听诊断日志的 elapsed_ms（每 5s 一条，便于现场排障）
     last_listen_diag_ms: u32,
@@ -749,13 +751,17 @@ impl AudioPath {
         let voiced = self.ambient_ready && rms_db > thr_db;
         if voiced {
             self.voice_run_ms = self.voice_run_ms.saturating_add(frame_ms);
-            if self.voice_run_ms >= 160 {
+            if self.voice_run_ms >= VOICE_CONFIRM_MS {
                 self.had_speech = true;
+                // 清掉开口前累计的静音，避免较晚开口时被静默占比判据立即截断。
+                self.ms_since_sustained_speech = 0;
+            } else {
+                self.ms_since_sustained_speech = self.ms_since_sustained_speech.saturating_add(frame_ms);
             }
             if self.voice_run_ms >= 80 && rms_db > self.listen_speech_peak_db {
                 self.listen_speech_peak_db = rms_db;
             }
-            if self.voice_run_ms >= 160 {
+            if self.voice_run_ms >= VOICE_CONFIRM_MS {
                 if self.listen_speech_ref_db <= -80.0 {
                     self.listen_speech_ref_db = rms_db;
                 } else if rms_db > self.listen_speech_ref_db {
@@ -765,11 +771,6 @@ impl AudioPath {
                 } else {
                     self.listen_speech_ref_db += 0.02 * (rms_db - self.listen_speech_ref_db);
                 }
-            }
-            if self.voice_run_ms >= 200 {
-                self.ms_since_sustained_speech = 0;
-            } else {
-                self.ms_since_sustained_speech = self.ms_since_sustained_speech.saturating_add(frame_ms);
             }
             // 防抖：说完话后偶发 < 120ms 的噪声尖峰不重置静音收尾计时
             if self.voice_run_ms >= VOICE_DEBOUNCE_MS || !self.had_speech {
@@ -1192,7 +1193,7 @@ impl AudioPath {
             level: "debug".into(),
             msg: format!("录音 {} ms，送去识别", ms),
         });
-        let _ = tx.send(Job::Utterance(pcm));
+        let _ = tx.send(Job::Utterance(pcm, self.followup_recording_started));
     }
 
     /// 本地媒体（音乐/绘本）开始播放：立即退出实时对话，回到待机。
@@ -1427,7 +1428,7 @@ fn save_templates(dir: &Path, all: &[Template]) -> std::io::Result<()> {
 // ───────────────────────── 工作线程 ─────────────────────────
 
 pub enum Job {
-    Utterance(Vec<f32>),
+    Utterance(Vec<f32>, bool), // PCM、是否由自动追问窗口发起
     /// 端侧识别出来的文本
     AsrText(String),
     Cmd(String, Value),
@@ -1449,14 +1450,14 @@ impl Brain {
 
     fn handle(&self, job: Job) {
         match job {
-            Job::Utterance(pcm) => self.utterance(pcm),
+            Job::Utterance(pcm, followup) => self.utterance(pcm, followup),
             Job::AsrText(text) => self.handle_text(text),
             Job::Cmd(cmd, args) => self.command(&cmd, args),
             Job::Shutdown => {}
         }
     }
 
-    fn utterance(&self, pcm: Vec<f32>) {
+    fn utterance(&self, pcm: Vec<f32>, followup: bool) {
         let cfg = self.cfg();
         self.shared.interrupt.store(false, Ordering::SeqCst);
 
@@ -1472,7 +1473,7 @@ impl Brain {
 
         let pcm16 = resample::to_i16(&pcm);
         let result = if doubao {
-            crate::net::doubao::transcribe(&self.files_dir, &pcm16)
+            crate::net::doubao::transcribe_turn(&self.files_dir, &pcm16, followup)
         } else {
             asr::transcribe(
                 &asr::AsrConfig {
@@ -1513,6 +1514,13 @@ impl Brain {
         };
 
         if text.is_empty() {
+            if followup && doubao {
+                let mut a = self.audio.lock().unwrap();
+                if a.state == State::Thinking && !self.shared.interrupt.load(Ordering::SeqCst) {
+                    a.set_state(&self.shared, State::Sleep);
+                }
+                return;
+            }
             self.shared.push_event(Event::error("asr", "没听清，请再说一次"));
             self.to_sleep();
             return;
@@ -2721,7 +2729,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                     level: "info".into(),
                     msg: format!("收到手机遥控语音（{} 样本），开始识别", pcm.len()),
                 });
-                self.utterance(pcm);
+                self.utterance(pcm, false);
             }
             "test_asr" => {
                 let cfg = self.cfg();
@@ -4261,6 +4269,41 @@ mod barge_tests {
     }
 
     #[test]
+    fn late_speech_does_not_finish_on_its_first_confirmed_frame() {
+        for followup in [false, true] {
+            let mut a = endpoint_audio_path("late-onset");
+            let shared = Shared::new();
+            let (tx, rx) = channel();
+            a.ambient_ready = true;
+            a.ambient_db = -60.0;
+            let mut now = now_ms();
+            if followup {
+                a.state = State::Speaking;
+                a.on_playback_end(&shared);
+                now = a.followup_guard_until_ms;
+            } else {
+                a.begin_listen(&shared, now);
+            }
+            for _ in 0..150 {
+                a.on_frame(&frame(-60.0), now, &shared, &tx);
+                now += 20;
+            }
+            for i in 0..35 {
+                a.on_frame(&speech_frame(i), now, &shared, &tx);
+                now += 20;
+                assert!(rx.try_recv().is_err(), "followup={followup}, frame={i}");
+            }
+            assert_eq!(a.state, State::Listening);
+            for _ in 0..(END_SILENCE_MS / 20 + 1) {
+                a.on_frame(&frame(-60.0), now, &shared, &tx);
+                now += 20;
+            }
+            assert!(matches!(rx.try_recv(), Ok(Job::Utterance(_, auto)) if auto == followup));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn fresh_wake_restores_followup_without_erasing_history() {
         let shared = Shared::new();
         let mut a = endpoint_audio_path("fresh-wake");
@@ -4359,7 +4402,7 @@ mod barge_tests {
         a.had_speech = true;
         a.finalize_utterance(&shared, &tx, 5000);
         assert!(
-            matches!(rx.try_recv(), Ok(Job::Utterance(_))),
+            matches!(rx.try_recv(), Ok(Job::Utterance(_, _))),
             "直连模式应交给 Rust 识别线程走豆包 ASR"
         );
         assert!(a.pending_utterance.is_none(), "不应走 sherpa 端侧回调路径");
@@ -4396,7 +4439,7 @@ mod barge_tests {
         }
         assert_eq!(a.state, State::Thinking, "说完话后的抬高底噪应在数秒内收尾，不应卡死到 60s");
         assert!(
-            matches!(rx.try_recv(), Ok(Job::Utterance(pcm)) if pcm.len() >= 30 * FRAME),
+            matches!(rx.try_recv(), Ok(Job::Utterance(pcm, _)) if pcm.len() >= 30 * FRAME),
             "必须保留用户刚才说的话并送去识别"
         );
     }
@@ -4501,7 +4544,7 @@ mod barge_tests {
         }
         assert_eq!(a.state, State::Thinking, "波动环境噪声下说完话也应在数秒内收尾");
         assert!(
-            matches!(rx.try_recv(), Ok(Job::Utterance(pcm)) if pcm.len() >= 40 * FRAME),
+            matches!(rx.try_recv(), Ok(Job::Utterance(pcm, _)) if pcm.len() >= 40 * FRAME),
             "必须保留用户语音并送去识别"
         );
     }
