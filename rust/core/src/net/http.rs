@@ -7,8 +7,7 @@
 //!
 //! 超时策略（ureq 2.x 语义：`.timeout()` 会覆盖 `timeout_read`/`timeout_write`）：
 //! - 普通请求：`timeout_connect(t)` + `timeout(t)`，整体不超 `t`；
-//! - 流式请求：只设 `timeout_connect(t)` + `timeout_read(max(t, 60s))`，**不设整体上限**，
-//!   否则 LLM 长回复会被整体超时腰斩；逐行空闲超过 60s 才判定卡死。
+//! - 流式请求：连接和写超时 t，读超时 max(t, 5s)。对话 HTTPS 读期间每 100ms 检查轮次。
 
 use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
@@ -87,6 +86,9 @@ fn agent(timeout_ms: u64, headers: &[(&str, String)]) -> ureq::Agent {
     builder.build()
 }
 
+mod interruptible;
+pub(crate) use interruptible::watch_stream;
+
 fn stream_agent(timeout_ms: u64, headers: &[(&str, String)]) -> ureq::Agent {
     let t = Duration::from_millis(timeout_ms.max(1));
     let read = Duration::from_millis(timeout_ms.max(MIN_READ_TIMEOUT_MS));
@@ -94,6 +96,9 @@ fn stream_agent(timeout_ms: u64, headers: &[(&str, String)]) -> ureq::Agent {
         .timeout_connect(t)
         .timeout_write(t)
         .timeout_read(read);
+    if interruptible::watching() {
+        builder = builder.tls_connector(std::sync::Arc::new(interruptible::Connector));
+    }
     if !has_header(headers, "user-agent") {
         builder = builder.user_agent(USER_AGENT);
     }
@@ -333,6 +338,9 @@ pub fn post_stream(
     timeout_ms: u64,
     on_line: &mut dyn FnMut(&str) -> bool,
 ) -> Result<u16, String> {
+    if interruptible::cancelled() {
+        return Err("已取消".into());
+    }
     let ag = stream_agent(timeout_ms, headers);
     let mut req = ag.post(url);
     for (k, v) in headers {
@@ -354,7 +362,11 @@ pub fn post_stream(
 
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
+        let result = reader.read_until(b'\n', &mut buf);
+        if interruptible::cancelled() {
+            return Err("已取消".into());
+        }
+        match result {
             Ok(0) => break,
             Ok(_) => {
                 // 用 lossy 解码：不因个别坏字节掐断整条流。

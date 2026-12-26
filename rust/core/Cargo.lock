@@ -790,6 +790,7 @@ dependencies = [
  "symphonia",
  "tungstenite",
  "ureq",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

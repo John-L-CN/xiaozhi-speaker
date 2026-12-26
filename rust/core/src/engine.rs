@@ -1744,6 +1744,10 @@ impl Brain {
                 true
             };
 
+            let monitor = self.shared.clone();
+            let stream_guard = crate::net::http::watch_stream(move || {
+                !monitor.is_turn(turn_id) || monitor.interrupted() || Instant::now() >= turn_deadline
+            });
             let result = if crate::net::reverse_llm::is_reverse_provider(&lcfg.provider) {
                 let mut web = self.web.lock().unwrap();
                 let cancel_shared = self.shared.clone();
@@ -1779,6 +1783,7 @@ impl Brain {
                 self.web.lock().unwrap().clear();
                 llm::stream_chat_with_tools(&lcfg, &messages, &tools_schema, &mut sink)
             };
+            drop(stream_guard);
             let turn = match result {
                 Ok(t) => t,
                 Err(e) => {
