@@ -1370,12 +1370,13 @@ public final class WebApiHandler implements HttpServer.Handler {
 
     private HttpServer.Response handleMusicImport(HttpServer.Request req) throws JSONException {
         JSONObject body = bodyJson(req);
-        String content = body.optString("content", "").trim();
-        if (content.length() == 0) {
-            return error(400, "音源 JSON 内容不能为空");
-        }
+        String content = body.optString("content", "");
         if (content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4 * 1024 * 1024) {
             return error(400, "音源内容超过 4MB 上限，未做任何修改");
+        }
+        content = content.trim();
+        if (content.isEmpty()) {
+            return error(400, "音源 JSON 内容不能为空");
         }
         ensureCoreNonMic();
         String raw = CoreBridge.request(new JSONObject()

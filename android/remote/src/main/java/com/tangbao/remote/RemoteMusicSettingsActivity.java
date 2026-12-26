@@ -203,6 +203,10 @@ public class RemoteMusicSettingsActivity extends RemoteBaseActivity {
         Ui.clickable(pasteRow, () -> AppDialog.input(this, "导入洛雪音源",
                 "粘贴 .js 脚本或 JSON 配置，服务端自动解析", "粘贴 .js / .json 内容",
                 InputType.TYPE_CLASS_TEXT, 6, true, "导入", text -> {
+                    if (text != null && text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_IMPORT_BYTES) {
+                        Toast2.show(this, "音源内容超过 4MB 上限");
+                        return false;
+                    }
                     String content = text == null ? "" : text.trim();
                     if (content.isEmpty()) {
                         Toast2.show(this, "音源内容不能为空");

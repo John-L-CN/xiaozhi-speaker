@@ -1614,7 +1614,9 @@
 
     // 音乐
     $("#btn-music-import").addEventListener("click", () => {
-      const content = $("#music-import-json").value.trim();
+      const raw = $("#music-import-json").value;
+      if (new Blob([raw]).size > 4 * 1024 * 1024) return toast("音源内容超过 4MB 上限");
+      const content = raw.trim();
       if (!content) return toast("先粘贴洛雪音源 .js / JSON 内容");
       api("/api/music/import", { method: "POST", json: { content } })
         .then((r) => {
@@ -1626,9 +1628,14 @@
     $("#music-import-file").addEventListener("change", async (e) => {
       const f = e.target.files[0];
       if (!f) return;
-      $("#music-import-json").value = await f.text();
-      $("#btn-music-import").click();
       e.target.value = "";
+      if (f.size > 4 * 1024 * 1024) return toast("文件超过 4MB 上限");
+      try {
+        $("#music-import-json").value = await f.text();
+        $("#btn-music-import").click();
+      } catch (err) {
+        toast("读取音源文件失败");
+      }
     });
     async function saveManualMusicSource(asNew) {
       const mp = (collectPrefixPatch("music").music) || {};
