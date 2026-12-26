@@ -35,6 +35,7 @@ use crate::net::{asr, deepseek_web, doubao, doubao_tts, llm, tts, weather};
 use crate::skills;
 use crate::state::{now_ms, BargeMode, EchoGate, Session, State};
 use crate::tools;
+use crate::turn::{execute_tool_once, stage_budget_ms, strip_wake_words, ASR_BUDGET_MS, LLM_ROUND_BUDGET_MS, TURN_TOTAL_BUDGET_MS};
 
 const FRAME: usize = 320; // 20ms @16k
 const HOP: usize = 160; // 10ms @16k
@@ -76,18 +77,7 @@ const QUIET_WINDOW_RATIO: f32 = 0.80;
 /// 唤醒应答「我在」期间等待 Java 回调 `wake_ack_done` 的兜底超时；
 /// 正常约 0.5s 内就会收到精确的播完通知，超时仅防异常状态下永久卡在 Waked。
 const WAKED_FALLBACK_MS: u64 = 2000;
-const DIRECT_THINKING_TIMEOUT_MS: u64 = 45_000;
-/// 单轮对话总预算：LLM 首字、搜索、拍照与最终回复共用，必须与核心思考超时一致。
-const TURN_TOTAL_BUDGET_MS: u64 = DIRECT_THINKING_TIMEOUT_MS;
-/// 单次 ASR（含重试/重注册）的总时间预算。
-const ASR_BUDGET_MS: u64 = 12_000;
-/// 单次 LLM 请求首字等待上限（还会被轮次剩余预算进一步收紧）。
-const LLM_ROUND_BUDGET_MS: u64 = 20_000;
-
-fn stage_budget_ms(deadline: Instant, cap_ms: u64, now: Instant) -> u64 {
-    let left = deadline.saturating_duration_since(now).as_millis() as u64;
-    left.min(cap_ms)
-}
+const DIRECT_THINKING_TIMEOUT_MS: u64 = TURN_TOTAL_BUDGET_MS;
 const ENROLL_TAKE_MAX_MS: u32 = 3000;
 const ENROLL_TAKE_END_SILENCE_MS: u32 = 600;
 const ENROLL_TAKES: usize = 3;
@@ -1873,28 +1863,6 @@ impl Brain {
         }
     }
 
-    /// 去掉识别文本开头的唤醒词（打断场景预录缓存会带上唤醒词）。
-    fn strip_wake_words(text: &str, words: &[String]) -> String {
-        let trim = |t: &str| {
-            t.trim_start_matches(|c: char| c.is_whitespace() || "，。！？、,.!?".contains(c))
-                .to_string()
-        };
-        let mut t = trim(text);
-        loop {
-            let before = t.clone();
-            for w in words {
-                let w = w.trim();
-                if !w.is_empty() && t.starts_with(w) {
-                    t = trim(&t[w.len()..]);
-                }
-            }
-            if t == before {
-                break;
-            }
-        }
-        t
-    }
-
     /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 端侧直连 LLM。
     fn handle_text(&self, text: String, turn_id: u64) {
         if turn_id == 0 || !self.shared.is_turn(turn_id) {
@@ -1904,7 +1872,7 @@ impl Brain {
         // 任何来源的有效识别结果都说明用户确实说了话，撤销打断后的回声观察。
         self.audio.lock().unwrap().clear_barge_suspect();
         let cfg = self.cfg();
-        let text = Self::strip_wake_words(&text, &cfg.wake.words);
+        let text = strip_wake_words(&text, &cfg.wake.words);
         if text.is_empty() {
             // 只喊了唤醒词/打断词：不再把唤醒词交给 LLM 编回答，回到等待追问/待机。
             self.after_turn(&cfg);
@@ -2025,22 +1993,6 @@ impl Brain {
         }
 
         self.handle_direct_llm(&cfg, text, turn_id);
-    }
-
-    /// 同一轮内相同工具+参数只执行一次，避免重试/重复模型输出产生二次副作用。
-    fn execute_tool_once(
-        executed: &mut Vec<((String, String), String)>,
-        name: &str,
-        arguments: &str,
-        run: impl FnOnce() -> String,
-    ) -> String {
-        let key = (name.to_string(), arguments.to_string());
-        if let Some((_, prev)) = executed.iter().find(|(k, _)| *k == key) {
-            return prev.clone();
-        }
-        let out = run();
-        executed.push((key, out.clone()));
-        out
     }
 
     /// 直连模式主通路：LLM Function Calling 工具循环（上限 5 轮）+ 按句并发流式 TTS 流水线。
@@ -2357,7 +2309,7 @@ impl Brain {
                 }
                 let tool_started = Instant::now();
                 let mut end_conv = false;
-                let result_str = Self::execute_tool_once(
+                let result_str = execute_tool_once(
                     &mut executed,
                     &tc.name,
                     &tc.arguments,
@@ -4852,7 +4804,7 @@ mod barge_tests {
     fn duplicate_tool_call_is_not_executed_twice() {
         let mut executed = Vec::new();
         let mut runs = 0usize;
-        let first = super::Brain::execute_tool_once(
+        let first = crate::turn::execute_tool_once(
             &mut executed,
             "speaker_set_volume",
             r#"{"volume":30}"#,
@@ -4861,7 +4813,7 @@ mod barge_tests {
                 r#"{"ok":true}"#.to_string()
             },
         );
-        let second = super::Brain::execute_tool_once(
+        let second = crate::turn::execute_tool_once(
             &mut executed,
             "speaker_set_volume",
             r#"{"volume":30}"#,
@@ -4872,7 +4824,7 @@ mod barge_tests {
         );
         assert_eq!(runs, 1, "重试不能重复执行同一工具");
         assert_eq!(first, second);
-        let other = super::Brain::execute_tool_once(
+        let other = crate::turn::execute_tool_once(
             &mut executed,
             "speaker_set_volume",
             r#"{"volume":40}"#,
@@ -5143,11 +5095,11 @@ mod barge_tests {
     #[test]
     fn wake_words_are_stripped_from_recognized_text() {
         let words = vec!["糖包糖包".to_string(), "小智小智".to_string()];
-        assert_eq!(super::Brain::strip_wake_words("糖包糖包 放首歌", &words), "放首歌");
-        assert_eq!(super::Brain::strip_wake_words("糖包糖包，音量调到30", &words), "音量调到30");
-        assert_eq!(super::Brain::strip_wake_words("小智小智", &words), "");
-        assert_eq!(super::Brain::strip_wake_words("糖包糖包！糖包糖包 暂停", &words), "暂停");
-        assert_eq!(super::Brain::strip_wake_words("今天天气", &words), "今天天气");
+        assert_eq!(crate::turn::strip_wake_words("糖包糖包 放首歌", &words), "放首歌");
+        assert_eq!(crate::turn::strip_wake_words("糖包糖包，音量调到30", &words), "音量调到30");
+        assert_eq!(crate::turn::strip_wake_words("小智小智", &words), "");
+        assert_eq!(crate::turn::strip_wake_words("糖包糖包！糖包糖包 暂停", &words), "暂停");
+        assert_eq!(crate::turn::strip_wake_words("今天天气", &words), "今天天气");
     }
 
     #[test]

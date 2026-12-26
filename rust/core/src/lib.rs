@@ -24,6 +24,7 @@ pub mod skills;
 mod speech;
 pub mod state;
 pub mod tools;
+mod turn;
 
 /// 版本号，Java 侧自检用。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
