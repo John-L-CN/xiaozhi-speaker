@@ -278,6 +278,17 @@ impl Shared {
         self.tts_eos.store(true, Ordering::Release);
     }
 
+    fn tts_clear_generation(&self, expected: Option<u64>) {
+        let Some(gen) = expected else { return };
+        let mut pcm = self.tts_pcm.lock().unwrap();
+        if self.tts_gen.compare_exchange(
+            gen, gen.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok() {
+            pcm.clear();
+            self.tts_eos.store(true, Ordering::Release);
+        }
+    }
+
     pub fn tts_clear(&self) {
         self.tts_gen.fetch_add(1, Ordering::AcqRel);
         self.tts_pcm.lock().unwrap().clear();
@@ -1529,8 +1540,9 @@ impl Brain {
         let mut splitter = SentenceSplitter::new();
         let mut tts_tx: Option<Sender<String>> = None;
         let mut tts_handle: Option<JoinHandle<(bool, Option<String>)>> = None;
-        if use_stream_tts {
-            let stream_gen = self.shared.tts_next_gen();
+        // 失败或超时时只回收本次请求创建的流，旧请求不能清掉后来轮次的 PCM。
+        let stream_gen = use_stream_tts.then(|| self.shared.tts_next_gen());
+        if let Some(stream_gen) = stream_gen {
             let (stx, srx) = channel::<String>();
             let shared_c = self.shared.clone();
             let audio_c = self.audio.clone();
@@ -1553,7 +1565,7 @@ impl Brain {
             {
                 self.web.lock().unwrap().clear();
                 drop(tts_tx);
-                self.shared.tts_clear();
+                self.shared.tts_clear_generation(stream_gen);
                 return;
             }
             let round_started = Instant::now();
@@ -1562,7 +1574,7 @@ impl Brain {
             if round_budget < 800 {
                 self.web.lock().unwrap().clear();
                 drop(tts_tx);
-                self.shared.tts_clear();
+                self.shared.tts_clear_generation(stream_gen);
                 if self.shared.is_turn(turn_id) {
                     self.shared.push_event(Event::error("llm", "本轮处理超时，请再说一次"));
                     self.to_sleep();
@@ -1655,7 +1667,7 @@ impl Brain {
                     if !self.shared.is_turn(turn_id)
                         || self.shared.interrupt.load(Ordering::SeqCst)
                     {
-                        self.shared.tts_clear();
+                        self.shared.tts_clear_generation(stream_gen);
                         return;
                     }
                     let login_hint = e.contains("登录")
@@ -1666,7 +1678,7 @@ impl Brain {
                     if login_hint {
                         self.shared.set_stage_metrics(json!({ "login_invalid": true }));
                     }
-                    self.shared.tts_clear();
+                    self.shared.tts_clear_generation(stream_gen);
                     if Instant::now() >= turn_deadline {
                         self.shared
                             .push_event(Event::error("llm", "本轮处理超时，请再说一次"));
@@ -1690,7 +1702,7 @@ impl Brain {
             if budget_hit {
                 self.web.lock().unwrap().clear();
                 drop(tts_tx);
-                self.shared.tts_clear();
+                self.shared.tts_clear_generation(stream_gen);
                 if self.shared.is_turn(turn_id) {
                     self.shared
                         .push_event(Event::error("llm", "本轮处理超时，请再说一次"));
@@ -1703,7 +1715,7 @@ impl Brain {
             {
                 self.web.lock().unwrap().clear();
                 drop(tts_tx);
-                self.shared.tts_clear();
+                self.shared.tts_clear_generation(stream_gen);
                 return;
             }
 
@@ -1738,7 +1750,7 @@ impl Brain {
                 {
                     self.web.lock().unwrap().clear();
                     drop(tts_tx);
-                    self.shared.tts_clear();
+                    self.shared.tts_clear_generation(stream_gen);
                     return;
                 }
                 {
@@ -1751,7 +1763,7 @@ impl Brain {
                 if tool_left < 800 {
                     self.web.lock().unwrap().clear();
                     drop(tts_tx);
-                    self.shared.tts_clear();
+                    self.shared.tts_clear_generation(stream_gen);
                     if self.shared.is_turn(turn_id) {
                         self.shared.push_event(Event::error("tool", "本轮处理超时，动作已取消"));
                         self.to_sleep();
@@ -1801,7 +1813,7 @@ impl Brain {
             || self.shared.interrupt.load(Ordering::SeqCst)
         {
             self.web.lock().unwrap().clear();
-            self.shared.tts_clear();
+            self.shared.tts_clear_generation(stream_gen);
             return;
         }
 
@@ -1818,7 +1830,7 @@ impl Brain {
             || self.shared.interrupt.load(Ordering::SeqCst)
         {
             self.web.lock().unwrap().clear();
-            self.shared.tts_clear();
+            self.shared.tts_clear_generation(stream_gen);
             return;
         }
 
@@ -1839,7 +1851,7 @@ impl Brain {
         // 写历史与字幕前再查一次轮次，延迟返回的旧回答不能覆盖新对话。
         if !self.shared.is_turn(turn_id) {
             self.web.lock().unwrap().clear();
-            self.shared.tts_clear();
+            self.shared.tts_clear_generation(stream_gen);
             return;
         }
         self.shared.push_event(Event::ReplyFinal {
@@ -1849,11 +1861,12 @@ impl Brain {
 
         {
             let mut a = self.audio.lock().unwrap();
-            if self.shared.is_turn(turn_id) {
-                a.session.push("user", &user_text);
-                a.session.push("assistant", &reply);
-                a.session.turns += 1;
+            if !self.shared.is_turn(turn_id) {
+                return;
             }
+            a.session.push("user", &user_text);
+            a.session.push("assistant", &reply);
+            a.session.turns += 1;
             if any_end_conv {
                 a.end_after_playback = true;
             }
@@ -2703,6 +2716,94 @@ Connection: close
             now += 20;
         }
         assert!(rx.try_recv().is_err(), "旧轮次录音不应再送去识别");
+    }
+
+    #[test]
+    fn failed_stream_only_clears_its_own_generation() {
+        let shared = Shared::new();
+        let old = shared.tts_next_gen();
+        let current = shared.tts_next_gen();
+        assert!(shared.tts_begin_stream_gen(current, 16000));
+        assert!(shared.tts_push_gen(current, &[1, 2], 16000));
+        shared.tts_clear_generation(Some(old));
+        assert_eq!(shared.tts_current_gen(), current);
+        assert!(!shared.tts_eos.load(Ordering::Acquire));
+        shared.tts_clear_generation(Some(current));
+        assert!(shared.tts_eos.load(Ordering::Acquire));
+        assert_eq!(shared.tts_available(), 0);
+        assert!(!shared.tts_push_gen(current, &[3], 16000));
+    }
+
+    #[test]
+    fn late_llm_response_cannot_clear_new_turn_audio() {
+        for engine in ["system", "doubao"] {
+            check_late_response(engine);
+        }
+    }
+
+    fn check_late_response(engine: &str) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config::default();
+        cfg.llm.provider = "openai".into();
+        cfg.llm.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        cfg.tts.engine = engine.into();
+        let dir = std::env::temp_dir().join(format!("tangbao-late-llm-{}-{}", engine, now_ms()));
+        let shared = Arc::new(Shared::new());
+        let brain = Brain {
+            shared: shared.clone(),
+            audio: Arc::new(Mutex::new(AudioPath::new_for_test(cfg.clone(), dir.clone()))),
+            files_dir: dir.clone(),
+            web: Arc::new(Mutex::new(Default::default())),
+        };
+        let a = shared.new_turn();
+        shared.set_interrupt(false);
+        let worker = thread::spawn(move || brain.handle_direct_llm(&cfg, "A".into(), a));
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(!worker.is_finished() && Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut length = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() { break; }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        assert!(length > 0);
+        reader.read_exact(&mut vec![0; length]).unwrap();
+
+        // A 已经发出请求。B 先拥有播放队列，再允许 A 返回。
+        let b = shared.new_turn();
+        shared.set_interrupt(false);
+        let gen = shared.tts_next_gen();
+        assert!(shared.tts_begin_stream_gen(gen, 16000));
+        assert!(shared.tts_push_gen(gen, &[11, 22], 16000));
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: [DONE]\n\n";
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        drop(socket);
+        worker.join().unwrap();
+        assert!(shared.is_turn(b));
+        assert_eq!(shared.tts_current_gen(), gen);
+        assert_eq!(shared.tts_pcm.lock().unwrap().iter().copied().collect::<Vec<_>>(), [11, 22]);
+        assert!(!collect(&shared).iter().any(|e| matches!(e,
+            Event::ReplyDelta { .. } | Event::ReplyFinal { .. } | Event::Skill { .. }
+        )));
+        if dir.exists() { std::fs::remove_dir_all(dir).unwrap(); }
     }
 
     #[test]
