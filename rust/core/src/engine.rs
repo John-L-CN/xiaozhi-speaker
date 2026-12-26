@@ -560,6 +560,29 @@ impl AudioPath {
             return;
         }
 
+        // 采集源切换后立即消耗过渡帧，不能等追问确认开口后才清除录音。
+        if self.listen_reanchor_frames > 0
+            && (self.state == State::Listening
+                || (self.state == State::Followup && now <= self.followup_deadline))
+        {
+            self.listen_reanchor_frames -= 1;
+            self.listen_reanchor_sum_db += vf.rms_db;
+            self.listen_reanchor_count += 1;
+            self.voice_run_ms = 0;
+            self.voice_idle_ms = 0;
+            self.rec.clear();
+            if self.listen_reanchor_frames == 0 && self.listen_reanchor_count > 0 {
+                let avg = self.listen_reanchor_sum_db / self.listen_reanchor_count as f32;
+                self.listen_ambient_db = avg;
+                self.ambient_db = avg;
+                self.ambient_ready = true;
+                self.listen_reanchor_sum_db = 0.0;
+                self.listen_reanchor_count = 0;
+                self.listen_rms.clear();
+            }
+            return;
+        }
+
         match self.state {
             State::Sleep => {
                 // 睡眠期标定环境底噪（独立于 VAD 内部噪声底，后者在环境声持续高于
@@ -594,24 +617,6 @@ impl AudioPath {
                 return;
             }
             State::Listening => {
-                if self.listen_reanchor_frames > 0 {
-                    self.listen_reanchor_frames -= 1;
-                    self.listen_reanchor_sum_db += vf.rms_db;
-                    self.listen_reanchor_count += 1;
-                    self.voice_run_ms = 0;
-                    self.voice_idle_ms = 0;
-                    self.rec.clear();
-                    if self.listen_reanchor_frames == 0 && self.listen_reanchor_count > 0 {
-                        let avg = self.listen_reanchor_sum_db / self.listen_reanchor_count as f32;
-                        self.listen_ambient_db = avg;
-                        self.ambient_db = avg;
-                        self.ambient_ready = true;
-                        self.listen_reanchor_sum_db = 0.0;
-                        self.listen_reanchor_count = 0;
-                        self.listen_rms.clear();
-                    }
-                    return;
-                }
                 if self.absorb_steady_noise(vf.rms_db, shared) {
                     return;
                 }
@@ -682,8 +687,16 @@ impl AudioPath {
                 }
                 self.rec.extend_from_slice(frame);
                 let frame_ms = (frame.len() * 1000 / SR as usize).max(1) as u32;
-                let (_voiced, _thr_db) = self.eval_listen_frame(vf.rms_db, frame_ms);
+                let (_voiced, thr_db) = self.eval_listen_frame(vf.rms_db, frame_ms);
                 if self.had_speech {
+                    shared.push_event(Event::Log {
+                        level: "debug".into(),
+                        msg: format!(
+                            "追问开口 guard_end+{}ms rms={:.1} floor={:.1} thr={:.1} run={}ms aec={}",
+                            now.saturating_sub(self.followup_guard_until_ms),
+                            vf.rms_db, self.listen_ambient_db, thr_db, self.voice_run_ms, self.aec_path
+                        ),
+                    });
                     // 确认用户开口后切到 Listening（STT 只在该状态被接受），
                     // 录音缓存与上行都不重置，句首已经完整保留。
                     if self.state == State::Followup {
@@ -1197,7 +1210,7 @@ impl AudioPath {
         self.set_state(shared, State::Thinking);
         shared.push_event(Event::Log {
             level: "debug".into(),
-            msg: format!("录音 {} ms，送去识别", ms),
+            msg: format!("录音 {} ms，送去识别 followup={} idle={}ms", ms, self.followup_recording_started, self.voice_idle_ms),
         });
         let _ = tx.send(Job::Utterance(pcm, self.followup_recording_started));
     }
@@ -1250,6 +1263,7 @@ impl AudioPath {
             let now = now_ms();
             self.vad.clear_speech();
             self.followup_guard_until_ms = now + FOLLOWUP_GUARD_MS;
+            self.listen_reanchor_frames = 0;
             self.followup_deadline = now + FOLLOWUP_GUARD_MS + self.cfg.dialog.followup_ms as u64;
             self.followup_recording_started = false;
             self.rec.clear();
@@ -2201,6 +2215,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
         if cfg.dialog.continuous && a.session.turns < cfg.dialog.max_turns.max(1) {
             let now = now_ms();
             a.followup_guard_until_ms = now;
+            a.listen_reanchor_frames = 0;
             a.followup_deadline = now + cfg.dialog.followup_ms as u64;
             a.followup_recording_started = false;
             a.set_state(&shared, State::Followup);
@@ -3408,6 +3423,7 @@ impl Engine {
                     // 吸收前 10 帧（200ms）过渡爆音并重标定新源的真实底噪。
                     if sc && matches!(a.state, State::Waked | State::Listening | State::Followup) && !a.had_speech {
                         a.listen_reanchor_frames = 10;
+                        a.listen_floor_win.clear();
                         a.listen_reanchor_sum_db = 0.0;
                         a.listen_reanchor_count = 0;
                         a.listen_rms.clear();
@@ -4272,6 +4288,33 @@ mod barge_tests {
             rx.try_recv().is_err(),
             "稳态噪声不应被送去识别"
         );
+    }
+
+    #[test]
+    fn followup_source_switch_does_not_erase_confirmed_audio() {
+        let mut a = endpoint_audio_path("followup-source-switch");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -85.0;
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        let mut now = a.followup_guard_until_ms;
+        a.listen_reanchor_frames = 10;
+        for _ in 0..10 {
+            a.on_frame(&frame(-47.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert_eq!(a.state, State::Followup);
+        assert_eq!(a.listen_reanchor_frames, 0);
+        let onset = frame(-30.0);
+        for _ in 0..12 {
+            a.on_frame(&onset, now, &shared, &tx);
+            now += 20;
+        }
+        assert_eq!(a.state, State::Listening);
+        assert!(a.rec.ends_with(&onset.repeat(12)));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
