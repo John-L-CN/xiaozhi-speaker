@@ -127,3 +127,33 @@ impl Event {
         Event::Error { code: code.to_string(), msg: msg.into() }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_json_contract_and_turn_id_serialization() {
+        let asr = Event::AsrFinal { text: "你好".into(), turn_id: 7 }.to_json();
+        let v: Value = serde_json::from_str(&asr).unwrap();
+        assert_eq!(v["type"], "asr_final");
+        assert_eq!(v["text"], "你好");
+        assert_eq!(v["turn_id"], 7);
+        // 无轮次（测试/独立命令）时省略 turn_id，保持旧客户端兼容
+        let legacy = Event::ReplyFinal { text: "好".into(), turn_id: 0 }.to_json();
+        assert!(!legacy.contains("turn_id"));
+        let speak = Event::SpeakStart {
+            engine: "cloud".into(),
+            sample_rate: 24000,
+            text: String::new(),
+            rate: 0.0,
+            turn_id: 3,
+        }
+        .to_json();
+        let sv: Value = serde_json::from_str(&speak).unwrap();
+        assert_eq!(sv["type"], "speak_start");
+        assert_eq!(sv["turn_id"], 3);
+        let end = Event::SpeakEnd { interrupted: false, turn_id: 3 }.to_json();
+        assert!(end.contains("\"interrupted\":false") && end.contains("\"turn_id\":3"));
+    }
+}

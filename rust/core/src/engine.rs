@@ -4765,6 +4765,28 @@ mod barge_tests {
     }
 
     #[test]
+    fn event_queue_is_fifo_and_bounded() {
+        let shared = Shared::new();
+        for i in 0..600u32 {
+            shared.push_event(Event::Log { level: "debug".into(), msg: format!("n{i}") });
+        }
+        let mut msgs = Vec::new();
+        while let Some(ev) = shared.poll_event() {
+            if let Event::Log { msg, .. } = ev {
+                msgs.push(msg);
+            }
+        }
+        assert!(!msgs.is_empty() && msgs.len() <= 512, "len={}", msgs.len());
+        // 队列只丢弃最旧的一半，剩余顺序必须递增
+        let nums: Vec<u32> = msgs
+            .iter()
+            .map(|m| m.trim_start_matches('n').parse::<u32>().unwrap())
+            .collect();
+        assert!(nums.windows(2).all(|w| w[0] < w[1]), "顺序被打乱");
+        assert_eq!(*nums.last().unwrap(), 599);
+    }
+
+    #[test]
     fn stage_metrics_merge_and_overwrite() {
         let shared = Shared::new();
         shared.set_stage_metrics(json!({"asr_ms": 120, "web_mode": "new"}));

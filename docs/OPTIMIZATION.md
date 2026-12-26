@@ -78,7 +78,7 @@
 
 ## 阶段六：核心模块拆分
 
-- [ ] 6.1 先固定状态机、工具、JNI 事件顺序和配置兼容测试，保存拆分前性能基线。
+- [x] 6.1 先固定状态机、工具、JNI 事件顺序和配置兼容测试，保存拆分前性能基线。已补事件 JSON 字段契约（turn_id 省略兼容）与事件队列 FIFO/上限测试；状态机/打断事件顺序、工具注册表结构、配置默认值与部分补丁兼容测试保持通过。基线记录见文末 6.1 小节。
 - [ ] 6.2 逐项拆分 Rust 音频采集、端点检测、打断、对话轮次、识别、播放与命令分发。每次只迁移一个职责，保持对外协议。
 - [ ] 6.3 分离 Android SpeakerService 的采集、播放协调、设备事件和核心桥接。验证服务重建不会重复注册或泄漏资源。
 - [ ] 6.4 将慢网络和后台任务移出实时控制路径，限制线程和队列。用慢请求并发暂停、唤醒和音量调整验证响应性。
@@ -115,6 +115,7 @@
 | 15（阶段四 4.2） | 355 单测、4 集成通过，3 在线跳过；app/remote Java 编译通过。新增 KWS 候选/通过/拒绝/丢帧/队列/解码耗时、唤醒到聆听耗时、底噪/回声基线/疑似误打断统计，状态与诊断接口和网页总览展示；AEC 系统接口与当前链路分开 | 真机长时间统计样本与界面目视核对待补 |
 | 16（阶段四 4.3 部分） | 355 Rust 单测、4 集成通过、3 在线跳过；`LogExporterTest` 7 项 Java 单测通过。导出报告/zip 状态/事件/日志/历史日志统一脱敏，事件与状态移除对话正文只留字数，Rust 日志不再记录用户文本；凭据/会话标识/对话正文泄漏测试通过 | 阶段三耗时/会话模式/请求字节/限流剩余/登录失效展示未做 |
 | 17（阶段四 4.3） | 357 Rust 单测、4 集成通过、3 在线跳过；`LogExporterTest` 7 项 Java 单测通过；app/remote Java 编译通过。阶段耗时/会话模式/字节/限流剩余/登录失效接入 status.stage 并在网页/遥控器展示；导出脱敏测试通过 | 真机界面与真实会话数据核对待补 |
+| 18（阶段六 6.1） | 359 单测、4 集成通过，3 在线跳过；cargo test 热构建墙钟 4.3s（单测 2.27s、集成 0.62s）；当前 arm64 libtangbao_core.so 约 4.85 MiB；新增事件字段契约与事件队列 FIFO/上限测试 | 6.2 起拆分未做 |
 
 ### 第 3 轮复测记录
 
@@ -174,3 +175,10 @@
 
 - 预算：`TURN_TOTAL_BUDGET_MS=45s`（与核心 `DIRECT_THINKING_TIMEOUT_MS` 一致）覆盖一次 LLM/工具回合；ASR 单次总预算 12s（豆包重试与重注册共用截止，非豆包 `AsrConfig.timeout_ms=12s`）；每次 LLM 请求 20s 首字上限并取剩余回合预算较小值；联网搜索 12s；拍照识图 25s（不再使用 90s）。HTTP 流式读取下限从 60s 降到 5s，避免首字阻塞吞掉预算；引擎 sink 与取消闭包检查回合截止，超时统一提示“本轮处理超时，请再说一次”并结束旧轮次。
 - 测试：`slow_upload_returns_within_configured_budget`（慢 ASR 服务在 150ms 预算内失败）、`vision_request_respects_tool_budget`（慢视觉服务在 1s 预算内失败）、`thinking_timeout_invalidates_turn_and_allows_new_question`（核心超时失效旧轮次并允许立即重新提问）、`stage_budget_caps_by_remaining_turn_budget`；迟到回复由 2.1–2.3 轮次隔离测试覆盖。349 单测、4 集成通过，3 在线跳过。
+
+### 阶段六：6.1 拆分前基线与接口固定
+
+- 事件契约：新增 `event_json_contract_and_turn_id_serialization` 固定 `asr_final`/`reply_final`/`speak_start`/`speak_end` JSON 字段，缺失 `turn_id` 时省略以兼容旧客户端。
+- 事件顺序：新增 `event_queue_is_fifo_and_bounded`，600 条压入后队列长度 ≤512、只丢最旧一半且剩余严格递增；原有打断 `speak_end` 先于 `barge_in`、唤醒应答超时等状态机顺序测试保持。
+- 工具与配置：`registry_names_are_flat_and_match_schemas`、默认配置往返与部分补丁兼容测试保持通过。
+- 性能基线（拆分前，本机热构建）：`cargo test --offline --locked` 墙钟约 4.3s，359 单测 2.27s、4 集成 0.62s；当前 ARM64 `libtangbao_core.so` 约 4.85 MiB（5,086,024 字节，17:44 构建产物）。
