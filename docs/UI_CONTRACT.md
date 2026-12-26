@@ -81,6 +81,8 @@
 {"cmd":"set_config","json":{...}}          -> {"ok":true}
 ```
 
+诊断命令及 Web `/api/status` 的 `stage` 可返回 `timings`。按 `asr_ms`、`organize_ms`、`llm_first_token_ms`、`llm_ms`、`tool_ms` 分别统计最近 64 个样本。各项包含 `count`、`p50`、`p95`，使用最近秩法，单位为毫秒。无样本时对应项省略。单轮多次工具或模型请求分别计样，数据仅驻留内存。`rate_limit_remaining_ms` 随单调时钟递减至零。
+
 ## 4. `data/Prefs`（Agent F 实现，所有人调用）
 
 ```java

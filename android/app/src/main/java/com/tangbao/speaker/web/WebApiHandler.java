@@ -721,7 +721,7 @@ public final class WebApiHandler implements HttpServer.Handler {
                 JSONObject cd = new JSONObject(CoreBridge.request("{\"cmd\":\"diag\"}"));
                 String[] keys = {"asr_ms", "organize_ms", "llm_ms", "llm_first_token_ms",
                         "tool_ms", "web_mode", "prompt_bytes", "rate_limit_remaining_ms",
-                        "login_invalid"};
+                        "login_invalid", "timings"};
                 for (String k : keys) {
                     if (cd.has(k)) stage.put(k, cd.opt(k));
                 }

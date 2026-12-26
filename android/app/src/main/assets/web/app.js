@@ -985,6 +985,11 @@
       if (sg.llm_first_token_ms != null) parts.push("模型首字 " + sg.llm_first_token_ms + "ms");
       if (sg.llm_ms != null) parts.push("模型共 " + sg.llm_ms + "ms");
       if (sg.tool_ms != null) parts.push("工具 " + sg.tool_ms + "ms");
+      const labels = { asr_ms: "识别", organize_ms: "纠错", llm_first_token_ms: "首字", llm_ms: "模型", tool_ms: "工具" };
+      for (const [key, label] of Object.entries(labels)) {
+        const t = sg.timings && sg.timings[key];
+        if (t && t.count > 1) parts.push(label + " P50/P95 " + t.p50 + "/" + t.p95 + "ms（" + t.count + " 次）");
+      }
       if (sg.web_mode) parts.push("会话 " + sg.web_mode + " · " + (sg.prompt_bytes || 0) + " 字节");
       if (sg.rate_limit_remaining_ms) parts.push("限流剩余 " + Math.ceil(sg.rate_limit_remaining_ms / 1000) + "s");
       if (sg.login_invalid) parts.push("登录/凭据已失效，请更新 Cookie 或 Token");

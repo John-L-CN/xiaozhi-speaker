@@ -103,7 +103,7 @@ pub struct Shared {
     turn_seq: AtomicU64,
     active_turn: AtomicU64,
     /// 阶段三耗时与会话诊断（ASR/模型首字/工具耗时、会话模式、字节数、限流与登录状态）
-    stage_metrics: Mutex<Value>,
+    stage_metrics: Mutex<metrics::StageMetrics>,
     pub playing: AtomicBool,
 }
 
@@ -120,7 +120,7 @@ impl Shared {
             interrupt: AtomicBool::new(false),
             turn_seq: AtomicU64::new(0),
             active_turn: AtomicU64::new(0),
-            stage_metrics: Mutex::new(json!({})),
+            stage_metrics: Mutex::default(),
             playing: AtomicBool::new(false),
         }
     }
@@ -152,19 +152,13 @@ impl Shared {
 
     /// 合并更新阶段三诊断字段（仅数值/状态，不含凭据或对话正文）。
     pub(crate) fn set_stage_metrics(&self, patch: Value) {
-        let mut g = self.stage_metrics.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some(dst), Some(src)) = (g.as_object_mut(), patch.as_object()) {
-            for (k, v) in src {
-                dst.insert(k.clone(), v.clone());
-            }
-        }
+        self.stage_metrics.lock().unwrap_or_else(|e| e.into_inner())
+            .update(patch, Instant::now());
     }
 
     pub(crate) fn stage_metrics(&self) -> Value {
-        self.stage_metrics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.stage_metrics.lock().unwrap_or_else(|e| e.into_inner())
+            .snapshot(Instant::now())
     }
 
     pub fn active_turn(&self) -> u64 {
@@ -316,6 +310,7 @@ impl Shared {
 }
 
 mod capture;
+mod metrics;
 mod commands;
 mod playback;
 mod recognition;

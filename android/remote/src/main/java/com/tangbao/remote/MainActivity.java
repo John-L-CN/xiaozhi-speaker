@@ -1639,6 +1639,18 @@ public class MainActivity extends Activity {
                     if (sg.has("llm_first_token_ms")) sb.append("首字 ").append(sg.optLong("llm_first_token_ms")).append("ms · ");
                     if (sg.has("llm_ms")) sb.append("模型 ").append(sg.optLong("llm_ms")).append("ms · ");
                     if (sg.has("tool_ms")) sb.append("工具 ").append(sg.optLong("tool_ms")).append("ms · ");
+                    JSONObject timings = sg.optJSONObject("timings");
+                    if (timings != null) {
+                        String[] keys = {"asr_ms", "organize_ms", "llm_first_token_ms", "llm_ms", "tool_ms"};
+                        String[] labels = {"识别", "纠错", "首字", "模型", "工具"};
+                        for (int i = 0; i < keys.length; i++) {
+                            JSONObject t = timings.optJSONObject(keys[i]);
+                            if (t == null || t.optInt("count") < 2) continue;
+                            sb.append(labels[i]).append(" P50/P95 ").append(t.optLong("p50"))
+                                    .append("/").append(t.optLong("p95")).append("ms（")
+                                    .append(t.optInt("count")).append(" 次） · ");
+                        }
+                    }
                     String wm = sg.optString("web_mode", "");
                     if (!wm.isEmpty()) sb.append("会话 ").append(wm).append(" ").append(sg.optInt("prompt_bytes", 0)).append("字节 · ");
                     long rl = sg.optLong("rate_limit_remaining_ms", 0L);
