@@ -310,6 +310,8 @@ impl Shared {
 }
 
 mod capture;
+#[cfg(test)]
+mod replay;
 mod metrics;
 mod commands;
 mod playback;
