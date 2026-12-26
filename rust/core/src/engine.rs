@@ -144,6 +144,10 @@ impl Shared {
         id
     }
 
+    pub(crate) fn interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::SeqCst)
+    }
+
     pub fn active_turn(&self) -> u64 {
         self.active_turn.load(Ordering::SeqCst)
     }
@@ -1598,11 +1602,14 @@ impl Brain {
 
         let pcm16 = resample::to_i16(&pcm);
         let result = if doubao {
+            let cs = self.shared.clone();
+            let cancelled = || !cs.is_turn(turn_id) || cs.interrupt.load(Ordering::SeqCst);
             crate::net::doubao::transcribe_turn_with_budget(
                 &self.files_dir,
                 &pcm16,
                 followup,
                 ASR_BUDGET_MS,
+                &cancelled,
             )
         } else {
             asr::transcribe(
@@ -4974,6 +4981,27 @@ mod barge_tests {
         a.set_state(&shared, State::Sleep);
         a.begin_listen(&shared, now_ms());
         assert_eq!(a.session.turns, 0);
+    }
+
+    #[test]
+    fn local_controls_still_respond_while_interrupted_and_offline() {
+        let dir = std::env::temp_dir().join(format!("tangbao-offline-local-{}", now_ms()));
+        let mut e = Engine::new(Config::default(), dir.clone());
+        e.shared.interrupt.store(true, Ordering::SeqCst);
+        collect(&e.shared);
+        for text in ["暂停播放", "音量调到 30", "倒计时5分钟"] {
+            let reply = e.request(&json!({"cmd":"simulate_text","text":text}).to_string());
+            let v: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(v["ok"], true, "text={}", text);
+            assert_eq!(v["local"], true, "本地技能应无需网络即可响应: {}", text);
+        }
+        let skills = collect(&e.shared)
+            .into_iter()
+            .filter(|ev| matches!(ev, Event::Skill { .. }))
+            .count();
+        assert_eq!(skills, 3, "暂停/音量/倒计时应直接命中本地技能");
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

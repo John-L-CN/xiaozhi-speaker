@@ -784,7 +784,12 @@ fn drain_available(ws: &mut WsConn, st: &mut RecvState) -> Result<(), AsrError> 
 
 /// 一次完整的「PCM → 文本」：注册/取 token → StartTask → StartSession →
 /// TaskRequest 连续帧（`format: "pcm"`）→ FinishSession → 收 SessionFinished。
-fn transcribe_once(creds: &Creds, pcm: &[i16], timeout_ms: u64) -> Result<String, AsrError> {
+fn transcribe_once(
+    creds: &Creds,
+    pcm: &[i16],
+    timeout_ms: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, AsrError> {
     let url = format!("{}?aid={}&device_id={}", WS_BASE, AID, creds.device_id);
     let headers = vec![
         ("User-Agent", USER_AGENT.to_string()),
@@ -792,6 +797,9 @@ fn transcribe_once(creds: &Creds, pcm: &[i16], timeout_ms: u64) -> Result<String
         ("x-custom-keepalive", "true".to_string()),
     ];
     let mut ws = WsConn::connect(&url, &headers, READ_SLICE_MS).map_err(classify_transport_error)?;
+    if cancelled() {
+        return Err(AsrError::Other("语音识别已取消".into()));
+    }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(3_000));
     let request_id = random_uuid();
     let token = creds.token.as_str();
@@ -800,6 +808,9 @@ fn transcribe_once(creds: &Creds, pcm: &[i16], timeout_ms: u64) -> Result<String
     ws.send_binary(&encode_request(token, "StartTask", None, None, &request_id, None))
         .map_err(classify_transport_error)?;
     wait_for(&mut ws, deadline, "TaskStarted", "任务启动")?;
+    if cancelled() {
+        return Err(AsrError::Other("语音识别已取消".into()));
+    }
 
     // 2) StartSession：audio_info.format=pcm，直接上传 16k/mono/i16 PCM
     let session = json!({
@@ -826,6 +837,9 @@ fn transcribe_once(creds: &Creds, pcm: &[i16], timeout_ms: u64) -> Result<String
     ))
     .map_err(classify_transport_error)?;
     wait_for(&mut ws, deadline, "SessionStarted", "会话启动")?;
+    if cancelled() {
+        return Err(AsrError::Other("语音识别已取消".into()));
+    }
 
     // 3) 音频帧：16k 单声道 i16，每帧 20ms（640 字节）；首帧 1、中间 3、末帧 9。
     let mut pcm_bytes = Vec::with_capacity(pcm.len() * 2);
@@ -837,6 +851,10 @@ fn transcribe_once(creds: &Creds, pcm: &[i16], timeout_ms: u64) -> Result<String
     let base_ts = now_ms();
     let mut recv = RecvState::new();
     for i in 0..frames {
+        if cancelled() {
+            ws.close();
+            return Err(AsrError::Other("语音识别已取消".into()));
+        }
         let start = i * FRAME_BYTES;
         let end = (start + FRAME_BYTES).min(pcm_bytes.len());
         padded.fill(0);
@@ -880,6 +898,10 @@ fn transcribe_once(creds: &Creds, pcm: &[i16], timeout_ms: u64) -> Result<String
         ws.send_binary(&encode_request(token, "FinishSession", None, None, &request_id, None))
             .map_err(classify_transport_error)?;
         loop {
+            if cancelled() {
+                ws.close();
+                return Err(AsrError::Other("语音识别已取消".into()));
+            }
             let r = read_resp(&mut ws, deadline)?;
             recv.absorb(&r)?;
             if recv.finished {
@@ -976,15 +998,17 @@ fn normalize_followup(result: Result<String, AsrError>, followup: bool) -> Resul
 }
 
 pub(crate) fn transcribe_turn(files_dir: &Path, pcm: &[i16], followup: bool) -> Result<String, String> {
-    transcribe_turn_with_budget(files_dir, pcm, followup, SESSION_TIMEOUT_MS)
+    transcribe_turn_with_budget(files_dir, pcm, followup, SESSION_TIMEOUT_MS, &|| false)
 }
 
-/// 带总时间预算的云端 ASR：重试与重注册都共用同一个截止时间，避免慢上传长时间占住思考态。
+/// 带总时间预算与取消判定的云端 ASR：重试与重注册共用同一个截止时间，
+/// 打断或新轮次开始时立即放弃当前识别与后续重试。
 pub(crate) fn transcribe_turn_with_budget(
     files_dir: &Path,
     pcm: &[i16],
     followup: bool,
     budget_ms: u64,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     if pcm.is_empty() {
         return Err("没有识别到语音".to_string());
@@ -1001,11 +1025,14 @@ pub(crate) fn transcribe_turn_with_budget(
         creds,
         from_cache,
         |c| {
+            if cancelled() {
+                return Err(AsrError::Other("语音识别已取消".to_string()));
+            }
             let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
             if left < 500 {
                 return Err(AsrError::Transient("语音识别超时".to_string()));
             }
-            normalize_followup(transcribe_once(c, pcm, left), followup)
+            normalize_followup(transcribe_once(c, pcm, left, cancelled), followup)
         },
         || register_and_fetch(&path),
         |ms| std::thread::sleep(Duration::from_millis(ms)),

@@ -512,6 +512,7 @@ fn search_builtin_sources(
     query: &str,
     count: usize,
     budget_ms: u64,
+    cancelled: &dyn Fn() -> bool,
     state: &mut BuiltinSearchState,
 ) -> Result<Vec<SearchHit>, String> {
     let key = format!("{}|{}", count, query);
@@ -536,6 +537,9 @@ fn search_builtin_sources(
     let deadline = now + Duration::from_millis(budget);
     let mut reasons: Vec<String> = Vec::new();
     for (i, src) in ordered.iter().enumerate() {
+        if cancelled() {
+            return Err("搜索已取消".into());
+        }
         let now = Instant::now();
         let remaining_ms = deadline.saturating_duration_since(now).as_millis() as u64;
         if remaining_ms < 80 {
@@ -570,15 +574,33 @@ fn search_builtin_sources(
     ))
 }
 
-fn search_builtin(query: &str, count: usize, budget_ms: u64) -> Result<Vec<SearchHit>, String> {
+fn search_builtin(
+    query: &str,
+    count: usize,
+    budget_ms: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<SearchHit>, String> {
     let mut guard = BUILTIN_STATE.lock().unwrap();
     let state = guard.get_or_insert_with(BuiltinSearchState::default);
     let sources = default_builtin_sources();
-    search_builtin_sources(&sources, query, count, budget_ms, state)
+    search_builtin_sources(&sources, query, count, budget_ms, cancelled, state)
 }
 
 /// 统一联网搜索入口。
 pub fn web_search(cfg: &SearchConfig, query: &str, count: usize) -> Result<Vec<SearchHit>, String> {
+    web_search_cancellable(cfg, query, count, &|| false)
+}
+
+/// 可取消的统一联网搜索入口：打断或新轮次开始时停止后续搜索源与排队请求。
+pub fn web_search_cancellable(
+    cfg: &SearchConfig,
+    query: &str,
+    count: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<SearchHit>, String> {
+    if cancelled() {
+        return Err("搜索已取消".into());
+    }
     let q = query.trim();
     if q.is_empty() {
         return Err("搜索关键词不能为空".to_string());
@@ -649,7 +671,7 @@ pub fn web_search(cfg: &SearchConfig, query: &str, count: usize) -> Result<Vec<S
             }
             parse_searxng_json(&resp.text(), limit)
         }
-        _ => search_builtin(q, limit, timeout),
+        _ => search_builtin(q, limit, timeout, cancelled),
     }
 }
 
@@ -826,7 +848,7 @@ mod tests {
         let sources = vec![test_src("first", &url_first), test_src("backup", &url_backup)];
         let mut state = BuiltinSearchState::default();
         let started = Instant::now();
-        let res = search_builtin_sources(&sources, "测试", 3, 600, &mut state);
+        let res = search_builtin_sources(&sources, "测试", 3, 600, &|| false, &mut state);
         let elapsed = started.elapsed();
         assert!(res.is_ok(), "首源超时后应由备用源返回: {:?}", res.err());
         assert!(elapsed < Duration::from_millis(650), "总耗时 {}ms 超出预算", elapsed.as_millis());
@@ -845,7 +867,7 @@ mod tests {
         let sources = vec![test_src("a", &url_a), test_src("b", &url_b)];
         let mut state = BuiltinSearchState::default();
         let started = Instant::now();
-        let res = search_builtin_sources(&sources, "全部失败", 3, 500, &mut state);
+        let res = search_builtin_sources(&sources, "全部失败", 3, 500, &|| false, &mut state);
         assert!(res.is_err());
         assert!(started.elapsed() < Duration::from_millis(700));
         let err = res.unwrap_err();
@@ -866,12 +888,12 @@ mod tests {
         let sources = vec![test_src("other", &url_other), test_src("pref", &url_pref)];
         let mut state = BuiltinSearchState::default();
         state.preferred = Some("pref".into());
-        let first = search_builtin_sources(&sources, "优先测试", 3, 500, &mut state);
+        let first = search_builtin_sources(&sources, "优先测试", 3, 500, &|| false, &mut state);
         assert!(first.is_ok());
         assert_eq!(hits_pref.load(Ordering::SeqCst), 1);
         assert_eq!(hits_other.load(Ordering::SeqCst), 0);
         // 短缓存：相同查询不再发起网络请求
-        let second = search_builtin_sources(&sources, "优先测试", 3, 500, &mut state);
+        let second = search_builtin_sources(&sources, "优先测试", 3, 500, &|| false, &mut state);
         assert!(second.is_ok());
         assert_eq!(hits_pref.load(Ordering::SeqCst), 1);
         assert_eq!(hits_other.load(Ordering::SeqCst), 0);
@@ -884,6 +906,32 @@ mod tests {
         st.note_success("other");
         assert!(!st.in_backoff("other", Instant::now()));
         assert_eq!(st.preferred.as_deref(), Some("other"));
+        let _ = h1.join();
+        let _ = h2.join();
+    }
+
+    #[test]
+    fn cancelled_search_stops_before_next_source() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits_first = Arc::new(AtomicUsize::new(0));
+        let hits_second = Arc::new(AtomicUsize::new(0));
+        let body = bing_body("不应请求");
+        let (url_first, h1) = mock_http_server(500, "bad", 180, hits_first.clone());
+        let (url_second, h2) = mock_http_server(200, body, 0, hits_second.clone());
+        let sources = vec![test_src("first", &url_first), test_src("second", &url_second)];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let toggler = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            c2.store(true, Ordering::SeqCst);
+        });
+        let mut state = BuiltinSearchState::default();
+        let res = search_builtin_sources(&sources, "取消测试", 3, 600, &|| cancel.load(Ordering::SeqCst), &mut state);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("取消"));
+        assert_eq!(hits_second.load(Ordering::SeqCst), 0, "取消后不得再请求备用源");
+        toggler.join().unwrap();
         let _ = h1.join();
         let _ = h2.join();
     }

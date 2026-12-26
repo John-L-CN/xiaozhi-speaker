@@ -1708,7 +1708,7 @@ pub fn execute_tool(
             };
             log_info(shared, &format!("直连模式联网搜索：{}", short_text(&query)));
             let search_started = std::time::Instant::now();
-            let res = search::web_search(&scfg, &query, count);
+            let res = search::web_search_cancellable(&scfg, &query, count, &|| shared.interrupted());
             let elapsed_ms = search_started.elapsed().as_millis();
             match res {
                 Ok(hits) => {
