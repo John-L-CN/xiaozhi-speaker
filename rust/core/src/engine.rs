@@ -1971,8 +1971,10 @@ impl Brain {
 
             let result = if crate::net::reverse_llm::is_reverse_provider(&lcfg.provider) {
                 let mut web = self.web.borrow_mut();
+                let cancel_shared = self.shared.clone();
+                let cancelled = || cancel_shared.interrupt.load(Ordering::SeqCst);
                 let result = crate::net::reverse_llm::dialog_turn(
-                    &mut web, &lcfg, &manual, &dynamic, &messages, &tools_schema, &mut sink,
+                    &mut web, &lcfg, &manual, &dynamic, &messages, &tools_schema, &cancelled, &mut sink,
                 );
                 if let Some(stats) = web.last_route {
                     self.shared.push_event(Event::Log {
