@@ -3918,7 +3918,7 @@ impl Engine {
                 if !handled_local {
                     self.shared.push_event(Event::Log {
                         level: "info".into(),
-                        msg: format!("非本地技能，交给对话引擎：{}", text),
+                        msg: format!("非本地技能，交给对话引擎（{} 字）", text.chars().count()),
                     });
                     let (old_turn, was_speaking) = {
                         let a = self.audio.lock().unwrap();

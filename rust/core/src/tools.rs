@@ -1417,9 +1417,9 @@ pub fn execute_tool(
             log_info(
                 shared,
                 &format!(
-                    "直连模式调用拍照工具：camera={} question={} vision={}",
+                    "直连模式调用拍照工具：camera={} question_len={} vision={}",
                     camera,
-                    short_text(&question),
+                    question.chars().count(),
                     route.label()
                 ),
             );
@@ -1706,7 +1706,10 @@ pub fn execute_tool(
                 api_key: llm_cfg.search_api_key,
                 timeout_ms: search_budget,
             };
-            log_info(shared, &format!("直连模式联网搜索：{}", short_text(&query)));
+            log_info(
+                shared,
+                &format!("直连模式联网搜索：{} 字", query.chars().count()),
+            );
             let search_started = std::time::Instant::now();
             let res = search::web_search_cancellable(&scfg, &query, count, &|| shared.interrupted());
             let elapsed_ms = search_started.elapsed().as_millis();

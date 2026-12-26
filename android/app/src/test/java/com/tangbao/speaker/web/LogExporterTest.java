@@ -70,6 +70,32 @@ public class LogExporterTest {
     }
 
     @Test
+    public void exportedReportRedactsSecretsAndConversationText() throws Exception {
+        Logs.i("XZTest", "cookie: sessionid=secret-cookie; sk-1234567890abcdef; 交给对话引擎：私人问题内容");
+        JSONArray events = new JSONArray()
+                .put(new JSONObject().put("seq", 1).put("ts", 1700000000000L)
+                        .put("type", "asr_final").put("data", new JSONObject().put("text", "私人问题内容")))
+                .put(new JSONObject().put("seq", 2).put("ts", 1700000000001L)
+                        .put("type", "reply_final").put("data", new JSONObject().put("text", "私人回答内容")));
+        JSONObject status = new JSONObject()
+                .put("captions", new JSONArray().put(new JSONObject().put("text", "私人问题内容")))
+                .put("partialUser", "私人问题内容")
+                .put("lastError", "Bearer secret-token-xyz");
+        String report = LogExporter.buildReport(sampleMeta(), status, new JSONObject(), events,
+                Logs.snapshot(), true, "", "");
+        assertTrue(report.contains("[REDACTED]"));
+        assertTrue(report.contains("对话正文已省略"));
+        assertTrue(!report.contains("secret-cookie"));
+        assertTrue(!report.contains("sk-1234567890abcdef"));
+        assertTrue(!report.contains("私人问题内容"));
+        assertTrue(!report.contains("私人回答内容"));
+        assertTrue(!report.contains("secret-token-xyz"));
+        String raw = LogExporter.sanitizeLogText("sessionid=abc123; Authorization: Bearer zzzz\n交给对话引擎：隐私正文");
+        assertTrue(!raw.contains("abc123") && !raw.contains("zzzz") && !raw.contains("隐私正文"));
+        assertTrue(raw.contains("[REDACTED]") && raw.contains("[正文已省略]"));
+    }
+
+    @Test
     public void reportWithoutEntriesPointsToZipFile() throws Exception {
         String report = LogExporter.buildReport(sampleMeta(), new JSONObject(), new JSONObject(),
                 new JSONArray(), Logs.snapshot(), false, "", "");

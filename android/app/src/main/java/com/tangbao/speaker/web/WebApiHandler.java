@@ -781,6 +781,8 @@ public final class WebApiHandler implements HttpServer.Handler {
         for (JSONObject ev : hub.recentEvents(0L)) {
             events.put(ev);
         }
+        status = LogExporter.sanitizeStatus(status);
+        events = LogExporter.sanitizeEvents(events);
 
         List<Logs.Entry> entries = Logs.snapshot();
         if (entries.size() > EXPORT_LOG_LIMIT) {
@@ -788,7 +790,7 @@ public final class WebApiHandler implements HttpServer.Handler {
                     entries.subList(entries.size() - EXPORT_LOG_LIMIT, entries.size()));
         }
         String threads = wantThreads ? LogExporter.captureThreads() : "";
-        String logcat = wantLogcat ? LogExporter.captureLogcat(1200) : "";
+        String logcat = wantLogcat ? LogExporter.redact(LogExporter.captureLogcat(1200)) : "";
 
         JSONObject meta = exportMetaJson(status);
         long now = System.currentTimeMillis();
@@ -812,12 +814,12 @@ public final class WebApiHandler implements HttpServer.Handler {
             texts.put("events.json", jsonText(events));
             texts.put("threads.txt", threads.length() == 0 ? "（未采集）\n" : threads);
             texts.put("logcat.txt", logcat.length() == 0 ? "（未采集）\n" : logcat);
-            String history = Logs.fileTail(2000);
+            String history = LogExporter.sanitizeLogText(Logs.fileTail(2000));
             if (history.length() > 0) {
                 texts.put("logs/history-tail.log", history);
             }
             Map<String, byte[]> raw = LogExporter.newRawMap();
-            byte[] live = Logs.dumpText(0L, Logs.V).getBytes("UTF-8");
+            byte[] live = LogExporter.sanitizeLogText(Logs.dumpText(0L, Logs.V)).getBytes("UTF-8");
             if (live.length > 0) {
                 raw.put("logs/app.log", live);
             }
