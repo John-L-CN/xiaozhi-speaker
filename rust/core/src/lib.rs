@@ -26,6 +26,7 @@ pub mod state;
 pub mod tools;
 mod turn;
 mod barge;
+mod endpoint;
 
 /// 版本号，Java 侧自检用。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
