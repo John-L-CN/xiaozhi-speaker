@@ -82,8 +82,12 @@ public class SpeakerService extends Service {
     private volatile boolean coreReady;
     private volatile boolean coreInitStarted;
     private volatile boolean speaking;
-    /** 音乐是因本次语音唤醒临时暂停的；若本轮未触发显式切歌/暂停指令，回到 sleep 后自动续播。 */
-    private volatile boolean musicPausedByVoice;
+    private volatile boolean destroyed;
+    private final Runnable restoreDialogVolume = () -> {
+        if (!destroyed && !speaking && "sleep".equals(this.curState)) {
+            MusicPlayer.get(this).endDialog(true);
+        }
+    };
     /** 麦克风静音：采集线程/唤醒/上行全部停掉，但常驻服务与音乐继续运行。 */
     private volatile boolean micMuted;
     private volatile String curState = "sleep";
@@ -563,6 +567,9 @@ public class SpeakerService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
+        main.removeCallbacks(restoreDialogVolume);
+        MusicPlayer.get(this).endDialog(false);
         Logs.i(TAG, "destroy");
         RUNNING = false;
         // 1) 反注册监听，避免销毁过程中还收到事件
@@ -784,36 +791,23 @@ public class SpeakerService extends Service {
         enqueueCmd("{\"cmd\":\"wake_ack_done\"}");
     }
 
-    private void pauseMusicIfPlaying() {
-        main.post(new Runnable() {
-            @Override
-            public void run() {
-                MusicPlayer mp = MusicPlayer.get(SpeakerService.this);
-                if (mp.isPlaying()) {
-                    musicPausedByVoice = true;
-                    mp.pause();
-                }
-            }
+    private void beginDialogPlayback() {
+        main.removeCallbacks(restoreDialogVolume);
+        main.post(() -> {
+            if (!destroyed) MusicPlayer.get(this).beginDialog();
         });
     }
 
-    private void resumeMusicIfPausedByVoice() {
-        if (!musicPausedByVoice) {
-            return;
-        }
-        main.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (!musicPausedByVoice || speaking || !"sleep".equals(curState)) {
-                    return;
-                }
-                musicPausedByVoice = false;
-                MusicPlayer mp = MusicPlayer.get(SpeakerService.this);
-                if (mp.isPaused()) {
-                    mp.resume();
-                }
-            }
-        }, 260L);
+    private void cancelDialogPlayback() {
+        main.removeCallbacks(restoreDialogVolume);
+        main.post(() -> {
+            if (!destroyed) MusicPlayer.get(this).endDialog(false);
+        });
+    }
+
+    private void scheduleDialogRestore() {
+        main.removeCallbacks(restoreDialogVolume);
+        if (!destroyed) main.postDelayed(restoreDialogVolume, 260L);
     }
 
     private static boolean isExplicitMusicSkillIntent(String intent) {
@@ -849,7 +843,7 @@ public class SpeakerService extends Service {
     }
 
     private void stopMusicOnGoodbye() {
-        musicPausedByVoice = false;
+        cancelDialogPlayback();
         main.post(new Runnable() {
             @Override
             public void run() {
@@ -1108,9 +1102,9 @@ public class SpeakerService extends Service {
                 a.setSpeaking(speaking || "speaking".equals(curState));
             }
             if ("listening".equals(curState) && !micMuted) {
-                pauseMusicIfPlaying();
+                beginDialogPlayback();
             } else if ("sleep".equals(curState)) {
-                resumeMusicIfPausedByVoice();
+                scheduleDialogRestore();
             }
             try {
                 Intent i = new Intent(ACTION_STATE).setPackage(getPackageName());
@@ -1134,7 +1128,7 @@ public class SpeakerService extends Service {
             if (micMuted) {
                 return;
             }
-            pauseMusicIfPlaying();
+            beginDialogPlayback();
             playWakeAckAndListen();
         }
         if ("speak_start".equals(type)) {
@@ -1154,7 +1148,7 @@ public class SpeakerService extends Service {
             return;
         }
         if ("music_play".equals(type) || "musicPlay".equals(type)) {
-            musicPausedByVoice = false;
+            cancelDialogPlayback();
             onMusicPlayEvent(json);
             broadcastEvent("music_play", json.toString(), null);
             return;
@@ -1179,7 +1173,7 @@ public class SpeakerService extends Service {
         } else if ("skill".equals(type) || "musicResult".equals(type) || "music_result".equals(type)
                 || "musicUrl".equals(type) || "music_url".equals(type)) {
             if ("skill".equals(type) && isExplicitMusicSkillIntent(json.optString("intent", ""))) {
-                musicPausedByVoice = false;
+                cancelDialogPlayback();
             }
             SkillRouter.get(this).onEvent(type, json);
         } else if ("cmd_result".equals(type) && json.optBoolean("ok", false)
@@ -1284,6 +1278,7 @@ public class SpeakerService extends Service {
             return;
         }
         speaking = false;
+        if ("sleep".equals(curState)) scheduleDialogRestore();
         AudioInput spkOut = audio;
         if (spkOut != null) {
             spkOut.setSpeaking("speaking".equals(curState));
@@ -1362,7 +1357,7 @@ public class SpeakerService extends Service {
             return;
         }
         if (cmd.contains("\"start_listen\"")) {
-            pauseMusicIfPlaying();
+            beginDialogPlayback();
         }
         ExecutorService ex = cmdExec;
         if (ex == null || ex.isShutdown()) {
