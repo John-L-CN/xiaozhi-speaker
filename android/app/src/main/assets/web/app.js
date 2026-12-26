@@ -960,6 +960,19 @@
     $("#ov-svc-switch").checked = !!(svc.enabled || svc.running);
     $("#ov-svc-state").textContent = svc.running ? "运行中" : (svc.enabled ? "已启用（启动中）" : "未开启");
     $("#ov-svc-sub").textContent = "录音权限：" + (svc.micPermission ? "已授予" : "未授予") + " · 相册权限：" + (svc.imagesPermission ? "已授予" : "未授予");
+    if ($("#ov-runtime-sub")) {
+      const rt = st.runtime || {};
+      const upd = rt.updatedAtMs ? new Date(rt.updatedAtMs).toLocaleTimeString("zh-CN", { hour12: false }) : "--";
+      const upMin = Math.floor((rt.uptimeMs || 0) / 60000);
+      const aec = rt.aecPathActive ? "AEC 已启用" : (rt.aecEffectApi ? "AEC 接口可用" : "AEC 未启用");
+      const mem = rt.pssKb ? (rt.pssKb / 1024).toFixed(0) + "MB（堆 " + ((rt.heapUsedKb || 0) / 1024).toFixed(0) + "MB）" : "未知";
+      $("#ov-runtime-sub").textContent = "运行 " + upMin + " 分钟 · 内存 " + mem + " · 线程 " + (rt.threads || 0)
+        + " · 音频源 " + (rt.audioSource || "未知")
+        + " · 麦克风 " + (rt.micMuted ? "静音" : "正常")
+        + " · " + aec + " · " + (rt.playing ? "播报/播放中" : "空闲")
+        + " · 更新 " + upd
+        + (rt.lastError ? " · 最近错误：" + rt.lastError : "");
+    }
 
     if ($("#ov-xz-state")) {
       const provName = { doubao_web: "豆包网页版", deepseek_web: "DeepSeek 网页版", deepseek: "DeepSeek 官方" }[

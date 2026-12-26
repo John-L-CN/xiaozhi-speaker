@@ -99,6 +99,7 @@ public class MainActivity extends Activity {
 
     // Tab 1 对话
     private TextView chatStatus, voiceBtn, sendBtn;
+    private TextView diagLine;
     private EditText chatInput;
     private LinearLayout chatBox;
     private ScrollView chatScroll;
@@ -392,6 +393,11 @@ public class MainActivity extends Activity {
         musicNowLine.setVisibility(View.GONE);
         musicNowLine.setPadding(0, Ui.dp(8), 0, 0);
         heroWrap.addView(musicNowLine);
+        diagLine = Ui.text(this, "运行数据加载中…", Theme.T_TINY, Theme.TEXT_DIM, Theme.regular());
+        diagLine.setLineSpacing(Ui.dp(2), 1f);
+        LinearLayout.LayoutParams dlp = Ui.llp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp.topMargin = Ui.dp(8);
+        heroWrap.addView(diagLine, dlp);
 
         LinearLayout marginHolder = Ui.column(this);
         marginHolder.setPadding(Ui.dp(16), 0, Ui.dp(16), 0);
@@ -1611,6 +1617,28 @@ public class MainActivity extends Activity {
             heroState.setText(stateLabel(vs, running));
             String ip = RemoteSession.targetHost(this) + ":" + RemoteSession.targetPort(this);
             heroSub.setText(ip + " · " + (running ? "服务运行中" : "服务未运行") + " · 点右上角「换台」切换音箱");
+            JSONObject rtd = st.optJSONObject("runtime");
+            if (diagLine != null && rtd != null) {
+                long upMin = rtd.optLong("uptimeMs", 0L) / 60000L;
+                long memMb = rtd.optLong("pssKb", 0L) / 1024L;
+                long heapMb = rtd.optLong("heapUsedKb", 0L) / 1024L;
+                long upd = rtd.optLong("updatedAtMs", 0L);
+                String updText = upd > 0
+                        ? new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date(upd))
+                        : "--";
+                String aec = rtd.optBoolean("aecPathActive", false)
+                        ? "AEC 已启用"
+                        : (rtd.optBoolean("aecEffectApi", false) ? "AEC 接口可用" : "AEC 未启用");
+                boolean playing = rtd.optBoolean("playing", false);
+                String err = rtd.optString("lastError", "");
+                diagLine.setText("运行 " + upMin + " 分钟 · 内存 " + memMb + "MB（堆 " + heapMb + "MB）"
+                        + " · 线程 " + rtd.optInt("threads", 0)
+                        + "\n音频源 " + rtd.optString("audioSource", "未知")
+                        + " · 麦克风 " + (rtd.optBoolean("micMuted", false) ? "静音" : "正常")
+                        + " · " + aec + " · " + (playing ? "播报/播放中" : "空闲")
+                        + " · 更新 " + updText
+                        + (err.isEmpty() ? "" : " · 最近错误：" + err));
+            }
             if (serviceSw != null && serviceSw.isChecked() != running) serviceSw.setChecked(running, false);
             if (micSw != null && micSw.isChecked() != micMuted) micSw.setChecked(micMuted, false);
 

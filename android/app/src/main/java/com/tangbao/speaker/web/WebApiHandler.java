@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory;
 import android.media.AudioManager;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.os.Build;
+import android.os.Debug;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
@@ -669,6 +670,31 @@ public final class WebApiHandler implements HttpServer.Handler {
         webInfo.put("primaryUrl", server.primaryUrl());
         webInfo.put("mdns", "tangbao-speaker._http._tcp.local");
         root.put("web", webInfo);
+
+        // 运行诊断：运行时长、内存、线程、实际音频链路、麦克风/AEC、播放状态与更新时间
+        JSONObject runtime = new JSONObject();
+        runtime.put("updatedAtMs", System.currentTimeMillis());
+        runtime.put("uptimeMs", SpeakerService.uptimeMs());
+        try {
+            Debug.MemoryInfo mi = new Debug.MemoryInfo();
+            Debug.getMemoryInfo(mi);
+            runtime.put("pssKb", mi.getTotalPss());
+        } catch (Throwable ignored) {
+        }
+        Runtime rt = Runtime.getRuntime();
+        runtime.put("heapUsedKb", (rt.totalMemory() - rt.freeMemory()) / 1024L);
+        runtime.put("threads", Thread.activeCount());
+        runtime.put("audioSource", SpeakerService.audioDiagnostics());
+        runtime.put("micMuted", svc.optBoolean("micMuted", false));
+        runtime.put("aecPathActive", aecPathActive);
+        runtime.put("aecEffectApi", aecEffectApi);
+        runtime.put("voiceState", svc.optString("voiceState", "sleep"));
+        boolean speaking = SpeakerService.isSpeaking() || "speaking".equals(svc.optString("voiceState", ""));
+        JSONObject musSt = music;
+        boolean musicPlaying = musSt != null && musSt.optBoolean("playing", false);
+        runtime.put("playing", speaking || musicPlaying);
+        runtime.put("lastError", err);
+        root.put("runtime", runtime);
 
         // 设备元信息
         root.put("device", deviceInfoJson());

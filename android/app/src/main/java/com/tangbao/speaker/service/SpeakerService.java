@@ -62,6 +62,7 @@ public class SpeakerService extends Service {
 
     private static volatile SpeakerService INSTANCE;
     private static volatile boolean RUNNING;
+    private static volatile long STARTED_AT_ELAPSED = 0L;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<String> pendingCmds = new ArrayList<>();
@@ -203,6 +204,16 @@ public class SpeakerService extends Service {
     }
 
     /** 当前麦克风采集链路/AEC 状态（设置页与运行日志诊断用）。 */
+    public static long uptimeMs() {
+        long started = STARTED_AT_ELAPSED;
+        return started > 0 ? Math.max(0L, android.os.SystemClock.elapsedRealtime() - started) : 0L;
+    }
+
+    public static boolean isSpeaking() {
+        SpeakerService s = INSTANCE;
+        return s != null && s.speaking;
+    }
+
     public static String audioDiagnostics() {
         SpeakerService s = INSTANCE;
         if (s == null || s.audio == null) {
@@ -457,6 +468,7 @@ public class SpeakerService extends Service {
         BootTrace.mark(this, "svc:onCreate");
         INSTANCE = this;
         RUNNING = true;
+        STARTED_AT_ELAPSED = android.os.SystemClock.elapsedRealtime();
         micMuted = Prefs.micMuted(this);
         broadcastRunning(this);
         Notifier.createChannel(this);
@@ -629,6 +641,7 @@ public class SpeakerService extends Service {
             // 未成功进前台时 stopForeground 会抛异常
         }
         INSTANCE = null;
+        STARTED_AT_ELAPSED = 0L;
         broadcastRunning(this);
         super.onDestroy();
     }
