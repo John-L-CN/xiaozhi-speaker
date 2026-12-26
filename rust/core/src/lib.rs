@@ -21,7 +21,6 @@ pub mod memory;
 pub mod music;
 pub mod net;
 pub mod skills;
-mod speech;
 pub mod state;
 pub mod tools;
 

@@ -406,7 +406,6 @@ fn apply_patch(state: &mut Value, path: &str, op: &str, v: &Value, root_path: Op
 
 #[derive(Default)]
 struct DeepseekParser {
-    response_id: Option<u64>,
     state: Value,
     has_state: bool,
     emitted: String,
@@ -635,13 +634,6 @@ impl DeepseekParser {
             return;
         }
         let ev = self.event.to_ascii_lowercase();
-        if let Some(id) = obj.get("response_message_id")
-            .or_else(|| obj.pointer("/v/response/message_id"))
-            .and_then(|id| id.as_u64().or_else(|| id.as_str()?.parse().ok()))
-            .filter(|id| *id > 0)
-        {
-            self.response_id = Some(id);
-        }
         if ev == "toast" {
             let msg = obj
                 .get("msg")
@@ -678,7 +670,6 @@ impl DeepseekParser {
         if obj.get("p").and_then(|x| x.as_str()) == Some("response/quasi_status")
             && obj.get("v").and_then(|x| x.as_str()) == Some("ABORTED")
         {
-            self.response_id = None;
             self.finished = true;
             return;
         }
@@ -739,18 +730,6 @@ pub fn chat(
     timeout_ms: u64,
     sink: &mut dyn FnMut(&str) -> bool,
 ) -> Result<String, String> {
-    chat_in_session(token, prompt, thinking, search, timeout_ms, sink, &mut None)
-}
-
-pub(super) fn chat_in_session(
-    token: &str,
-    prompt: &str,
-    thinking: bool,
-    search: bool,
-    timeout_ms: u64,
-    sink: &mut dyn FnMut(&str) -> bool,
-    cursor: &mut Option<(String, u64)>,
-) -> Result<String, String> {
     let token = normalize_token(token);
     if token.is_empty() {
         return Err("未填写 DeepSeek 登录 Token：可在设置页点「DeepSeek 网页版一键登录」，或登录 chat.deepseek.com 后复制 localStorage.userToken".to_string());
@@ -758,10 +737,7 @@ pub(super) fn chat_in_session(
     if prompt.trim().is_empty() {
         return Err("没有要说的话".to_string());
     }
-    let session_id = match cursor.as_ref() {
-        Some((id, _)) => id.clone(),
-        None => new_session(&token, timeout_ms)?,
-    };
+    let session_id = new_session(&token, timeout_ms)?;
     completion_stream(
         &token,
         &session_id,
@@ -772,13 +748,11 @@ pub(super) fn chat_in_session(
         &[],
         timeout_ms,
         sink,
-        cursor,
     )
 }
 
 fn build_completion_body(
     session_id: &str,
-    parent: Option<u64>,
     prompt: &str,
     thinking: bool,
     search: bool,
@@ -788,7 +762,7 @@ fn build_completion_body(
     let refs: Vec<Value> = ref_file_ids.iter().map(|id| Value::String(id.clone())).collect();
     json!({
         "chat_session_id": session_id,
-        "parent_message_id": parent,
+        "parent_message_id": null,
         "model_type": model_type,
         "prompt": prompt,
         "ref_file_ids": refs,
@@ -810,14 +784,12 @@ fn completion_stream(
     ref_file_ids: &[String],
     timeout_ms: u64,
     sink: &mut dyn FnMut(&str) -> bool,
-    cursor: &mut Option<(String, u64)>,
 ) -> Result<String, String> {
     let challenge = new_pow_challenge(token, TARGET_PATH, timeout_ms)?;
     let pow = pow_header(&challenge, TARGET_PATH)?;
 
     let url = format!("{}{}", BASE_URL, TARGET_PATH);
-    let parent = cursor.take().map(|(_, id)| id);
-    let body = build_completion_body(session_id, parent, prompt, thinking, search, model_type, ref_file_ids);
+    let body = build_completion_body(session_id, prompt, thinking, search, model_type, ref_file_ids);
     let payload = serde_json::to_vec(&body).map_err(|e| format!("DeepSeek 请求序列化失败：{}", e))?;
     let h = headers(
         token,
@@ -838,9 +810,6 @@ fn completion_stream(
     if parser.error.is_none() && status == 401 {
         parser.error = Some(DEEPSEEK_AUTH_INVALID.to_string());
     }
-    if status == 429 {
-        return Err("网页模型请求过于频繁（HTTP 429），请稍后再试".into());
-    }
     if parser.error.is_none() && status >= 400 {
         parser.error = Some(format!("DeepSeek completion HTTP {}：{}", status, shorten(parser.raw.trim())));
     }
@@ -853,10 +822,6 @@ fn completion_stream(
     }
     if let Some(e) = parser.error {
         return Err(e);
-    }
-    if parser.finished {
-        *cursor = parser.response_id.filter(|id| Some(*id) != parent)
-            .map(|id| (session_id.to_owned(), id));
     }
     Ok(parser.emitted)
 }
@@ -1061,7 +1026,6 @@ pub fn describe_image(
         std::slice::from_ref(&file_id),
         timeout_ms,
         &mut |_| true,
-        &mut None,
     )
 }
 
@@ -1555,13 +1519,13 @@ mod tests {
     #[test]
     fn vision_body_and_fork_decision_match_protocol() {
         let refs = vec!["file-abc".to_string()];
-        let vb = build_completion_body("s1", None, "看图", false, false, "vision", &refs);
+        let vb = build_completion_body("s1", "看图", false, false, "vision", &refs);
         assert_eq!(vb["model_type"], "vision");
         assert_eq!(vb["ref_file_ids"], json!(["file-abc"]));
         assert_eq!(vb["thinking_enabled"], false);
         assert_eq!(vb["search_enabled"], false);
 
-        let tb = build_completion_body("s1", None, "纯文字", true, true, "default", &[]);
+        let tb = build_completion_body("s1", "纯文字", true, true, "default", &[]);
         assert_eq!(tb["model_type"], "default");
         assert_eq!(tb["ref_file_ids"], json!([]));
 
@@ -1700,17 +1664,4 @@ mod tests {
         assert!(captcha.contains("人机验证"));
         assert!(captcha.contains("RECAPTCHA_VERIFY_FAILED"));
     }
-}
-
-#[test]
-fn session_cursor_reads_server_response_not_request() {
-    let mut p = DeepseekParser::default();
-    p.feed("event: ready");
-    p.feed(r#"data: {"request_message_id":3,"response_message_id":"4"}"#);
-    assert_eq!(p.response_id, Some(4));
-    p.feed(r#"data: {"v":{"response":{"message_id":6}}}"#);
-    assert_eq!(p.response_id, Some(6));
-    let next = build_completion_body("same", p.response_id, "继续", false, false, "default", &[]);
-    assert_eq!(next["parent_message_id"], 6);
-    assert_eq!(next["chat_session_id"], "same");
 }

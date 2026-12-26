@@ -69,7 +69,7 @@ fn tool_summary(tool: &Value) -> Value {
     }
 }
 
-pub(super) fn flatten(messages: &[ChatMessage], tools: &[Value]) -> String {
+fn flatten(messages: &[ChatMessage], tools: &[Value]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for m in messages {
         let text = content_text(&m.content);
@@ -165,14 +165,15 @@ fn parse_calls(text: &str, allowed: &[String]) -> Option<Vec<ToolCall>> {
     if !t.starts_with('{') {
         return None;
     }
-    let obj: Value = serde_json::from_str(t).ok()?;
+    let end = t.rfind('}')?;
+    let obj: Value = serde_json::from_str(&t[..=end]).ok()?;
     let mut raw: Vec<(String, String)> = Vec::new();
     if let Some(arr) = obj.get("tool_calls").and_then(|x| x.as_array()) {
         for item in arr {
             let f = item.get("function").unwrap_or(item);
             let name = f.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
             if name.is_empty() {
-                return None;
+                continue;
             }
             raw.push((name.to_string(), parse_arguments(f.get("arguments"))));
         }
@@ -186,8 +187,7 @@ fn parse_calls(text: &str, allowed: &[String]) -> Option<Vec<ToolCall>> {
     if raw.is_empty() {
         return None;
     }
-    if raw.iter().any(|(name, args)| !allowed.iter().any(|a| a == name)
-        || !matches!(serde_json::from_str::<Value>(args), Ok(Value::Object(_)))) {
+    if raw.iter().any(|(name, _)| !allowed.iter().any(|a| a == name)) {
         return None;
     }
     Some(
@@ -212,61 +212,62 @@ pub fn stream_chat_with_tools(
         return Err("没有要说的话".to_string());
     }
     let provider = cfg.provider.trim().to_ascii_lowercase();
+    let use_tools = !tools.is_empty();
     let prompt = flatten(messages, tools);
 
-    route_reply(tools, sink, |forward| match provider.as_str() {
-        "doubao_web" => doubao_llm::chat(&cfg.files_dir, &cfg.model, &prompt, cfg.timeout_ms, forward),
+    let mut buffered = String::new();
+    let mut on_delta = |delta: &str| -> bool {
+        if use_tools {
+            buffered.push_str(delta);
+            true
+        } else {
+            sink(delta)
+        }
+    };
+
+    let full = match provider.as_str() {
+        "doubao_web" => {
+            doubao_llm::chat(&cfg.files_dir, &cfg.model, &prompt, cfg.timeout_ms, &mut on_delta)?
+        }
         "deepseek_web" => {
             let effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
-            deepseek_web::chat(&cfg.api_key, &prompt, matches!(effort.as_str(), "low" | "medium" | "high"),
-                cfg.enable_native_search, cfg.timeout_ms, forward)
+            let thinking = matches!(effort.as_str(), "low" | "medium" | "high");
+            deepseek_web::chat(
+                &cfg.api_key,
+                &prompt,
+                thinking,
+                cfg.enable_native_search,
+                cfg.timeout_ms,
+                &mut on_delta,
+            )?
         }
-        other => Err(format!("未知的逆向 LLM 通道：{}", other)),
-    })
-}
+        other => return Err(format!("未知的逆向 LLM 通道：{}", other)),
+    };
+    drop(on_delta);
 
-pub(crate) fn dialog_turn(
-    dialog: &mut super::web_dialog::WebDialog,
-    cfg: &LlmConfig,
-    messages: &[ChatMessage],
-    tools: &[Value],
-    sink: &mut dyn FnMut(&str) -> bool,
-) -> Result<ChatTurnResult, String> {
-    route_reply(tools, sink, |forward| dialog.request(cfg, messages, tools, forward))
-}
-
-// 只有以 JSON 对象或代码围栏开头的回复可能是工具调用。
-// 普通回复从第一个非空增量起就送往分句器，避免等待整段生成。
-fn route_reply(
-    tools: &[Value],
-    sink: &mut dyn FnMut(&str) -> bool,
-    request: impl FnOnce(&mut dyn FnMut(&str) -> bool) -> Result<String, String>,
-) -> Result<ChatTurnResult, String> {
-    let mut buffered = None;
-    let text = request(&mut |delta| {
-        if buffered.is_none() {
-            let Some(first) = delta.trim_start().chars().next() else { return true };
-            buffered = Some(!tools.is_empty() && matches!(first, '{' | '`'));
-        }
-        buffered == Some(true) || sink(delta)
-    })?;
+    let text = if use_tools { buffered } else { full };
     if text.trim().is_empty() {
         return Err("模型没有返回内容".to_string());
     }
 
-    if buffered == Some(true) {
+    if use_tools {
         let allowed: Vec<String> = tools.iter().map(tool_name).filter(|n| !n.is_empty()).collect();
-        if let Some(calls) = parse_calls(&text, &allowed) {
+        if let Some(mut calls) = parse_calls(&text, &allowed) {
+            for (i, tc) in calls.iter_mut().enumerate() {
+                tc.id = format!("call_reverse_{}", i + 1);
+            }
             return Ok(ChatTurnResult {
                 text: String::new(),
                 tool_calls: calls,
             });
         }
-        if strip_code_fence(&text).starts_with('{') && text.contains("\"tool_calls\"") {
-            return Err("模型返回了无法执行的工具指令".into());
-        }
         // 不是工具调用：把完整回复补发给 UI/TTS。
-        sink(&text);
+        if !sink(&text) {
+            return Ok(ChatTurnResult {
+                text,
+                tool_calls: Vec::new(),
+            });
+        }
     }
 
     Ok(ChatTurnResult {
@@ -324,27 +325,4 @@ mod tests {
         assert!(prompt.contains(r#"工具执行结果（call_reverse_1）：{"ok":true}"#));
         assert!(prompt.contains("不要在调用工具时输出 Markdown") || prompt.contains("不要输出 Markdown 代码块"));
     }
-}
-
-#[test]
-fn routes_plain_text_early_and_never_emits_tool_json() {
-    let tools = [json!({"name":"alarm"})];
-    let mut chunks = Vec::new();
-    let mut sink = |s: &str| { chunks.push(s.to_owned()); true };
-    route_reply(&tools, &mut sink, |send| {
-        send("你好"); send("世界");
-        Ok("你好世界".into())
-    }).unwrap();
-    let result = route_reply(&tools, &mut sink, |send| {
-        let data = r#"{"tool_calls":[{"name":"alarm","arguments":{}}]}"#;
-        send(" "); send(&data[..1]); send(&data[1..]);
-        Ok(data.into())
-    }).unwrap();
-    assert_eq!(result.tool_calls.len(), 1);
-    assert!(route_reply(&tools, &mut sink, |send| {
-        let data = r#"{"tool_calls":[{"name":"alarm","arguments":"broken"}]}"#;
-        send(data);
-        Ok(data.into())
-    }).is_err());
-    assert_eq!(chunks, ["你好", "世界"]);
 }
