@@ -16,8 +16,8 @@ use std::time::Duration;
 /// 统一 User-Agent，方便服务端风控与日志区分设备。
 pub const USER_AGENT: &str = "TangbaoSpeaker/1.0 (Android)";
 
-/// 流式读取的最小读超时：LLM 组包间隔远小于 60s。
-const MIN_READ_TIMEOUT_MS: u64 = 60_000;
+/// 流式读取的最小读超时下限；实际读超时取调用方传入的 timeout_ms（默认 60s，轮次预算可收紧到数秒）。
+const MIN_READ_TIMEOUT_MS: u64 = 5_000;
 
 /// 响应体硬上限，防止异常服务端撑爆内存（TTS 音频远小于此值）。
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;

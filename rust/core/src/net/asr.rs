@@ -182,4 +182,33 @@ mod tests {
             .unwrap_err()
             .contains("未配置"));
     }
+
+    #[test]
+    fn slow_upload_returns_within_configured_budget() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let _ = s.write_all(b"HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 12
+Connection: close
+
+{\"text\":\"\"}");
+            }
+        });
+        let cfg = AsrConfig {
+            endpoint: format!("http://{}/v1", addr),
+            timeout_ms: 150,
+            ..AsrConfig::default()
+        };
+        let started = std::time::Instant::now();
+        let res = transcribe(&cfg, &[0i16; 1600], 16_000);
+        assert!(res.is_err(), "慢上传应在预算内失败");
+        assert!(started.elapsed() < std::time::Duration::from_millis(900));
+        let _ = srv.join();
+    }
 }

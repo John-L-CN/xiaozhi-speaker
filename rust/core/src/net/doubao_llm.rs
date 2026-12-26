@@ -610,7 +610,7 @@ fn post_completion_sse(
         url,
         headers,
         &payload,
-        timeout_ms.max(60_000),
+        timeout_ms.max(5_000),
         &mut |line| {
             if !main_loop(&mut parser, line, sink) {
                 return false;

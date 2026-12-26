@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -77,6 +77,17 @@ const QUIET_WINDOW_RATIO: f32 = 0.80;
 /// 正常约 0.5s 内就会收到精确的播完通知，超时仅防异常状态下永久卡在 Waked。
 const WAKED_FALLBACK_MS: u64 = 2000;
 const DIRECT_THINKING_TIMEOUT_MS: u64 = 45_000;
+/// 单轮对话总预算：LLM 首字、搜索、拍照与最终回复共用，必须与核心思考超时一致。
+const TURN_TOTAL_BUDGET_MS: u64 = DIRECT_THINKING_TIMEOUT_MS;
+/// 单次 ASR（含重试/重注册）的总时间预算。
+const ASR_BUDGET_MS: u64 = 12_000;
+/// 单次 LLM 请求首字等待上限（还会被轮次剩余预算进一步收紧）。
+const LLM_ROUND_BUDGET_MS: u64 = 20_000;
+
+fn stage_budget_ms(deadline: Instant, cap_ms: u64, now: Instant) -> u64 {
+    let left = deadline.saturating_duration_since(now).as_millis() as u64;
+    left.min(cap_ms)
+}
 const ENROLL_TAKE_MAX_MS: u32 = 3000;
 const ENROLL_TAKE_END_SILENCE_MS: u32 = 600;
 const ENROLL_TAKES: usize = 3;
@@ -1587,7 +1598,12 @@ impl Brain {
 
         let pcm16 = resample::to_i16(&pcm);
         let result = if doubao {
-            crate::net::doubao::transcribe_turn(&self.files_dir, &pcm16, followup)
+            crate::net::doubao::transcribe_turn_with_budget(
+                &self.files_dir,
+                &pcm16,
+                followup,
+                ASR_BUDGET_MS,
+            )
         } else {
             asr::transcribe(
                 &asr::AsrConfig {
@@ -1595,7 +1611,7 @@ impl Brain {
                     api_key: cfg.asr.api_key.clone(),
                     model: cfg.asr.model.clone(),
                     language: cfg.asr.language.clone(),
-                    timeout_ms: 60_000,
+                    timeout_ms: ASR_BUDGET_MS,
                 },
                 &pcm16,
                 SR,
@@ -1968,6 +1984,7 @@ impl Brain {
         if !self.shared.is_turn(turn_id) {
             return;
         }
+        let turn_deadline = Instant::now() + Duration::from_millis(TURN_TOTAL_BUDGET_MS);
 
         let history = {
             let audio = self.audio.lock().unwrap();
@@ -2027,7 +2044,7 @@ impl Brain {
         }
         messages.push(llm::ChatMessage::user(user_text.clone()));
 
-        let lcfg = llm::LlmConfig {
+        let mut lcfg = llm::LlmConfig {
             provider: cfg.llm.provider.clone(),
             files_dir: self.files_dir.clone(),
             endpoint: cfg.llm.endpoint.clone(),
@@ -2038,7 +2055,7 @@ impl Brain {
             temperature: cfg.llm.temperature,
             reasoning_effort: cfg.llm.reasoning_effort.clone(),
             enable_native_search: tools::should_use_native_search(&cfg.llm),
-            timeout_ms: 60_000,
+            timeout_ms: LLM_ROUND_BUDGET_MS,
         };
 
         let use_stream_tts = cfg.tts.engine == "doubao"
@@ -2076,6 +2093,19 @@ impl Brain {
                 self.shared.tts_clear();
                 return;
             }
+            let now_i = Instant::now();
+            let round_budget = stage_budget_ms(turn_deadline, LLM_ROUND_BUDGET_MS, now_i);
+            if round_budget < 800 {
+                self.web.borrow_mut().clear();
+                drop(tts_tx);
+                self.shared.tts_clear();
+                if self.shared.is_turn(turn_id) {
+                    self.shared.push_event(Event::error("llm", "本轮处理超时，请再说一次"));
+                    self.to_sleep();
+                }
+                return;
+            }
+            lcfg.timeout_ms = round_budget;
             {
                 let mut a = self.audio.lock().unwrap();
                 a.thinking_since_ms = now_ms();
@@ -2083,8 +2113,13 @@ impl Brain {
 
             let shared = self.shared.clone();
             let audio_ref = self.audio.clone();
+            let mut budget_hit = false;
             let mut sink = |delta: &str| -> bool {
                 if !shared.is_turn(turn_id) || shared.interrupt.load(Ordering::SeqCst) {
+                    return false;
+                }
+                if Instant::now() >= turn_deadline {
+                    budget_hit = true;
                     return false;
                 }
                 if let Ok(mut a) = audio_ref.try_lock() {
@@ -2107,7 +2142,11 @@ impl Brain {
             let result = if crate::net::reverse_llm::is_reverse_provider(&lcfg.provider) {
                 let mut web = self.web.borrow_mut();
                 let cancel_shared = self.shared.clone();
-                let cancelled = || !cancel_shared.is_turn(turn_id) || cancel_shared.interrupt.load(Ordering::SeqCst);
+                let cancelled = || {
+                    !cancel_shared.is_turn(turn_id)
+                        || cancel_shared.interrupt.load(Ordering::SeqCst)
+                        || Instant::now() >= turn_deadline
+                };
                 let result = crate::net::reverse_llm::dialog_turn(
                     &mut web, &lcfg, &manual, &dynamic, &messages, &tools_schema, &cancelled, &mut sink,
                 );
@@ -2142,12 +2181,28 @@ impl Brain {
                         return;
                     }
                     self.shared.tts_clear();
-                    self.shared.push_event(Event::error("llm", e));
+                    if Instant::now() >= turn_deadline {
+                        self.shared
+                            .push_event(Event::error("llm", "本轮处理超时，请再说一次"));
+                    } else {
+                        self.shared.push_event(Event::error("llm", e));
+                    }
                     self.to_sleep();
                     return;
                 }
             };
 
+            if budget_hit {
+                self.web.borrow_mut().clear();
+                drop(tts_tx);
+                self.shared.tts_clear();
+                if self.shared.is_turn(turn_id) {
+                    self.shared
+                        .push_event(Event::error("llm", "本轮处理超时，请再说一次"));
+                    self.to_sleep();
+                }
+                return;
+            }
             if !self.shared.is_turn(turn_id)
                 || self.shared.interrupt.load(Ordering::SeqCst)
             {
@@ -2195,18 +2250,32 @@ impl Brain {
                     let mut a = self.audio.lock().unwrap();
                     a.thinking_since_ms = now_ms();
                 }
+                let tool_left = turn_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                if tool_left < 800 {
+                    self.web.borrow_mut().clear();
+                    drop(tts_tx);
+                    self.shared.tts_clear();
+                    if self.shared.is_turn(turn_id) {
+                        self.shared.push_event(Event::error("tool", "本轮处理超时，动作已取消"));
+                        self.to_sleep();
+                    }
+                    return;
+                }
                 let mut end_conv = false;
                 let result_str = Self::execute_tool_once(
                     &mut executed,
                     &tc.name,
                     &tc.arguments,
                     || {
-                        let exec = tools::call_tool_for_direct(
+                        let exec = tools::call_tool_for_direct_budget(
                             &self.shared,
                             &self.audio,
                             &tc.name,
                             &tc.arguments,
                             capture,
+                            tool_left.max(1_000),
                         );
                         if exec.ends_conversation {
                             end_conv = true;
@@ -4668,6 +4737,39 @@ mod barge_tests {
         );
         assert_eq!(runs, 2);
         assert_eq!(other, r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn stage_budget_caps_by_remaining_turn_budget() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(5);
+        let left = stage_budget_ms(deadline, 20_000, now).max(1);
+        assert!((4_900..=5_000).contains(&left), "left={left}");
+        assert_eq!(stage_budget_ms(deadline, 2_000, now), 2_000);
+        let past = now - Duration::from_secs(1);
+        assert_eq!(stage_budget_ms(past, 20_000, now), 0);
+    }
+
+    #[test]
+    fn thinking_timeout_invalidates_turn_and_allows_new_question() {
+        let mut a = endpoint_audio_path("turn-timeout");
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        let old_turn = shared.new_turn();
+        a.turn_id = old_turn;
+        a.state = State::Thinking;
+        a.thinking_since_ms = 1_000;
+        a.on_frame(&frame(-70.0), 1_000 + DIRECT_THINKING_TIMEOUT_MS + 20, &shared, &tx);
+        assert_eq!(a.state, State::Sleep);
+        assert!(!shared.is_turn(old_turn), "超时后旧轮次应失效");
+        let err = collect(&shared)
+            .into_iter()
+            .any(|e| matches!(e, Event::Error { code, .. } if code == "llm"));
+        assert!(err, "应提示模型回复超时");
+        // 超时后可立即重新提问，获得新轮次
+        a.begin_listen(&shared, 50_000);
+        let new_turn = a.turn_id;
+        assert!(new_turn != old_turn && shared.is_turn(new_turn));
     }
 
     #[test]

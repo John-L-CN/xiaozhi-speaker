@@ -832,7 +832,7 @@ fn completion_stream(
         &url,
         &h,
         &payload,
-        timeout_ms.max(90_000),
+        timeout_ms.max(5_000),
         &mut |line| stream_loop(&mut parser, line, sink),
     )?;
     if parser.error.is_none() && status == 401 {

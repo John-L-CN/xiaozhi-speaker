@@ -18,6 +18,13 @@ use crate::music::{self, is_valid_http_url, Track};
 use crate::net::llm::{self, LlmConfig};
 use crate::net::search::{self, SearchConfig};
 
+/// 拍照识图单次总预算（秒表/上传 + 识别），必须小于核心 45 秒思考超时。
+pub const VISION_BUDGET_MS: u64 = 25_000;
+/// 联网搜索总预算（多个搜索源共享）。
+pub const SEARCH_BUDGET_MS: u64 = 12_000;
+/// 工具默认预算（未显式传入时）。
+pub const TOOL_DEFAULT_BUDGET_MS: u64 = 45_000;
+
 /// 一次工具调用的结构化结果。
 #[derive(Clone, Debug)]
 pub struct ToolExecResult {
@@ -892,7 +899,23 @@ pub fn call_tool_for_direct(
     let Ok(args) = serde_json::from_str::<Value>(raw_arguments) else {
         return ToolExecResult::err(json!({ "ok": false, "error": "工具参数不是有效 JSON" }));
     };
-    execute_tool(shared, audio, name, &args, capture)
+    execute_tool(shared, audio, name, &args, capture, TOOL_DEFAULT_BUDGET_MS)
+}
+
+/// 带剩余轮次预算的工具调用入口：网络类工具不得超过剩余预算。
+pub fn call_tool_for_direct_budget(
+    shared: &Arc<Shared>,
+    audio: &Arc<Mutex<AudioPath>>,
+    raw_name: &str,
+    raw_arguments: &str,
+    capture: Option<PhotoCapture>,
+    budget_ms: u64,
+) -> ToolExecResult {
+    let name = raw_name.trim();
+    let Ok(args) = serde_json::from_str::<Value>(raw_arguments) else {
+        return ToolExecResult::err(json!({ "ok": false, "error": "工具参数不是有效 JSON" }));
+    };
+    execute_tool(shared, audio, name, &args, capture, budget_ms)
 }
 
 /// 统一工具执行内核。
@@ -902,6 +925,7 @@ pub fn execute_tool(
     name: &str,
     args: &Value,
     capture: Option<PhotoCapture>,
+    budget_ms: u64,
 ) -> ToolExecResult {
     let Some(def) = TOOL_DEFS.iter().find(|def| def.name == name) else {
         return ToolExecResult::err(json!({ "ok": false, "error": "未知工具" }));
@@ -1406,19 +1430,20 @@ pub fn execute_tool(
                     return ToolExecResult::err(json!({ "ok": false, "error": e }));
                 }
             };
+            let vision_budget = budget_ms.min(VISION_BUDGET_MS).max(1_000);
             let vision_res = match route {
                 PhotoVisionRoute::DeepseekWeb => crate::net::deepseek_web::describe_image(
                     &cfg.llm.api_key,
                     &question,
                     &jpeg,
-                    90_000,
+                    vision_budget,
                 ),
                 PhotoVisionRoute::DoubaoWeb => crate::net::doubao_llm::describe_image(
                     &shared.files_dir(),
                     &cfg.llm.model,
                     &question,
                     &jpeg,
-                    90_000,
+                    vision_budget,
                 ),
                 PhotoVisionRoute::OpenAiCompatible => {
                     let v_ep = if cfg.llm.vision_endpoint.trim().is_empty() {
@@ -1448,7 +1473,7 @@ pub fn execute_tool(
                         temperature: 0.3,
                         reasoning_effort: "default".to_string(),
                         enable_native_search: false,
-                        timeout_ms: 45_000,
+                        timeout_ms: vision_budget,
                     };
                     llm::describe_image(&v_cfg, &jpeg, &question)
                 }
@@ -1674,11 +1699,12 @@ pub fn execute_tool(
             let query = pick_str(args, &["query", "q", "keyword"]);
             let count = args.get("count").and_then(|x| x.as_u64()).unwrap_or(5).clamp(1, 6) as usize;
             let llm_cfg = { audio.lock().unwrap().cfg.llm.clone() };
+            let search_budget = budget_ms.min(SEARCH_BUDGET_MS).max(1_000);
             let scfg = SearchConfig {
                 provider: llm_cfg.search_provider,
                 endpoint: llm_cfg.search_endpoint,
                 api_key: llm_cfg.search_api_key,
-                timeout_ms: 12_000,
+                timeout_ms: search_budget,
             };
             log_info(shared, &format!("直连模式联网搜索：{}", short_text(&query)));
             let search_started = std::time::Instant::now();
@@ -2199,5 +2225,48 @@ Connection: close
             .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
             .collect();
         assert!(!names.iter().any(|n| n == "camera_describe"));
+    }
+
+    #[test]
+    fn vision_request_respects_tool_budget() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_millis(1800));
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 2
+Connection: close
+
+{}",
+                );
+            }
+        });
+        let mut cfg = Config::default();
+        cfg.camera.allow_photo = true;
+        cfg.llm.vision_endpoint = format!("http://{}/v1", addr);
+        cfg.llm.model = "gpt-4o-mini".into();
+        let (shared, audio) = test_ctx(cfg);
+        let started = std::time::Instant::now();
+        let res = call_tool_for_direct_budget(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看"}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+            150,
+        );
+        let elapsed = started.elapsed();
+        assert!(res.is_error, "慢视觉服务应在预算内失败: {:?}", res.content);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1400),
+            "elapsed={:?}",
+            elapsed
+        );
+        let _ = srv.join();
     }
 }
