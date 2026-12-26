@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1571,8 +1571,9 @@ pub enum Job {
     Shutdown,
 }
 
+#[derive(Clone)]
 struct Brain {
-    web: std::cell::RefCell<crate::net::web_dialog::WebDialog>,
+    web: Arc<Mutex<crate::net::web_dialog::WebDialog>>,
     shared: Arc<Shared>,
     audio: Arc<Mutex<AudioPath>>,
     /// 应用私有目录：豆包 ASR/LLM/TTS 的凭据与长期记忆写在这里
@@ -2105,7 +2106,7 @@ impl Brain {
             if !self.shared.is_turn(turn_id)
                 || self.shared.interrupt.load(Ordering::SeqCst)
             {
-                self.web.borrow_mut().clear();
+                self.web.lock().unwrap().clear();
                 drop(tts_tx);
                 self.shared.tts_clear();
                 return;
@@ -2114,7 +2115,7 @@ impl Brain {
             let now_i = round_started;
             let round_budget = stage_budget_ms(turn_deadline, LLM_ROUND_BUDGET_MS, now_i);
             if round_budget < 800 {
-                self.web.borrow_mut().clear();
+                self.web.lock().unwrap().clear();
                 drop(tts_tx);
                 self.shared.tts_clear();
                 if self.shared.is_turn(turn_id) {
@@ -2162,7 +2163,7 @@ impl Brain {
             };
 
             let result = if crate::net::reverse_llm::is_reverse_provider(&lcfg.provider) {
-                let mut web = self.web.borrow_mut();
+                let mut web = self.web.lock().unwrap();
                 let cancel_shared = self.shared.clone();
                 let cancelled = || {
                     !cancel_shared.is_turn(turn_id)
@@ -2193,13 +2194,13 @@ impl Brain {
                 }
                 result
             } else {
-                self.web.borrow_mut().clear();
+                self.web.lock().unwrap().clear();
                 llm::stream_chat_with_tools(&lcfg, &messages, &tools_schema, &mut sink)
             };
             let turn = match result {
                 Ok(t) => t,
                 Err(e) => {
-                    self.web.borrow_mut().clear();
+                    self.web.lock().unwrap().clear();
                     drop(tts_tx);
                     if !self.shared.is_turn(turn_id)
                         || self.shared.interrupt.load(Ordering::SeqCst)
@@ -2237,7 +2238,7 @@ impl Brain {
             }));
 
             if budget_hit {
-                self.web.borrow_mut().clear();
+                self.web.lock().unwrap().clear();
                 drop(tts_tx);
                 self.shared.tts_clear();
                 if self.shared.is_turn(turn_id) {
@@ -2250,7 +2251,7 @@ impl Brain {
             if !self.shared.is_turn(turn_id)
                 || self.shared.interrupt.load(Ordering::SeqCst)
             {
-                self.web.borrow_mut().clear();
+                self.web.lock().unwrap().clear();
                 drop(tts_tx);
                 self.shared.tts_clear();
                 return;
@@ -2285,7 +2286,7 @@ impl Brain {
                 if !self.shared.is_turn(turn_id)
                     || self.shared.interrupt.load(Ordering::SeqCst)
                 {
-                    self.web.borrow_mut().clear();
+                    self.web.lock().unwrap().clear();
                     drop(tts_tx);
                     self.shared.tts_clear();
                     return;
@@ -2298,7 +2299,7 @@ impl Brain {
                     .saturating_duration_since(Instant::now())
                     .as_millis() as u64;
                 if tool_left < 800 {
-                    self.web.borrow_mut().clear();
+                    self.web.lock().unwrap().clear();
                     drop(tts_tx);
                     self.shared.tts_clear();
                     if self.shared.is_turn(turn_id) {
@@ -2349,7 +2350,7 @@ impl Brain {
         if !self.shared.is_turn(turn_id)
             || self.shared.interrupt.load(Ordering::SeqCst)
         {
-            self.web.borrow_mut().clear();
+            self.web.lock().unwrap().clear();
             self.shared.tts_clear();
             return;
         }
@@ -2366,14 +2367,14 @@ impl Brain {
         if !self.shared.is_turn(turn_id)
             || self.shared.interrupt.load(Ordering::SeqCst)
         {
-            self.web.borrow_mut().clear();
+            self.web.lock().unwrap().clear();
             self.shared.tts_clear();
             return;
         }
 
         let reply = final_reply.trim().to_string();
         if any_end_conv || reply.is_empty() {
-            self.web.borrow_mut().clear();
+            self.web.lock().unwrap().clear();
         }
         if reply.is_empty() {
             if any_end_conv {
@@ -2387,7 +2388,7 @@ impl Brain {
 
         // 写历史与字幕前再查一次轮次，延迟返回的旧回答不能覆盖新对话。
         if !self.shared.is_turn(turn_id) {
-            self.web.borrow_mut().clear();
+            self.web.lock().unwrap().clear();
             self.shared.tts_clear();
             return;
         }
@@ -3432,6 +3433,17 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
 
 fn worker_loop(rx: Receiver<Job>, brain: Brain) {
     loop {
+        match rx.recv() {
+            Ok(Job::Shutdown) => break,
+            Ok(job) => brain.handle(job),
+            Err(_) => break,
+        }
+    }
+}
+
+/// 后台慢任务线程：天气定时刷新与网络测试/搜索等不阻塞实时语音工作线程。
+fn bg_worker_loop(rx: Receiver<Job>, brain: Brain) {
+    loop {
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Job::Shutdown) => break,
             Ok(job) => brain.handle(job),
@@ -3493,10 +3505,16 @@ pub struct Engine {
     audio: Arc<Mutex<AudioPath>>,
     tx: Sender<Job>,
     worker: Option<JoinHandle<()>>,
+    /// 慢网络/后台命令的有界队列（不阻塞实时语音工作线程）
+    bg_tx: SyncSender<Job>,
+    bg_worker: Option<JoinHandle<()>>,
     running: bool,
     pub cfg: Config,
     files_dir: PathBuf,
 }
+
+/// 后台慢命令队列容量：满时直接拒绝新命令，避免无限排队。
+const BG_QUEUE_CAP: usize = 8;
 
 impl Engine {
     pub fn new(cfg: Config, files_dir: PathBuf) -> Engine {
@@ -3508,16 +3526,32 @@ impl Engine {
         let audio = Arc::new(Mutex::new(AudioPath::new(cfg.clone(), wake_dir)));
         let (tx, rx) = channel();
         let brain = Brain {
-            web: Default::default(),
+            web: Arc::new(Mutex::new(Default::default())),
             shared: shared.clone(),
             audio: audio.clone(),
             files_dir: files_dir.clone(),
         };
+        let bg_brain = brain.clone();
+        let (bg_tx, bg_rx) = sync_channel::<Job>(BG_QUEUE_CAP);
         let worker = thread::Builder::new()
             .name("tangbao-brain".into())
             .spawn(move || worker_loop(rx, brain))
             .ok();
-        Engine { shared, audio, tx, worker, running: false, cfg, files_dir }
+        let bg_worker = thread::Builder::new()
+            .name("tangbao-bg".into())
+            .spawn(move || bg_worker_loop(bg_rx, bg_brain))
+            .ok();
+        Engine {
+            shared,
+            audio,
+            tx,
+            worker,
+            bg_tx,
+            bg_worker,
+            running: false,
+            cfg,
+            files_dir,
+        }
     }
 
     pub fn start(&mut self) -> bool {
@@ -4168,12 +4202,22 @@ impl Engine {
                 Err(e) => json!({ "ok": false, "msg": e }).to_string(),
             },
             "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "test_asr"
-            | "remote_voice_pcm"
             | "list_llm_models" | "doubao_tts_qr_start" | "doubao_tts_qr_poll"
             | "deepseek_web_login" | "deepseek_web_send_sms_code" | "deepseek_web_login_sms"
             | "music_search" | "music_resolve" | "music_play_query" | "music_source_test"
             | "music_playlist_search" | "music_playlist_play" | "book_test"
-            | "book_list" | "book_play" => {
+            | "book_list" => {
+                match self.bg_tx.try_send(Job::Cmd(cmd.clone(), v.clone())) {
+                    Ok(()) => json!({ "ok": true, "queued": true }).to_string(),
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                        json!({ "ok": false, "msg": "后台任务较多，请稍后再试" }).to_string()
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        json!({ "ok": false, "msg": "后台任务线程未就绪" }).to_string()
+                    }
+                }
+            }
+            "remote_voice_pcm" | "book_play" => {
                 let _ = self.tx.send(Job::Cmd(cmd.clone(), v.clone()));
                 json!({ "ok": true, "queued": true }).to_string()
             }
@@ -4189,7 +4233,12 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.tx.send(Job::Shutdown);
+        // 后台队列可能已满：阻塞投递 Shutdown，保证后台线程最终退出，不会漏掉关闭信号。
+        let _ = self.bg_tx.send(Job::Shutdown);
         if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.bg_worker.take() {
             let _ = h.join();
         }
     }
@@ -4747,6 +4796,74 @@ mod barge_tests {
         assert_eq!(m["asr_ms"], 120);
         assert_eq!(m["llm_ms"], 800);
         assert_eq!(m["web_mode"], "resume");
+    }
+
+    #[test]
+    fn slow_background_command_does_not_block_local_controls() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while Instant::now() < deadline {
+                let (mut s, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                };
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{}",
+                    body.len(), body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let mut cfg = Config::default();
+        cfg.llm.provider = "custom".into();
+        cfg.llm.endpoint = format!("http://{}/v1", addr);
+        cfg.llm.api_key = "k".into();
+        let dir = std::env::temp_dir().join(format!("tangbao-bg-isolation-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::new(cfg, dir.clone());
+        let r = e.request(r#"{"cmd":"test_llm"}"#);
+        assert!(r.contains("\"queued\":true"), "{}", r);
+        // 慢请求占用后台线程时，实时本地控制必须立刻响应
+        let t0 = Instant::now();
+        let local = e.request(r#"{"cmd":"simulate_text","text":"暂停播放"}"#);
+        assert!(local.contains("\"local\":true"), "{}", local);
+        let vol = e.request(r#"{"cmd":"simulate_text","text":"音量调到 30"}"#);
+        assert!(vol.contains("\"local\":true"), "{}", vol);
+        let wake = e.request(r#"{"cmd":"wake_hit","word":"糖包糖包","score":1.0}"#);
+        assert!(wake.contains("\"ok\":true"), "{}", wake);
+        let diag = e.request(r#"{"cmd":"diag"}"#);
+        assert!(diag.contains("\"state\":\"waked\""), "{}", diag);
+        assert!(t0.elapsed() < Duration::from_millis(150), "realtime controls took {:?}", t0.elapsed());
+        // 有界队列：后台忙时继续塞满后应明确拒绝
+        let mut rejected = 0;
+        for _ in 0..10 {
+            let r = e.request(r#"{"cmd":"test_llm"}"#);
+            if r.contains("\"ok\":false") {
+                rejected += 1;
+            }
+        }
+        assert!(rejected >= 1, "队列应有上限并在满时拒绝");
+        drop(e);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
