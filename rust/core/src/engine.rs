@@ -1847,14 +1847,14 @@ impl Brain {
         if tools::should_mount_search_tool(&cfg.llm) {
             manual.push_str("\n遇到今天的新闻、实时价格、近期事件、赛事结果或你不确定的最新信息时，请主动调用 web_search 联网查询后再用简短口语回答。");
         }
-        let sys_prompt = format!(
-            "{}\n当前本机时间：{} {:02}:{:02}（{}）。",
-            manual,
+        let dynamic = format!(
+            "当前本机时间：{} {:02}:{:02}（{}）。",
             today.iso(),
             hh,
             mm,
             today.weekday_cn()
         );
+        let sys_prompt = format!("{}\n{}", manual, dynamic);
 
         let mut messages: Vec<llm::ChatMessage> = Vec::with_capacity(history.len() + 6);
         messages.push(llm::ChatMessage::system(sys_prompt));
@@ -1945,12 +1945,20 @@ impl Brain {
             let result = if crate::net::reverse_llm::is_reverse_provider(&lcfg.provider) {
                 let mut web = self.web.borrow_mut();
                 let result = crate::net::reverse_llm::dialog_turn(
-                    &mut web, &lcfg, &manual, &messages, &tools_schema, &mut sink,
+                    &mut web, &lcfg, &manual, &dynamic, &messages, &tools_schema, &mut sink,
                 );
-                if let Some((mode, bytes)) = web.last_route {
+                if let Some(stats) = web.last_route {
                     self.shared.push_event(Event::Log {
                         level: "info".into(),
-                        msg: format!("[WebDialog] mode={} prompt_bytes={} ok={}", mode, bytes, result.is_ok()),
+                        msg: format!(
+                            "[WebDialog] mode={} prompt_bytes={} manual={} tools={} replay={} ok={}",
+                            stats.mode,
+                            stats.bytes,
+                            u8::from(stats.manual),
+                            stats.tools,
+                            u8::from(stats.replay),
+                            result.is_ok()
+                        ),
                     });
                 }
                 result

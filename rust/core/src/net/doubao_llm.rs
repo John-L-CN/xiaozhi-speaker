@@ -598,16 +598,34 @@ fn post_completion_sse(
     timeout_ms: u64,
     sink: &mut dyn FnMut(&str) -> bool,
     cursor: &mut Option<String>,
-) -> Result<String, String> {
+    requested: Option<&str>,
+) -> Result<(String, bool), String> {
     let payload = serde_json::to_vec(body)
         .map_err(|e| format!("豆包请求体序列化失败：{}", e))?;
     let mut parser = DoubaoParser::default();
+    // 续聊时服务端若在返回正文前就给出另一条 conversation_id，说明旧会话已失效并新建了会话：
+    // 立即中止流，交给上层按新建会话完整重发（此时尚未输出正文，也未执行任何工具）。
+    let mut replaced_early = false;
     let status = http::post_stream(
         url,
         headers,
         &payload,
         timeout_ms.max(60_000),
-        &mut |line| main_loop(&mut parser, line, sink),
+        &mut |line| {
+            if !main_loop(&mut parser, line, sink) {
+                return false;
+            }
+            if early_replacement(
+                requested,
+                parser.conversation.as_deref(),
+                &parser.emitted,
+                parser.canceled,
+            ) {
+                replaced_early = true;
+                return false;
+            }
+            true
+        },
     )?;
     if status == 429 {
         return Err("网页模型请求过于频繁（HTTP 429），请稍后再试".into());
@@ -619,7 +637,7 @@ fn post_completion_sse(
             format!("豆包接口 HTTP {}", status)
         });
     }
-    if parser.error.is_none() && parser.emitted.trim().is_empty() {
+    if parser.error.is_none() && parser.emitted.trim().is_empty() && !replaced_early {
         let hint = parser.raw.trim();
         parser.error = Some(if hint.is_empty() {
             "豆包没有返回内容".to_string()
@@ -630,12 +648,12 @@ fn post_completion_sse(
     if let Some(e) = parser.error {
         return Err(e);
     }
-    if parser.canceled || !parser.finished {
+    if parser.canceled || replaced_early || !parser.finished {
         *cursor = None;
     } else if parser.conversation.is_some() {
-        *cursor = parser.conversation;
+        *cursor = parser.conversation.clone();
     }
-    Ok(parser.emitted)
+    Ok((parser.emitted, replaced_early))
 }
 
 /// 豆包网页版对话：`prompt` 为扁平化后的完整上下文；正文增量交给 `sink`。
@@ -677,9 +695,22 @@ pub(super) fn chat_in_session(
     let headers = desktop_headers(&cookie, "text/event-stream");
     let requested = cursor.clone();
     let body = session_body(prompt, model, cursor.as_deref());
-    let out = post_completion_sse(&url, &headers, &body, timeout_ms, sink, cursor);
-    *replaced = out.is_ok() && server_replaced_session(&requested, cursor);
-    out
+    let (text, replaced_early) = post_completion_sse(
+        &url,
+        &headers,
+        &body,
+        timeout_ms,
+        sink,
+        cursor,
+        requested.as_deref(),
+    )?;
+    if replaced_early {
+        *cursor = None;
+        *replaced = true;
+    } else {
+        *replaced = server_replaced_session(&requested, cursor);
+    }
+    Ok(text)
 }
 
 /// 续聊请求发出旧会话标识，服务端却返回了另一条会话 ID。
@@ -692,6 +723,18 @@ fn server_replaced_session(requested: &Option<String>, cursor: &mut Option<Strin
         }
         _ => false,
     }
+}
+
+/// 续聊流在输出任何正文前就返回另一条会话 ID：可安全中止并按新建会话完整重发。
+fn early_replacement(
+    requested: Option<&str>,
+    conversation: Option<&str>,
+    emitted: &str,
+    canceled: bool,
+) -> bool {
+    matches!((requested, conversation), (Some(old), Some(new)) if old != new)
+        && emitted.is_empty()
+        && !canceled
 }
 
 // ───────────────────────── 图片上传与识图 ─────────────────────────
@@ -889,7 +932,8 @@ pub fn describe_image(
     let url = completion_url(&cookie, &tab_id);
     let headers = desktop_headers(&cookie, "text/event-stream");
     let body = build_request_body_with_image(prompt, model, &uri, &cdn_url, w, h);
-    post_completion_sse(&url, &headers, &body, timeout_ms, &mut |_| true, &mut None)
+    let (text, _) = post_completion_sse(&url, &headers, &body, timeout_ms, &mut |_| true, &mut None, None)?;
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -997,4 +1041,43 @@ fn server_replacement_drops_cursor_so_next_turn_is_complete() {
     let mut fresh = Some("new".to_string());
     assert!(!server_replaced_session(&None, &mut fresh));
     assert_eq!(fresh.as_deref(), Some("new"));
+}
+
+#[test]
+fn request_body_carries_prompt_and_session_fields() {
+    let prompt = "【系统设定】\n用户手册 MANUAL_MARKER\n【本机工具】\n[]";
+    let fresh = session_body(prompt, "doubao-fast", None);
+    assert_eq!(
+        fresh["messages"][0]["content_block"][0]["content"]["text_block"]["text"],
+        prompt
+    );
+    assert_eq!(fresh["option"]["need_create_conversation"], true);
+    assert_eq!(fresh["client_meta"]["conversation_id"], "");
+    assert!(fresh["client_meta"]["local_conversation_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("local_"));
+    let resume = session_body(prompt, "doubao-fast", Some("conv-123"));
+    assert_eq!(resume["option"]["need_create_conversation"], false);
+    assert_eq!(resume["client_meta"]["conversation_id"], "conv-123");
+    assert_eq!(resume["client_meta"]["local_conversation_id"], "");
+    assert_eq!(
+        resume["messages"][0]["content_block"][0]["content"]["text_block"]["text"],
+        prompt
+    );
+}
+
+#[test]
+fn early_replacement_aborts_only_before_any_text() {
+    let mut p = DoubaoParser::default();
+    p.feed("event: FULL_MSG_NOTIFY");
+    p.feed(r#"data: {"conversation_id":"conv-new"}"#);
+    assert!(early_replacement(Some("conv-old"), p.conversation.as_deref(), &p.emitted, p.canceled));
+    assert!(!early_replacement(Some("conv-new"), p.conversation.as_deref(), &p.emitted, p.canceled));
+    assert!(!early_replacement(None, p.conversation.as_deref(), &p.emitted, p.canceled));
+    // 已经输出过正文的晚到替换不能再中止，避免同一轮重复朗读。
+    p.feed("event: STREAM_CHUNK");
+    p.feed(r#"data: {"text":"你好"}"#);
+    assert!(!p.emitted.is_empty());
+    assert!(!early_replacement(Some("conv-old"), p.conversation.as_deref(), &p.emitted, p.canceled));
 }
