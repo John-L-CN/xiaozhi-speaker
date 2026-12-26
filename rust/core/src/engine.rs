@@ -97,6 +97,9 @@ pub struct Shared {
     tts_gen: AtomicU64,
     /// 工作线程需要尽快放弃当前回合
     interrupt: AtomicBool,
+    /// 轮次号只增不减；active_turn 指向当前仍有效的轮次（0 表示无有效轮次）
+    turn_seq: AtomicU64,
+    active_turn: AtomicU64,
     pub playing: AtomicBool,
 }
 
@@ -111,12 +114,46 @@ impl Shared {
             tts_eos: AtomicBool::new(true),
             tts_gen: AtomicU64::new(0),
             interrupt: AtomicBool::new(false),
+            turn_seq: AtomicU64::new(0),
+            active_turn: AtomicU64::new(0),
             playing: AtomicBool::new(false),
         }
     }
 
     pub fn files_dir(&self) -> PathBuf {
         self.files_dir.lock().unwrap().clone()
+    }
+
+    /// 开启新轮次：旧轮次立即失效，同时中止旧的网络流与 TTS 队列。
+    pub fn new_turn(&self) -> u64 {
+        let id = self.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.active_turn.store(id, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
+        self.tts_clear();
+        id
+    }
+
+    pub fn active_turn(&self) -> u64 {
+        self.active_turn.load(Ordering::SeqCst)
+    }
+
+    pub fn is_turn(&self, id: u64) -> bool {
+        id != 0 && self.active_turn.load(Ordering::SeqCst) == id
+    }
+
+    pub fn invalidate_turn(&self, id: u64) {
+        if id != 0 {
+            let _ = self.active_turn.compare_exchange(
+                id,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    pub fn invalidate_active_turn(&self) {
+        self.active_turn.store(0, Ordering::SeqCst);
     }
 
     pub fn push_event(&self, e: Event) {
@@ -349,6 +386,10 @@ pub struct AudioPath {
     pub session: Session,
     /// 端侧 ASR：本轮录音留在这里等 Java 取走识别
     pub pending_utterance: Option<(u64, Vec<f32>)>,
+    /// 当前聆听/对话轮次 ID（0 = 未分配）
+    turn_id: u64,
+    /// 端侧待识别录音所属轮次 ID
+    pending_turn: u64,
     /// 端侧 ASR 引擎是否可用（Java 上报）
     pub asr_local_ready: bool,
     /// 端侧唤醒词引擎（sherpa-onnx KWS）是否可用：可用时唤醒/唤醒词打断都由 Java 判定，
@@ -428,6 +469,8 @@ impl AudioPath {
             level_db: -90.0,
             session: Session::default(),
             pending_utterance: None,
+            turn_id: 0,
+            pending_turn: 0,
             asr_local_ready: false,
             kws_external: false,
             aec_path: false,
@@ -660,6 +703,7 @@ impl AudioPath {
                         msg: "唤醒后未检测到语音，回到待机".into(),
                     });
                     self.rec.clear();
+                    shared.invalidate_turn(self.turn_id);
                     self.set_state(shared, State::Sleep);
                 }
             }
@@ -672,6 +716,8 @@ impl AudioPath {
                 }
                 if !self.followup_recording_started {
                     self.followup_recording_started = true;
+                    self.turn_id = shared.new_turn();
+                    self.pending_turn = 0;
                     self.vad.clear_speech();
                     self.voice_idle_ms = 0;
                     self.voice_run_ms = 0;
@@ -725,6 +771,7 @@ impl AudioPath {
                     self.had_speech = false;
                     self.vad.clear_speech();
                     self.followup_recording_started = false;
+                    shared.invalidate_turn(self.turn_id);
                     self.set_state(shared, State::Sleep);
                 }
             }
@@ -748,6 +795,7 @@ impl AudioPath {
                     {
                         // 弱网长时间无响应：兜底恢复到待机，防止 UI/状态机卡死在思考中
                         self.thinking_since_ms = 0;
+                        shared.invalidate_active_turn();
                         shared.interrupt.store(true, Ordering::SeqCst);
                         shared.tts_clear();
                         shared.playing.store(false, Ordering::SeqCst);
@@ -1047,7 +1095,10 @@ impl AudioPath {
             ),
         });
         // 先停止旧音轨，直接接续输入。关键词解码有延迟，保留较长的上下文。
-        shared.push_event(Event::SpeakEnd { interrupted: true });
+        shared.push_event(Event::SpeakEnd {
+            interrupted: true,
+            turn_id: self.turn_id,
+        });
         shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
         self.pending_utterance = None;
         let mut prefix = std::mem::take(&mut self.preroll);
@@ -1155,6 +1206,8 @@ impl AudioPath {
     }
 
     fn begin_listen(&mut self, shared: &Shared, now: u64) {
+        self.turn_id = shared.new_turn();
+        self.pending_turn = 0;
         self.waked_deadline = 0;
         self.followup_recording_started = false;
         self.rec.clear();
@@ -1197,6 +1250,12 @@ impl AudioPath {
         let voiced_ms = std::mem::take(&mut self.utterance_voiced_ms);
         let preroll_ms = std::mem::take(&mut self.utterance_preroll_ms);
         let tail_ms = self.voice_idle_ms;
+        let turn_id = self.turn_id;
+        if turn_id == 0 || !shared.is_turn(turn_id) {
+            // 旧轮次的录音在新请求/打断/停止后才收尾：直接丢弃，不覆盖新状态。
+            self.had_speech = false;
+            return;
+        }
         if ms < 250 || !self.had_speech {
             self.set_state(shared, State::Sleep);
             return;
@@ -1213,11 +1272,13 @@ impl AudioPath {
         {
             let id = _now;
             self.pending_utterance = Some((id, pcm));
+            self.pending_turn = turn_id;
             self.set_state(shared, State::Thinking);
             shared.push_event(Event::Utterance {
                 id,
                 samples: (ms as u64) * 16,
                 sample_rate: 16_000,
+                turn_id,
             });
             shared.push_event(Event::Log {
                 level: "debug".into(),
@@ -1237,7 +1298,7 @@ impl AudioPath {
                 ms, voiced_ms, preroll_ms, tail_ms, self.followup_recording_started, tail_ms
             ),
         });
-        let _ = tx.send(Job::Utterance(pcm, self.followup_recording_started));
+        let _ = tx.send(Job::Utterance(pcm, self.followup_recording_started, turn_id));
     }
 
     /// 本地媒体（音乐/绘本）开始播放：立即退出实时对话，回到待机。
@@ -1264,6 +1325,7 @@ impl AudioPath {
         self.waked_deadline = 0;
         self.followup_deadline = 0;
         self.followup_recording_started = false;
+        shared.invalidate_turn(self.turn_id);
         self.set_state(shared, State::Sleep);
     }
 
@@ -1281,7 +1343,11 @@ impl AudioPath {
             return;
         }
         shared.playing.store(false, Ordering::SeqCst);
-        shared.push_event(Event::SpeakEnd { interrupted: false });
+        shared.push_event(Event::SpeakEnd {
+            interrupted: false,
+            turn_id: self.turn_id,
+        });
+        shared.invalidate_turn(self.turn_id);
         let continuous =
             !stop_now && self.cfg.dialog.continuous && self.session.turns < self.cfg.dialog.max_turns.max(1);
         if continuous {
@@ -1473,9 +1539,9 @@ fn save_templates(dir: &Path, all: &[Template]) -> std::io::Result<()> {
 // ───────────────────────── 工作线程 ─────────────────────────
 
 pub enum Job {
-    Utterance(Vec<f32>, bool), // PCM、是否由自动追问窗口发起
-    /// 端侧识别出来的文本
-    AsrText(String),
+    Utterance(Vec<f32>, bool, u64), // PCM、是否由自动追问窗口发起、轮次 ID
+    /// 端侧识别或文字入口的文本、轮次 ID
+    AsrText(String, u64),
     Cmd(String, Value),
     Shutdown,
 }
@@ -1495,14 +1561,17 @@ impl Brain {
 
     fn handle(&self, job: Job) {
         match job {
-            Job::Utterance(pcm, followup) => self.utterance(pcm, followup),
-            Job::AsrText(text) => self.handle_text(text),
+            Job::Utterance(pcm, followup, turn_id) => self.utterance(pcm, followup, turn_id),
+            Job::AsrText(text, turn_id) => self.handle_text(text, turn_id),
             Job::Cmd(cmd, args) => self.command(&cmd, args),
             Job::Shutdown => {}
         }
     }
 
-    fn utterance(&self, pcm: Vec<f32>, followup: bool) {
+    fn utterance(&self, pcm: Vec<f32>, followup: bool, turn_id: u64) {
+        if !self.shared.is_turn(turn_id) {
+            return;
+        }
         let cfg = self.cfg();
         self.shared.interrupt.store(false, Ordering::SeqCst);
 
@@ -1532,9 +1601,15 @@ impl Brain {
                 SR,
             )
         };
+        if !self.shared.is_turn(turn_id) {
+            return;
+        }
         let text = match result {
             Ok(t) => t.trim().to_string(),
             Err(e) => {
+                if !self.shared.is_turn(turn_id) {
+                    return;
+                }
                 self.shared.push_event(Event::error("asr", e));
                 self.to_sleep();
                 return;
@@ -1557,11 +1632,14 @@ impl Brain {
         } else {
             text
         };
+        if !self.shared.is_turn(turn_id) {
+            return;
+        }
 
         if text.is_empty() {
             if followup && doubao {
                 let mut a = self.audio.lock().unwrap();
-                if a.state == State::Thinking && !self.shared.interrupt.load(Ordering::SeqCst) {
+                if a.state == State::Thinking && self.shared.is_turn(turn_id) {
                     a.set_state(&self.shared, State::Sleep);
                 }
                 return;
@@ -1570,7 +1648,7 @@ impl Brain {
             self.to_sleep();
             return;
         }
-        self.handle_text(text);
+        self.handle_text(text, turn_id);
     }
 
     fn apply_failover_switch(&self, switched: bool, used_id: &str, used_name: &str) {
@@ -1660,14 +1738,24 @@ impl Brain {
         Ok(res)
     }
 
-    fn handle_playlist_voice(&self, cfg: &Config, intent: &skills::Intent) -> bool {
+    fn handle_playlist_voice(&self, cfg: &Config, intent: &skills::Intent, turn_id: u64) -> bool {
+        if !self.shared.is_turn(turn_id) {
+            return true;
+        }
         match intent {
             skills::Intent::PlaylistSearch { query } => {
-                match self.exec_playlist_search(&cfg.music, query, 5) {
+                let found = self.exec_playlist_search(&cfg.music, query, 5);
+                if !self.shared.is_turn(turn_id) {
+                    return true;
+                }
+                match found {
                     Ok(list) => {
                         let reply = format_playlist_search_speech(query, &list);
                         self.audio.lock().unwrap().end_after_playback = false;
-                        self.shared.push_event(Event::ReplyFinal { text: reply.clone() });
+                        self.shared.push_event(Event::ReplyFinal {
+                            text: reply.clone(),
+                            turn_id: self.shared.active_turn(),
+                        });
                         self.speak(cfg, &reply);
                     }
                     Err(e) => {
@@ -1687,8 +1775,17 @@ impl Brain {
                     "好的，现在为你搜索歌单".to_string()
                 };
                 self.shared.push_event(Event::MusicCue { text: hint });
-                match self.resolve_target_playlist(&cfg.music, "", "", "", *index, &kw) {
-                    Ok(target) => match self.exec_playlist_play(&cfg.music, &target, mode) {
+                let resolved = self.resolve_target_playlist(&cfg.music, "", "", "", *index, &kw);
+                if !self.shared.is_turn(turn_id) {
+                    return true;
+                }
+                match resolved {
+                    Ok(target) => {
+                        let played = self.exec_playlist_play(&cfg.music, &target, mode);
+                        if !self.shared.is_turn(turn_id) {
+                            return true;
+                        }
+                        match played {
                         Ok(res) => {
                             let switched_source_id = if res.switched {
                                 res.used_source_id.clone()
@@ -1710,7 +1807,8 @@ impl Brain {
                             self.shared.push_event(Event::error("music", &e));
                             self.speak(cfg, &msg);
                         }
-                    },
+                        }
+                    }
                     Err(e) => {
                         self.shared.push_event(Event::error("music", &e));
                         self.speak(cfg, &e);
@@ -1723,12 +1821,18 @@ impl Brain {
     }
 
     /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 端侧直连 LLM。
-    fn handle_text(&self, text: String) {
+    fn handle_text(&self, text: String, turn_id: u64) {
+        if turn_id == 0 || !self.shared.is_turn(turn_id) {
+            return;
+        }
         self.shared.interrupt.store(false, Ordering::SeqCst);
         // 任何来源的有效识别结果都说明用户确实说了话，撤销打断后的回声观察。
         self.audio.lock().unwrap().clear_barge_suspect();
         let cfg = self.cfg();
-        self.shared.push_event(Event::AsrFinal { text: text.clone() });
+        self.shared.push_event(Event::AsrFinal {
+            text: text.clone(),
+            turn_id,
+        });
 
         // 本地技能优先：倒计时/音量/音乐/绘本/报时这类操作要求零延迟或直达音箱本地接口，
         // 命中就直接执行，不再走云端大模型。
@@ -1755,7 +1859,7 @@ impl Brain {
                         self.speak(&cfg, msg);
                         return;
                     }
-                    self.handle_playlist_voice(&cfg, &intent);
+                    self.handle_playlist_voice(&cfg, &intent, turn_id);
                     return;
                 }
                 skills::Intent::BookPlay { query, random } => {
@@ -1781,7 +1885,11 @@ impl Brain {
                         random: *random || query.is_none(),
                         ..BookPlayRequest::default()
                     };
-                    match book::resolve_play(&cfg.book, &req) {
+                    let book_res = book::resolve_play(&cfg.book, &req);
+                    if !self.shared.is_turn(turn_id) {
+                        return;
+                    }
+                    match book_res {
                         Ok(r) => {
                             self.shared.push_event(Event::MusicPlay {
                                 track: r.track,
@@ -1806,6 +1914,9 @@ impl Brain {
                     return;
                 }
                 _ if intent.is_local() => {
+                    if !self.shared.is_turn(turn_id) {
+                        return;
+                    }
                     self.shared.push_event(Event::Skill {
                         intent: serde_json::to_value(&intent).unwrap_or(json!({})),
                     });
@@ -1832,12 +1943,31 @@ impl Brain {
             return;
         }
 
-        self.handle_direct_llm(&cfg, text);
+        self.handle_direct_llm(&cfg, text, turn_id);
+    }
+
+    /// 同一轮内相同工具+参数只执行一次，避免重试/重复模型输出产生二次副作用。
+    fn execute_tool_once(
+        executed: &mut Vec<((String, String), String)>,
+        name: &str,
+        arguments: &str,
+        run: impl FnOnce() -> String,
+    ) -> String {
+        let key = (name.to_string(), arguments.to_string());
+        if let Some((_, prev)) = executed.iter().find(|(k, _)| *k == key) {
+            return prev.clone();
+        }
+        let out = run();
+        executed.push((key, out.clone()));
+        out
     }
 
     /// 直连模式主通路：LLM Function Calling 工具循环（上限 5 轮）+ 按句并发流式 TTS 流水线。
-    fn handle_direct_llm(&self, cfg: &Config, user_text: String) {
+    fn handle_direct_llm(&self, cfg: &Config, user_text: String, turn_id: u64) {
         const MAX_TOOL_ROUNDS: usize = 5;
+        if !self.shared.is_turn(turn_id) {
+            return;
+        }
 
         let history = {
             let audio = self.audio.lock().unwrap();
@@ -1927,16 +2057,20 @@ impl Brain {
             let cfg_c = cfg.clone();
             let files_c = self.files_dir.clone();
             tts_handle = Some(thread::spawn(move || {
-                run_sentence_tts_worker(srx, stream_gen, shared_c, audio_c, cfg_c, files_c)
+                run_sentence_tts_worker(srx, stream_gen, turn_id, shared_c, audio_c, cfg_c, files_c)
             }));
             tts_tx = Some(stx);
         }
 
         let mut final_reply = String::new();
         let mut any_end_conv = false;
+        // 同一轮内已执行过的工具调用，重试或模型重复输出同样参数时直接复用结果，不重复产生副作用。
+        let mut executed: Vec<((String, String), String)> = Vec::new();
 
         for round in 0..MAX_TOOL_ROUNDS {
-            if self.shared.interrupt.load(Ordering::SeqCst) {
+            if !self.shared.is_turn(turn_id)
+                || self.shared.interrupt.load(Ordering::SeqCst)
+            {
                 self.web.borrow_mut().clear();
                 drop(tts_tx);
                 self.shared.tts_clear();
@@ -1950,7 +2084,7 @@ impl Brain {
             let shared = self.shared.clone();
             let audio_ref = self.audio.clone();
             let mut sink = |delta: &str| -> bool {
-                if shared.interrupt.load(Ordering::SeqCst) {
+                if !shared.is_turn(turn_id) || shared.interrupt.load(Ordering::SeqCst) {
                     return false;
                 }
                 if let Ok(mut a) = audio_ref.try_lock() {
@@ -1960,6 +2094,7 @@ impl Brain {
                 }
                 shared.push_event(Event::ReplyDelta {
                     text: delta.to_string(),
+                    turn_id,
                 });
                 if let Some(ref tx) = tts_tx {
                     for seg in splitter.push(delta) {
@@ -1972,7 +2107,7 @@ impl Brain {
             let result = if crate::net::reverse_llm::is_reverse_provider(&lcfg.provider) {
                 let mut web = self.web.borrow_mut();
                 let cancel_shared = self.shared.clone();
-                let cancelled = || cancel_shared.interrupt.load(Ordering::SeqCst);
+                let cancelled = || !cancel_shared.is_turn(turn_id) || cancel_shared.interrupt.load(Ordering::SeqCst);
                 let result = crate::net::reverse_llm::dialog_turn(
                     &mut web, &lcfg, &manual, &dynamic, &messages, &tools_schema, &cancelled, &mut sink,
                 );
@@ -2000,7 +2135,9 @@ impl Brain {
                 Err(e) => {
                     self.web.borrow_mut().clear();
                     drop(tts_tx);
-                    if self.shared.interrupt.load(Ordering::SeqCst) {
+                    if !self.shared.is_turn(turn_id)
+                        || self.shared.interrupt.load(Ordering::SeqCst)
+                    {
                         self.shared.tts_clear();
                         return;
                     }
@@ -2011,7 +2148,9 @@ impl Brain {
                 }
             };
 
-            if self.shared.interrupt.load(Ordering::SeqCst) {
+            if !self.shared.is_turn(turn_id)
+                || self.shared.interrupt.load(Ordering::SeqCst)
+            {
                 self.web.borrow_mut().clear();
                 drop(tts_tx);
                 self.shared.tts_clear();
@@ -2043,7 +2182,10 @@ impl Brain {
             ));
             let capture = crate::camera::photo_capture();
             for tc in &turn.tool_calls {
-                if self.shared.interrupt.load(Ordering::SeqCst) {
+                // 工具执行前复查轮次：被新请求/打断/超时/停止取代的轮次不再执行动作。
+                if !self.shared.is_turn(turn_id)
+                    || self.shared.interrupt.load(Ordering::SeqCst)
+                {
                     self.web.borrow_mut().clear();
                     drop(tts_tx);
                     self.shared.tts_clear();
@@ -2053,19 +2195,30 @@ impl Brain {
                     let mut a = self.audio.lock().unwrap();
                     a.thinking_since_ms = now_ms();
                 }
-                let exec = tools::call_tool_for_direct(
-                    &self.shared,
-                    &self.audio,
+                let mut end_conv = false;
+                let result_str = Self::execute_tool_once(
+                    &mut executed,
                     &tc.name,
                     &tc.arguments,
-                    capture,
+                    || {
+                        let exec = tools::call_tool_for_direct(
+                            &self.shared,
+                            &self.audio,
+                            &tc.name,
+                            &tc.arguments,
+                            capture,
+                        );
+                        if exec.ends_conversation {
+                            end_conv = true;
+                        }
+                        serde_json::to_string(&exec.content).unwrap_or_else(|_| "{}".into())
+                    },
                 );
-                if exec.ends_conversation {
+                if end_conv {
                     any_end_conv = true;
                     // 提前写入 end_after_playback，避免极短语音在 join 返回前就触发 on_playback_end 竞态
                     self.audio.lock().unwrap().end_after_playback = true;
                 }
-                let result_str = serde_json::to_string(&exec.content).unwrap_or_else(|_| "{}".into());
                 messages.push(llm::ChatMessage::tool_result(tc.id.clone(), result_str));
             }
 
@@ -2076,7 +2229,9 @@ impl Brain {
 
         // 关闭唯一 TTS 通道；若已被打断，立即清缓冲并返回，绝不 join 阻塞 Brain 线程
         drop(tts_tx);
-        if self.shared.interrupt.load(Ordering::SeqCst) {
+        if !self.shared.is_turn(turn_id)
+            || self.shared.interrupt.load(Ordering::SeqCst)
+        {
             self.web.borrow_mut().clear();
             self.shared.tts_clear();
             return;
@@ -2091,7 +2246,9 @@ impl Brain {
             }
         }
 
-        if self.shared.interrupt.load(Ordering::SeqCst) {
+        if !self.shared.is_turn(turn_id)
+            || self.shared.interrupt.load(Ordering::SeqCst)
+        {
             self.web.borrow_mut().clear();
             self.shared.tts_clear();
             return;
@@ -2111,15 +2268,24 @@ impl Brain {
             return;
         }
 
+        // 写历史与字幕前再查一次轮次，延迟返回的旧回答不能覆盖新对话。
+        if !self.shared.is_turn(turn_id) {
+            self.web.borrow_mut().clear();
+            self.shared.tts_clear();
+            return;
+        }
         self.shared.push_event(Event::ReplyFinal {
             text: reply.clone(),
+            turn_id,
         });
 
         {
             let mut a = self.audio.lock().unwrap();
-            a.session.push("user", &user_text);
-            a.session.push("assistant", &reply);
-            a.session.turns += 1;
+            if self.shared.is_turn(turn_id) {
+                a.session.push("user", &user_text);
+                a.session.push("assistant", &reply);
+                a.session.turns += 1;
+            }
             if any_end_conv {
                 a.end_after_playback = true;
             }
@@ -2154,6 +2320,7 @@ impl Brain {
             sample_rate: 0,
             text: text.to_string(),
             rate: cfg.tts.rate,
+            turn_id: self.shared.active_turn(),
         });
         {
             let mut a = self.audio.lock().unwrap();
@@ -2206,6 +2373,7 @@ impl Brain {
                         sample_rate: out.sample_rate,
                         text: String::new(),
                         rate: 0.0,
+                        turn_id: self.shared.active_turn(),
                     });
                     self.shared.push_event(Event::SpeakStreamEnd);
                 }
@@ -2251,6 +2419,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
 
     /// 一轮结束：连续对话开着就进 Followup 窗口，否则回 Sleep。
     fn after_turn(&self, cfg: &Config) {
+        self.shared.invalidate_active_turn();
         let mut a = self.audio.lock().unwrap();
         a.rec.clear();
         a.had_speech = false;
@@ -2268,6 +2437,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
     }
 
     fn to_sleep(&self) {
+        self.shared.invalidate_active_turn();
         let mut a = self.audio.lock().unwrap();
         a.rec.clear();
         a.had_speech = false;
@@ -2561,7 +2731,9 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                 } else {
                     skills::parse(&text)
                 };
-                self.handle_playlist_voice(&cfg, &intent);
+                let turn_id = self.shared.new_turn();
+                self.audio.lock().unwrap().turn_id = turn_id;
+                self.handle_playlist_voice(&cfg, &intent, turn_id);
             }
             "music_source_test" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -2700,6 +2872,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                                 sample_rate: out.sample_rate,
                                 text: String::new(),
                                 rate: 0.0,
+                                turn_id: 0,
                             });
                             self.shared.push_event(Event::SpeakStreamEnd);
                             {
@@ -2741,6 +2914,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                                 sample_rate: out.sample_rate,
                                 text: String::new(),
                                 rate: 0.0,
+                                turn_id: 0,
                             });
                             self.shared.push_event(Event::SpeakStreamEnd);
                             {
@@ -2766,6 +2940,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                         sample_rate: 0,
                         text: text.clone(),
                         rate: cfg.tts.rate,
+                        turn_id: 0,
                     });
                     self.shared.push_event(Event::CmdResult {
                         cmd: cmd.into(),
@@ -2793,7 +2968,9 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                     level: "info".into(),
                     msg: format!("收到手机遥控语音（{} 样本），开始识别", pcm.len()),
                 });
-                self.utterance(pcm, false);
+                let turn_id = self.shared.new_turn();
+                self.audio.lock().unwrap().turn_id = turn_id;
+                self.utterance(pcm, false, turn_id);
             }
             "test_asr" => {
                 let cfg = self.cfg();
@@ -3245,6 +3422,7 @@ impl Engine {
     pub fn stop(&mut self) {
         self.running = false;
         self.shared.interrupt.store(true, Ordering::SeqCst);
+        self.shared.invalidate_active_turn();
         self.shared.tts_clear();
         let shared = self.shared.clone();
         let mut a = self.audio.lock().unwrap();
@@ -3498,7 +3676,13 @@ impl Engine {
                 {
                     return json!({ "ok": false, "msg": "没有待识别的录音" }).to_string();
                 }
+                let pending_turn = a.pending_turn;
                 a.pending_utterance = None;
+                a.pending_turn = 0;
+                if pending_turn == 0 || !self.shared.is_turn(pending_turn) {
+                    // 新请求/打断/停止后到达的旧识别回调：丢弃，不得改动新轮次状态。
+                    return json!({ "ok": false, "msg": "录音轮次已失效" }).to_string();
+                }
                 let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim();
                 let failed = cmd == "asr_failed";
                 if failed || text.is_empty() {
@@ -3507,12 +3691,13 @@ impl Engine {
                     } else {
                         "没听清，请再说一次"
                     };
+                    self.shared.invalidate_turn(pending_turn);
                     self.shared.push_event(Event::error("asr", reason));
                     a.set_state(&self.shared, State::Sleep);
                     return json!({ "ok": failed }).to_string();
                 }
                 a.clear_barge_suspect();
-                let _ = self.tx.send(Job::AsrText(text.to_owned()));
+                let _ = self.tx.send(Job::AsrText(text.to_owned(), pending_turn));
                 json!({ "ok": true }).to_string()
             }
             "asr_status" => {
@@ -3542,15 +3727,24 @@ impl Engine {
                 json!({ "ok": true, "state": a.state.as_str() }).to_string()
             }
             "stop_speak" => {
-                self.shared.interrupt.store(true, Ordering::SeqCst);
-                self.shared.tts_clear();
                 let shared = self.shared.clone();
-                let mut a = self.audio.lock().unwrap();
-                a.gate.end();
-                shared.push_event(Event::SpeakEnd { interrupted: true });
-                a.rec.clear();
-                a.had_speech = false;
-                a.set_state(&shared, State::Sleep);
+                let turn_id = {
+                    let mut a = self.audio.lock().unwrap();
+                    let tid = a.turn_id;
+                    shared.interrupt.store(true, Ordering::SeqCst);
+                    shared.invalidate_turn(tid);
+                    shared.tts_clear();
+                    a.gate.end();
+                    shared.push_event(Event::SpeakEnd {
+                        interrupted: true,
+                        turn_id: tid,
+                    });
+                    a.rec.clear();
+                    a.had_speech = false;
+                    a.set_state(&shared, State::Sleep);
+                    tid
+                };
+                let _ = turn_id;
                 json!({ "ok": true }).to_string()
             }
             "start_listen" => {
@@ -3622,13 +3816,27 @@ impl Engine {
                         level: "info".into(),
                         msg: format!("非本地技能，交给对话引擎：{}", text),
                     });
+                    let (old_turn, was_speaking) = {
+                        let a = self.audio.lock().unwrap();
+                        (a.turn_id, a.state == State::Speaking)
+                    };
+                    let turn_id = self.shared.new_turn();
+                    if was_speaking {
+                        // 新文字请求打断旧播报：先通知 Java 立即停播，避免与新闻答串音。
+                        self.shared.push_event(Event::SpeakEnd {
+                            interrupted: true,
+                            turn_id: old_turn,
+                        });
+                    }
                     {
                         let shared = self.shared.clone();
                         let mut a = self.audio.lock().unwrap();
                         a.pending_utterance = None;
+                        a.pending_turn = 0;
+                        a.turn_id = turn_id;
                         a.set_state(&shared, State::Thinking);
                     }
-                    let _ = self.tx.send(Job::AsrText(text));
+                    let _ = self.tx.send(Job::AsrText(text, turn_id));
                 }
                 json!({ "ok": true, "local": handled_local }).to_string()
             }
@@ -3950,6 +4158,7 @@ impl SentenceSplitter {
 fn run_sentence_tts_worker(
     rx: Receiver<String>,
     gen: u64,
+    turn_id: u64,
     shared: Arc<Shared>,
     audio: Arc<Mutex<AudioPath>>,
     cfg: Config,
@@ -3959,7 +4168,11 @@ fn run_sentence_tts_worker(
     let mut base_rate: u32 = 24_000;
     let mut first_err: Option<String> = None;
 
-    let is_alive = || gen == shared.tts_current_gen() && !shared.interrupt.load(Ordering::SeqCst);
+    let is_alive = || {
+        gen == shared.tts_current_gen()
+            && shared.is_turn(turn_id)
+            && !shared.interrupt.load(Ordering::SeqCst)
+    };
 
     for sentence in rx {
         if !is_alive() {
@@ -4013,6 +4226,7 @@ fn run_sentence_tts_worker(
                         sample_rate: base_rate,
                         text: String::new(),
                         rate: 0.0,
+                        turn_id,
                     });
                     {
                         let mut a = audio.lock().unwrap();
@@ -4369,6 +4583,94 @@ mod barge_tests {
     }
 
     #[test]
+    fn new_turn_invalidates_previous_turn() {
+        let shared = Shared::new();
+        let a = shared.new_turn();
+        assert!(shared.is_turn(a));
+        let b = shared.new_turn();
+        assert!(!shared.is_turn(a) && shared.is_turn(b));
+        assert!(shared.interrupt.load(Ordering::SeqCst));
+        shared.invalidate_turn(b);
+        assert!(!shared.is_turn(b));
+        shared.invalidate_active_turn();
+        assert_eq!(shared.active_turn(), 0);
+    }
+
+    #[test]
+    fn stale_recording_turn_is_dropped_after_new_request() {
+        let mut a = endpoint_audio_path("stale-turn");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -60.0;
+        a.begin_listen(&shared, 1000);
+        let mut now = 1020u64;
+        for i in 0..20 {
+            let db = if i % 2 == 0 { -24.0 } else { -29.0 };
+            a.on_frame(&frame(db), now, &shared, &tx);
+            now += 20;
+        }
+        // 新请求开启新轮次，旧的录音收尾不得提交识别
+        let _new = shared.new_turn();
+        for _ in 0..90 {
+            a.on_frame(&frame(-78.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert!(rx.try_recv().is_err(), "旧轮次录音不应再送去识别");
+    }
+
+    #[test]
+    fn late_playback_drain_from_old_turn_does_not_touch_new_listening() {
+        let mut a = endpoint_audio_path("late-drain");
+        let shared = Shared::new();
+        a.state = State::Speaking;
+        a.turn_id = shared.new_turn();
+        a.begin_listen(&shared, 1000);
+        let new_turn = a.turn_id;
+        assert!(shared.is_turn(new_turn));
+        a.on_playback_end(&shared);
+        assert_eq!(a.state, State::Listening);
+        assert!(shared.is_turn(new_turn));
+    }
+
+    #[test]
+    fn duplicate_tool_call_is_not_executed_twice() {
+        let mut executed = Vec::new();
+        let mut runs = 0usize;
+        let first = super::Brain::execute_tool_once(
+            &mut executed,
+            "speaker_set_volume",
+            r#"{"volume":30}"#,
+            || {
+                runs += 1;
+                r#"{"ok":true}"#.to_string()
+            },
+        );
+        let second = super::Brain::execute_tool_once(
+            &mut executed,
+            "speaker_set_volume",
+            r#"{"volume":30}"#,
+            || {
+                runs += 1;
+                r#"{"ok":true,"second":true}"#.to_string()
+            },
+        );
+        assert_eq!(runs, 1, "重试不能重复执行同一工具");
+        assert_eq!(first, second);
+        let other = super::Brain::execute_tool_once(
+            &mut executed,
+            "speaker_set_volume",
+            r#"{"volume":40}"#,
+            || {
+                runs += 1;
+                r#"{"ok":true}"#.to_string()
+            },
+        );
+        assert_eq!(runs, 2);
+        assert_eq!(other, r#"{"ok":true}"#);
+    }
+
+    #[test]
     fn two_short_false_barges_downgrade_and_setting_change_restores() {
         let mut a = endpoint_audio_path("barge-fallback");
         let shared = Shared::new();
@@ -4539,7 +4841,7 @@ mod barge_tests {
                 a.on_frame(&frame(-60.0), now, &shared, &tx);
                 now += 20;
             }
-            assert!(matches!(rx.try_recv(), Ok(Job::Utterance(_, auto)) if auto == followup));
+            assert!(matches!(rx.try_recv(), Ok(Job::Utterance(_, auto, _)) if auto == followup));
             assert!(rx.try_recv().is_err());
         }
     }
@@ -4573,10 +4875,12 @@ mod barge_tests {
     fn only_current_asr_callback_can_consume_recording() {
         let dir = std::env::temp_dir().join(format!("tangbao-asr-{}", now_ms()));
         let mut e = Engine::new(Config::default(), dir.clone());
+        let turn_a = e.shared.new_turn();
         {
             let mut a = e.audio.lock().unwrap();
             a.state = State::Thinking;
             a.pending_utterance = Some((222, vec![0.5]));
+            a.pending_turn = turn_a;
         }
         collect(&e.shared);
         for cmd in ["asr_failed", "asr_result"] {
@@ -4593,10 +4897,12 @@ mod barge_tests {
         assert!(e.request(failed).contains("\"ok\":true"));
         assert_eq!(e.audio.lock().unwrap().state, State::Sleep);
         assert!(e.request(failed).contains("\"ok\":false"));
+        let turn_b = e.shared.new_turn();
         {
             let mut a = e.audio.lock().unwrap();
             a.state = State::Thinking;
             a.pending_utterance = Some((333, vec![0.5]));
+            a.pending_turn = turn_b;
         }
         e.request(r#"{"cmd":"start_listen"}"#);
         e.request(r#"{"cmd":"asr_failed","id":333}"#);
@@ -4639,11 +4945,12 @@ mod barge_tests {
         let mut a = AudioPath::new_for_test(cfg, dir.clone());
         let shared = Shared::new();
         let (tx, rx) = channel();
+        a.turn_id = shared.new_turn();
         a.rec = vec![0.0f32; 16_000 * 2]; // 2 s 录音
         a.had_speech = true;
         a.finalize_utterance(&shared, &tx, 5000);
         assert!(
-            matches!(rx.try_recv(), Ok(Job::Utterance(_, _))),
+            matches!(rx.try_recv(), Ok(Job::Utterance(_, _, _))),
             "直连模式应交给 Rust 识别线程走豆包 ASR"
         );
         assert!(a.pending_utterance.is_none(), "不应走 sherpa 端侧回调路径");
@@ -4680,7 +4987,7 @@ mod barge_tests {
         }
         assert_eq!(a.state, State::Thinking, "说完话后的抬高底噪应在数秒内收尾，不应卡死到 60s");
         assert!(
-            matches!(rx.try_recv(), Ok(Job::Utterance(pcm, _)) if pcm.len() >= 30 * FRAME),
+            matches!(rx.try_recv(), Ok(Job::Utterance(pcm, _, _)) if pcm.len() >= 30 * FRAME),
             "必须保留用户刚才说的话并送去识别"
         );
     }
@@ -4785,7 +5092,7 @@ mod barge_tests {
         }
         assert_eq!(a.state, State::Thinking, "波动环境噪声下说完话也应在数秒内收尾");
         assert!(
-            matches!(rx.try_recv(), Ok(Job::Utterance(pcm, _)) if pcm.len() >= 40 * FRAME),
+            matches!(rx.try_recv(), Ok(Job::Utterance(pcm, _, _)) if pcm.len() >= 40 * FRAME),
             "必须保留用户语音并送去识别"
         );
     }

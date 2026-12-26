@@ -61,6 +61,7 @@
 {"type":"log","level":"info","msg":"..."}
 {"type":"notice","level":"warn","msg":"本机没有硬件 AEC，实时打断已自动降级为唤醒词打断"}
 ```
+- 事件 `asr_final` / `reply_delta` / `reply_final` / `speak_start` / `speak_end` / `utterance` 可携带非零 `turn_id`（轮次号，旧版本忽略即可），用于追踪同一轮从识别到播报的归属；`0` 或缺失表示非对话轮次（如连通性测试）。
 - `speak_start.engine=="cloud"`：Java 用 `CoreBridge.readTtsPcm(byte[])` 循环拉 PCM 写 AudioTrack（采样率 = sample_rate，16bit 单声道）。
 - `speak_start.engine=="system"`：Java 用 `android.speech.tts.TextToSpeech` 播 `text`，语速 `0.6+0.8*rate`，播完调 `CoreBridge.notifyPlayback(false)`；开播前 `notifyPlayback(true)`。
 
