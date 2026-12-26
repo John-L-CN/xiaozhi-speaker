@@ -59,6 +59,7 @@ enum Mount {
     Book,
     Memory,
     Search,
+    Advanced,
 }
 
 /// 一条工具定义：名称、说明、参数 Schema 生成器与挂载条件。
@@ -435,6 +436,70 @@ fn schema_web_search() -> Value {
     )
 }
 
+fn schema_system_display_power() -> Value {
+    object_schema(
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["sleep", "lock"],
+                "description": "sleep 进入设备真休眠；lock 在亮屏状态下锁屏并关闭面板"
+            }
+        }),
+        &["action"],
+    )
+}
+
+fn schema_system_nav_key() -> Value {
+    object_schema(
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["back", "home", "recents"],
+                "description": "系统导航：back 返回、home 回桌面、recents 最近任务"
+            }
+        }),
+        &["action"],
+    )
+}
+
+fn schema_system_media_key() -> Value {
+    object_schema(
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["play_pause", "next", "prev"],
+                "description": "媒体按键：play_pause 播放/暂停、next 下一首、prev 上一首"
+            }
+        }),
+        &["action"],
+    )
+}
+
+fn schema_system_volume_key() -> Value {
+    object_schema(
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["volume_up", "volume_down", "volume_mute"],
+                "description": "系统媒体音量按键：volume_up 加、volume_down 减、volume_mute 静音切换"
+            }
+        }),
+        &["action"],
+    )
+}
+
+fn schema_system_open_allowed_app() -> Value {
+    object_schema(
+        json!({
+            "package": {
+                "type": "string",
+                "description": "本机允许清单内应用的完整包名（必须在设备端高级选项允许清单中）"
+            }
+        }),
+        &["package"],
+    )
+}
+
 /// 工具注册表：顺序即暴露给模型的顺序。
 const TOOL_DEFS: &[ToolDef] = &[
     ToolDef {
@@ -556,6 +621,36 @@ const TOOL_DEFS: &[ToolDef] = &[
         description: "联网搜索最新信息（新闻、实时价格、赛事结果、近期事件、百科事实等）",
         schema: schema_web_search,
         mount: Mount::Search,
+    },
+    ToolDef {
+        name: "system_display_power",
+        description: "控制设备显示电源（真休眠或锁屏关屏）；需本机开启对应高级能力并经 Shizuku 授权",
+        schema: schema_system_display_power,
+        mount: Mount::Advanced,
+    },
+    ToolDef {
+        name: "system_nav_key",
+        description: "模拟系统导航键：返回、回桌面、最近任务；需本机开启导航高级能力",
+        schema: schema_system_nav_key,
+        mount: Mount::Advanced,
+    },
+    ToolDef {
+        name: "system_media_key",
+        description: "模拟系统媒体按键：播放/暂停、下一首、上一首；需本机开启媒体按键高级能力",
+        schema: schema_system_media_key,
+        mount: Mount::Advanced,
+    },
+    ToolDef {
+        name: "system_volume_key",
+        description: "调整媒体音量：volume_up 加、volume_down 减、volume_mute 静音切换（走系统音量接口并回读数值）；需本机开启音量高级能力",
+        schema: schema_system_volume_key,
+        mount: Mount::Advanced,
+    },
+    ToolDef {
+        name: "system_open_allowed_app",
+        description: "启动设备端高级选项允许清单内的指定应用（按完整包名）；不在清单内一律拒绝",
+        schema: schema_system_open_allowed_app,
+        mount: Mount::Advanced,
     },
 ];
 
@@ -752,13 +847,72 @@ pub fn vision_status_json(cfg: &Config) -> Value {
     }
 }
 
-fn mount_enabled(mount: Mount, book_ready: bool, allow_photo: bool, llm: &LlmCfg) -> bool {
+fn mount_enabled(mount: Mount, name: &str, cfg: &Config) -> bool {
     match mount {
         Mount::Always => true,
-        Mount::Photo => allow_photo,
-        Mount::Book => book_ready,
-        Mount::Memory => llm.memory_enabled,
-        Mount::Search => should_mount_search_tool(llm),
+        Mount::Photo => cfg.camera.allow_photo,
+        Mount::Book => cfg.book.ready(),
+        Mount::Memory => cfg.llm.memory_enabled,
+        Mount::Search => should_mount_search_tool(&cfg.llm),
+        Mount::Advanced => advanced_tool_enabled(name, cfg),
+    }
+}
+
+fn advanced_tool_enabled(name: &str, cfg: &Config) -> bool {
+    let adv = &cfg.advanced;
+    if !adv.shizuku.enabled {
+        return false;
+    }
+    match name {
+        "system_display_power" => adv.caps.power,
+        "system_nav_key" => adv.caps.nav,
+        "system_media_key" => adv.caps.media,
+        "system_volume_key" => adv.caps.volume,
+        "system_open_allowed_app" => adv.caps.app_launch,
+        _ => false,
+    }
+}
+
+fn pkg_in_allowlist_csv(pkg: &str, csv: &str) -> bool {
+    !pkg.is_empty() && csv.split(',').any(|item| item.trim() == pkg)
+}
+
+fn execute_advanced_tool(audio: &Arc<Mutex<AudioPath>>, name: &str, args: &Value) -> ToolExecResult {
+    let (op, value): (&str, String) = match name {
+        "system_display_power" => (
+            "power",
+            args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        ),
+        "system_nav_key" => (
+            "key_nav",
+            args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        ),
+        "system_media_key" => (
+            "key_media",
+            args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        ),
+        "system_volume_key" => (
+            "key_vol",
+            args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        ),
+        "system_open_allowed_app" => (
+            "launch",
+            args.get("package").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        ),
+        _ => return ToolExecResult::err(json!({ "ok": false, "error": "未知高级能力工具" })),
+    };
+    {
+        let cfg = audio.lock().unwrap().cfg.clone();
+        if !advanced_tool_enabled(name, &cfg) {
+            return ToolExecResult::err(json!({ "ok": false, "error": "该高级能力未在设备上开启" }));
+        }
+        if op == "launch" && !pkg_in_allowlist_csv(&value, &cfg.advanced.app_allowlist) {
+            return ToolExecResult::err(json!({ "ok": false, "error": "应用不在本机允许清单内" }));
+        }
+    }
+    match crate::jni_api::call_privileged_from_core(op, &value) {
+        Ok(v) => ToolExecResult::ok(v, false),
+        Err(e) => ToolExecResult::err(json!({ "ok": false, "error": e })),
     }
 }
 
@@ -794,14 +948,10 @@ pub fn should_mount_search_tool(llm: &LlmCfg) -> bool {
 
 /// 返回供 OpenAI Function Calling 使用的 `tools` 数组。
 pub fn openai_tools_schema(audio: &Arc<Mutex<AudioPath>>) -> Vec<Value> {
-    let (cfg, book_ready) = {
-        let a = audio.lock().unwrap();
-        (a.cfg.clone(), a.cfg.book.ready())
-    };
-    let allow_photo = cfg.camera.allow_photo;
+    let cfg = audio.lock().unwrap().cfg.clone();
     TOOL_DEFS
         .iter()
-        .filter(|def| mount_enabled(def.mount, book_ready, allow_photo, &cfg.llm))
+        .filter(|def| mount_enabled(def.mount, def.name, &cfg))
         .map(|def| {
             json!({
                 "type": "function",
@@ -933,7 +1083,7 @@ pub fn execute_tool(
     {
         let a = audio.lock().unwrap();
         let cfg = &a.cfg;
-        if !mount_enabled(def.mount, cfg.book.ready(), cfg.camera.allow_photo, &cfg.llm) {
+        if !mount_enabled(def.mount, def.name, cfg) {
             return ToolExecResult::err(json!({ "ok": false, "error": "该工具当前未启用" }));
         }
     }
@@ -941,6 +1091,11 @@ pub fn execute_tool(
         return ToolExecResult::err(json!({ "ok": false, "error": reason }));
     }
     match name {
+        "system_display_power"
+        | "system_nav_key"
+        | "system_media_key"
+        | "system_volume_key"
+        | "system_open_allowed_app" => execute_advanced_tool(audio, name, args),
         "device_status" => {
             let (cfg, state_str) = {
                 let a = audio.lock().unwrap();
@@ -1771,6 +1926,11 @@ mod tests {
             "memory_save",
             "memory_delete",
             "web_search",
+            "system_display_power",
+            "system_nav_key",
+            "system_media_key",
+            "system_volume_key",
+            "system_open_allowed_app",
         ];
         assert_eq!(TOOL_DEFS.len(), expected.len());
         for (def, name) in TOOL_DEFS.iter().zip(expected) {
@@ -1781,6 +1941,54 @@ mod tests {
             assert!(schema.get("properties").is_some());
             assert!(!def.description.is_empty());
         }
+    }
+
+    #[test]
+    fn advanced_tools_default_off_and_capability_and_allowlist_gated() {
+        let (_shared, audio_default) = test_ctx(Config::default());
+        let default_names: Vec<String> = openai_tools_schema(&audio_default).iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect();
+        assert!(!default_names.iter().any(|n| n.starts_with("system_display_power") || n.starts_with("system_nav_key")));
+        for (name, args) in [
+            ("system_display_power", r#"{"action":"sleep"}"#),
+            ("system_nav_key", r#"{"action":"back"}"#),
+            ("system_media_key", r#"{"action":"play_pause"}"#),
+            ("system_volume_key", r#"{"action":"volume_up"}"#),
+            ("system_open_allowed_app", r#"{"package":"com.android.settings"}"#),
+        ] {
+            let res = execute_tool(&_shared, &audio_default, name, &serde_json::from_str(args).unwrap(), None, 5000);
+            let text = serde_json::to_string(&res.content).unwrap_or_default();
+            assert!(text.contains("未启用") || text.contains("error"), "default must reject {name}: {text}");
+        }
+
+        // 只开总开关不开单项能力仍不挂载；开单项能力但未配置清单仍拒绝越权包名。
+        let mut cfg = Config::default();
+        cfg.advanced.shizuku.enabled = true;
+        cfg.advanced.caps.nav = true;
+        cfg.advanced.caps.app_launch = true;
+        cfg.advanced.app_allowlist = "com.android.settings".into();
+        let (_s2, a2) = test_ctx(cfg);
+        let names: Vec<String> = openai_tools_schema(&a2).iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect();
+        assert!(names.iter().any(|n| n == "system_nav_key"));
+        assert!(!names.iter().any(|n| n == "system_display_power"));
+
+        // 非法枚举参数在 JNI 之前被 schema 拒绝。
+        let bad_enum = execute_tool(&_s2, &a2, "system_nav_key", &json!({"action":"shell"}), None, 5000);
+        assert_eq!(bad_enum.content["ok"], json!(false));
+
+        // 不在允许清单内的包名在 JNI 前拒绝。
+        let bad_pkg = execute_tool(&_s2, &a2, "system_open_allowed_app", &json!({"package":"com.other.app"}), None, 5000);
+        let bad_text = serde_json::to_string(&bad_pkg.content).unwrap();
+        assert!(bad_text.contains("允许清单"), "got={bad_text}");
+        assert!(pkg_in_allowlist_csv("com.android.settings", "com.android.settings, com.a.b"));
+        assert!(!pkg_in_allowlist_csv("com.a", "com.a.b, com.c"));
+
+        let parsed = Config::from_json(
+            r#"{"advanced":{"shizuku":{"enabled":true},"caps":{"power":true},"appAllowlist":"com.android.settings"}}"#,
+        );
+        assert!(parsed.advanced.shizuku.enabled && parsed.advanced.caps.power);
+        assert_eq!(parsed.advanced.app_allowlist, "com.android.settings");
     }
 
     #[test]

@@ -1,11 +1,16 @@
 # 糖包音箱优化任务清单
 
+> **人工核验统一入口**：需现场人员/真实账号/授权样本/跨天观察的项目已集中到 **[docs/MANUAL_QA_CHECKLIST.md](MANUAL_QA_CHECKLIST.md)**。TB320FC 用户 0 已安装最终优化版 release 包 `com.tangbao.speaker` 并按要求**保留不删除**（900/901 未装测试包，默认配置全关）；本分支仍未批准合入 `main` 或对外发布。
+
 **第 3 轮真机验收仍未通过。** 继续核查 3.1–3.3 的无人追问、环境噪声与轻声漏听。保留第 2 轮基线 `c9a00ff`，暂缓第 4 轮，未批准发布。
 
 - P0 首轮用户手册已修复。TB320FC 文字入口已验证豆包和 DeepSeek 首轮、续聊、工具及 12 次轮换，DeepSeek 空闲超过 10 分钟后新建会话。待补设备级失效注入与网页侧栏核对。
 - 2.4 已修复迟到响应清空新轮次播放，3.8 已验证 HTTPS 读取消，4.3 已实现分布和倒计时，4.4 已加入内置固定样本回放。
 - 5.3–5.6 已补音乐降音、绘本切库隔离、音源导入边界与夜间策略。6.2 已完成 Rust 模块迁移，6.3 已拆出 Android 采集、播放协调、广播与核心监听。具体真机覆盖范围见每轮记录。
 - 7.1 Shizuku 高级选项已接入（默认关闭，含服务可用性、授权状态与身份、设备支持、申请与撤销入口、Web 接口与后台卡片），TB320FC 完成授权、撤销与进程清理闭环验证；第二种授权方式仍待负责人确认。网页总览、视觉标签、Shizuku 卡片与原生高级页已截图核对。
+- 本轮补齐 3.8 明文 HTTP/写分段取消与有界可取消 DNS；3.15 表格/不可朗读短提示兜底；3.9/4.3 新增分句/合成/播放耗时与 P50/P95 真机非空截图核对；6.3 真机 20 次重建监听器/绑定/FD 稳定（3.8、5.3、6.3、7.4 已勾选完成范围）。DeepSeek 真实协议本地 HTTP 抓包覆盖首轮/续聊/工具/失效恢复/换账号/429 冷却。
+- 7.2/7.4 已实现 Shizuku 真休眠/锁屏与允许清单手机操作（UserService 固定 argv，不拼接模型文本，能力开关仅本机原生页可改）：7.4 已勾选完成；7.2 显示休眠电源状态已验，功耗对照/实屏目视/息屏唤醒词听感留人工核验。另修复 Web 保存 TTS/ASR 接口字段被白名单丢弃的真实配置 bug。
+- 最终装机与后续步骤：最终 release 已装 TB320FC 用户 0 保留不删，设备端 72h 采样器已在后台运行（每 5 分钟记录 PSS/线程/温度/电量）；其余全部需人工或跨天事项按 `MANUAL_QA_CHECKLIST.md` 编号统一核验。
 
 长期开发分支为 `optimize/web-dialog-speech`。每轮从该分支拉工作分支，PR 目标也选该分支。只有项目负责人明确同意发布，才可向 `main` 合并。发布基线为 1.12.28（`a942850`）。
 
@@ -42,8 +47,8 @@
 - [x] 2.1 分配独立轮次 ID，贯穿 PCM 提交、端侧与云端 ASR、纠错、LLM、工具、字幕和 TTS。明确新请求、打断、超时、停止时何时失效。`Shared` 单调轮次号与活动轮次；聆听/追问/文字/遥控语音开启新轮次并令旧轮次失效，打断、思考/聆听/追问超时、停止与退出对话清除活动轮次；事件带 `turn_id`。
 - [x] 2.2 每次网络返回、写历史、更新网页会话、投递播放前检查轮次。延迟返回的成功或失败均不得覆盖新字幕、清空新录音或切回待机。云端 ASR/纠错、端侧回调、LLM 流与 TTS 线程均复查轮次；写历史和发最终字幕后置检查；迟到录音不提交。
 - [x] 2.3 工具执行前复查轮次。未开始的动作取消，已经执行的闹钟、音量或播放操作不得因重试重复执行。每个工具调用前检查活动轮次；同轮相同工具+参数复用已执行结果，不重复产生副作用。
-- [ ] 2.4 用可控延迟模拟 A 请求晚于 B 返回，覆盖连续打断、停止后立即提问和播放排空回调。真机连续操作 20 次，记录串音、误执行和卡死次数。已有旧轮次录音丢弃、旧播放排空不改变新聆听、新轮次打断旧请求的单测；已补本地 HTTP 延迟 A 与模拟 B 播放队列，TB320FC 已测停止后立即报时 20 次，仍缺双请求完整链路和真人串音核对。
-- [ ] 2.5 普通文字后跟工具 JSON 时避免提前宣告成功。对混合内容、畸形参数和多工具部分失败验证字幕、口播与实际动作一致。反代挂载工具时改为完整缓冲后解析，混合内容丢弃前缀不播报并执行工具，畸形参数/未知工具逐个交工具层报错；单测覆盖混合/围栏/畸形/多工具/取消，缺真机模型混合输出实测。
+- [ ] 2.4 用可控延迟模拟 A 请求晚于 B 返回，覆盖连续打断、停止后立即提问和播放排空回调。真机连续操作 20 次，记录串音、误执行和卡死次数。已有旧轮次录音丢弃、旧播放排空不改变新聆听、新轮次打断旧请求的单测；TB320FC 上经本地可控延迟 mock 跑通双请求完整链路：A 延迟 2.8s、0.4s 后发 B，仅收到 B 的 `reply_final`（无 A 迟到字幕）；真机 20 次「慢流开始即打断并立即提问/报时」`ok_cycles=20, errors=0` 均回 `sleep`。剩余仅人耳确认无串音听感（人工清单 A6）。
+- [ ] 2.5 普通文字后跟工具 JSON 时避免提前宣告成功。对混合内容、畸形参数和多工具部分失败验证字幕、口播与实际动作一致。反代混合前缀缓冲丢弃已有单测覆盖；TB320FC 经本地 mock OpenAI 工具流验证单工具调用、多工具部分失败（1 个 `device_status` 正常结果 + 1 个 `未知工具` + 1 个 `工具参数不是有效 JSON` 均回传模型且不中断回合）。剩余为真实豆包/DeepSeek 反代账号下的模型混合文本+工具 JSON 诱导实测（人工清单 A5）。
 
 ## 阶段三：收音、打断、网页对话与弱网体验
 
@@ -54,46 +59,46 @@
 - [x] 3.5 豆包自动追问返回无语音时安静待机。主动提问和网络故障保留错误处理。此项不代表已消除误录。
 - [x] 3.6 为 ASR、模型首字、搜索、拍照设总时间预算。解决核心 45 秒和识图 90 秒冲突，模拟慢上传、迟到回复和超时后重新提问。ASR 12s（含重试/重注册共截止）、LLM 单轮 20s 且受剩余轮次预算约束、搜索 12s、拍照识图 25s，整个 LLM/工具回合共用 45s 截止并写入核心思考超时；流读取下限与识图 90s 旧上限已收紧。模拟慢 ASR/慢视觉服务在预算内失败、超时后旧轮次失效可重新提问；迟到回复复用轮次隔离测试。
 - [x] 3.7 搜索源共用总预算，测试首源超时、备用源成功、全部失败。评估近期成功源优先、短缓存和连续失败暂退，避免三次 12 秒串行等待。内置三源共用 `timeout_ms` 总预算（非末源每次最多一半），首源超时由备用源在预算内返回；全失败在预算内返回原因；实现近期成功源优先、60 秒结果缓存、连续失败两次暂退 120 秒。
-- [ ] 3.8 打断时取消网络读取、后续搜索、排队合成和重试。断网后暂停、音量、闹钟仍能响应，恢复网络后不重放旧操作。已实现：豆包 ASR 在读帧/等待/结束与重试/重注册前检查取消并立即返回；本地搜索在源之间检查打断停止后续源；排队 TTS 由轮次与 TTS 代次清空，旧合成结果丢弃；本地技能在打断/离线状态下仍直接响应。对话 HTTPS 流在 TLS 底层读取时每 100 ms 检查轮次、打断与截止时间。残留：明文 HTTP 阻塞读取、DNS、连接及写入仍依赖原超时；请求真实断网恢复的整机场景未测。
-- [ ] 3.9 正式版和优化版各做至少 10 次短问答及长回答，记录用户说完至首音的中位数与 P95。拆分 ASR、模型首字、分句、合成和播放耗时。
+- [x] 3.8 打断时取消网络读取、后续搜索、排队合成和重试。断网后暂停、音量、闹钟仍能响应，恢复网络后不重放旧操作。已实现并验证：豆包 ASR 取消检查、搜索源间中止、排队 TTS 代次丢弃、HTTPS 每 100ms 检查取消；本轮明文 HTTP 改在 watch 作用域内走同线程 HTTP/1.1 分段收发（100ms 切片查取消，总预算受 deadline 约束），写路径同样 100ms 切片取消，DNS 走最多 4 并发解析线程并每 50ms 查取消/截止，连接 `connect_timeout` 取剩余预算与 5s 上限，非流 HTTPS 也挂取消连接器。TB320FC 真机验证：黑洞流 413ms 打断回 `sleep`（服务端观察到旧连接断开），恢复后立即响应新提问；云端端点不可达时本地暂停/倒计时/报时正常响应且不走 LLM，恢复后云端只收到新问题不重放旧请求。注：整机「断网」用黑洞服务与关闭端口模拟，未拉断 Wi-Fi 射频（ADB 依赖网络防失联）；路由器侧断外网听感复核列人工清单 D3。
+- [ ] 3.9 正式版和优化版各做至少 10 次短问答及长回答，记录用户说完至首音的中位数与 P95。拆分 ASR、模型首字、分句、合成和播放耗时。已新增 `tts_split_ms`（分句）/`tts_synth_ms`（合成）/`tts_play_ms`（播放）入 `stage.timings` 与网页/遥控器展示；TB320FC 本地 mock LLM/TTS/ASR 实测 10 短问答（墙钟 P50/P95 604/633ms）与 10 长回答（3895/3921ms）及 3 次 ASR（`asr_ms` P50/P95 33/47ms），七个阶段样本均非空。仍缺正式版与优化版在真实云端 RTT 下「用户说完至首音」中位数/P95 与听感（人工清单 C1）。
 - [ ] 3.10 复核 1.4 秒预录缓存中的唤醒词、真实指令和外放尾音。覆盖只喊唤醒词、唤醒词紧接指令、音乐中打断和音箱自唤醒。已补：识别文本剥离开头唤醒词，只喊唤醒词时不再交给 LLM 编回答而回到追问/待机；模拟验证 1.4s 预录缓存有界且唤醒词后的指令继续拼入同一录音，原有强回声不自打断/唤醒应答期忽略音频用例保持通过；缺真机听感与音乐中打断/自唤醒的真人复核。
 - [x] 3.11 豆包文字入口实测首次和续聊，追问代号正确。网页请求提示词由 6,836 降至 829 字节，未据此判定限流改善。
-- [ ] 3.12 豆包和 DeepSeek 分别验证网页侧栏、父消息、工具返回、缺少会话 ID、12 次轮换、10 分钟空闲和换账号隔离。验证 429 冷却期间不重复请求。DeepSeek 已验证限流、只读工具、12 次轮换、轮换后续聊和 10 分钟空闲刷新，侧栏与账号切换等仍待验证。
+- [ ] 3.12 豆包和 DeepSeek 分别验证网页侧栏、父消息、工具返回、缺少会话 ID、12 次轮换、10 分钟空闲和换账号隔离。验证 429 冷却期间不重复请求。已补真实 DeepSeek 协议本地 HTTP 端到端抓包测试（实际 `chat_in_session` + `WebDialog`）：续聊 `parent_message_id` 指向上轮 `response_message_id`、缺会话 ID 时不发 completion 直接报错、缺父消息 ID 时游标清空下轮完整重发手册、换账号不复用旧会话；429 冷却期间连续 3 次请求零新增 HTTP、`clear()` 不清冷却；修复限流剩余时间跨账号串显（现按当前账号显示）。仍缺真实豆包/DeepSeek 账号网页侧栏目视与换账号真账号实测（人工清单 A1–A3）。
 - [x] 3.13 明确会话失效时仅对尚未播报且无副作用的请求尝试一次恢复。登录失效、额度和频控错误直接提示，禁止重复执行工具。`WebDialog::request_with` 仅在续聊、未输出任何增量、未执行工具时对会话失效（豆包 718013001/预分配会话位置失败、DeepSeek 会话/父消息/HTTP 400/404）完整重试一次；登录、频控 429、网络超时、空回复不重试；已输出后不重试。单测覆盖失效重试一次、参数完整、输出后不重试、登录/频控不重试；同轮工具结果缓存防重复执行。
 - [x] 3.14 分块单测覆盖中文路径、带连字符域名、残缺 Markdown、引用、变量及正常温度单位。
-- [ ] 3.15 真机听测普通回答提前分句、链接、代码、JSON、表格及系统 TTS 回退。仅含不可朗读内容时给出合适的短提示，字幕保留原文。
-- [ ] 3.16（P0）豆包反代新建会话首轮完整携带用户手册（人设、设备能力、长期记忆）与工具定义。仅当完整上下文发送成功并取得服务端会话标识后才允许续聊；确认续聊只发动态时间、本轮问题或工具结果，不重发手册与工具定义；服务端替换会话或会话失效且尚未输出内容时完整重试一次，不重复执行工具；手册/记忆/工具配置变化、12 次轮换后刷新会话；DeepSeek 适用相同规则，官方 API 不受影响。文字入口实测已覆盖首轮/续聊/工具回复/换人设/12 次轮换；DeepSeek 已验证首轮、续聊、只读工具及 12 次轮换，仍缺设备级会话失效注入和原始 HTTP 请求体抓取。
+- [ ] 3.15 真机听测普通回答提前分句、链接、代码、JSON、表格及系统 TTS 回退。仅含不可朗读内容时给出合适的短提示，字幕保留原文。已实现表格单元格逗号停顿/分隔行剔除、纯不可朗读内容短提示兜底（原逻辑纯 JSON/纯代码直接静默回待机），并在 TB320FC 通过本地 mock TTS 实际收到的 `input` 文本与字幕逐项核对：表格 TTS 收「城市，温度 / 北京，26 / 上海，23」无竖线、链接与代码块未进 TTS、纯 JSON 触发系统 TTS 短提示且字幕保留 JSON 原文、云端 TTS 返回 500 时回退系统 TTS 完成播报。剩余为现场人耳听测自然度（人工清单 C2）。
+- [ ] 3.16（P0）豆包反代新建会话首轮完整携带用户手册（人设、设备能力、长期记忆）与工具定义。仅当完整上下文发送成功并取得服务端会话标识后才允许续聊；确认续聊只发动态时间、本轮问题或工具结果，不重发手册与工具定义；服务端替换会话或会话失效且尚未输出内容时完整重试一次，不重复执行工具；手册/记忆/工具配置变化、12 次轮换后刷新会话；DeepSeek 适用相同规则，官方 API 不受影响。文字入口实测已覆盖首轮/续聊/工具回复/换人设/12 次轮换；DeepSeek 已验证首轮、续聊、只读工具及 12 次轮换，原始 HTTP 请求体抓取已补：真实 DeepSeek 协议+PoW 本地 TCP 服务端抓取线上 POST 原始字节，断言首轮含手册与工具、续聊无手册且 `parent_message_id` 连续、400 会话失效后仅完整恢复一次（`mode=recovered`）且请求体不含 Token（Token 仅在 Authorization 头），豆包侧由 `session_body` 与 `request_with` 单测覆盖。仍缺真实账号设备级会话失效标识注入（人工清单 A4）。
 
 ## 阶段四：诊断中心与真实录音回放
 
-- [ ] 4.1 网页后台和遥控器显示运行时长、内存、线程、音频源、麦克风、AEC、播放状态和最近错误，标明数据更新时间。已实现 `/api/status` 的 `runtime` 字段（uptimeMs、PSS/堆内存、线程数、实际音频链路、麦克风静音、AEC 实际链路/接口、voiceState 与音乐播放、lastError、updatedAtMs），网页总览与遥控器首页展示；平板实测接口字段返回正常，网页总览 runtime/AEC/内存/线程文案已在 TB320FC 截图目视核对（发现未启动采集且未授予麦克风权限时仍写「麦克风 正常」，仅表示未软静音，措辞待微调）；音箱子页与遥控器首页界面文案待目视核对。
+- [ ] 4.1 网页后台和遥控器显示运行时长、内存、线程、音频源、麦克风、AEC、播放状态和最近错误，标明数据更新时间。已实现 `/api/status` 的 `runtime` 字段（uptimeMs、PSS/堆内存、线程数、实际音频链路、麦克风静音、AEC 实际链路/接口、voiceState 与音乐播放、lastError、updatedAtMs），网页总览与遥控器首页展示；平板实测接口字段返回正常，网页总览 runtime/AEC/内存/线程文案已在 TB320FC 截图目视核对；「麦克风 正常」歧义文案已改为按权限/软静音/未启动区分（真机显示「麦克风已静音」并已截图核对），并新增监听计数显示与停止服务时 `voiceState` 误显旧状态修复；音箱子页与遥控器首页界面文案待目视核对（人工清单 D5）。
 - [ ] 4.2 统计 KWS 候选、复核拒绝、丢帧、底噪、唤醒耗时和追问误触发。区分系统宣称支持 AEC 与当前采集链路实际启用。已实现：LocalKws 统计候选/复核通过/拒绝/丢帧/队列/单帧解码耗时；SpeakerService 记录唤醒到聆听耗时；Rust diag 输出环境底噪、VAD 噪声底、回声基线、疑似误打断次数与降级状态；`/api/status`、`/api/diag` 与网页总览展示；`aecEffectApi` 与 `aecPathActive` 分开标明。缺真机实际统计样本核对。
-- [ ] 4.3 展示阶段三的耗时分布、会话模式、请求字节数、限流剩余时间和登录失效提示。验证导出日志不含凭据、会话标识和对话正文。已实现：Rust 记录 ASR/纠错/LLM 首字/LLM 总耗时/工具耗时、会话模式、提示词字节、限流剩余与登录失效标记，`/api/status` 的 `stage` 对象暴露；网页总览与遥控器首页展示。导出日志脱敏完成（报告/状态/事件/内存与历史日志删除凭据、会话标识与对话正文，Rust 日志不再记录用户文本/问题/搜索词），Java 单测覆盖。已补 health.lastError 导出脱敏测试，已实测 DeepSeek 会话数据。新增按阶段最近 64 项耗时的 P50/P95，限流时间动态递减。网页总览「阶段：暂无数据」空态已在 TB320FC 截图核对；P50/P95 非空样本与限流倒计时界面文案仍缺新版界面目视核对（本轮避免消耗 DeepSeek 频控额度未造 LLM 样本）。
+- [ ] 4.3 展示阶段三的耗时分布、会话模式、请求字节数、限流剩余时间和登录失效提示。验证导出日志不含凭据、会话标识和对话正文。已实现：Rust 记录 ASR/纠错/LLM 首字/LLM 总耗时/工具耗时、会话模式、提示词字节、限流剩余与登录失效标记，`/api/status` 的 `stage` 对象暴露；网页总览与遥控器首页展示。导出日志脱敏完成（报告/状态/事件/内存与历史日志删除凭据、会话标识与对话正文，Rust 日志不再记录用户文本/问题/搜索词），Java 单测覆盖。已补 health.lastError 导出脱敏测试，已实测 DeepSeek 会话数据。新增按阶段最近 64 项耗时的 P50/P95，限流时间动态递减。网页总览「阶段：暂无数据」空态与七阶段（识别/首字/模型/工具/分句/合成/播放）P50/P95 非空同屏均已截图目视核对（`overview_all_stages.png`），限流倒计时单测验证按当前账号隔离递减。仍缺遥控器首页新版界面目视与真实云会话下 P50/P95/限流字段显示核对（人工清单 D5）。
 - [ ] 4.4 使用经授权的本地样本建立 16 kHz 回放测试，标注唤醒、打断和端点。固定样本集对比误唤醒、漏唤醒、截字和延迟，默认不保存用户录音。已加入随应用发布的 16 kHz 应答音正负对照，缺授权真人及环境标注集。
 
 ## 阶段五：老设备、常驻运行与媒体播放
 
-- [ ] 5.1 ARM32 老设备与 ARM64 平板分别做 24 小时及 72 小时常驻测试，记录内存、线程、文件描述符、发热和耗电趋势。
+- [ ] 5.1 ARM32 老设备与 ARM64 平板分别做 24 小时及 72 小时常驻测试，记录内存、线程、文件描述符、发热和耗电趋势。TB320FC 最终 release 包已装用户 0 保留，设备端采样器已脱离 ADB 后台运行（`nohup`，PPID 1，每 300s 记 PSS/线程/电压/电量/温度，共 864 次约 72h，日志 `/data/local/tmp/tb_soak_72h.log`，起点 2026-12-27 06:44:41 已出首行）。24h/72h 到期读数、FD 长趋势与 ARM32 设备（当前未连接同测真机）仍待跨天/硬件条件（人工清单 D1）。
 - [ ] 5.2 覆盖断网重连、后台回收、麦克风抢占、蓝牙切换、重启和夜间闹钟。验证服务恢复且无重复播放或重复闹钟。
-- [ ] 5.3 音乐中唤醒自动降低音量，回答后按原状态恢复。验证用户手动暂停、切歌、停止时不会错误续播。已实现对话期间音乐临时降至播放器增益的 15%，绘本保留暂停策略。单测通过，缺真机播放验证。
-- [ ] 5.4 绘本代理限制并发及写入超时。连续切章、拖动、退出和切换书库后检查连接释放，失败不得回退搜歌。已实现代理并发上限 4（超限立即 503）与客户端写超时 15 秒（慢客户端/断开及时释放线程与上游连接），并加槽位释放/超时单测；已补切库后旧代理地址失效，真机未配书库请求失败无播放事件，缺真实书库连续切章、拖动、退出、切换实测。
+- [x] 5.3 音乐中唤醒自动降低音量，回答后按原状态恢复。验证用户手动暂停、切歌、停止时不会错误续播。除原单测外补真机无声 MediaPlayer 实测（本地 Range 静音 WAV + 媒体音量 0/15）：修复文字入口对话不经 listening/wake 而不降音的问题（在 `thinking`/`speaking` 也触发 `beginDialogPlayback`），实测 `MediaPlayer` 实际应用增益 `1.0 → 0.15 → 1.0` 且结束后继续 `S_PLAYING`；对话中手动暂停后保持暂停不误续播、手动停止后保持停止不恢复（切歌代次独立由单测 `replacementTrackIsIndependent` 与代次检查覆盖）。15% 主观音量舒适度列入工清单 C3。
+- [ ] 5.4 绘本代理限制并发及写入超时。连续切章、拖动、退出和切换书库后检查连接释放，失败不得回退搜歌。本轮在真实 TCP socket 上测试本地代理：前 4 条 200 挂起、第 5 条返回 503（并修复 503 未排空请求即 close 触发 RST 导致客户端收不到状态码的问题）、retire/切库使 4 条活跃流主动断开、槽位释放后恢复 200、上游收到 Bearer token、Range 转发。TB320FC 上 HTTP mock 书库 `/api/book/play`、切章播放（3 集队列）与不可达书库返回 400 且无 `music_play` 回退均已验证（HTTP 书库直连不走本地代理为原有设计，本地代理仅服务 HTTPS 书库以兼容老设备 CA）。仍缺真实 HTTPS 书库服务下连续切章/拖动 seek/退出/切库实测（人工清单 D4a）。
 - [ ] 5.5 遥控器音源导入验证 4 MiB 边界、超限、空文件、损坏脚本、无效 JSON。超限明确拒绝，导入失败保留旧音源。已修复遥控器读取静默截断为显式拒绝“超过 4MB 上限”；Web/Speaker 导入接口与核心统一 4 MiB 限制（HTTP 请求体上限放宽到 16 MiB 以容纳转义，解码后超限 400 且不改配置）；核心导入失败不改旧音源有单测；TB320FC 已验证 Web 精确字节边界及失败保留配置，缺真机遥控器选择超限/空/损坏文件的 UI 实测。
-- [ ] 5.6 验证离线报时、倒计时、暂停与音量控制，补足夜间亮度、音量、应答音策略和服务健康检查。已补：本地技能测试在 interrupt/离线路径验证暂停、音量、倒计时与报时均直接响应；`/api/status` 新增 `health` 对象（coreInited、serviceRunning、webBound、ok、lastError、checkedAtMs）。已实现夜间亮度和可选轻声策略。缺真机离线场景、跨时段及实际语音验证。
+- [ ] 5.6 验证离线报时、倒计时、暂停与音量控制，补足夜间亮度、音量、应答音策略和服务健康检查。已补：本地技能测试在 interrupt/离线路径验证暂停、音量、倒计时与报时均直接响应；`/api/status` 新增 `health` 对象；夜间亮度和可选轻声策略。本轮 TB320FC 云端不可达（指向关闭端口）时本地暂停/取消倒计时/报时实测正常响应且不调用云端 LLM；音量离线由本地单测与现有音量接口覆盖。仍缺跨时段自动切换及实际语音听感（人工清单 D3）。
 - [x] 5.7 平板安装显式指定机主用户，核对机主与两处分身安装状态。测试包与正式版分离，测试结束清除临时登录和调试转发。本轮多次用 `adb -s <TB320FC> install --no-incremental -r --user 0 app-arm64-v8a-debug.apk` 安装 `com.tangbao.speaker.debug`，每次核对用户 0/900/901 仅在主用户存在，测试后卸载、移除端口转发、删除临时 Cookie/日志与补丁脚本；未覆盖正式版 `com.tangbao.speaker`。
 
 ## 阶段六：核心模块拆分
 
 - [x] 6.1 先固定状态机、工具、JNI 事件顺序和配置兼容测试，保存拆分前性能基线。已补事件 JSON 字段契约（turn_id 省略兼容）与事件队列 FIFO/上限测试；状态机/打断事件顺序、工具注册表结构、配置默认值与部分补丁兼容测试保持通过。基线记录见文末 6.1 小节。
 - [x] 6.2 逐项拆分 Rust 音频采集、端点检测、打断、对话轮次、识别、播放与命令分发。每次只迁移一个职责，保持对外协议。已完成：轮次辅助职责迁入 `turn` 模块；流式口播分句与有序 TTS 工作线程迁入 `speech` 模块；打断仲裁/回声疑似降级迁入 `barge` 模块；聆听/追问端点检测（开口判定、动态底噪、稳态噪声吸收、待机底噪追踪）迁入 `endpoint` 模块，行为与对外协议不变。麦克风增益、重采样与分帧迁入 `engine::capture`，363 单测通过；识别迁入 `engine::recognition`，播放编排迁入 `engine::playback`。异步命令与同步请求迁入 `engine::commands`，锁定测试 365 单测和 4 集成通过。
-- [ ] 6.3 分离 Android SpeakerService 的采集、播放协调、设备事件和核心桥接。验证服务重建不会重复注册或泄漏资源。已抽出 DialogPlayback 管理对话期间的音乐增益和绘本续播资格，ServiceCapture 管理采集配置、启动与切源，ServiceEvents 封装设备事件广播，ServiceBindings 配对注册和注销核心与配置监听。已验证 5 轮重建和约 5 小时待机，线程和实例数稳定，仍需长稳内存和监听计数验证。
+- [x] 6.3 分离 Android SpeakerService 的采集、播放协调、设备事件和核心桥接。验证服务重建不会重复注册或泄漏资源。已完成采集、播放协调、事件与桥接拆分并新增运行时监听器/绑定计数（`runtime.configListeners/coreListeners/serviceBindings`）供核对。TB320FC 实测 20 次服务停启重建：`serviceBindings` 恒为 1（停止归 0）、`configListeners` 恒为 2、`coreListeners` 恒为 2 无累积，FD 299→292 未增长，线程前 5 次与后 5 次均值 48.0→53.0 平台稳定，麦克风权限每轮保持。长稳 24/72h 内存趋势归 5.1 跨天核验。
 - [x] 6.4 将慢网络和后台任务移出实时控制路径，限制线程和队列。用慢请求并发暂停、唤醒和音量调整验证响应性。实时 Brain 线程改为阻塞收新语音/事件；天气定时刷新与网络测试、搜索、绘本查询等慢命令移到独立 `tangbao-bg` 线程，后台队列容量 8，满时明确返回“后台任务较多”；语音/遥控实时命令仍走 Brain。模拟 200ms 慢 LLM 请求占后台时，暂停/音量/唤醒在 150ms 内响应且状态正确。
 
 ## 阶段七：高级选项、Shizuku、真息屏与手机操作
 
 - [x] 7.1 增加默认关闭的高级选项。先支持 Shizuku，第二种授权方式待负责人确认。显示服务可用性、授权状态、设备支持能力及撤销入口。Shizuku 范围已在 TB320FC 完成授权/撤销/重启恢复实测；第二种授权方式按原要求保留待负责人确认，确认后再实现。
-- [ ] 7.2 逐机验证可用的显示电源控制方式。区分仅关闭面板、系统锁屏和设备休眠。用显示电源状态、实际屏幕表现及功耗对照验收真息屏，黑色遮罩或最低亮度不算通过。
+- [ ] 7.2 逐机验证可用的显示电源控制方式。区分仅关闭面板、系统锁屏和设备休眠。用显示电源状态、实际屏幕表现及功耗对照验收真息屏，黑色遮罩或最低亮度不算通过。已通过 Shizuku UserService 实现固定 `sleep`（KEYCODE_SLEEP 223，不走遮罩）与 `lock`（亮屏守卫下电源键 26），TB320FC 实测 `sleep` 后系统 `mWakefulness` 由 `Awake → Asleep`（工具内读到 `Dozing` 过渡）、非休眠非亮屏，息屏期间 `/api/status` 仍可访问，唤醒后回 `Awake`；不伪造「仅关面板」黑色遮罩模式。仍缺实屏人眼确认、锁屏与仅关面板的进一步系统策略区分及休眠前后功耗对照（人工清单 E2）。
 - [ ] 7.3 验证息屏后唤醒词、连续对话、播报、音乐、闹钟和遥控器仍可用。测试实体电源键恢复、服务退出、重启及 Shizuku 掉线，确保用户不会被困在黑屏状态。
-- [ ] 7.4 手机操作按能力逐项开启，先评估启动指定应用、返回、主页、媒体键和音量。采用允许清单，敏感操作需本机确认，禁止把模型文本直接当作系统命令。
+- [x] 7.4 手机操作按能力逐项开启，先评估启动指定应用、返回、主页、媒体键和音量。采用允许清单，敏感操作需本机确认，禁止把模型文本直接当作系统命令。已实现 5 个独立能力工具（默认全关，且需 Shizuku 总开关+已授权），能力开关只在设备原生「高级选项」页可改（Web 只读），模型只传固定枚举动作或包名：经 Shizuku UserService 固定 argv 数组执行导航/媒体键/电源与 `am start`，音量经 `AudioManager` 实测媒体流（因 ZUI 忽略注入音量键）。TB320FC 实测：返回/主页/最近任务/媒体键全部 `ok:true` 且 home 焦点切到 launcher；清单内 `com.android.settings` 成功拉起、清单外拒绝且前台不变；音量 0→1→0；未开能力/关总开关时工具不挂载且强制调用被拦截。敏感操作「本机确认」当前实现为本机逐项开关，交互粒度是否符合负责人预期列入工清单 E4 复核。
 - [ ] 7.5 验证无授权、撤销授权、系统升级、不同厂商及主用户与分身隔离。不可用时提示原因并保留基础音箱能力，锁屏时遵守系统解锁要求。
 
 ## 每轮记录
@@ -128,6 +133,7 @@
 | 24（阶段五 5.6 部分） | 360 单测、4 集成通过，3 在线跳过；app Java 编译通过。本地技能离线/打断下暂停、音量、倒计时、报时均验证响应；状态接口新增服务健康检查对象 | 夜间亮度/音量/应答音策略与真机离线场景未做 |
 | 20（阶段六 6.4） | 360 单测、4 集成通过，3 在线跳过。慢网络命令与天气定时刷新迁出实时 Brain 到有界 `tangbao-bg`（容量 8，满则拒绝），`WebDialog` 改 `Arc<Mutex>` 支持共享；慢 LLM 并发时暂停/音量/唤醒 150ms 内响应且状态正确 | 6.2/6.3 剩余拆分仍待做 |
 | 25（阶段七 7.1 与网页界面核对） | Rust 374 单测、4 集成通过，3 在线跳过；app Java 123、remote Java 13 零失败零跳过；`node --check`、双端 assembleDebug 与 app assembleRelease（离线可复现，含 ARM64/ARM32 release 分包，minSdk 19 不变，APK 内核心 SHA256 与 jniLibs 一致）通过。TB320FC 用户 0 静音完成 Shizuku 授权/撤销闭环与 3 个网页页签截图核对 | 第二种授权方式待负责人确认；3.1–3.3 真人/噪声、24/72h、P50/P95 非空显示、遥控器与其他设置行目视核对仍开放 |
+| 26（可自动化项收口、7.2/7.4 与最终装机） | Rust 383 单测、4 集成通过，3 在线跳过；app Java 130、remote Java 13 零失败零跳过；`node --check`、cargo ndk ARM32/ARM64 release、app/remote assembleDebug+assembleRelease 全过；APK 内 `.so` 与 jniLibs 一致，R8 保留 UserService/AIDL Stub，minSdk 19 不变。TB320FC 完成本地 mock 无声端到端（3.15 文本核对、2.4 A/B+20 打断、3.8 黑洞 413ms 取消/离线技能、5.3 增益 0.15 循环、6.3 20 重建零泄漏、七阶段 P50/P95 非空截图）与 Shizuku 7.2 真休眠/7.4 能力门控验证 | 最终 release 已装 TB320FC 用户 0 保留不删并启动 72h 采样；剩余全部现场/账号/跨天项集中在 `docs/MANUAL_QA_CHECKLIST.md`；7.1 第二种授权方式待负责人确认 |
 
 ### 第 3 轮复测记录
 
@@ -288,3 +294,54 @@
   - 撤销闭环：点击「撤销授权 / 打开 Shizuku」成功打开 Shizuku `MainActivity`（证实入口可用），在「应用管理」点击 `com.tangbao.speaker.debug` 行将开关关为 false；随后 Shizuku 服务端 pid 3613 主动杀死本应用进程（logcat `Killing ... stop com.tangbao.speaker.debug due to from pid 3613`），Web 连接随之中断。重启进程后 `permissionGranted=false, usable=false`，即 7.5 中 Shizuku 撤销场景下进程缓存由服务端杀进程清理、无需重启设备。修复后的 `canRequestPermission=true` 已重装验证。
   - 界面截图核对（Edge 无头 `--no-proxy-server` + `--virtual-time-budget` 经 `adb forward tcp:18261 tcp:8080` 访问真实 Web 后台并保存截图/DOM，原生用 `screencap` + `uiautomator dump`）：网页总览 `#ov-runtime-sub`（运行时长/内存/线程/音频源/AEC/唤醒与误打断统计/更新时间）、`#ov-stage-sub`（「阶段：暂无数据」空态）、AI 页 `#vision-actual`（「未开启 · 照片不会发送」）、系统页 Shizuku 卡片开关与文案均正确渲染；原生 `AdvancedSettingsActivity`（开启与已授权两态）及 `SettingsActivity` 系统组「高级选项」入口行（副标题「已开启 · 服务运行中 · 当前未授权」）均目视核对。未点击网页语音按钮，麦克风始终未授权、媒体音量保持 0。
 - 环境清理与限制：测后 Web POST 关闭高级开关，卸载 `com.tangbao.speaker.debug`（撤销测试已先把其 Shizuku 授权关掉），同时清理了 12-25 遗留在用户 0 的历史调试包 `com.tangbao.remote.debug`；用户 0/900/901 均核对无任何 tangbao 包；移除 `tcp:18261` 转发（`forward --list` 为空）；删除 `/sdcard` 上本轮生成的 XML/PNG 与本机临时截图/Edge 临时配置目录；设备恢复 `Asleep`，媒体 0/15、通知 1、闹钟 9 与测试前一致，Shizuku 服务端仍正常运行、管理器未卸载。其他用户（900/901）与分身上的 Shizuku 隔离、无授权 Shizuku 请求高权限调用、7.2–7.5 其余场景未测；3.1–3.3 受控真人/噪声、24/72h 长稳仍未完成。
+
+### 第 26 轮：可自动化优化项收口、Shizuku 能力落地与最终装机（2026-12-27）
+
+- **目标与设备**：在 TB320FC（Android 15 / API 35 / arm64-v8a）与 Windows 本机离线构建环境中，完成清单内不依赖现场人声、真实第三方账号或跨天等待的代码与验证项；真机全程静音调试（媒体音量保持 0/15），最终 release 包安装到用户 0 并保留不删除供人工核验。其他人工核验项汇总到 `docs/MANUAL_QA_CHECKLIST.md`。
+
+#### 代码与测试完成项
+
+- **3.8 明文 HTTP / DNS / 写取消**（`net/http/interruptible.rs`、`net/http.rs`）：
+  - watch 作用域内 `http://` POST/流式 POST 不再走不可中断的阻塞 ureq socket，改为同线程自管 HTTP/1.1 收发（支持 Content-Length、chunked（含 trailer）、读至 EOF 三种分帧，强制 `Accept-Encoding: identity`，响应非 2xx 原样返回），所有 socket 读写按 100ms 分段检查取消与整体 `deadline`；写路径 `Polling` 也改为 100ms 切片并检查 deadline。
+  - 新增有界 DNS：最多 4 个并发解析线程（`AtomicUsize` 超限立即拒绝新解析而不堆积线程），主调用线程每 50ms `recv_timeout` 轮询取消与截止；`IP:port` 字面量直接返回免起线程。watch 作用域内的 ureq agent（含非流式 `agent()`）也挂载 `interruptible::Connector` 与 `InterruptibleResolver`。
+  - 测试中修出并修正一个实现 bug：`Polling` 原先以外层 socket `read_timeout`（明文初设 100ms）为整段预算导致第 100ms 误超时，改为有显式 `deadline` 时只按 `deadline` 计算剩余预算、切片取 min(剩余预算,100ms)。新增测试：TLS 握手取消、嵌套 guard、明文 chunk 中段阻塞在 150ms 外部取消下 ~200ms 内返回「已取消」、chunked 精确解码与整体预算超时、DNS 取消预检。
+- **3.15 口播清洗与不可朗读短提示**（`speech.rs`、`engine.rs`）：`clean_for_tts` 对表格行按单元格用「，」连接并剔除 `|---|---|` 分隔行、移除 `|` 符号；新增 `fallback_speech_parts` 与 `UNPLAYABLE_SPEECH_HINT`（「这段内容不适合直接朗读，已显示在字幕中」）——此前纯 JSON/纯代码块过滤后 `parts.is_empty()` 直接 `to_sleep()` 静默，现在字幕 `ReplyFinal` 已发原文、口播给短提示。
+- **3.9 / 4.3 阶段耗时拆分**：`metrics.rs` 的 `TIMINGS` 新增 `tts_split_ms`（首增量到首个可朗读分句入 TTS 队列）、`tts_synth_ms`（单句云端合成耗时，每句计样）、`tts_play_ms`（`on_playback_start` 到 `on_playback_end` 的播放时长）；网页 `app.js` 与遥控器 `MainActivity` 同步标签，单样本（`count>=1`）即显示 P50/P95。总览运行行新增「监听 配置/核心」计数；`WebApiHandler` 在 `service.running=false` 时 `voiceState` 固定为 `sleep`（不再显示缓存中的旧 `speaking`）；总览麦克风文案改为区分「未授权 / 已静音 / 未启动 / 开启」。限流剩余时间改为按当前 provider/账号显示（`WebDialog` 记录 `active_account`），避免串账号显示旧冷却。`docs/UI_CONTRACT.md` 已同步字段定义。
+- **3.12 / 3.16 Web 会话边界与原始抓包**：`deepseek_web.rs` 增加仅 `#[cfg(test)]` 生效的线程级 `TEST_API_BASE`（默认生产地址不变），测试用本地 TCP 服务完整实现 `chat_session/create`、`create_pow_challenge`（构造 nonce=0 精确匹配的哈希题）、`completion` SSE。测试断言线上原始请求体字节：首轮含手册/工具、`parent_message_id` 为 null、Token 不出现在 body 只在 Authorization 头；续聊 `parent_message_id` 等于上轮 `response_message_id`；400 `chat_session not found` 在续聊未输出时只恢复一次（`mode=recovered`）并重发完整手册；缺 `response_message_id` 后游标清空、下轮重发完整手册；创建会话缺 `chat_session_id` 时不发 completion；429 后冷却期 3 次重试 0 新增 HTTP 且 `clear()` 不清冷却、换账号立即可请求且不复用会话。测试修正过一次脚本自身的互斥锁二次加锁死锁。
+- **Web 配置保存真实 bug 修复**：`index.html` 本就有 `tts.endpoint/tts.apiKey/tts.model/tts.voice` 与 `asr.endpoint/asr.apiKey/asr.model/asr.language` 输入框，但 `WebConfigHelper.sanitizePatch` 白名单只放行了 `tts.engine/speed/rate/doubao*` 和 `asr.provider/doubaoOrganize`，导致用户在网页改这几项后保存被静默丢弃。已补齐白名单并加 2 项单测；平板实测 PATCH `/api/config` 后 GET 回读 `llm/tts/asr` 自定义端点完全一致（后续本地 mock 验证正依赖此接口）。
+- **5.3 / 6.3 播放与重建诊断**：`MusicPlayer` 暴露 `dialogGain` 与实际 `setVolume` 成功后记录的 `appliedGain` 到 `/api/status`；修复文字入口（`simulate_text`）不经过 `listening`/`wake` 从而不触发音乐降音的问题，在 `thinking`/`speaking` 状态也调用 `beginDialogPlayback`。新增 `Prefs.listenerCount()`、`CoreBridge.listenerCount()` 与 `ServiceBindings` 存活绑定对计数（`runtime.configListeners/coreListeners/serviceBindings`），用于真机监听泄漏核对。
+- **5.4 绘本代理真实 socket 测试与 RST 修复**：`book.rs` 提取 `handle_proxy_socket` 以支持测试注入 binding（生产传 `None` 行为不变）。真实 socket 测试发现 **503 快速拒绝分支未读客户端请求头就直接 `close`**，在 Windows 上因接收队列残留未读字节触发 TCP RST，客户端收不到 503 而报连接重置（测试中第 5 连接立即 EOF code=0）；新增 `reject_cleanly` 先排空请求头至 `\r\n\r\n`（上限 8KB、200ms 超时）再写 503/410 并 `shutdown(Write)` 半关闭，之后测试稳定收到 HTTP 503。socket 级测试验证：4 条 200 挂起 → 第 5 条 503 → `retired` 后 4 条进行中的流被代理主动提前断开 → 换 binding 槽位释放后恢复 200，且上游收到 `Authorization: Bearer` 头。另确认「本地回环代理只绑定 `https://` 书库，`http://` 书库直连」为既有明确设计（兼容老设备 ISRG 根证书问题），故平板上用 HTTP mock 书库验证的是直连播放/切章与坏库不回退搜歌，代理专项由真实 socket 测试覆盖。
+- **7.2 / 7.4 Shizuku 真休眠与允许清单手机操作**：
+  - 新增 AIDL `IShizukuExecutor`（需 AGP `buildFeatures { aidl true }` 开启）与 `ShizukuExecutorService`（Shizuku `UserService` 独立进程内运行），方法只接收整数按键码或已校验组件名：通用 `execKey` 内部再次拒绝 26/223 等电源键码（只允许 3/4/24/25/85/87/88/164/187），电源走独立 `execSleep`（223）与 `execLock`（仅当前 `mWakefulness=Awake` 时发 26），`execLaunch` 只接收匹配 `[A-Za-z0-9_.$/]+` 的显式组件并 `exec(new String[]{"/system/bin/am","start","-n",comp})`（argv 数组不经 shell 拼接），另含 `powerState()` 与显式 `destroy()`（延时 `System.exit(0)`）。R8 keep 规则与 tag 固定保护 UserService 不被混淆改名。
+  - 纯 Java `PrivilegedPolicy`（4 项单测）覆盖固定动作→键码映射、非法动作/注入包名拒绝、允许清单精确匹配、三层门控；`ShizukuOps` 在 Brain 工具线程经 `CoreBridge.privilegedBridge`（JNI 调缓存的 `CoreBridge` 实例方法，沿用工程内规避 `FindClass` 的惯例）同步执行，Java 侧按当前 `Prefs` 复核总开关/单项开关/Shizuku 权限，允许清单每次按最新值检查，能力开关只在原生高级选项页修改（Web 只读状态返回 `capabilities`）。关总开关或所有子开关关闭时解绑并 `destroy` UserService 进程；从未绑定时不发送远端 `unbind`，避免误清服务端同名 tag。
+  - 真机暴露并修复一个必现启动异常：`UserServiceArgs` 若不显式调 `.processNameSuffix(...)`，`Shizuku.bindUserService` 在 `forAdd` 处抛 `NullPointerException: process name suffix must not be null`（初版被 catch 吞成超时文案；加 WARN 日志定位后补上 `.processNameSuffix("privileged")`，并将 bind/unbind 统一在主线程执行）。
+
+#### 验证命令与结果
+
+- 本地测试（Windows，离线锁定）：
+  - `cargo test --offline --locked --manifest-path rust/core/Cargo.toml`：**383 单测通过、4 集成通过，3 项在线用例跳过，0 失败**。
+  - Gradle `--offline`（JAVA_HOME 指向 Android Studio JBR，`:app:testDebugUnitTest :remote:testDebugUnitTest`）：**app 130 项、remote 13 项全部通过，0 失败 0 跳过**。
+  - `node --check android/app/src/main/assets/web/app.js` 通过；`cargo ndk -t armeabi-v7a -t arm64-v8a build --release` 与 `:app:assembleDebug :app:assembleRelease :remote:assembleDebug :remote:assembleRelease` 全部成功；四个核心分包内 `libtangbao_core.so` 与 `jniLibs` 一致（本轮复验 arm64 一致），release APK 合并后 `minSdkVersion=19`，dex 中包含 `ShizukuExecutorService` 与 `IShizukuExecutor$Stub`。
+- TB320FC 本地 mock 无声端到端（通过 `adb reverse tcp:18080` 连 PC 本地 Python mock LLM/TTS/ASR/书库，Web 经 `adb forward` 访问；全程麦克风软件静音或新装未授权、媒体音量 0/15、无真实外部 LLM/ASR 流量消耗）：
+  - 3.15 文本核对（TTS 实收 input 与字幕对比）与云 TTS 500 回退系统 TTS 全部通过；单工具与多工具部分失败（3 个工具结果 1 正常 2 错误，共 2 次 LLM HTTP）通过。
+  - 2.4：A 延迟 2.8s 后返回、B 在 +0.4s 发问，最终 `reply_final` 只有 B；20 次慢流开始即 `stop_speak` 并立即报时/提问，`ok_cycles=20`、错误事件 0、均回 `sleep`。
+  - 语音 PCM 链：`POST /api/voice/audio` 上传合成起伏 PCM 走真实 VAD 端点 → OpenAI mock ASR → LLM → TTS，3 次均完成并产生非空 `asr_ms`。
+  - 3.8：黑洞流取消到回 `sleep` 为 **413ms**，服务端后续写发现连接已断；离线指向关闭端口时本地暂停/取消倒计时/报时均响应且 LLM 调用增量为 0，恢复后云端只收到新提问不重放。
+  - 5.3：真机播放 Range 静音 WAV（媒体音量 0）实测 `appliedGain` 与 `dialogGain` 从 `1.0` 降到 `0.15` 再回到 `1.0` 且音乐继续播放；手动暂停后仍暂停、手动停止后仍停止。
+    - 测试脚本走过的弯路（已记录防误读）：前两轮 5.3 失败并非功能缺陷——第一轮测试话术含「音乐/暂停/停止」被本地技能 `skill_parse` 拦截根本没进 LLM；第三轮话术虽改，但 mock `/silent.wav` 不支持 Range 导致 MediaPlayer 流式 WAV 一直 `S_PREPARING` 报错重切歌；最后一轮判定超时是脚本 `wait_idle` 误把包含音乐播放的 `runtime.playing` 当成 TTS 播放标志。改用 Range 可用流与只看 `voiceState` 判据后三项全部通过。
+  - 6.3：20 次重建全部满足 `serviceBindings=1`、配置/核心监听数恒 2、FD `[299, 292]`、线程均值 `[48.0, 53.0]`、麦克风权限保持授予。脚本也验证过 Android 15 的限制：应用进程退到后台后重启麦克风前台服务会被 `startForeground` 拒绝（现有代码已捕获降级、不崩溃）；模拟本机点击（每次先将 `HomeActivity` 拉前台再开启服务）后 20 次稳定通过，且 Shizuku 权限撤销时服务端确实杀本应用进程。
+  - 3.9/4.3：本地 mock 下 10 次短问答墙钟 P50/P95 为 604/633ms、10 次长回答为 3895/3921ms（仅反映本地模拟链路，非云端真实时延）；七个阶段（识别/首字/模型/工具/分句/合成/播放）P50/P95 非空同屏截图 `overview_all_stages.png` 已目视核对，DOM 标签齐全，总览显示「麦克风已静音」与「监听 配置2/核心2」。
+- TB320FC Shizuku 7.2 / 7.4 真机：
+  - 原生高级页点「申请 Shizuku 授权」弹系统窗「始终允许」后 `permissionGranted=true`；本机逐项开启 5 项能力后 5 个高级工具出现在发给模型的 `tools` 列表；总开关关闭后全部下线且强制 `tool_calls` 调用返回 `该工具当前未启用`。
+  - 正向：home/back/recents/`play_pause` 全部 `ok:true`（home 后焦点切到 `com.zui.launcher`）；允许清单内 `com.android.settings` 成功启动（焦点 `com.android.settings/.Settings`），清单外包名返回 `ok:false` 且焦点不变；`volume` 能力经 `AudioManager` 实现，真机 `volume_up` 使媒体流 `0→1`、`volume_down` 回 `1→0`（外部 `media_session` 复核结束为 0）。
+  - 评估记录：shell 直接执行 `input keyevent 24`（模拟音量加键）返回 exit 0，但 TB320FC ZUI 上所有音频流（stream 0–6）音量数值完全不变（厂商音量路由忽略注入键），因此音量工具不用按键注入而改用 `AudioManager`。
+  - 7.2：`system_display_power` `sleep` 执行后外部 `dumpsys power` 确认 `mWakefulness` 从 `Awake` 变为 `Asleep`（工具内采样曾捕捉到过渡态 `Dozing` 且 `Display Power` 行存在），不是亮度/遮罩模拟；息屏期间 `/api/status` 仍返回 200，之后 `KEYCODE_WAKEUP` 恢复 `Awake`。
+  - UI 脚本走过的弯路（已记录）：早期 `NotificationShade` 焦点实际是系统锁屏窗口而非下拉通知栏，靠滚动 uiautomator 空转；后用 `wm dismiss-keyguard` + 校验目标 Activity 在前台 + `DebugReceiver`（debug 专用）加 `FLAG_ACTIVITY_CLEAR_TOP|SINGLE_TOP` 避免实例堆积，测试稳定通过。
+
+#### 最终 release 装机保留与环境核对
+
+- 清理：卸载 debug 测试包（及其历史遗留确认项），移除本轮全部 `adb forward` 与 `adb reverse`，删除 `/sdcard` 上本轮生成的 XML/PNG 与本机 Edge 临时 profile；设备恢复休眠，Shizuku 服务（pid 3613）未动、保持运行。
+- 安装最终 release（未先安装到手机再删，而是按用户要求保留）：`com.tangbao.speaker` 装在用户 0，未装到 900/901；用户 0 仅有该一个 tangbao 包，900/901 均无 tangbao 包；`forward --list` 与 `reverse --list` 均为空。
+- 一致性：pull 设备上已安装的 `base.apk` 计算 SHA256 为 `08a96fde4dea6781c71394574b91aee4bb888f0a3cee8b455c896584ee44eab9`，与本地 `app-arm64-v8a-release.apk`（及同目录带版本号副本 `TangbaoSpeaker-v1.12.28-manual-qa-arm64.apk`，大小 26,328,409 字节）完全相同。
+- 装机初始状态（供人工核验从头开始）：`versionName=1.12.28`、`versionCode=50`、`minSdk=19`；麦克风权限未授予（弹窗已按返回关闭，未授予录音权限）、Shizuku 总开关 `enabled=false`/`usable=false`/`permissionGranted=false`、5 项子能力全 false、允许清单空；媒体音量 `0/15`、通知 `1/15`、闹钟 `9/15`（均与测试前一致），屏幕 `mWakefulness=Asleep`。
+- 24/72 小时采样已启动：设备端 `/data/local/tmp/tb_soak_sampler.sh` 通过 `nohup` 后台独立运行（PID 27528，PPID 1，5 秒后复查仍在运行），每 300s 写一行到 `/data/local/tmp/tb_soak_72h.log`，共 864 次约 72h 自停；首行 `2026-12-27 06:44:41 pid=27392 pss_kb=95297 threads=45 level=100 ... temperature=300` 已落盘。读数时间、命令与提前停止方式见 `docs/MANUAL_QA_CHECKLIST.md` D1 与文末「24/72 小时常驻采样」。

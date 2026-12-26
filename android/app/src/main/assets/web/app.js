@@ -1009,8 +1009,9 @@
       const mem = rt.pssKb ? (rt.pssKb / 1024).toFixed(0) + "MB（堆 " + ((rt.heapUsedKb || 0) / 1024).toFixed(0) + "MB）" : "未知";
       $("#ov-runtime-sub").textContent = "运行 " + upMin + " 分钟 · 内存 " + mem + " · 线程 " + (rt.threads || 0)
         + " · 音频源 " + (rt.audioSource || "未知")
-        + " · 麦克风 " + (rt.micMuted ? "静音" : "正常")
+        + " · " + (rt.micMuted ? "麦克风已静音" : (svc.micPermission === false ? "麦克风未授权" : (String(rt.audioSource || "").indexOf("未启动") >= 0 ? "麦克风未启动" : "麦克风开启")))
         + " · " + aec + " · " + (rt.playing ? "播报/播放中" : "空闲")
+        + " · 监听 配置" + (rt.configListeners || 0) + "/核心" + (rt.coreListeners || 0)
         + " · 更新 " + upd
         + " · 唤醒候选 " + (eng.kwsCandidates || 0) + "（通过 " + (eng.kwsAccepted || 0)
         + " / 拒绝 " + (eng.kwsRejected || 0) + " / 丢帧 " + (eng.kwsDroppedFrames || 0)
@@ -1026,10 +1027,10 @@
       if (sg.llm_first_token_ms != null) parts.push("模型首字 " + sg.llm_first_token_ms + "ms");
       if (sg.llm_ms != null) parts.push("模型共 " + sg.llm_ms + "ms");
       if (sg.tool_ms != null) parts.push("工具 " + sg.tool_ms + "ms");
-      const labels = { asr_ms: "识别", organize_ms: "纠错", llm_first_token_ms: "首字", llm_ms: "模型", tool_ms: "工具" };
+      const labels = { asr_ms: "识别", organize_ms: "纠错", llm_first_token_ms: "首字", llm_ms: "模型", tool_ms: "工具", tts_split_ms: "分句", tts_synth_ms: "合成", tts_play_ms: "播放" };
       for (const [key, label] of Object.entries(labels)) {
         const t = sg.timings && sg.timings[key];
-        if (t && t.count > 1) parts.push(label + " P50/P95 " + t.p50 + "/" + t.p95 + "ms（" + t.count + " 次）");
+        if (t && t.count > 0) parts.push(label + " P50/P95 " + t.p50 + "/" + t.p95 + "ms（" + t.count + " 次）");
       }
       if (sg.web_mode) parts.push("会话 " + sg.web_mode + " · " + (sg.prompt_bytes || 0) + " 字节");
       if (sg.rate_limit_remaining_ms) parts.push("限流剩余 " + Math.ceil(sg.rate_limit_remaining_ms / 1000) + "s");

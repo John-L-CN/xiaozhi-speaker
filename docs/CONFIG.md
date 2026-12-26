@@ -226,6 +226,26 @@
 - `album.htmlSource`：HTML 来源，默认 `builtin://starry_night`（内置《星月夜》）。
 - `album.folder`：相册目录绝对路径（`photos` 模式使用）。
 
+### 高级选项与 Shizuku（`advanced`）
+
+默认全部关闭。所有开关**只在本机「设置 → 系统 → 高级选项」修改**（Web 后台只读展示状态），修改后随配置 JSON 同步到 Rust 核心，实时决定对应工具是否挂载给模型；执行时 Java 侧按当前 `Prefs` 再复核一次。
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `advanced.shizuku.enabled` | `false` | Shizuku 高级选项总开关；关闭时不绑定 UserService，所有 Shizuku 高级工具不挂载、调用拒绝，基础音箱能力不受影响 |
+| `advanced.caps.power` | `false` | 允许模型使用 `system_display_power`（`sleep` 设备真休眠 / `lock` 亮屏守卫下锁屏关面板） |
+| `advanced.caps.nav` | `false` | 允许模型使用 `system_nav_key`（`back` / `home` / `recents`） |
+| `advanced.caps.media` | `false` | 允许模型使用 `system_media_key`（`play_pause` / `next` / `prev`） |
+| `advanced.caps.volume` | `false` | 允许模型使用 `system_volume_key`（`volume_up` / `volume_down` / `volume_mute`）；实测 ROM 可能忽略注入的音量键，实际经 `AudioManager` 调媒体流并回读前后音量 |
+| `advanced.caps.appLaunch` | `false` | 允许模型使用 `system_open_allowed_app`，仅启动 `advanced.appAllowlist` 清单内的包名 |
+| `advanced.appAllowlist` | `""` | 逗号分隔的包名允许清单，精确匹配，默认空清单（任何应用都不允许） |
+
+安全边界：
+
+- Shizuku 权限（binder 存活 + `checkSelfPermission`）与总开关、单项能力同时满足才执行；Shizuku 撤销权限时服务端会结束本应用进程以清理权限缓存。
+- 执行端使用 Shizuku `UserService` 固定 argv 命令数组：按键仅传整数 keycode（通用 `input keyevent` 接口只放行白名单键码，电源/休眠走独立固定入口），应用启动只传 `PackageManager` 解析后的显式组件名并校验字符集，从不拼接模型文本到 shell。
+- Shizuku 13.1.5 库最低声明 API 24；`minSdk 19` 下 API<24 设备直接判 `unsupported_sdk`，不加载高版本 Binder 接口。第二种授权方式待负责人确认方案。
+
 ## 闹钟规则（`Alarm.rules`，多选 OR）
 
 规则由 Rust 解释（`rust/core/src/alarm.rs`），Java 只存 JSON。一条闹钟可以挂多条规则，

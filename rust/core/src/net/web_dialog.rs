@@ -35,6 +35,7 @@ pub(crate) struct WebDialog {
     doubao: Option<String>,
     deepseek: Option<(String, u64)>,
     cooldown: [Option<(u64, Instant)>; 2],
+    active_account: Option<(usize, u64)>,
 }
 
 impl WebDialog {
@@ -109,6 +110,15 @@ impl WebDialog {
 
     pub fn cooldown_remaining_ms(&self) -> u64 {
         let now = Instant::now();
+        if let Some((idx, account)) = self.active_account {
+            if let Some(slot) = self.cooldown.get(idx) {
+                return slot
+                    .and_then(|(id, until)| if id == account { Some(until) } else { None })
+                    .and_then(|until| until.checked_duration_since(now))
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+            }
+        }
         self.cooldown
             .iter()
             .filter_map(|c| c.and_then(|(_, until)| until.checked_duration_since(now)))
@@ -146,6 +156,7 @@ impl WebDialog {
             _ => return Err("未知网页通道".into()),
         };
         let account = self.hash.hash_one((&provider, &credential));
+        self.active_account = Some((index, account));
         self.check_limit(index, account)?;
         // 人设、长期记忆等用户手册内容变化会改变指纹，从而刷新会话并完整重发。
         let key = route_key(&self.hash, account, cfg, manual, tools);
@@ -889,5 +900,344 @@ mod tests {
         assert_eq!(d.last_route.unwrap().mode, "fallback");
         assert!(d.last_route.unwrap().manual);
         assert!(d.primed);
+    }
+}
+
+#[cfg(test)]
+mod deepseek_wire_tests {
+    use super::*;
+    use crate::net::deepseek_web::{deepseek_hash_v1, set_test_api_base};
+    use serde_json::json;
+    use std::io::{self, BufRead, BufReader, Read, Write};
+
+    const DYNAMIC: &str = "当前本机时间：2026-12-27 15:00（周六）。";
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    struct Captured {
+        path: String,
+        body: Vec<u8>,
+        head: String,
+    }
+
+    #[derive(Default)]
+    struct MockState {
+        session_seq: u64,
+        msg_seq: u64,
+        fail_resume_400_once: bool,
+        omit_response_id: bool,
+        rate_limit_429_once: bool,
+        empty_session_id: bool,
+        captured: Vec<Captured>,
+    }
+
+    struct MockServer {
+        base: String,
+        state: Arc<Mutex<MockState>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn hex_of(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{:02x}", x)).collect()
+    }
+
+    fn pow_challenge() -> Value {
+        let salt = "salt";
+        let expire_at: i64 = 9_999_999_999;
+        let input = format!("{}_{}_0", salt, expire_at);
+        json!({
+            "algorithm": "DeepSeekHashV1",
+            "challenge": hex_of(&deepseek_hash_v1(input.as_bytes())),
+            "salt": salt,
+            "expire_at": expire_at,
+            "difficulty": 1,
+            "signature": "test-sig",
+        })
+    }
+
+    fn handle_conn(mut s: TcpStream, st: &Arc<Mutex<MockState>>) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut reader = BufReader::new(s.try_clone().unwrap());
+        let mut head = String::new();
+        let mut line = String::new();
+        let mut cl = 0usize;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            head.push_str(&line);
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                cl = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; cl];
+        let _ = reader.read_exact(&mut body);
+        let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+
+        let (status, ctype, resp_body) = {
+            let mut m = st.lock().unwrap();
+            m.captured.push(Captured {
+                path: path.clone(),
+                body: body.clone(),
+                head: head.clone(),
+            });
+            if path.contains("/chat_session/create") {
+                if m.empty_session_id {
+                    (200, "application/json", br#"{"code":0,"data":{"biz_data":{"chat_session":{"id":""}}}}"#.to_vec())
+                } else {
+                    m.session_seq += 1;
+                    let id = format!("sess-{}", m.session_seq);
+                    (200, "application/json", format!("{{\"code\":0,\"data\":{{\"biz_data\":{{\"chat_session\":{{\"id\":\"{}\"}}}}}}}}", id).into_bytes())
+                }
+            } else if path.contains("create_pow_challenge") {
+                let c = pow_challenge();
+                (200, "application/json", json!({"code":0,"data":{"biz_data":{"challenge":c}}}).to_string().into_bytes())
+            } else if path.contains("/chat/completion") {
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let is_resume = req.get("parent_message_id").map(|v| !v.is_null()).unwrap_or(false);
+                if m.rate_limit_429_once {
+                    m.rate_limit_429_once = false;
+                    (429, "application/json", br#"{"error":"too many requests"}"#.to_vec())
+                } else if m.fail_resume_400_once && is_resume {
+                    m.fail_resume_400_once = false;
+                    (400, "application/json", br#"{"error":{"message":"chat_session not found"}}"#.to_vec())
+                } else {
+                    m.msg_seq += 1;
+                    let id = m.msg_seq;
+                    let mut sse = String::new();
+                    if !m.omit_response_id {
+                        sse.push_str(&format!("data: {{\"response_message_id\":\"{}\"}}\n\n", id));
+                    }
+                    sse.push_str("data: {\"v\":{\"response\":{\"fragments\":[{\"type\":\"RESPONSE\",\"content\":\"\"}]}}}\n\n");
+                    sse.push_str("data: {\"p\":\"response/fragments/-1/content\",\"o\":\"APPEND\",\"v\":\"收到回复\"}\n\n");
+                    sse.push_str("data: {\"p\":\"response/status\",\"o\":\"SET\",\"v\":\"FINISHED\"}\n\n");
+                    (200, "text/event-stream", sse.into_bytes())
+                }
+            } else {
+                (404, "application/json", b"{}".to_vec())
+            }
+        };
+        let resp = format!(
+            "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            status,
+            ctype,
+            resp_body.len()
+        );
+        let _ = s.write_all(resp.as_bytes());
+        let _ = s.write_all(&resp_body);
+        let _ = s.flush();
+    }
+
+    fn start_server() -> MockServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(MockState { msg_seq: 100, ..Default::default() }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let st_c = Arc::clone(&state);
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        let st2 = Arc::clone(&st_c);
+                        thread::spawn(move || handle_conn(s, &st2));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(3)),
+                    Err(_) => break,
+                }
+            }
+        });
+        MockServer { base, state, stop, handle: Some(handle) }
+    }
+
+    struct TestBaseGuard;
+    impl Drop for TestBaseGuard {
+        fn drop(&mut self) {
+            set_test_api_base(None);
+        }
+    }
+
+    fn use_base(url: &str) -> TestBaseGuard {
+        set_test_api_base(Some(url.to_string()));
+        TestBaseGuard
+    }
+
+    fn cfg(key: &str) -> LlmConfig {
+        LlmConfig {
+            provider: "deepseek_web".into(),
+            api_key: key.into(),
+            model: "deepseek-chat".into(),
+            timeout_ms: 8_000,
+            ..Default::default()
+        }
+    }
+
+    fn tools() -> Vec<Value> {
+        vec![json!({"type":"function","function":{"name":"device_status","parameters":{"type":"object","properties":{}}}})]
+    }
+
+    fn base_msgs(q: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::system("完整用户手册：人设代号蓝莓，具备本机工具。"),
+            ChatMessage::user(q),
+        ]
+    }
+
+    fn completion_bodies(srv: &MockServer) -> Vec<Value> {
+        srv.state.lock().unwrap().captured.iter()
+            .filter(|c| c.path.contains("/chat/completion"))
+            .map(|c| serde_json::from_slice(&c.body).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn raw_wire_bodies_and_ids_across_new_resume_tool_recovery_rollover_and_missing_ids() {
+        let srv = start_server();
+        let _base = use_base(&srv.base);
+        let mut web = WebDialog::default();
+        let c = cfg("ds-token-AAAA-secret");
+        let tls = tools();
+        let mut sink = |_: &str| true;
+
+        // 首轮完整手册 + 工具定义；parent_message_id 为空。
+        let m1 = base_msgs("第一问：代号是什么");
+        assert_eq!(web.request(&c, "手册", DYNAMIC, &m1, &tls, &mut sink).unwrap(), "收到回复");
+        assert_eq!(web.last_route.as_ref().unwrap().mode, "new");
+        {
+            let st = srv.state.lock().unwrap();
+            let comps: Vec<&Captured> = st.captured.iter().filter(|x| x.path.contains("/chat/completion")).collect();
+            assert_eq!(comps.len(), 1);
+            let b0: Value = serde_json::from_slice(&comps[0].body).unwrap();
+            assert_eq!(b0["chat_session_id"], "sess-1");
+            assert!(b0["parent_message_id"].is_null());
+            let prompt = b0["prompt"].as_str().unwrap();
+            assert!(prompt.contains("完整用户手册") && prompt.contains("第一问"));
+            assert!(!b0.to_string().contains("ds-token-AAAA-secret"));
+            assert!(comps[0].head.contains("Authorization: Bearer ds-token-AAAA-secret"), "headers missing bearer");
+        }
+
+        // 续聊只发动态信息+本轮问题，parent_message_id 指向首轮 response_message_id（101）。
+        let mut m2 = m1.clone();
+        m2.push(ChatMessage::assistant("蓝莓"));
+        m2.push(ChatMessage::user("第二问：还在吗"));
+        assert!(web.request(&c, "手册", DYNAMIC, &m2, &tls, &mut sink).is_ok());
+        assert_eq!(web.last_route.as_ref().unwrap().mode, "resume");
+        let bodies = completion_bodies(&srv);
+        let b1 = &bodies[1];
+        assert_eq!(b1["parent_message_id"], json!(101));
+        assert_eq!(b1["chat_session_id"], "sess-1");
+        assert!(!b1["prompt"].as_str().unwrap().contains("完整用户手册"));
+
+        // 工具返回轮：续聊 parent 为上一轮消息 ID，prompt 含工具结果，仍不重发手册。
+        let mut m3 = m2.clone();
+        m3.push(ChatMessage::assistant("还在"));
+        m3.push(ChatMessage::user("帮我看下设备状态"));
+        let msgs4 = {
+            let mut v = m3.clone();
+            v.push(ChatMessage {
+                role: "assistant".into(),
+                content: Value::Null,
+                tool_calls: vec![crate::net::llm::ToolCall { id: "call_1".into(), name: "device_status".into(), arguments: "{}".into() }],
+                tool_call_id: None,
+            });
+            v.push(ChatMessage::tool_result("call_1", "{\"battery\":88}"));
+            v
+        };
+        let _ = m3;
+        assert!(web.request(&c, "手册", DYNAMIC, &msgs4, &tls, &mut sink).is_ok());
+        let bodies = completion_bodies(&srv);
+        let b3 = &bodies[bodies.len() - 1];
+        assert!(b3["prompt"].as_str().unwrap().contains("battery"));
+
+        // 续聊会话失效（真实 HTTP 400 session not found）：未输出正文时自动完整恢复一次。
+        srv.state.lock().unwrap().fail_resume_400_once = true;
+        let mut m5 = msgs4.clone();
+        m5.push(ChatMessage::user("再问一句"));
+        let before_bodies = completion_bodies(&srv).len();
+        let r = web.request(&c, "手册", DYNAMIC, &m5, &tls, &mut sink).unwrap();
+        assert_eq!(r, "收到回复");
+        assert_eq!(web.last_route.as_ref().unwrap().mode, "recovered");
+        let bodies = completion_bodies(&srv);
+        assert_eq!(bodies.len(), before_bodies + 2, "一次失效请求 + 一次完整恢复");
+        assert!(bodies[before_bodies]["prompt"].as_str().unwrap().len() < bodies[before_bodies + 1]["prompt"].as_str().unwrap().len());
+        assert!(bodies[before_bodies + 1]["prompt"].as_str().unwrap().contains("完整用户手册"));
+        assert!(bodies[before_bodies + 1]["parent_message_id"].is_null());
+
+        // 缺 response_message_id（父消息游标）：会话游标清空且不续聊，下一轮重发完整手册（fallback/new）。
+        srv.state.lock().unwrap().omit_response_id = true;
+        let mut m6 = m5.clone();
+        m6.push(ChatMessage::assistant("收到回复"));
+        m6.push(ChatMessage::user("缺父ID测试"));
+        assert!(web.request(&c, "手册", DYNAMIC, &m6, &tls, &mut sink).is_ok());
+        srv.state.lock().unwrap().omit_response_id = false;
+        let mut m7 = m6.clone();
+        m7.push(ChatMessage::assistant("收到回复"));
+        m7.push(ChatMessage::user("缺父ID后的下一轮"));
+        assert!(web.request(&c, "手册", DYNAMIC, &m7, &tls, &mut sink).is_ok());
+        let b_last = completion_bodies(&srv).pop().unwrap();
+        assert!(b_last["prompt"].as_str().unwrap().contains("完整用户手册"));
+        assert!(b_last["parent_message_id"].is_null() || b_last["parent_message_id"].is_number());
+        assert!(web.last_route.as_ref().unwrap().manual);
+    }
+
+    #[test]
+    fn missing_session_id_stops_before_completion_and_account_switch_and_429_cooldown_isolated() {
+        let srv = start_server();
+        let _base = use_base(&srv.base);
+        let mut web = WebDialog::default();
+        let mut sink = |_: &str| true;
+        let tls = tools();
+
+        // 创建会话未返回 chat_session_id：报错且不发送 completion。
+        srv.state.lock().unwrap().empty_session_id = true;
+        let r = web.request(&cfg("k1"), "手册", DYNAMIC, &base_msgs("hi"), &tls, &mut sink);
+        assert!(r.is_err() && r.unwrap_err().contains("chat_session_id"));
+        assert!(completion_bodies(&srv).is_empty());
+        assert_eq!(web.last_route.as_ref().unwrap().manual, true);
+
+        // 正常首轮后用 429 触发账号 k1 冷却；冷却期同账号重复请求零新增 HTTP；换账号 k2 不受限且独立新会话。
+        srv.state.lock().unwrap().empty_session_id = false;
+        let c1 = cfg("k1");
+        assert!(web.request(&c1, "手册", DYNAMIC, &base_msgs("第一"), &tls, &mut sink).is_ok());
+        srv.state.lock().unwrap().rate_limit_429_once = true;
+        let mut m2 = base_msgs("限流提问");
+        let r429 = web.request(&c1, "手册", DYNAMIC, &m2, &tls, &mut sink);
+        assert!(r429.is_err());
+        assert!(web.cooldown_remaining_ms() > 0, "429 后应记录当前账号冷却");
+        let before_calls = srv.state.lock().unwrap().captured.len();
+        for _ in 0..3 {
+            m2 = base_msgs("冷却期重复提问");
+            assert!(web.request(&c1, "手册", DYNAMIC, &m2, &tls, &mut sink).is_err());
+        }
+        assert_eq!(srv.state.lock().unwrap().captured.len(), before_calls, "冷却期不得重复发 HTTP");
+
+        // engine 出错后调用 clear()，冷却与当前账号展示不能被清掉。
+        web.clear();
+        assert!(web.cooldown_remaining_ms() > 0, "clear 会话不应清掉冷却计时");
+        assert!(web.request(&c1, "手册", DYNAMIC, &base_msgs("仍在冷却"), &tls, &mut sink).is_err());
+
+        // 换账号 k2：可立即请求，且不复用 k1 的会话标识。
+        let c2 = cfg("k2-different-account");
+        assert!(web.request(&c2, "手册", DYNAMIC, &base_msgs("换账号首问"), &tls, &mut sink).is_ok());
+        assert_eq!(web.last_route.as_ref().unwrap().mode, "new");
+        // k2 无冷却时 rate_limit_remaining_ms 不应再显示 k1 的冷却时间。
+        assert_eq!(web.cooldown_remaining_ms(), 0, "限流剩余时间应按当前账号显示，不能串账号");
     }
 }

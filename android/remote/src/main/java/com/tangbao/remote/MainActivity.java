@@ -1641,11 +1641,12 @@ public class MainActivity extends Activity {
                     if (sg.has("tool_ms")) sb.append("工具 ").append(sg.optLong("tool_ms")).append("ms · ");
                     JSONObject timings = sg.optJSONObject("timings");
                     if (timings != null) {
-                        String[] keys = {"asr_ms", "organize_ms", "llm_first_token_ms", "llm_ms", "tool_ms"};
-                        String[] labels = {"识别", "纠错", "首字", "模型", "工具"};
+                        String[] keys = {"asr_ms", "organize_ms", "llm_first_token_ms", "llm_ms", "tool_ms",
+                                "tts_split_ms", "tts_synth_ms", "tts_play_ms"};
+                        String[] labels = {"识别", "纠错", "首字", "模型", "工具", "分句", "合成", "播放"};
                         for (int i = 0; i < keys.length; i++) {
                             JSONObject t = timings.optJSONObject(keys[i]);
-                            if (t == null || t.optInt("count") < 2) continue;
+                            if (t == null || t.optInt("count") < 1) continue;
                             sb.append(labels[i]).append(" P50/P95 ").append(t.optLong("p50"))
                                     .append("/").append(t.optLong("p95")).append("ms（")
                                     .append(t.optInt("count")).append(" 次） · ");

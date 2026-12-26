@@ -593,6 +593,10 @@ public final class Prefs {
         LISTENERS.remove(l);
     }
 
+    public static int listenerCount() {
+        return LISTENERS.size();
+    }
+
     // ---- 路径读写 ----
 
     public static boolean getBool(Context c, String path, boolean def) {

@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 const WINDOW: usize = 64;
-const TIMINGS: &[&str] = &["asr_ms", "organize_ms", "llm_first_token_ms", "llm_ms", "tool_ms"];
+const TIMINGS: &[&str] = &[
+    "asr_ms", "organize_ms", "llm_first_token_ms", "llm_ms", "tool_ms",
+    "tts_split_ms", "tts_synth_ms", "tts_play_ms",
+];
 
 #[derive(Default)]
 pub(super) struct StageMetrics {
@@ -80,5 +83,12 @@ mod tests {
         assert_eq!(snapshot["timings"]["asr_ms"]["p95"], 9);
         assert_eq!(snapshot["timings"].as_object().unwrap().len(), 2);
         assert_eq!(snapshot["llm_ms"], 1);
+
+        metrics.update(json!({"tts_split_ms": 30, "tts_synth_ms": 80, "tts_play_ms": 1200}), now);
+        let s2 = metrics.snapshot(now);
+        for k in ["tts_split_ms", "tts_synth_ms", "tts_play_ms"] {
+            assert_eq!(s2["timings"][k]["count"], 1);
+            assert_eq!(s2["timings"][k]["p50"], s2["timings"][k]["p95"]);
+        }
     }
 }

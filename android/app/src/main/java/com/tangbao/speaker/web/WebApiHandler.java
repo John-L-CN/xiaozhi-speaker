@@ -588,7 +588,7 @@ public final class WebApiHandler implements HttpServer.Handler {
         svc.put("running", svcRunning);
         svc.put("enabled", svcWanted);
         svc.put("micMuted", Prefs.micMuted(app));
-        svc.put("voiceState", svcRunning ? SpeakerService.currentState() : snap.voiceState);
+        svc.put("voiceState", svcRunning ? SpeakerService.currentState() : "sleep");
         svc.put("micPermission", Perms.hasMic(app));
         svc.put("imagesPermission", Perms.hasImages(app));
         svc.put("notifPermission", Perms.hasNotif(app));
@@ -658,6 +658,8 @@ public final class WebApiHandler implements HttpServer.Handler {
         music.put("artist", mp.currentArtist());
         music.put("source", mp.currentSource());
         music.put("isBook", mp.isPictureBook());
+        music.put("dialogGain", mp.dialogGain());
+        music.put("appliedGain", mp.lastAppliedGain());
         music.put("playMode", mp.playMode());
         music.put("playModeText", mp.playModeText());
         music.put("playlistName", mp.playlistName());
@@ -716,6 +718,9 @@ public final class WebApiHandler implements HttpServer.Handler {
         Runtime rt = Runtime.getRuntime();
         runtime.put("heapUsedKb", (rt.totalMemory() - rt.freeMemory()) / 1024L);
         runtime.put("threads", Thread.activeCount());
+        runtime.put("configListeners", Prefs.listenerCount());
+        runtime.put("coreListeners", CoreBridge.get().listenerCount());
+        runtime.put("serviceBindings", SpeakerService.activeBindingsCount());
         runtime.put("audioSource", SpeakerService.audioDiagnostics());
         runtime.put("micMuted", svc.optBoolean("micMuted", false));
         runtime.put("aecPathActive", aecPathActive);

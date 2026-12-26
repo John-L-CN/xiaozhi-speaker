@@ -11,6 +11,7 @@ use crate::state::State;
 use crate::event::Event;
 use crate::net::{doubao_tts, tts};
 use crate::state::now_ms;
+use serde_json::json;
 
 
 #[derive(Default)]
@@ -259,7 +260,21 @@ mod tests {
 
 // ───────────────────────── 流式分句器与有序 TTS 工作线程 ─────────────────────────
 
-/// 清洗 Markdown 符号与纯标点，避免 TTS 读出乱码字符。
+/// 全为符号/标点、无可朗读文字时的统一口播提示；字幕仍保留模型原文。
+pub(crate) const UNPLAYABLE_SPEECH_HINT: &str = "这段内容不适合直接朗读，已显示在字幕中";
+
+fn clean_inline_tts(body: &str) -> String {
+    let mut s = String::with_capacity(body.len());
+    for ch in body.chars() {
+        if matches!(ch, '*' | '`' | '~' | '_' | '|') {
+            continue;
+        }
+        s.push(ch);
+    }
+    s
+}
+
+/// 清洗 Markdown 符号与纯标点，避免 TTS 读出乱码字符；表格分隔行跳过，单元格之间用逗号停顿。
 pub(crate) fn clean_for_tts(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
@@ -270,13 +285,28 @@ pub(crate) fn clean_for_tts(raw: &str) -> String {
             .trim_start_matches("* ")
             .trim_start_matches("• ")
             .trim_start();
-        for ch in body.chars() {
-            if matches!(ch, '*' | '`' | '~' | '_') {
-                continue;
-            }
-            out.push(ch);
+        let is_table_sep = body.contains('|')
+            && body.contains('-')
+            && body.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
+        if is_table_sep {
+            continue;
         }
-        if !body.is_empty() {
+        if body.contains('|') {
+            let cells: Vec<String> = body
+                .split('|')
+                .map(clean_inline_tts)
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            if !cells.is_empty() {
+                out.push_str(&cells.join("，"));
+                out.push(' ');
+            }
+            continue;
+        }
+        let cleaned = clean_inline_tts(body);
+        if !body.trim().is_empty() {
+            out.push_str(&cleaned);
             out.push(' ');
         }
     }
@@ -288,6 +318,18 @@ pub(crate) fn clean_for_tts(raw: &str) -> String {
         cleaned
     } else {
         String::new()
+    }
+}
+
+/// 整段回退口播的分句：无可朗读文字但字幕原文非空时，返回统一短提示，避免静默或直接念符号。
+pub(crate) fn fallback_speech_parts(reply: &str) -> Vec<String> {
+    let mut splitter = SentenceSplitter::new();
+    let mut parts = splitter.push(reply);
+    parts.extend(splitter.finish());
+    if parts.is_empty() && !reply.trim().is_empty() {
+        vec![UNPLAYABLE_SPEECH_HINT.to_string()]
+    } else {
+        parts
     }
 }
 
@@ -378,6 +420,7 @@ pub(crate) fn run_sentence_tts_worker(
         if s.is_empty() {
             continue;
         }
+        let synth_started = std::time::Instant::now();
         let synth = if cfg.tts.engine == "doubao" {
             doubao_tts::synthesize(
                 &files_dir,
@@ -406,6 +449,9 @@ pub(crate) fn run_sentence_tts_worker(
 
         match synth {
             Ok(out) if !out.pcm.is_empty() => {
+                shared.set_stage_metrics(json!({
+                    "tts_synth_ms": synth_started.elapsed().as_millis() as u64,
+                }));
                 if !started {
                     base_rate = out.sample_rate.max(8_000);
                     if !shared.tts_begin_stream_gen(gen, base_rate) {
@@ -466,3 +512,33 @@ pub(crate) fn run_sentence_tts_worker(
     (started, first_err)
 }
 
+
+#[cfg(test)]
+mod playback_speech_tests {
+    use super::*;
+
+    #[test]
+    fn markdown_table_reads_cells_with_pause_and_skips_separator() {
+        let raw = "| 城市 | 温度 |\n| --- | :---: |\n| 北京 | 26° |";
+        let cleaned = clean_for_tts(raw);
+        assert!(cleaned.contains("城市，温度"), "cleaned={cleaned}");
+        assert!(cleaned.contains("北京，26"), "cleaned={cleaned}");
+        assert!(!cleaned.contains('|') && !cleaned.contains("---"), "cleaned={cleaned}");
+    }
+
+    #[test]
+    fn unplayable_only_reply_gets_short_hint_instead_of_silence() {
+        for raw in [
+            "{\"temperature\":26,\"ok\":true}",
+            "```rust\nfn main() {}\n```",
+            "|---|---|\n|   |   |",
+            "=== *** ===",
+        ] {
+            let parts = fallback_speech_parts(raw);
+            assert_eq!(parts, vec![UNPLAYABLE_SPEECH_HINT.to_string()], "raw={raw}");
+        }
+        let normal = fallback_speech_parts("今天北京晴，最高二十六度。适合出门。");
+        assert!(normal.join(" ").contains("今天北京晴"), "normal={normal:?}");
+        assert!(!normal.contains(&UNPLAYABLE_SPEECH_HINT.to_string()));
+    }
+}

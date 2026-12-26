@@ -1,7 +1,10 @@
 use super::*;
 
+use serde_json::json;
+
 impl AudioPath {
     pub(crate) fn on_playback_start(&mut self) {
+        self.playback_started_ms = now_ms();
         // 用播报前的环境噪声底判断这台设备有没有可用的硬件 AEC
         self.gate.begin(now_ms(), self.vad.noise_db());
     }
@@ -13,6 +16,10 @@ impl AudioPath {
         self.end_after_playback = false;
         if self.state != State::Speaking {
             return;
+        }
+        let play_ms = now_ms().saturating_sub(self.playback_started_ms);
+        if play_ms > 0 {
+            shared.set_stage_metrics(json!({ "tts_play_ms": play_ms }));
         }
         shared.playing.store(false, Ordering::SeqCst);
         shared.push_event(Event::SpeakEnd {

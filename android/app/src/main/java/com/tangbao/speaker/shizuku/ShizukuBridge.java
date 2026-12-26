@@ -69,6 +69,7 @@ public final class ShizukuBridge {
         o.put("usable", r.usable);
         o.put("sdkInt", Build.VERSION.SDK_INT);
         o.put("secondMethodLabel", "第二种授权方式待负责人确认后开放");
+        o.put("capabilities", ShizukuOps.get(ctx).capabilitiesJson());
         return o;
     }
 

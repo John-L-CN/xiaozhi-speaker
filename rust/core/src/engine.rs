@@ -36,7 +36,7 @@ use crate::skills;
 use crate::state::{now_ms, BargeMode, EchoGate, Session, State};
 use crate::tools;
 use crate::turn::{execute_tool_once, stage_budget_ms, strip_wake_words, ASR_BUDGET_MS, LLM_ROUND_BUDGET_MS, TURN_TOTAL_BUDGET_MS};
-use crate::speech::{clean_for_tts, run_sentence_tts_worker, SentenceSplitter};
+use crate::speech::{run_sentence_tts_worker, SentenceSplitter};
 
 const FRAME: usize = 320; // 20ms @16k
 pub(crate) const HOP: usize = 160; // 10ms @16k
@@ -380,6 +380,7 @@ pub struct AudioPath {
     pub(crate) gate: EchoGate,
     pub(crate) state: State,
     pub(crate) thinking_since_ms: u64,
+    pub(crate) playback_started_ms: u64,
     /// 强回声下退回关键词打断。
     pub(crate) force_keyword_barge: bool,
     /// 实时打断后的观察窗口：窗口内没有有效识别结果就记一次「疑似回声误打断」
@@ -468,6 +469,7 @@ impl AudioPath {
             gate,
             state: State::Sleep,
             thinking_since_ms: 0,
+            playback_started_ms: 0,
             force_keyword_barge: false,
             barge_suspect_until_ms: 0,
             false_barge_count: 0,
@@ -1588,6 +1590,7 @@ impl Brain {
             let audio_ref = self.audio.clone();
             let mut budget_hit = false;
             let mut first_delta_at: Option<Instant> = None;
+            let mut split_metric_recorded = false;
             let mut sink = |delta: &str| -> bool {
                 if !shared.is_turn(turn_id) || shared.interrupt.load(Ordering::SeqCst) {
                     return false;
@@ -1609,7 +1612,13 @@ impl Brain {
                     turn_id,
                 });
                 if let Some(ref tx) = tts_tx {
-                    for seg in splitter.push(delta) {
+                    let segs = splitter.push(delta);
+                    if !segs.is_empty() && !split_metric_recorded {
+                        split_metric_recorded = true;
+                        let split_ms = first_delta_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                        shared.set_stage_metrics(json!({ "tts_split_ms": split_ms }));
+                    }
+                    for seg in segs {
                         let _ = tx.send(seg);
                     }
                 }
@@ -1882,9 +1891,7 @@ impl Brain {
             self.shared.push_event(Event::error("tts", err));
         }
 
-        let mut speech = SentenceSplitter::new();
-        let mut parts = speech.push(&reply);
-        parts.extend(speech.finish());
+        let parts = crate::speech::fallback_speech_parts(&reply);
         if parts.is_empty() {
             self.to_sleep();
         } else {
@@ -2792,7 +2799,7 @@ Connection: close
         assert!(shared.tts_begin_stream_gen(gen, 16000));
         assert!(shared.tts_push_gen(gen, &[11, 22], 16000));
         let body = "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: [DONE]\n\n";
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
         drop(socket);
         worker.join().unwrap();
         assert!(shared.is_turn(b));

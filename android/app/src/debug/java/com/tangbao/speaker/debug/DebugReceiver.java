@@ -35,7 +35,7 @@ public class DebugReceiver extends BroadcastReceiver {
             try {
                 Intent i = new Intent(Intent.ACTION_MAIN);
                 i.setClassName(context, activity);
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                 context.startActivity(i);
                 Log.i("XZDebug", "started " + activity);
             } catch (Throwable t) {

@@ -130,6 +130,8 @@ const MAX_PROXY_CONNS: usize = 4;
 /// 客户端写超时：网络很慢或已断开时及时释放线程和上游连接。
 const PROXY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 static PROXY_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static CAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct ProxySlot;
 
@@ -196,6 +198,50 @@ fn bind_library(cfg: &BookConfig) -> Option<Arc<ProxyBinding>> {
     Some(binding)
 }
 
+/// 拒绝请求前先把客户端已发出的 HTTP 请求头读完并半关闭写端，避免未读字节在 close 时触发 RST 吞掉响应。
+fn reject_cleanly(mut stream: TcpStream, status: u16, reason: &str, msg: &str) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut head = Vec::new();
+    let mut b = [0u8; 1024];
+    while head.len() < 8192 {
+        match stream.read(&mut b) {
+            Ok(0) => break,
+            Ok(n) => {
+                head.extend_from_slice(&b[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    write_proxy_error(&mut stream, "GET", status, reason, msg);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+fn handle_proxy_socket(mut stream: TcpStream, binding_override: Option<Arc<ProxyBinding>>) {
+    let Some(slot) = ProxySlot::try_acquire() else {
+        reject_cleanly(stream, 503, "Service Unavailable", "too many book streams");
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("book-proxy-conn".into())
+        .spawn(move || {
+            let _slot = slot;
+            let binding = match binding_override {
+                Some(b) => Some(b),
+                None => proxy_cfg_slot().lock()
+                    .unwrap_or_else(|e| e.into_inner()).clone(),
+            };
+            if let Some(binding) = binding {
+                let _ = handle_proxy_conn(stream, &binding);
+            } else {
+                reject_cleanly(stream, 410, "Gone", "book library changed");
+            }
+        });
+}
+
 fn start_proxy_server() -> Option<u16> {
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
@@ -204,32 +250,7 @@ fn start_proxy_server() -> Option<u16> {
         .spawn(move || {
             for incoming in listener.incoming() {
                 match incoming {
-                    Ok(mut stream) => {
-                        let Some(slot) = ProxySlot::try_acquire() else {
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            write_proxy_error(
-                                &mut stream,
-                                "GET",
-                                503,
-                                "Service Unavailable",
-                                "too many book streams",
-                            );
-                            continue;
-                        };
-                        let _ = thread::Builder::new()
-                            .name("book-proxy-conn".into())
-                            .spawn(move || {
-                                let _slot = slot;
-                                let binding = proxy_cfg_slot().lock()
-                                    .unwrap_or_else(|e| e.into_inner()).clone();
-                                if let Some(binding) = binding {
-                                    let _ = handle_proxy_conn(stream, &binding);
-                                } else {
-                                    let _ = stream.set_write_timeout(Some(PROXY_WRITE_TIMEOUT));
-                                    write_proxy_error(&mut stream, "GET", 410, "Gone", "book library changed");
-                                }
-                            });
-                    }
+                    Ok(stream) => handle_proxy_socket(stream, None),
                     Err(_) => thread::sleep(Duration::from_millis(50)),
                 }
             }
@@ -968,6 +989,7 @@ mod tests {
 
     #[test]
     fn proxy_connection_slots_are_bounded_and_released() {
+        let _guard = CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = proxy_active_conns();
         let mut slots = Vec::new();
         for _ in 0..MAX_PROXY_CONNS {
@@ -993,5 +1015,209 @@ mod tests {
         let _ = server.set_write_timeout(Some(PROXY_WRITE_TIMEOUT));
         assert_eq!(server.write_timeout().unwrap(), Some(PROXY_WRITE_TIMEOUT));
         let _ = client.join();
+    }
+}
+
+#[cfg(test)]
+mod socket_proxy_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn read_http_head(stream: &mut TcpStream) -> (u16, String) {
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while head.len() < 16384 {
+            let n = stream.read(&mut b).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            head.push(b[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&head).into_owned();
+        let code = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        (code, text)
+    }
+
+    #[test]
+    fn proxy_socket_cap_retire_and_recovery_over_real_tcp() {
+        let _guard = super::CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base_active = proxy_active_conns();
+
+        // 上游：每个连接慢速发送 64KB，客户端断开时尽快退出；统计上游并发峰值。
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        up_listener.set_nonblocking(true).unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let stop_up = Arc::new(AtomicBool::new(false));
+        let active_up = Arc::new(AtomicUsize::new(0));
+        let max_up = Arc::new(AtomicUsize::new(0));
+        let auth_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let up_server = {
+            let stop_up = Arc::clone(&stop_up);
+            let active_up = Arc::clone(&active_up);
+            let max_up = Arc::clone(&max_up);
+            let auth_seen = Arc::clone(&auth_seen);
+            thread::spawn(move || {
+                while !stop_up.load(Ordering::SeqCst) {
+                    match up_listener.accept() {
+                        Ok((s, _)) => {
+                            let active_up = Arc::clone(&active_up);
+                            let max_up = Arc::clone(&max_up);
+                            let auth_seen = Arc::clone(&auth_seen);
+                            thread::spawn(move || {
+                                let cur = active_up.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_up.fetch_max(cur, Ordering::SeqCst);
+                                let mut s = s;
+                                let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+                                let mut reader = BufReader::new(s.try_clone().unwrap());
+                                let mut line = String::new();
+                                let mut got_auth = false;
+                                loop {
+                                    line.clear();
+                                    if reader.read_line(&mut line).unwrap_or(0) == 0 { break; }
+                                    if line == "\r\n" || line == "\n" { break; }
+                                    if line.to_ascii_lowercase().starts_with("authorization:")
+                                        && line.contains("Bearer tok-cap") {
+                                        got_auth = true;
+                                    }
+                                }
+                                if got_auth {
+                                    auth_seen.store(true, Ordering::SeqCst);
+                                }
+                                let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+                                if s.write_all(hdr).is_err() {
+                                    active_up.fetch_sub(1, Ordering::SeqCst);
+                                    return;
+                                }
+                                let chunk = [7u8; 1024];
+                                for _ in 0..64 {
+                                    thread::sleep(Duration::from_millis(35));
+                                    if s.write_all(&chunk).is_err() {
+                                        break;
+                                    }
+                                }
+                                active_up.fetch_sub(1, Ordering::SeqCst);
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let cfg = BookConfig {
+            enabled: true,
+            base_url: format!("http://{}", up_addr),
+            token: "tok-cap".into(),
+            timeout_ms: 5000,
+        };
+        let binding1 = Arc::new(ProxyBinding::new(&cfg));
+        let binding2 = Arc::new(ProxyBinding::new(&cfg));
+        let holder = Arc::new(Mutex::new(binding1.clone()));
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy_listener.set_nonblocking(true).unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let stop_px = Arc::new(AtomicBool::new(false));
+        let proxy_server = {
+            let stop_px = Arc::clone(&stop_px);
+            let holder = Arc::clone(&holder);
+            thread::spawn(move || {
+                while !stop_px.load(Ordering::SeqCst) {
+                    match proxy_listener.accept() {
+                        Ok((s, _)) => {
+                            let b = holder.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            handle_proxy_socket(s, Some(b));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(3)),
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        // 1) 建立 4 条活跃连接，均 200。
+        let mut clients = Vec::new();
+        for _ in 0..MAX_PROXY_CONNS {
+            let mut c = TcpStream::connect(proxy_addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(c, "GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", binding1.path(101)).unwrap();
+            let (code, _) = read_http_head(&mut c);
+            assert_eq!(code, 200, "first 4 must be 200");
+            clients.push(c);
+        }
+
+        // 2) 第 5 条连接立即返回 503（不触达上游）。
+        let mut c5 = TcpStream::connect(proxy_addr).unwrap();
+        c5.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let t5 = Instant::now();
+        write!(c5, "GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", binding1.path(101)).unwrap();
+        let (code5, _) = read_http_head(&mut c5);
+        assert_eq!(code5, 503, "5th concurrent connection must get 503");
+        assert!(t5.elapsed() < Duration::from_millis(800));
+        drop(c5);
+
+        // 3) 切库使旧 binding retired：4 条进行中的连接被代理主动结束（收到远小于 64KB 的流即 EOF）。
+        binding1.retired.store(true, Ordering::Release);
+        let mut closed_early = 0usize;
+        for c in &mut clients {
+            let mut total = 0usize;
+            let mut buf = [0u8; 8192];
+            loop {
+                match c.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(_) => break,
+                }
+                if total > 256 * 1024 {
+                    break;
+                }
+            }
+            if total < 64 * 1024 {
+                closed_early += 1;
+            }
+        }
+        drop(clients);
+        assert_eq!(closed_early, MAX_PROXY_CONNS, "retired 库的所有活跃流应被提前断开");
+        assert!(auth_seen.load(Ordering::SeqCst), "上游应收到代理透传的 Bearer token");
+
+        // 4) 切到新 binding2：槽位释放后新请求恢复 200。
+        *holder.lock().unwrap_or_else(|e| e.into_inner()) = binding2.clone();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut recovered = false;
+        while Instant::now() < deadline {
+            let mut cn = TcpStream::connect(proxy_addr).unwrap();
+            cn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(cn, "GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", binding2.path(102)).unwrap();
+            let (code_n, _) = read_http_head(&mut cn);
+            drop(cn);
+            if code_n == 200 {
+                recovered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+        assert!(recovered, "槽位释放后新库请求应恢复 200");
+        // 代理侧槽位上限已由 5th 503 保证；上游旧 socket 的 TCP 关闭可能滞后一拍，只要释放后最终清零即可。
+        assert!(max_up.load(Ordering::SeqCst) >= 4);
+
+        stop_px.store(true, Ordering::SeqCst);
+        stop_up.store(true, Ordering::SeqCst);
+        proxy_server.join().unwrap();
+        up_server.join().unwrap();
+
+        // 等所有连接线程退出释放槽位
+        let slot_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < slot_deadline && proxy_active_conns() != base_active {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(proxy_active_conns(), base_active);
     }
 }

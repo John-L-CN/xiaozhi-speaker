@@ -665,6 +665,15 @@ public final class MusicPlayer {
     }
 
     private final DialogPlayback dialog = new DialogPlayback();
+    private volatile float lastAppliedGain = 1f;
+
+    public float dialogGain() {
+        return dialog.gain(gen);
+    }
+
+    public float lastAppliedGain() {
+        return lastAppliedGain;
+    }
 
     void beginDialog() {
         if (!isPlaying()) return;
@@ -689,6 +698,7 @@ public final class MusicPlayer {
             try {
                 float gain = dialog.gain(g);
                 hostPlayer.setVolume(gain, gain);
+                lastAppliedGain = gain;
             } catch (IllegalStateException e) {
                 Logs.w(TAG, "dialog volume failed", e);
             }
@@ -1344,6 +1354,7 @@ public final class MusicPlayer {
         try {
             float gain = dialog.gain(g);
             mp.setVolume(gain, gain);
+            lastAppliedGain = gain;
             mp.start();
         } catch (Throwable t) {
             started = false;

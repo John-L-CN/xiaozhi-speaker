@@ -435,6 +435,10 @@ public class SpeakerService extends Service {
 
     // ---- 生命周期 ----
 
+    public static int activeBindingsCount() {
+        return ServiceBindings.activeCount();
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -1035,6 +1039,9 @@ public class SpeakerService extends Service {
             }
             ServiceCapture.onState(audio, curState, speaking);
             if ("listening".equals(curState) && !micMuted) {
+                beginDialogPlayback();
+            } else if ("thinking".equals(curState) || "speaking".equals(curState)) {
+                // 文字入口/模拟指令不经过 listening 也会直接思考播报，同样需要对正在播放的音乐降音
                 beginDialogPlayback();
             } else if ("sleep".equals(curState)) {
                 scheduleDialogRestore();
