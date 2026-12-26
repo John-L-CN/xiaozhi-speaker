@@ -1631,12 +1631,29 @@ public class MainActivity extends Activity {
                         : (rtd.optBoolean("aecEffectApi", false) ? "AEC 接口可用" : "AEC 未启用");
                 boolean playing = rtd.optBoolean("playing", false);
                 String err = rtd.optString("lastError", "");
+                JSONObject sg = st.optJSONObject("stage");
+                String stageText = "";
+                if (sg != null) {
+                    StringBuilder sb = new StringBuilder();
+                    if (sg.has("asr_ms")) sb.append("识别 ").append(sg.optLong("asr_ms")).append("ms · ");
+                    if (sg.has("llm_first_token_ms")) sb.append("首字 ").append(sg.optLong("llm_first_token_ms")).append("ms · ");
+                    if (sg.has("llm_ms")) sb.append("模型 ").append(sg.optLong("llm_ms")).append("ms · ");
+                    if (sg.has("tool_ms")) sb.append("工具 ").append(sg.optLong("tool_ms")).append("ms · ");
+                    String wm = sg.optString("web_mode", "");
+                    if (!wm.isEmpty()) sb.append("会话 ").append(wm).append(" ").append(sg.optInt("prompt_bytes", 0)).append("字节 · ");
+                    long rl = sg.optLong("rate_limit_remaining_ms", 0L);
+                    if (rl > 0) sb.append("限流剩余 ").append((rl + 999) / 1000).append("s · ");
+                    if (sg.optBoolean("login_invalid", false)) sb.append("登录/凭据已失效 · ");
+                    if (sb.length() >= 3) sb.setLength(sb.length() - 3);
+                    stageText = sb.toString();
+                }
                 diagLine.setText("运行 " + upMin + " 分钟 · 内存 " + memMb + "MB（堆 " + heapMb + "MB）"
                         + " · 线程 " + rtd.optInt("threads", 0)
                         + "\n音频源 " + rtd.optString("audioSource", "未知")
                         + " · 麦克风 " + (rtd.optBoolean("micMuted", false) ? "静音" : "正常")
                         + " · " + aec + " · " + (playing ? "播报/播放中" : "空闲")
                         + " · 更新 " + updText
+                        + (stageText.isEmpty() ? "" : "\n阶段 " + stageText)
                         + (err.isEmpty() ? "" : " · 最近错误：" + err));
             }
             if (serviceSw != null && serviceSw.isChecked() != running) serviceSw.setChecked(running, false);

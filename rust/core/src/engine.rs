@@ -111,6 +111,8 @@ pub struct Shared {
     /// 轮次号只增不减；active_turn 指向当前仍有效的轮次（0 表示无有效轮次）
     turn_seq: AtomicU64,
     active_turn: AtomicU64,
+    /// 阶段三耗时与会话诊断（ASR/模型首字/工具耗时、会话模式、字节数、限流与登录状态）
+    stage_metrics: Mutex<Value>,
     pub playing: AtomicBool,
 }
 
@@ -127,6 +129,7 @@ impl Shared {
             interrupt: AtomicBool::new(false),
             turn_seq: AtomicU64::new(0),
             active_turn: AtomicU64::new(0),
+            stage_metrics: Mutex::new(json!({})),
             playing: AtomicBool::new(false),
         }
     }
@@ -146,6 +149,23 @@ impl Shared {
 
     pub(crate) fn interrupted(&self) -> bool {
         self.interrupt.load(Ordering::SeqCst)
+    }
+
+    /// 合并更新阶段三诊断字段（仅数值/状态，不含凭据或对话正文）。
+    pub(crate) fn set_stage_metrics(&self, patch: Value) {
+        let mut g = self.stage_metrics.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(dst), Some(src)) = (g.as_object_mut(), patch.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    pub(crate) fn stage_metrics(&self) -> Value {
+        self.stage_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn active_turn(&self) -> u64 {
@@ -1600,6 +1620,7 @@ impl Brain {
             return;
         }
 
+        let asr_started = Instant::now();
         let pcm16 = resample::to_i16(&pcm);
         let result = if doubao {
             let cs = self.shared.clone();
@@ -1624,6 +1645,9 @@ impl Brain {
                 SR,
             )
         };
+        self.shared.set_stage_metrics(json!({
+            "asr_ms": asr_started.elapsed().as_millis() as u64,
+        }));
         if !self.shared.is_turn(turn_id) {
             return;
         }
@@ -1640,6 +1664,7 @@ impl Brain {
         };
         // 豆包输入法的「智能文字整理 / 智能纠错」：ASR 定稿后的二次处理。
         // 失败不影响识别结果，沿用原始文本继续对话。
+        let organize_started = Instant::now();
         let text = if doubao && cfg.asr.doubao_organize && !text.is_empty() {
             match crate::net::doubao::organize_text(&self.files_dir, &text) {
                 Ok(t2) if !t2.trim().is_empty() => t2,
@@ -1655,6 +1680,11 @@ impl Brain {
         } else {
             text
         };
+        if doubao && cfg.asr.doubao_organize {
+            self.shared.set_stage_metrics(json!({
+                "organize_ms": organize_started.elapsed().as_millis() as u64,
+            }));
+        }
         if !self.shared.is_turn(turn_id) {
             return;
         }
@@ -2128,7 +2158,8 @@ impl Brain {
                 self.shared.tts_clear();
                 return;
             }
-            let now_i = Instant::now();
+            let round_started = Instant::now();
+            let now_i = round_started;
             let round_budget = stage_budget_ms(turn_deadline, LLM_ROUND_BUDGET_MS, now_i);
             if round_budget < 800 {
                 self.web.borrow_mut().clear();
@@ -2149,9 +2180,13 @@ impl Brain {
             let shared = self.shared.clone();
             let audio_ref = self.audio.clone();
             let mut budget_hit = false;
+            let mut first_delta_at: Option<Instant> = None;
             let mut sink = |delta: &str| -> bool {
                 if !shared.is_turn(turn_id) || shared.interrupt.load(Ordering::SeqCst) {
                     return false;
+                }
+                if first_delta_at.is_none() && !delta.is_empty() {
+                    first_delta_at = Some(Instant::now());
                 }
                 if Instant::now() >= turn_deadline {
                     budget_hit = true;
@@ -2198,6 +2233,11 @@ impl Brain {
                             result.is_ok()
                         ),
                     });
+                    self.shared.set_stage_metrics(json!({
+                        "web_mode": stats.mode,
+                        "prompt_bytes": stats.bytes,
+                        "rate_limit_remaining_ms": web.cooldown_remaining_ms(),
+                    }));
                 }
                 result
             } else {
@@ -2215,6 +2255,14 @@ impl Brain {
                         self.shared.tts_clear();
                         return;
                     }
+                    let login_hint = e.contains("登录")
+                        || e.to_ascii_lowercase().contains("cookie")
+                        || e.to_ascii_lowercase().contains("token")
+                        || e.contains("鉴权")
+                        || e.contains("未授权");
+                    if login_hint {
+                        self.shared.set_stage_metrics(json!({ "login_invalid": true }));
+                    }
                     self.shared.tts_clear();
                     if Instant::now() >= turn_deadline {
                         self.shared
@@ -2226,6 +2274,15 @@ impl Brain {
                     return;
                 }
             };
+            let llm_ms = round_started.elapsed().as_millis() as u64;
+            let first_ms = first_delta_at
+                .map(|t| t.saturating_duration_since(round_started).as_millis() as u64)
+                .unwrap_or(llm_ms);
+            self.shared.set_stage_metrics(json!({
+                "llm_ms": llm_ms,
+                "llm_first_token_ms": first_ms,
+                "login_invalid": false,
+            }));
 
             if budget_hit {
                 self.web.borrow_mut().clear();
@@ -2298,6 +2355,7 @@ impl Brain {
                     }
                     return;
                 }
+                let tool_started = Instant::now();
                 let mut end_conv = false;
                 let result_str = Self::execute_tool_once(
                     &mut executed,
@@ -2323,6 +2381,9 @@ impl Brain {
                     // 提前写入 end_after_playback，避免极短语音在 join 返回前就触发 on_playback_end 竞态
                     self.audio.lock().unwrap().end_after_playback = true;
                 }
+                self.shared.set_stage_metrics(json!({
+                    "tool_ms": tool_started.elapsed().as_millis() as u64,
+                }));
                 messages.push(llm::ChatMessage::tool_result(tc.id.clone(), result_str));
             }
 
@@ -3947,7 +4008,7 @@ impl Engine {
             "vision_status" => tools::vision_status_json(&self.audio.lock().unwrap().cfg).to_string(),
             "diag" => {
                 let a = self.audio.lock().unwrap();
-                json!({
+                let mut diag = json!({
                     "ok": true,
                     "version": crate::VERSION,
                     "vad_db": (a.level_db * 10.0).round() / 10.0,
@@ -3961,8 +4022,16 @@ impl Engine {
                     "kwsExternal": a.kws_external,
                     "state": a.state.as_str(),
                     "running": self.running,
-                })
-                .to_string()
+                });
+                if let (Some(dst), Some(src)) = (
+                    diag.as_object_mut(),
+                    self.shared.stage_metrics().as_object().cloned(),
+                ) {
+                    for (k, v) in src {
+                        dst.insert(k, v);
+                    }
+                }
+                diag.to_string()
             }
             "set_config" => {
                 if let Some(c) = v.get("json") {
@@ -4693,6 +4762,17 @@ mod barge_tests {
         a.state = State::Sleep;
         a.on_frame(&frame(-80.0), 5520, &shared, &tx);
         assert_eq!(a.false_barge_count, 1);
+    }
+
+    #[test]
+    fn stage_metrics_merge_and_overwrite() {
+        let shared = Shared::new();
+        shared.set_stage_metrics(json!({"asr_ms": 120, "web_mode": "new"}));
+        shared.set_stage_metrics(json!({"llm_ms": 800, "web_mode": "resume"}));
+        let m = shared.stage_metrics();
+        assert_eq!(m["asr_ms"], 120);
+        assert_eq!(m["llm_ms"], 800);
+        assert_eq!(m["web_mode"], "resume");
     }
 
     #[test]

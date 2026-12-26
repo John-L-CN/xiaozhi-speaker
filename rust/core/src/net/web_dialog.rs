@@ -107,6 +107,16 @@ impl WebDialog {
         }
     }
 
+    pub fn cooldown_remaining_ms(&self) -> u64 {
+        let now = Instant::now();
+        self.cooldown
+            .iter()
+            .filter_map(|c| c.and_then(|(_, until)| until.checked_duration_since(now)))
+            .map(|d| d.as_millis() as u64)
+            .max()
+            .unwrap_or(0)
+    }
+
     fn check_limit(&self, index: usize, account: u64) -> Result<(), String> {
         if let Some((id, until)) = self.cooldown[index] {
             if id == account && until > Instant::now() {
@@ -605,6 +615,17 @@ mod tests {
                 && !follow.contains("把音量调到 5")
         );
         assert_eq!(d.last_route.unwrap().mode, "resume");
+    }
+
+    #[test]
+    fn cooldown_remaining_reports_active_limit() {
+        let mut d = WebDialog::default();
+        assert_eq!(d.cooldown_remaining_ms(), 0);
+        d.cooldown[0] = Some((1, Instant::now() + Duration::from_secs(60)));
+        let left = d.cooldown_remaining_ms();
+        assert!(left > 55_000 && left <= 60_000, "left={left}");
+        d.cooldown[0] = Some((1, Instant::now() - Duration::from_secs(1)));
+        assert_eq!(d.cooldown_remaining_ms(), 0);
     }
 
     #[test]

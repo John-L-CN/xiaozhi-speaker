@@ -977,6 +977,19 @@
         + " · 追问误触发 " + ((svc && svc.falseBargeCount) || 0) + "）"
         + (rt.lastError ? " · 最近错误：" + rt.lastError : "");
     }
+    if ($("#ov-stage-sub")) {
+      const sg = st.stage || {};
+      const parts = [];
+      if (sg.asr_ms != null) parts.push("识别 " + sg.asr_ms + "ms");
+      if (sg.organize_ms != null) parts.push("纠错 " + sg.organize_ms + "ms");
+      if (sg.llm_first_token_ms != null) parts.push("模型首字 " + sg.llm_first_token_ms + "ms");
+      if (sg.llm_ms != null) parts.push("模型共 " + sg.llm_ms + "ms");
+      if (sg.tool_ms != null) parts.push("工具 " + sg.tool_ms + "ms");
+      if (sg.web_mode) parts.push("会话 " + sg.web_mode + " · " + (sg.prompt_bytes || 0) + " 字节");
+      if (sg.rate_limit_remaining_ms) parts.push("限流剩余 " + Math.ceil(sg.rate_limit_remaining_ms / 1000) + "s");
+      if (sg.login_invalid) parts.push("登录/凭据已失效，请更新 Cookie 或 Token");
+      $("#ov-stage-sub").textContent = parts.length ? ("阶段：" + parts.join(" · ")) : "阶段：暂无数据";
+    }
 
     if ($("#ov-xz-state")) {
       const provName = { doubao_web: "豆包网页版", deepseek_web: "DeepSeek 网页版", deepseek: "DeepSeek 官方" }[

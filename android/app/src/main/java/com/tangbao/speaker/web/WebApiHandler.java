@@ -714,6 +714,22 @@ public final class WebApiHandler implements HttpServer.Handler {
         runtime.put("lastError", err);
         root.put("runtime", runtime);
 
+        // 阶段三诊断：各阶段耗时、会话模式、提示词字节、限流剩余与登录失效提示
+        JSONObject stage = new JSONObject();
+        try {
+            if (CoreBridge.get().isInited()) {
+                JSONObject cd = new JSONObject(CoreBridge.request("{\"cmd\":\"diag\"}"));
+                String[] keys = {"asr_ms", "organize_ms", "llm_ms", "llm_first_token_ms",
+                        "tool_ms", "web_mode", "prompt_bytes", "rate_limit_remaining_ms",
+                        "login_invalid"};
+                for (String k : keys) {
+                    if (cd.has(k)) stage.put(k, cd.opt(k));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        root.put("stage", stage);
+
         // 设备元信息
         root.put("device", deviceInfoJson());
         root.put("timers", SkillRouter.get(app).listTimers());
