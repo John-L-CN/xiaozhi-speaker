@@ -5,6 +5,7 @@
 - P0 首轮用户手册已修复。TB320FC 文字入口已验证豆包和 DeepSeek 首轮、续聊、工具及 12 次轮换，DeepSeek 空闲超过 10 分钟后新建会话。待补设备级失效注入与网页侧栏核对。
 - 2.4 已修复迟到响应清空新轮次播放，3.8 已验证 HTTPS 读取消，4.3 已实现分布和倒计时，4.4 已加入内置固定样本回放。
 - 5.3–5.6 已补音乐降音、绘本切库隔离、音源导入边界与夜间策略。6.2 已完成 Rust 模块迁移，6.3 已拆出 Android 采集、播放协调、广播与核心监听。具体真机覆盖范围见每轮记录。
+- 7.1 Shizuku 高级选项已接入（默认关闭，含服务可用性、授权状态与身份、设备支持、申请与撤销入口、Web 接口与后台卡片），TB320FC 完成授权、撤销与进程清理闭环验证；第二种授权方式仍待负责人确认。网页总览、视觉标签、Shizuku 卡片与原生高级页已截图核对。
 
 长期开发分支为 `optimize/web-dialog-speech`。每轮从该分支拉工作分支，PR 目标也选该分支。只有项目负责人明确同意发布，才可向 `main` 合并。发布基线为 1.12.28（`a942850`）。
 
@@ -34,7 +35,7 @@
 - [x] 1.4 修复疑似回声计时。分别统计有效人声、预录缓存和尾部静音，复现短声加 1.6 秒静音被算成超过 2 秒的问题。模拟音频回归见本轮记录；疑似回声判定改为只用有效人声。
 - [ ] 1.5 在无 AEC 设备上验证连续两次误打断后的关键词降级。覆盖强回声、无识别结果、用户只说“停”、正常识别和切换设置后的恢复。模拟链路已覆盖强回声/两次无识别降级/识别后撤销/切换设置恢复，缺无 AEC 真机实测。
 - [x] 1.6 独立视觉地址与主模型分开管理凭据。用两个本地模拟服务验证跨来源不带主密钥，同来源按配置复用，免密服务可以不发送密钥。
-- [ ] 1.7 在音箱、网页和遥控器显示实际图片接收服务。切换账号、服务或关闭拍照后，验证旧凭据和旧授权不会被继续使用。已实现核心 `vision_status` 与三端展示（网页经 `/api/vision/status` 列入 `看板`，音箱设置行、遥控器设置行）；Rust 已测切换服务/关闭拍照后旧凭据与相机工具立即失效；网页接口在平板实测，音箱/遥控器界面文字尚缺目视核对。
+- [ ] 1.7 在音箱、网页和遥控器显示实际图片接收服务。切换账号、服务或关闭拍照后，验证旧凭据和旧授权不会被继续使用。已实现核心 `vision_status` 与三端展示（网页经 `/api/vision/status` 列入 `看板`，音箱设置行、遥控器设置行）；Rust 已测切换服务/关闭拍照后旧凭据与相机工具立即失效；网页接口在平板实测，网页 AI 页 `#vision-actual` 标签已在 TB320FC 无头浏览器截图核对；音箱设置行与遥控器界面文字尚缺目视核对。
 
 ## 阶段二：对话轮次与打断隔离
 
@@ -65,9 +66,9 @@
 
 ## 阶段四：诊断中心与真实录音回放
 
-- [ ] 4.1 网页后台和遥控器显示运行时长、内存、线程、音频源、麦克风、AEC、播放状态和最近错误，标明数据更新时间。已实现 `/api/status` 的 `runtime` 字段（uptimeMs、PSS/堆内存、线程数、实际音频链路、麦克风静音、AEC 实际链路/接口、voiceState 与音乐播放、lastError、updatedAtMs），网页总览与遥控器首页展示；平板实测接口字段返回正常，界面文案待目视核对。
+- [ ] 4.1 网页后台和遥控器显示运行时长、内存、线程、音频源、麦克风、AEC、播放状态和最近错误，标明数据更新时间。已实现 `/api/status` 的 `runtime` 字段（uptimeMs、PSS/堆内存、线程数、实际音频链路、麦克风静音、AEC 实际链路/接口、voiceState 与音乐播放、lastError、updatedAtMs），网页总览与遥控器首页展示；平板实测接口字段返回正常，网页总览 runtime/AEC/内存/线程文案已在 TB320FC 截图目视核对（发现未启动采集且未授予麦克风权限时仍写「麦克风 正常」，仅表示未软静音，措辞待微调）；音箱子页与遥控器首页界面文案待目视核对。
 - [ ] 4.2 统计 KWS 候选、复核拒绝、丢帧、底噪、唤醒耗时和追问误触发。区分系统宣称支持 AEC 与当前采集链路实际启用。已实现：LocalKws 统计候选/复核通过/拒绝/丢帧/队列/单帧解码耗时；SpeakerService 记录唤醒到聆听耗时；Rust diag 输出环境底噪、VAD 噪声底、回声基线、疑似误打断次数与降级状态；`/api/status`、`/api/diag` 与网页总览展示；`aecEffectApi` 与 `aecPathActive` 分开标明。缺真机实际统计样本核对。
-- [ ] 4.3 展示阶段三的耗时分布、会话模式、请求字节数、限流剩余时间和登录失效提示。验证导出日志不含凭据、会话标识和对话正文。已实现：Rust 记录 ASR/纠错/LLM 首字/LLM 总耗时/工具耗时、会话模式、提示词字节、限流剩余与登录失效标记，`/api/status` 的 `stage` 对象暴露；网页总览与遥控器首页展示。导出日志脱敏完成（报告/状态/事件/内存与历史日志删除凭据、会话标识与对话正文，Rust 日志不再记录用户文本/问题/搜索词），Java 单测覆盖。已补 health.lastError 导出脱敏测试，已实测 DeepSeek 会话数据。新增按阶段最近 64 项耗时的 P50/P95，限流时间动态递减。缺新版界面目视核对。
+- [ ] 4.3 展示阶段三的耗时分布、会话模式、请求字节数、限流剩余时间和登录失效提示。验证导出日志不含凭据、会话标识和对话正文。已实现：Rust 记录 ASR/纠错/LLM 首字/LLM 总耗时/工具耗时、会话模式、提示词字节、限流剩余与登录失效标记，`/api/status` 的 `stage` 对象暴露；网页总览与遥控器首页展示。导出日志脱敏完成（报告/状态/事件/内存与历史日志删除凭据、会话标识与对话正文，Rust 日志不再记录用户文本/问题/搜索词），Java 单测覆盖。已补 health.lastError 导出脱敏测试，已实测 DeepSeek 会话数据。新增按阶段最近 64 项耗时的 P50/P95，限流时间动态递减。网页总览「阶段：暂无数据」空态已在 TB320FC 截图核对；P50/P95 非空样本与限流倒计时界面文案仍缺新版界面目视核对（本轮避免消耗 DeepSeek 频控额度未造 LLM 样本）。
 - [ ] 4.4 使用经授权的本地样本建立 16 kHz 回放测试，标注唤醒、打断和端点。固定样本集对比误唤醒、漏唤醒、截字和延迟，默认不保存用户录音。已加入随应用发布的 16 kHz 应答音正负对照，缺授权真人及环境标注集。
 
 ## 阶段五：老设备、常驻运行与媒体播放
@@ -89,7 +90,7 @@
 
 ## 阶段七：高级选项、Shizuku、真息屏与手机操作
 
-- [ ] 7.1 增加默认关闭的高级选项。先支持 Shizuku，第二种授权方式待负责人确认。显示服务可用性、授权状态、设备支持能力及撤销入口。
+- [x] 7.1 增加默认关闭的高级选项。先支持 Shizuku，第二种授权方式待负责人确认。显示服务可用性、授权状态、设备支持能力及撤销入口。Shizuku 范围已在 TB320FC 完成授权/撤销/重启恢复实测；第二种授权方式按原要求保留待负责人确认，确认后再实现。
 - [ ] 7.2 逐机验证可用的显示电源控制方式。区分仅关闭面板、系统锁屏和设备休眠。用显示电源状态、实际屏幕表现及功耗对照验收真息屏，黑色遮罩或最低亮度不算通过。
 - [ ] 7.3 验证息屏后唤醒词、连续对话、播报、音乐、闹钟和遥控器仍可用。测试实体电源键恢复、服务退出、重启及 Shizuku 掉线，确保用户不会被困在黑屏状态。
 - [ ] 7.4 手机操作按能力逐项开启，先评估启动指定应用、返回、主页、媒体键和音量。采用允许清单，敏感操作需本机确认，禁止把模型文本直接当作系统命令。
@@ -126,6 +127,7 @@
 | 23（阶段六 6.2 第四步） | 360 单测、4 集成通过，3 在线跳过。端点检测与底噪追踪迁入 `endpoint` 模块，对外行为不变 | 音频采集/识别/命令分发与 SpeakerService 未拆 |
 | 24（阶段五 5.6 部分） | 360 单测、4 集成通过，3 在线跳过；app Java 编译通过。本地技能离线/打断下暂停、音量、倒计时、报时均验证响应；状态接口新增服务健康检查对象 | 夜间亮度/音量/应答音策略与真机离线场景未做 |
 | 20（阶段六 6.4） | 360 单测、4 集成通过，3 在线跳过。慢网络命令与天气定时刷新迁出实时 Brain 到有界 `tangbao-bg`（容量 8，满则拒绝），`WebDialog` 改 `Arc<Mutex>` 支持共享；慢 LLM 并发时暂停/音量/唤醒 150ms 内响应且状态正确 | 6.2/6.3 剩余拆分仍待做 |
+| 25（阶段七 7.1 与网页界面核对） | Rust 374 单测、4 集成通过，3 在线跳过；app Java 123、remote Java 13 零失败零跳过；`node --check`、双端 assembleDebug 与 app assembleRelease（离线可复现，含 ARM64/ARM32 release 分包，minSdk 19 不变，APK 内核心 SHA256 与 jniLibs 一致）通过。TB320FC 用户 0 静音完成 Shizuku 授权/撤销闭环与 3 个网页页签截图核对 | 第二种授权方式待负责人确认；3.1–3.3 真人/噪声、24/72h、P50/P95 非空显示、遥控器与其他设置行目视核对仍开放 |
 
 ### 第 3 轮复测记录
 
@@ -270,3 +272,19 @@
 - TB320FC 用户 0，安装版本 7b18a56。DeepSeek 上一轮 resume 348 字节，空闲至少 610 秒后 new 8380 字节，回复正确，错误事件 0。20 次 stop_speak 后立即通过文字入口报时，收到 20 个 speak_end 和 20 个 skill，无其他事件，无卡死，最终 sleep。该组不证明真实双请求打断或声音无串音。
 - 约 5.4 小时后再做 5 轮服务停启，每次服务实例 0 → 1、线程 46 → 50、健康状态 false → true，重建后 PSS 146718、149033、151834、140277、157373 KiB，末次稍后回落至 138594 KiB。短测不足以排除缓慢泄漏。
 - 测试结束关闭服务、移除 18261 转发、卸载调试包并核对 0/900/901 均无该包。媒体取消静音后音量仍为 0/15，未能恢复测试前 3/15。Rust 374 单测、4 集成通过，3 在线跳过。下一步需要现场听测、真实环境和授权样本，阶段七仍待明确授权方案。
+
+### 7.1 Shizuku 高级选项与网页界面核对（2026-12-27）
+
+- 范围与依赖：接入 `dev.rikka.shizuku:api:13.1.5` 与 `provider:13.1.5`（MIT，已补 `THIRD_PARTY_NOTICES.md`）。四者库包（provider/api/shared/aidl）声明 minSdk 23/24，主清单与 `src/debug` overlay 的 `<uses-sdk>` 均加无空格分隔的 `tools:overrideLibrary`（逗号后带空格时合并器只识别首项，实测踩坑并修正）。app `minSdk 19` 不变，`ShizukuBridge` 与 `ShizukuPolicy` 在 API<24 不触碰 Shizuku Binder 并返回 `unsupported_sdk`，避免老设备加载高版本 API 或误用。
+- 策略与边界：新增纯 Java `ShizukuPolicy`（5 项策略单测覆盖默认关闭、Binder 未连接、API<24/pre-v11、首次未授权/撤销后仍可申请、root/adb/其他 UID）与 `ShizukuBridge`（所有 Binder 方法在 `pingBinder()` 存活后才调用并捕获 Throwable）。只有开关开启且状态 `ready` 时 `usable=true`；关闭或未授权时高权限能力一律不可用，不影响基础音箱功能。本版本只提供状态与授权管理，不执行任何系统命令，不把模型文本映射为系统操作。第二种授权方式界面明确标注「待负责人确认后开放」。
+- 真机发现并修复 1（ROM 隐私弹窗）：初版用 `PackageManager.getPackageInfo` 判断 Shizuku 管理器是否安装，在联想 ZUI 上触发系统安全中心「糖包音箱正在尝试读取应用列表（应用重启后生效）」弹窗。改为仅以 `Shizuku.pingBinder()` 判断服务可用性、撤销入口用显式 `ComponentName` 直接 `startActivity`（去掉 `getLaunchIntentForPackage` 回退与 `<queries>` 包声明），不再读取应用列表；实测修正后进入高级页与主设置页均无该弹窗，已在 ZUI 弹窗上点「拒绝」未授予应用列表权限。
+- 真机发现并修复 2（撤销后误判永久拒绝）：在 Shizuku 应用管理关闭本应用授权后，`shouldShowRequestPermissionRationale()` 返回 false，原逻辑结合 `requestedOnce=true` 误判为「拒绝且不再询问」并禁用申请按钮。修正为 `permission_denied` 文案改为「当前未授权（被拒或已撤销）」且 `canRequestPermission=true`，允许在本页重新调起授权弹窗，单测同步覆盖。
+- 接口与页面：`GET/POST /api/advanced/shizuku`（GET 不触发授权弹窗；POST 仅接受布尔 `enabled`，非布尔/缺字段 400 且原值不变）；Web 后台「后台安全与备份」新增 Shizuku 卡片；音箱设置 → 系统新增「高级选项」与 `AdvancedSettingsActivity`（开关、服务可用性、授权状态与身份、设备支持、申请授权、撤销入口、第二种方式占位，监听 Binder/权限结果并在销毁时移除）。网页启动支持 `#system`/`#ai` 等白名单哈希直达页签（刷新/深链用），点击页签不改变哈希。
+- 验证命令与计数：`cargo test --offline --locked` 374 单测、4 集成通过，3 在线用例跳过；Gradle `--offline`（JAVA_HOME 指向 Android Studio JBR）`:app:testDebugUnitTest :remote:testDebugUnitTest :app:assembleDebug :remote:assembleDebug :app:assembleRelease` 全过（app 123、remote 13 零失败零跳过；Shizuku 依赖首次经代理 7896 从 Maven Central 拉取后已入缓存可离线复现）；`node --check` 通过；release `app-arm64-v8a-release.apk` 合并后 `minSdkVersion=19`、`ShizukuProvider` 与 `AdvancedSettingsActivity` 均在，APK 内 `libtangbao_core.so` SHA256 与 `jniLibs` 逐字节一致。R8 release 编译打包通过。
+- TB320FC 真机（Android 15 / API 35 / arm64-v8a，仅用户 0 安装 `com.tangbao.speaker.debug`，全程无播报、未请求 LLM/ASR、未播放音乐）：
+  - 环境：测试前媒体音量 0/15、通知 1、闹钟 9，设备 `mWakefulness=Asleep`、`deviceLocked=0`；Shizuku 13.5 root 模式服务端（pid 3613）在运行。`ShizukuProvider` 自动收到 Binder（`serviceAvailable=true`）。新装 debug 包无麦克风权限，打开 `HomeActivity` 时系统权限弹窗均按返回未授予；屏幕短暂唤醒用于截图，结束后恢复休眠。
+  - 默认关闭与接口：GET 返回 `enabled=false, code=off, canRequestPermission=false, usable=false, privilege=root, identityLabel=Root (UID 0)`；POST `enabled=true` 返回 `need_permission, canRequestPermission=true, usable=false`；POST `"yes"` 与 `{}` 均 400 且值不变。
+  - 原生申请授权：点击「申请 Shizuku 授权」弹出 Shizuku `RequestPermissionActivity`（「要允许糖包音箱使用 Shizuku吗？」），点「始终允许」后接口立即 `code=ready, permissionGranted=true, usable=true`，原生页面显示「已授权 · 可调用 Shizuku · Root (UID 0)」（截图已目视核对）。
+  - 撤销闭环：点击「撤销授权 / 打开 Shizuku」成功打开 Shizuku `MainActivity`（证实入口可用），在「应用管理」点击 `com.tangbao.speaker.debug` 行将开关关为 false；随后 Shizuku 服务端 pid 3613 主动杀死本应用进程（logcat `Killing ... stop com.tangbao.speaker.debug due to from pid 3613`），Web 连接随之中断。重启进程后 `permissionGranted=false, usable=false`，即 7.5 中 Shizuku 撤销场景下进程缓存由服务端杀进程清理、无需重启设备。修复后的 `canRequestPermission=true` 已重装验证。
+  - 界面截图核对（Edge 无头 `--no-proxy-server` + `--virtual-time-budget` 经 `adb forward tcp:18261 tcp:8080` 访问真实 Web 后台并保存截图/DOM，原生用 `screencap` + `uiautomator dump`）：网页总览 `#ov-runtime-sub`（运行时长/内存/线程/音频源/AEC/唤醒与误打断统计/更新时间）、`#ov-stage-sub`（「阶段：暂无数据」空态）、AI 页 `#vision-actual`（「未开启 · 照片不会发送」）、系统页 Shizuku 卡片开关与文案均正确渲染；原生 `AdvancedSettingsActivity`（开启与已授权两态）及 `SettingsActivity` 系统组「高级选项」入口行（副标题「已开启 · 服务运行中 · 当前未授权」）均目视核对。未点击网页语音按钮，麦克风始终未授权、媒体音量保持 0。
+- 环境清理与限制：测后 Web POST 关闭高级开关，卸载 `com.tangbao.speaker.debug`（撤销测试已先把其 Shizuku 授权关掉），同时清理了 12-25 遗留在用户 0 的历史调试包 `com.tangbao.remote.debug`；用户 0/900/901 均核对无任何 tangbao 包；移除 `tcp:18261` 转发（`forward --list` 为空）；删除 `/sdcard` 上本轮生成的 XML/PNG 与本机临时截图/Edge 临时配置目录；设备恢复 `Asleep`，媒体 0/15、通知 1、闹钟 9 与测试前一致，Shizuku 服务端仍正常运行、管理器未卸载。其他用户（900/901）与分身上的 Shizuku 隔离、无授权 Shizuku 请求高权限调用、7.2–7.5 其余场景未测；3.1–3.3 受控真人/噪声、24/72h 长稳仍未完成。

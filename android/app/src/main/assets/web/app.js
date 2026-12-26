@@ -558,6 +558,39 @@
     }
   }
 
+  async function refreshAdvancedShizuku() {
+    const sw = $("#adv-shizuku-switch");
+    if (!sw) return;
+    try {
+      const r = await api("/api/advanced/shizuku");
+      sw.checked = !!r.enabled;
+      sw.dataset.code = r.code || "";
+      $("#adv-shizuku-state").textContent = (r.label || "未知") + (r.usable ? " · 高级能力可用" : " · 高级能力未启用");
+      const svc = r.serviceAvailable ? "Shizuku 服务可用" : "Shizuku 服务未连接";
+      $("#adv-shizuku-detail").textContent = svc + " · 身份 " + (r.identityLabel || "未知")
+        + " · " + (r.detail || "") + " · 当前可执行授权动作：" + (r.canRequestPermission ? "是" : "否");
+    } catch (e) {
+      $("#adv-shizuku-state").textContent = "读取失败（" + e.message + "）";
+    }
+  }
+
+  function bindAdvancedShizuku() {
+    const sw = $("#adv-shizuku-switch");
+    if (!sw) return;
+    sw.addEventListener("change", async () => {
+      try {
+        await api("/api/advanced/shizuku", { method: "POST", json: { enabled: sw.checked } });
+        await refreshAdvancedShizuku();
+        toast(sw.checked ? "已开启高级选项（未自动请求授权）" : "已关闭高级选项");
+      } catch (e) {
+        toast(e.message);
+        refreshAdvancedShizuku();
+      }
+    });
+    const btn = $("#btn-adv-shizuku-refresh");
+    if (btn) btn.addEventListener("click", () => refreshAdvancedShizuku());
+  }
+
   async function patchConfig(patchObj, quiet = false) {
     const res = await api("/api/config", { method: "PATCH", json: patchObj });
     state.cfg = res.config;
@@ -596,7 +629,10 @@
     } else if (tab === "wake") {
       loadTemplates().catch(() => {});
     } else if (tab === "ai") {
+      refreshVisionStatus();
       if (typeof window.loadMemories === "function") window.loadMemories();
+    } else if (tab === "system") {
+      refreshAdvancedShizuku();
     }
     if (tab === "logs") {
       startLogPolling();
@@ -623,6 +659,10 @@
     }
     showLogin(false);
     await loadInitial();
+    const hashTab = (location.hash || "").replace(/^#/, "");
+    if (hashTab && Object.prototype.hasOwnProperty.call(TAB_TITLES, hashTab)) {
+      switchTab(hashTab);
+    }
     startPolling();
   }
 
@@ -688,6 +728,7 @@
       refreshAllTriggers();
     }
     refreshVisionStatus();
+    refreshAdvancedShizuku();
 
     $$("[data-seg]").forEach((seg) => {
       const path = seg.dataset.seg;
@@ -2461,6 +2502,7 @@
   $$("#nav .nav-item").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   bindConfigControls();
   bindActions();
+  bindAdvancedShizuku();
   bindLogActions();
   checkAuthAndBoot().catch((e) => toast(e.message));
 })();

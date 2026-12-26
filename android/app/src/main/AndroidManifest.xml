@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Shizuku 13.1.5 标记 minSdk 23/24；ShizukuBridge 与 ShizukuPolicy 在 API<24 不触碰 Binder 并判不支持 -->
+    <uses-sdk android:minSdkVersion="19" android:targetSdkVersion="34"
+        tools:overrideLibrary="rikka.shizuku.provider,rikka.shizuku.api,rikka.shizuku.shared,rikka.shizuku.aidl" />
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 糖包音箱：AI 拍照默认关闭，仅在设置页「允许 AI 拍照」打开并授权后使用 -->
@@ -151,6 +156,11 @@
             android:label="Web 后台管理" />
 
         <activity
+            android:name=".ui.settings.AdvancedSettingsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="高级选项" />
+
+        <activity
             android:name=".ui.alarm.AlarmListActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:label="@string/alarm" />
@@ -194,6 +204,15 @@
             android:authorities="${applicationId}.updates"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <!-- Shizuku Binder 接收器：使用系统签名级权限防止普通应用读取 -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <receiver
             android:name=".service.AlarmReceiver"

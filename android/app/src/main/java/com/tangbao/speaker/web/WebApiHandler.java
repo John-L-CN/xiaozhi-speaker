@@ -139,6 +139,20 @@ public final class WebApiHandler implements HttpServer.Handler {
             if ("/api/vision/status".equals(path) && isGet(req)) {
                 return handleVisionStatus();
             }
+            if ("/api/advanced/shizuku".equals(path)) {
+                if (isGet(req)) {
+                    return ok(com.tangbao.speaker.shizuku.ShizukuBridge.statusJson(app));
+                }
+                if (isPost(req)) {
+                    JSONObject body = bodyJson(req);
+                    Object enabled = body.opt("enabled");
+                    if (!(enabled instanceof Boolean)) {
+                        return error(400, "enabled 必须为布尔值");
+                    }
+                    Prefs.setBool(app, com.tangbao.speaker.shizuku.ShizukuPolicy.PREFS_KEY, (Boolean) enabled);
+                    return ok(com.tangbao.speaker.shizuku.ShizukuBridge.statusJson(app));
+                }
+            }
             if ("/api/update".equals(path) && isGet(req)) {
                 return ok(new JSONObject().put("update", updateJson()));
             }

@@ -966,6 +966,24 @@
           </div>
 
           <div class="card">
+            <div class="card-title">高级选项 · Shizuku（默认关闭）</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">启用 Shizuku 高级能力</div>
+                <div class="row-sub" id="adv-shizuku-state">读取中…</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="adv-shizuku-switch"><span class="slider"></span></label>
+            </div>
+            <div class="stat-sub" id="adv-shizuku-detail" style="margin-top:8px;">正在读取 Shizuku 服务与授权状态…</div>
+            <div class="stat-sub" style="margin-top:8px;">
+              授权申请与撤销入口在音箱端「设置 → 高级选项」完成（也可在 Shizuku 应用的「应用管理」中撤销）；网页端不会触发后台权限弹窗。第二种授权方式待负责人确认后开放。
+            </div>
+            <div class="btn-row" style="margin-top:10px;">
+              <button class="btn" id="btn-adv-shizuku-refresh">刷新 Shizuku 状态</button>
+            </div>
+          </div>
+
+          <div class="card">
             <div class="card-title">配置备份、恢复与重置</div>
             <div class="btn-row">
               <button class="btn btn-primary" id="btn-backup-export">导出完整备份 JSON（配置 + 闹钟）</button>

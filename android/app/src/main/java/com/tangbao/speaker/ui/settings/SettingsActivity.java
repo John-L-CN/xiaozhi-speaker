@@ -69,6 +69,7 @@ public class SettingsActivity extends Activity {
     private TextView errorValue;
     private SettingsRow aiRow;
     private SettingsRow webRow;
+    private SettingsRow advancedRow;
 
     private BroadcastReceiver evReceiver;
     private boolean appliedDark;
@@ -292,6 +293,14 @@ public class SettingsActivity extends Activity {
         errorValue.setText(err.length() == 0 ? "无" : err);
         errorValue.setTextColor(err.length() == 0 ? Theme.TEXT_FAINT : Theme.RED);
 
+        if (advancedRow != null) {
+            boolean advOn = Prefs.getBool(this, com.tangbao.speaker.shizuku.ShizukuPolicy.PREFS_KEY, false);
+            String advSub = advOn
+                    ? "已开启 · " + com.tangbao.speaker.shizuku.ShizukuBridge.current(this).label
+                    : "Shizuku 授权与设备能力（默认关闭）";
+            advancedRow.subtitle(advSub);
+        }
+
         if (webRow != null) {
             boolean webOn = Prefs.getBool(this, "web.enabled", true);
             WebAdminServer srv = WebAdminServer.get(this);
@@ -385,6 +394,13 @@ public class SettingsActivity extends Activity {
 
         SettingsSection sys = page.section("系统");
         link(sys, IconDraw.ALARM, "闹钟", "起床闹钟、贪睡与天气播报", AlarmListActivity.class);
+        advancedRow = sys.row(IconDraw.GEAR, "高级选项", "Shizuku 授权与设备能力（默认关闭）", true);
+        Ui.clickable(advancedRow, new Runnable() {
+            @Override
+            public void run() {
+                startActivity(new Intent(SettingsActivity.this, AdvancedSettingsActivity.class));
+            }
+        });
         webRow = sys.row(IconDraw.WIFI, "Web 后台管理", "局域网浏览器配置与远控", true);
         Ui.clickable(webRow, new Runnable() {
             @Override
