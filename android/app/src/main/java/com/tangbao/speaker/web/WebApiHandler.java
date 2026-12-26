@@ -730,6 +730,16 @@ public final class WebApiHandler implements HttpServer.Handler {
         }
         root.put("stage", stage);
 
+        // 服务健康检查
+        JSONObject health = new JSONObject();
+        health.put("checkedAtMs", System.currentTimeMillis());
+        health.put("coreInited", CoreBridge.get().isInited());
+        health.put("serviceRunning", svcRunning);
+        health.put("webBound", server.boundPort() > 0);
+        health.put("ok", CoreBridge.get().isInited() && svcRunning && server.boundPort() > 0 && err.isEmpty());
+        health.put("lastError", err);
+        root.put("health", health);
+
         // 设备元信息
         root.put("device", deviceInfoJson());
         root.put("timers", SkillRouter.get(app).listTimers());

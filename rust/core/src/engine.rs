@@ -4640,7 +4640,7 @@ Connection: close
         let mut e = Engine::new(Config::default(), dir.clone());
         e.shared.interrupt.store(true, Ordering::SeqCst);
         collect(&e.shared);
-        for text in ["暂停播放", "音量调到 30", "倒计时5分钟"] {
+        for text in ["暂停播放", "音量调到 30", "倒计时5分钟", "现在几点了"] {
             let reply = e.request(&json!({"cmd":"simulate_text","text":text}).to_string());
             let v: Value = serde_json::from_str(&reply).unwrap();
             assert_eq!(v["ok"], true, "text={}", text);
@@ -4650,7 +4650,7 @@ Connection: close
             .into_iter()
             .filter(|ev| matches!(ev, Event::Skill { .. }))
             .count();
-        assert_eq!(skills, 3, "暂停/音量/倒计时应直接命中本地技能");
+        assert_eq!(skills, 4, "暂停/音量/倒计时/报时应直接命中本地技能");
         drop(e);
         let _ = std::fs::remove_dir_all(dir);
     }
