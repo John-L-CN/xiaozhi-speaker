@@ -733,10 +733,13 @@ public final class WebApiHandler implements HttpServer.Handler {
         // 服务健康检查
         JSONObject health = new JSONObject();
         health.put("checkedAtMs", System.currentTimeMillis());
-        health.put("coreInited", CoreBridge.get().isInited());
+        boolean coreReady = CoreBridge.get().isInited();
+        boolean webBound = server.boundPort() > 0;
+        health.put("coreInited", coreReady);
         health.put("serviceRunning", svcRunning);
-        health.put("webBound", server.boundPort() > 0);
-        health.put("ok", CoreBridge.get().isInited() && svcRunning && server.boundPort() > 0 && err.isEmpty());
+        health.put("webBound", webBound);
+        // 最近一次识别失败会保留到清空日志，不能用于判定当前服务是否在线。
+        health.put("ok", coreReady && svcRunning && webBound);
         health.put("lastError", err);
         root.put("health", health);
 

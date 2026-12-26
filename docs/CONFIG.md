@@ -41,7 +41,7 @@
   "weather": { "city": "北京", "lat": 39.9042, "lon": 116.4074, "refreshMin": 30, "unit": "c" },
   "ui": {
     "subtitles": true, "captionLines": 3, "clock24h": true,
-    "brightness": 0.85, "nightDim": true, "screenOffMin": 0,
+    "brightness": 0.85, "nightDim": true, "nightQuiet": false, "screenOffMin": 0,
     "clockStyle": "hero", "lyrics": true,
     "lyricPosition": "bottom", "lyricAlign": "center"
   },
@@ -61,6 +61,10 @@
   }
 }
 ```
+
+### 夜间显示与语音（`ui`）
+
+按设备当地时间 22:00 至次日 07:00 生效。`nightDim` 默认开启，首页窗口亮度最高为 15%，原亮度更低时保持不变。`nightQuiet` 默认关闭，开启后跳过唤醒应答音，对话播报使用 35% 增益。系统语音引擎可能自行处理音量参数。这两项设置不修改系统音量、闹钟或系统亮度。
 
 ### 摄像头（`camera`）
 

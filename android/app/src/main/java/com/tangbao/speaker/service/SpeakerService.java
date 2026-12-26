@@ -759,6 +759,10 @@ public class SpeakerService extends Service {
      * 播放前先给采集线程设保守静默上限，并退出通话音频模式避免切路由吞音。
      */
     private void playWakeAckAndListen() {
+        if (NightPolicy.quiet(this)) {
+            onWakeAckDone();
+            return;
+        }
         WakeAck ack = WakeAck.get();
         final AudioInput ain = audio;
         if (ain != null) {

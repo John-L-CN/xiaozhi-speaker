@@ -32,6 +32,7 @@ import android.widget.TextView;
 
 import com.tangbao.speaker.data.Prefs;
 import com.tangbao.speaker.service.DeviceControl;
+import com.tangbao.speaker.service.NightPolicy;
 import com.tangbao.speaker.service.MusicPlayer;
 import com.tangbao.speaker.service.SkillRouter;
 import com.tangbao.speaker.service.SpeakerService;
@@ -76,6 +77,11 @@ public class HomeActivity extends Activity {
         @Override
         public void run() {
             clock.tick();
+            long minute = System.currentTimeMillis() / 60000L;
+            if (minute != lastBrightnessMinute) {
+                lastBrightnessMinute = minute;
+                if (nightWindow != NightPolicy.now()) applyWindowBrightness();
+            }
             ui.postDelayed(this, 500L);
         }
     };
@@ -1479,9 +1485,14 @@ public class HomeActivity extends Activity {
         cancel.recycle();
     }
 
+    private long lastBrightnessMinute;
+    private boolean nightWindow;
+
     /** 把 ui.brightness 应用到当前窗口。 */
     private void applyWindowBrightness() {
-        applyWindowBrightnessValue(DeviceControl.configuredBrightness(this));
+        nightWindow = NightPolicy.now();
+        applyWindowBrightnessValue(NightPolicy.brightness(DeviceControl.configuredBrightness(this),
+                nightWindow && Prefs.getBool(this, "ui.nightDim", true)));
     }
 
     private void applyWindowBrightnessValue(float b) {

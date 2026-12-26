@@ -70,6 +70,15 @@ public class LogExporterTest {
     }
 
     @Test
+    public void healthErrorIsSanitizedWithoutChangingLiveStatus() throws Exception {
+        JSONObject health = new JSONObject().put("ok", true).put("lastError", "交给对话引擎：测试问题");
+        JSONObject safe = LogExporter.sanitizeStatus(new JSONObject().put("health", health));
+        assertTrue(safe.getJSONObject("health").getBoolean("ok"));
+        assertTrue(!safe.toString().contains("测试问题"));
+        assertTrue(health.getString("lastError").contains("测试问题"));
+    }
+
+    @Test
     public void exportedReportRedactsSecretsAndConversationText() throws Exception {
         Logs.i("XZTest", "cookie: sessionid=secret-cookie; sk-1234567890abcdef; 交给对话引擎：私人问题内容");
         JSONArray events = new JSONArray()

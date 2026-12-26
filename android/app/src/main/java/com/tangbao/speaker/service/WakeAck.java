@@ -365,7 +365,7 @@ public final class WakeAck {
     /**
      * 在媒体流与通知流之间挑一个音量更可靠的流：
      * - 媒体音量正常（>=15%）且不显著低于通知流时走媒体流（与 TTS/糖包播放同流同音量）；
-     * - 媒体音量被调到极低（如 0~1/15）而通知流有声音时自动切通知流兜底。
+     * - 媒体音量被调到极低（如 1/15，静音除外）而通知流有声音时自动切通知流兜底。
      */
     private static int chooseStream(Context c) {
         if (c == null) {
@@ -377,6 +377,8 @@ public final class WakeAck {
                 return AudioManager.STREAM_MUSIC;
             }
             int musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            // 尊重媒体静音，不通过通知流发声。
+            if (musicVol == 0) return AudioManager.STREAM_MUSIC;
             int musicMax = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
             int notifVol = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION);
             int notifMax = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_NOTIFICATION));

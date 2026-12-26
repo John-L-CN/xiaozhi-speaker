@@ -119,10 +119,13 @@ public final class LogExporter {
         c.remove("partialReply");
         c.remove("events");
         try {
-            if (c.has("lastError")) c.put("lastError", redact(c.optString("lastError", "")));
-            JSONObject rt = c.optJSONObject("runtime");
-            if (rt != null && rt.has("lastError")) rt.put("lastError", redact(rt.optString("lastError", "")));
+            for (JSONObject section : new JSONObject[] { c, c.optJSONObject("runtime"), c.optJSONObject("health") }) {
+                if (section != null && section.has("lastError")) {
+                    section.put("lastError", redact(section.optString("lastError", "")));
+                }
+            }
         } catch (Throwable ignored) {
+            return new JSONObject();
         }
         return c;
     }
