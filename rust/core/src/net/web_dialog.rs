@@ -31,12 +31,29 @@ impl WebDialog {
         self.last = None;
     }
 
-    fn active(&self, key: u64) -> bool {
-        self.key == Some(key)
-            && self.count < 12
+    fn prepare(&mut self, key: u64, messages: &[ChatMessage], tools: &[Value]) -> String {
+        // 请求数到顶只轮换远端会话。换账号、设置改变或长时间空闲则隔离历史。
+        let recent = self.key == Some(key)
             && self
                 .last
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(600));
+        let rollover = recent && self.count >= 12;
+        if !recent || rollover {
+            self.clear();
+        }
+        let resume = self.doubao.is_some() || self.deepseek.is_some();
+        let prompt = dialog_prompt(messages, tools, recent, resume);
+        let mode = if resume {
+            "resume"
+        } else if rollover {
+            "rollover"
+        } else if recent {
+            "fallback"
+        } else {
+            "new"
+        };
+        self.last_route = Some((mode, prompt.len()));
+        prompt
     }
 
     fn check_limit(&self, index: usize, account: u64) -> Result<(), String> {
@@ -74,20 +91,7 @@ impl WebDialog {
             cfg.enable_native_search,
             tools,
         ));
-        let active = self.active(key);
-        if !active {
-            self.clear();
-        }
-        let resume = self.doubao.is_some() || self.deepseek.is_some();
-        let prompt = dialog_prompt(messages, tools, active, resume);
-        let mode = if resume {
-            "resume"
-        } else if active {
-            "fallback"
-        } else {
-            "new"
-        };
-        self.last_route = Some((mode, prompt.len()));
+        let prompt = self.prepare(key, messages, tools);
         let mut cancelled = false;
         let mut send = |delta: &str| {
             cancelled = !sink(delta);
@@ -222,12 +226,28 @@ mod tests {
         let mut d = WebDialog::default();
         d.key = Some(1);
         d.last = Some(Instant::now());
-        assert!(d.active(1) && !d.active(2));
+        let msgs = [
+            ChatMessage::user("北京天气"),
+            ChatMessage::assistant("晴"),
+            ChatMessage::user("后天呢"),
+        ];
+        let tools = [json!({"name":"local_device"})];
+        d.deepseek = Some(("session".into(), 7));
+        assert!(!d.prepare(1, &msgs, &tools).contains("北京天气"));
+        assert_eq!(d.last_route.unwrap().0, "resume");
         d.count = 12;
-        assert!(!d.active(1));
+        let prompt = d.prepare(1, &msgs, &tools);
+        assert!(prompt.contains("北京天气") && prompt.contains("晴") && prompt.contains("后天呢"));
+        assert!(prompt.contains("local_device") && d.deepseek.is_none() && d.count == 0);
+        assert_eq!(d.last_route.unwrap().0, "rollover");
+        d.key = Some(1);
+        d.last = Some(Instant::now());
+        d.count = 12;
+        assert!(!d.prepare(2, &msgs, &tools).contains("北京天气"));
+        d.key = Some(1);
         d.count = 1;
         d.last = Some(Instant::now() - Duration::from_secs(601));
-        assert!(!d.active(1));
+        assert!(!d.prepare(1, &msgs, &tools).contains("北京天气"));
         assert!(
             limited("豆包接口 HTTP 429") && limited("豆包请求过于频繁") && !limited("HTTP 401")
         );

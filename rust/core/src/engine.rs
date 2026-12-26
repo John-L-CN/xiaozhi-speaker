@@ -442,6 +442,13 @@ impl AudioPath {
     }
 
     pub fn set_state(&mut self, shared: &Shared, s: State) {
+        // 轮数只限制一次连续追问，独立于本地历史和网页服务端的请求计数。
+        if self.state == State::Sleep && matches!(s, State::Waked | State::Listening | State::Thinking) {
+            self.session.turns = 0;
+        }
+        if s != State::Thinking {
+            self.pending_utterance = None;
+        }
         if s == State::Thinking {
             self.thinking_since_ms = now_ms();
         }
@@ -3410,45 +3417,29 @@ impl Engine {
                 self.audio.lock().unwrap().asr_local_ready = ready;
                 json!({ "ok": true, "ready": ready }).to_string()
             }
-            "asr_result" => {
-                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                let id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0) as u64;
+            "asr_result" | "asr_failed" => {
+                let id = v.get("id").and_then(Value::as_u64).filter(|id| *id != 0);
                 let mut a = self.audio.lock().unwrap();
-                let ok = match &a.pending_utterance {
-                    Some((pid, _)) => id == 0 || *pid == id,
-                    None => false,
-                };
-                if ok {
-                    a.pending_utterance = None;
-                }
-                drop(a);
-                if !ok {
+                if a.state != State::Thinking || id.is_none()
+                    || a.pending_utterance.as_ref().map(|(pid, _)| *pid) != id
+                {
                     return json!({ "ok": false, "msg": "没有待识别的录音" }).to_string();
                 }
-                if text.is_empty() {
-                    self.shared.push_event(Event::error("asr", "没听清，请再说一次"));
-                    let shared = self.shared.clone();
-                    let mut a = self.audio.lock().unwrap();
-                    a.set_state(&shared, State::Sleep);
-                    return json!({ "ok": false }).to_string();
+                a.pending_utterance = None;
+                let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                let failed = cmd == "asr_failed";
+                if failed || text.is_empty() {
+                    let reason = if failed {
+                        v.get("reason").and_then(Value::as_str).unwrap_or("端侧识别失败")
+                    } else {
+                        "没听清，请再说一次"
+                    };
+                    self.shared.push_event(Event::error("asr", reason));
+                    a.set_state(&self.shared, State::Sleep);
+                    return json!({ "ok": failed }).to_string();
                 }
-                {
-                    let mut a = self.audio.lock().unwrap();
-                    a.clear_barge_suspect();
-                }
-                let _ = self.tx.send(Job::AsrText(text));
-                json!({ "ok": true }).to_string()
-            }
-            "asr_failed" => {
-                let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("端侧识别失败");
-                {
-                    let mut a = self.audio.lock().unwrap();
-                    a.pending_utterance = None;
-                }
-                self.shared.push_event(Event::error("asr", reason.to_string()));
-                let shared = self.shared.clone();
-                let mut a = self.audio.lock().unwrap();
-                a.set_state(&shared, State::Sleep);
+                a.clear_barge_suspect();
+                let _ = self.tx.send(Job::AsrText(text.to_owned()));
                 json!({ "ok": true }).to_string()
             }
             "asr_status" => {
@@ -3561,6 +3552,7 @@ impl Engine {
                     {
                         let shared = self.shared.clone();
                         let mut a = self.audio.lock().unwrap();
+                        a.pending_utterance = None;
                         a.set_state(&shared, State::Thinking);
                     }
                     let _ = self.tx.send(Job::AsrText(text));
@@ -4266,6 +4258,67 @@ mod barge_tests {
             rx.try_recv().is_err(),
             "稳态噪声不应被送去识别"
         );
+    }
+
+    #[test]
+    fn fresh_wake_restores_followup_without_erasing_history() {
+        let shared = Shared::new();
+        let mut a = endpoint_audio_path("fresh-wake");
+        a.cfg.wake.enabled = true;
+        a.session.push("user", "北京天气");
+        a.session.turns = a.cfg.dialog.max_turns;
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        assert_eq!(a.state, State::Sleep);
+        a.external_wake(&shared, "糖包糖包", 1.0);
+        assert_eq!(a.state, State::Waked);
+        assert_eq!(a.session.turns, 0);
+        assert_eq!(a.session.history.len(), 1);
+        a.session.turns = 1;
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        assert_eq!(a.state, State::Followup);
+        a.begin_listen(&shared, now_ms());
+        assert_eq!(a.session.turns, 1);
+        a.set_state(&shared, State::Sleep);
+        a.begin_listen(&shared, now_ms());
+        assert_eq!(a.session.turns, 0);
+    }
+
+    #[test]
+    fn only_current_asr_callback_can_consume_recording() {
+        let dir = std::env::temp_dir().join(format!("tangbao-asr-{}", now_ms()));
+        let mut e = Engine::new(Config::default(), dir.clone());
+        {
+            let mut a = e.audio.lock().unwrap();
+            a.state = State::Thinking;
+            a.pending_utterance = Some((222, vec![0.5]));
+        }
+        collect(&e.shared);
+        for cmd in ["asr_failed", "asr_result"] {
+            for id in [json!(111), json!(0), Value::Null, json!(-1)] {
+                let reply = e.request(&json!({"cmd": cmd, "id": id, "text":"旧指令"}).to_string());
+                assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], false);
+                let a = e.audio.lock().unwrap();
+                assert_eq!(a.pending_utterance.as_ref().unwrap().0, 222);
+                assert_eq!(a.state, State::Thinking);
+            }
+        }
+        assert!(collect(&e.shared).is_empty());
+        let failed = r#"{"cmd":"asr_failed","id":222}"#;
+        assert!(e.request(failed).contains("\"ok\":true"));
+        assert_eq!(e.audio.lock().unwrap().state, State::Sleep);
+        assert!(e.request(failed).contains("\"ok\":false"));
+        {
+            let mut a = e.audio.lock().unwrap();
+            a.state = State::Thinking;
+            a.pending_utterance = Some((333, vec![0.5]));
+        }
+        e.request(r#"{"cmd":"start_listen"}"#);
+        e.request(r#"{"cmd":"asr_failed","id":333}"#);
+        assert_eq!(e.audio.lock().unwrap().state, State::Listening);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
