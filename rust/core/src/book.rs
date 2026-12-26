@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -61,10 +61,13 @@ impl BookConfig {
     }
 
     pub fn build_stream_url(&self, chapter_id: u64) -> String {
-        if self.normalized_base().to_ascii_lowercase().starts_with("https://") {
-            remember_proxy_cfg(self);
-            if let Some(url) = proxy_stream_url(chapter_id) {
-                return url;
+        self.stream_url(chapter_id, bind_library(self).as_deref())
+    }
+
+    fn stream_url(&self, chapter_id: u64, binding: Option<&ProxyBinding>) -> String {
+        if let Some(binding) = binding {
+            if let Some(port) = *PROXY_PORT.get_or_init(start_proxy_server) {
+                return format!("http://127.0.0.1:{}{}", port, binding.path(chapter_id));
             }
         }
         let base = self.normalized_base();
@@ -88,7 +91,40 @@ impl BookConfig {
 // 因此把 HTTPS 流交给 127.0.0.1 本地代理转发给 MediaPlayer（支持 Range 拖动/连播）。
 
 static PROXY_PORT: OnceLock<Option<u16>> = OnceLock::new();
-static PROXY_CFG: OnceLock<Mutex<BookConfig>> = OnceLock::new();
+static PROXY_CFG: OnceLock<Mutex<Option<Arc<ProxyBinding>>>> = OnceLock::new();
+static NEXT_LIBRARY: AtomicUsize = AtomicUsize::new(1);
+
+struct ProxyBinding {
+    cfg: BookConfig,
+    library: usize,
+    retired: AtomicBool,
+    timeout_ms: AtomicUsize,
+}
+
+impl ProxyBinding {
+    fn new(cfg: &BookConfig) -> Self {
+        Self {
+            cfg: cfg.clone(),
+            library: NEXT_LIBRARY.fetch_add(1, Ordering::Relaxed),
+            retired: AtomicBool::new(false),
+            timeout_ms: AtomicUsize::new(cfg.timeout_ms.clamp(1_000, 60_000) as usize),
+        }
+    }
+
+    fn active(&self) -> bool {
+        !self.retired.load(Ordering::Acquire)
+    }
+
+    fn path(&self, chapter: u64) -> String {
+        format!("/library/{}/stream/{}", self.library, chapter)
+    }
+}
+
+fn same_library(a: &BookConfig, b: &BookConfig) -> bool {
+    a.enabled == b.enabled && a.normalized_base() == b.normalized_base()
+        && a.token.trim() == b.token.trim()
+}
+
 /// 本机绘本流代理最大并发连接数，避免连续切章/拖动累积大量线程与上游连接。
 const MAX_PROXY_CONNS: usize = 4;
 /// 客户端写超时：网络很慢或已断开时及时释放线程和上游连接。
@@ -128,27 +164,36 @@ fn proxy_active_conns() -> usize {
     PROXY_ACTIVE.load(Ordering::Acquire)
 }
 
-fn proxy_cfg_slot() -> &'static Mutex<BookConfig> {
-    PROXY_CFG.get_or_init(|| Mutex::new(BookConfig::default()))
+fn proxy_cfg_slot() -> &'static Mutex<Option<Arc<ProxyBinding>>> {
+    PROXY_CFG.get_or_init(|| Mutex::new(None))
 }
 
-fn remember_proxy_cfg(cfg: &BookConfig) {
-    let mut guard = proxy_cfg_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *guard = cfg.clone();
+/// 切库、停用或更换凭据时，旧队列中的章节不能借用新配置。
+pub(crate) fn invalidate_library(old: &BookConfig, new: &BookConfig) {
+    if same_library(old, new) { return; }
+    let mut slot = proxy_cfg_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|b| same_library(&b.cfg, old)) {
+        if let Some(previous) = slot.take() {
+            previous.retired.store(true, Ordering::Release);
+        }
+    }
 }
 
-fn current_proxy_cfg() -> BookConfig {
-    proxy_cfg_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
-fn proxy_stream_url(chapter_id: u64) -> Option<String> {
-    let port = (*PROXY_PORT.get_or_init(start_proxy_server)).as_ref()?;
-    Some(format!("http://127.0.0.1:{}/stream/{}", port, chapter_id))
+fn bind_library(cfg: &BookConfig) -> Option<Arc<ProxyBinding>> {
+    if !cfg.normalized_base().to_ascii_lowercase().starts_with("https://") {
+        return None;
+    }
+    let mut slot = proxy_cfg_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(previous) = slot.as_ref() {
+        if same_library(&previous.cfg, cfg) {
+            previous.timeout_ms.store(cfg.timeout_ms.clamp(1_000, 60_000) as usize, Ordering::Relaxed);
+            return Some(previous.clone());
+        }
+        previous.retired.store(true, Ordering::Release);
+    }
+    let binding = Arc::new(ProxyBinding::new(cfg));
+    *slot = Some(binding.clone());
+    Some(binding)
 }
 
 fn start_proxy_server() -> Option<u16> {
@@ -175,7 +220,14 @@ fn start_proxy_server() -> Option<u16> {
                             .name("book-proxy-conn".into())
                             .spawn(move || {
                                 let _slot = slot;
-                                let _ = handle_proxy_conn(stream, current_proxy_cfg());
+                                let binding = proxy_cfg_slot().lock()
+                                    .unwrap_or_else(|e| e.into_inner()).clone();
+                                if let Some(binding) = binding {
+                                    let _ = handle_proxy_conn(stream, &binding);
+                                } else {
+                                    let _ = stream.set_write_timeout(Some(PROXY_WRITE_TIMEOUT));
+                                    write_proxy_error(&mut stream, "GET", 410, "Gone", "book library changed");
+                                }
                             });
                     }
                     Err(_) => thread::sleep(Duration::from_millis(50)),
@@ -201,7 +253,8 @@ fn write_proxy_error(out: &mut TcpStream, method: &str, status: u16, reason: &st
     let _ = out.flush();
 }
 
-fn handle_proxy_conn(stream: TcpStream, cfg: BookConfig) -> std::io::Result<()> {
+fn handle_proxy_conn(stream: TcpStream, binding: &ProxyBinding) -> std::io::Result<()> {
+    let cfg = &binding.cfg;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(PROXY_WRITE_TIMEOUT));
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -232,8 +285,13 @@ fn handle_proxy_conn(stream: TcpStream, cfg: BookConfig) -> std::io::Result<()> 
 
     let mut out = stream;
     let path_only = path.split('?').next().unwrap_or("");
+    let prefix = format!("/library/{}/stream/", binding.library);
+    if !binding.active() || !path_only.starts_with(&prefix) {
+        write_proxy_error(&mut out, &method, 410, "Gone", "book library changed");
+        return Ok(());
+    }
     let chapter_id = path_only
-        .strip_prefix("/stream/")
+        .strip_prefix(&prefix)
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
     if (method != "GET" && method != "HEAD") || chapter_id == 0 {
@@ -245,7 +303,7 @@ fn handle_proxy_conn(stream: TcpStream, cfg: BookConfig) -> std::io::Result<()> 
         return Ok(());
     }
 
-    let connect_t = Duration::from_millis(cfg.timeout_ms.clamp(1_000, 60_000));
+    let connect_t = Duration::from_millis(binding.timeout_ms.load(Ordering::Relaxed) as u64);
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(connect_t)
         .timeout_read(Duration::from_secs(60))
@@ -312,7 +370,7 @@ fn handle_proxy_conn(stream: TcpStream, cfg: BookConfig) -> std::io::Result<()> 
         match rdr.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if out.write_all(&buf[..n]).is_err() {
+                if !binding.active() || out.write_all(&buf[..n]).is_err() {
                     break;
                 }
             }
@@ -482,6 +540,7 @@ pub fn resolve_play(
     if !is_valid_http_url(&cfg.base_url) {
         return Err("未配置有效的绘本服务地址".into());
     }
+    let binding = bind_library(cfg);
     let mut params: Vec<String> = Vec::new();
     let q = req.query.trim();
     let album = req.album.trim();
@@ -568,7 +627,7 @@ pub fn resolve_play(
         raw_ch_title
     };
 
-    let stream_url = cfg.build_stream_url(chapter_id);
+    let stream_url = cfg.stream_url(chapter_id, binding.as_deref());
     let target_track = Track {
         id: format!("book-ch-{}", chapter_id),
         name: chapter_title.clone(),
@@ -608,7 +667,7 @@ pub fn resolve_play(
                                 artist: album_title.clone(),
                                 album: album_title.clone(),
                                 source: "listenbook".into(),
-                                url: cfg.build_stream_url(cid),
+                                url: cfg.stream_url(cid, binding.as_deref()),
                                 ..Track::default()
                             });
                         }
@@ -622,6 +681,9 @@ pub fn resolve_play(
         tracks.push(target_track.clone());
     }
 
+    if binding.as_ref().is_some_and(|b| !b.active()) {
+        return Err("绘本书库已切换，请重新选择章节".into());
+    }
     Ok(BookPlayResult {
         album_id,
         album_title,
@@ -772,6 +834,18 @@ mod tests {
         assert!(u.starts_with("http://127.0.0.1:"), "unexpected proxy url: {}", u);
         assert!(u.ends_with("/stream/42"), "unexpected proxy path: {}", u);
 
+        let first = bind_library(&https_cfg).unwrap();
+        let mut adjusted = https_cfg.clone();
+        adjusted.timeout_ms = 12000;
+        assert_eq!(adjusted.build_stream_url(42), u);
+        assert_eq!(first.timeout_ms.load(Ordering::Relaxed), 12000);
+        let mut other = https_cfg.clone();
+        other.base_url = "https://example.invalid/books".into();
+        invalidate_library(&https_cfg, &other);
+        assert!(!first.active());
+        assert_ne!(other.build_stream_url(42), u);
+        invalidate_library(&other, &BookConfig::default());
+
         let http_cfg = BookConfig {
             base_url: "http://192.168.1.50:3002".into(),
             ..https_cfg
@@ -780,6 +854,40 @@ mod tests {
             http_cfg.build_stream_url(42),
             "http://192.168.1.50:3002/api/open/chapters/42/stream"
         );
+    }
+
+    #[test]
+    fn stale_chapter_is_rejected_before_upstream_access() {
+        let old = ProxyBinding::new(&BookConfig::default());
+        let current = ProxyBinding::new(&BookConfig::default());
+        for (path, retired) in [(old.path(55), false), (current.path(55), true)] {
+            current.retired.store(retired, Ordering::Release);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            write!(client, "GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", path).unwrap();
+            handle_proxy_conn(socket, &current).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 410 "));
+        }
+    }
+
+    #[test]
+    fn changes_to_library_identity_expire_old_urls() {
+        let cfg = BookConfig { enabled: true, base_url: "https://example.invalid".into(), ..Default::default() };
+        let mut changed = cfg.clone();
+        changed.base_url.push('/');
+        assert!(same_library(&cfg, &changed));
+        changed.enabled = false;
+        assert!(!same_library(&cfg, &changed));
+        changed.enabled = true;
+        changed.token = "changed".into();
+        assert!(!same_library(&cfg, &changed));
+        changed.token.clear();
+        changed.base_url.push_str("another");
+        assert!(!same_library(&cfg, &changed));
     }
 
     #[test]
@@ -839,10 +947,11 @@ mod tests {
         ] {
             let local_listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let local_addr = local_listener.local_addr().unwrap();
-            let cfg2 = cfg.clone();
+            let binding = ProxyBinding::new(&cfg);
+            let req_head = req_head.replace("/stream/55", &binding.path(55));
             let h = thread::spawn(move || {
                 let (s, _) = local_listener.accept().unwrap();
-                handle_proxy_conn(s, cfg2).unwrap();
+                handle_proxy_conn(s, &binding).unwrap();
             });
             let mut client = TcpStream::connect(local_addr).unwrap();
             client.write_all(req_head.as_bytes()).unwrap();

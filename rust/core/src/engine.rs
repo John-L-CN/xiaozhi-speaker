@@ -2194,6 +2194,7 @@ impl Engine {
     }
 
     pub fn set_config(&mut self, cfg: Config) {
+        book::invalidate_library(&self.cfg.book, &cfg.book);
         self.cfg = cfg.clone();
         self.audio.lock().unwrap().apply_cfg(cfg);
     }
