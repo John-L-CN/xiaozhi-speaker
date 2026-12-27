@@ -271,7 +271,7 @@ public final class SkillRouter {
                 case "screenOff": {
                     boolean locked = DeviceControl.screenOff(app);
                     if (!silent) {
-                        say(locked ? "屏幕已关闭" : "请先在屏幕上的系统弹窗里允许设备管理员权限，确认后会自动熄屏");
+                        say(locked ? "屏幕已关闭" : "请在屏幕上的设备管理员页面点击启用，确认后会自动熄屏");
                     }
                     break;
                 }

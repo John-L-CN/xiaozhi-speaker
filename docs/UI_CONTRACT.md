@@ -61,6 +61,7 @@
 {"type":"log","level":"info","msg":"..."}
 {"type":"notice","level":"warn","msg":"本机没有硬件 AEC，实时打断已自动降级为唤醒词打断"}
 ```
+- 事件 `asr_final` / `reply_delta` / `reply_final` / `speak_start` / `speak_end` / `utterance` 可携带非零 `turn_id`（轮次号，旧版本忽略即可），用于追踪同一轮从识别到播报的归属；`0` 或缺失表示非对话轮次（如连通性测试）。
 - `speak_start.engine=="cloud"`：Java 用 `CoreBridge.readTtsPcm(byte[])` 循环拉 PCM 写 AudioTrack（采样率 = sample_rate，16bit 单声道）。
 - `speak_start.engine=="system"`：Java 用 `android.speech.tts.TextToSpeech` 播 `text`，语速 `0.6+0.8*rate`，播完调 `CoreBridge.notifyPlayback(false)`；开播前 `notifyPlayback(true)`。
 
@@ -79,6 +80,8 @@
 {"cmd":"diag"}                             -> {"ok":true,"version":"1.0.0","vad_db":-52.3,"templates":2}
 {"cmd":"set_config","json":{...}}          -> {"ok":true}
 ```
+
+诊断命令及 Web `/api/status` 的 `stage` 可返回 `timings`。按 `asr_ms`、`organize_ms`、`llm_first_token_ms`、`llm_ms`、`tool_ms`、`tts_split_ms`、`tts_synth_ms`、`tts_play_ms` 分别统计最近 64 个样本。各项包含 `count`、`p50`、`p95`，使用最近秩法，单位为毫秒。无样本时对应项省略。单轮多次工具或模型请求分别计样，数据仅驻留内存。`rate_limit_remaining_ms` 随单调时钟递减至零（按当前 provider/账号隔离显示，切账号不串冷却）。其中 `tts_split_ms` 为该轮模型首个正文增量到首个可朗读分句送入 TTS 通道的耗时（每轮最多计一次），`tts_synth_ms` 为单句云端 TTS 合成耗时，`tts_play_ms` 为进入 `Speaking` 播放到 `on_playback_end` 的实际播放时长。`runtime` 额外包含 `configListeners`（`Prefs` 监听数）、`coreListeners`（`CoreBridge` 监听数）与 `serviceBindings`（当前存活的服务绑定对数）。
 
 ## 4. `data/Prefs`（Agent F 实现，所有人调用）
 

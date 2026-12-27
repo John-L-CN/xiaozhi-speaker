@@ -228,6 +228,10 @@ public class DisplaySettingsActivity extends Activity {
                     }
                 });
 
+        sec.switchRow(IconDraw.MOON, "夜间轻声", "22:00 至次日 07:00 关闭唤醒应答音，对话播报音量降至 35%",
+                Prefs.getBool(this, "ui.nightQuiet", false),
+                checked -> Prefs.setBool(DisplaySettingsActivity.this, "ui.nightQuiet", checked));
+
         final int cur = Prefs.getInt(this, "ui.screenOffMin", 0);
         offRow = sec.valueRow(IconDraw.CLOCK, "息屏时间", offLabel(cur), null);
         Ui.clickable(offRow, new Runnable() {

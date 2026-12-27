@@ -86,6 +86,26 @@ public final class CredentialParser {
         }
     }
 
+    /** 生成把一段 Cookie 串里各键过期删除的值列表（只针对指定平台调用，不清其它站点）。 */
+    public static java.util.List<String> expiredCookieHeaders(String cookieHeader) {
+        java.util.List<String> out = new java.util.ArrayList<String>();
+        if (cookieHeader == null || cookieHeader.trim().isEmpty()) {
+            return out;
+        }
+        java.util.Set<String> seen = new java.util.HashSet<String>();
+        for (String part : cookieHeader.split(";")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            String key = part.substring(0, eq).trim();
+            if (!key.isEmpty() && seen.add(key)) {
+                out.add(key + "=; Max-Age=0; Path=/");
+            }
+        }
+        return out;
+    }
+
     public static String formatCookieJar(Map<String, String> jar) {
         StringBuilder sb = new StringBuilder();
         for (Map.Entry<String, String> e : jar.entrySet()) {

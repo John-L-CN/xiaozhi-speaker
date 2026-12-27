@@ -55,18 +55,22 @@ public class SpeakerService extends Service {
     /** 内部：停止服务（通知「停止」按钮）。 */
     public static final String ACTION_STOP = "com.tangbao.speaker.STOP";
 
-    private static final String EXTRA_TYPE = "type";
-    private static final String EXTRA_JSON = "json";
+    static final String EXTRA_TYPE = "type";
+    static final String EXTRA_JSON = "json";
     private static final String EXTRA_STATE = "state";
-    private static final String EXTRA_CMD = "cmd";
+    static final String EXTRA_CMD = "cmd";
 
     private static volatile SpeakerService INSTANCE;
     private static volatile boolean RUNNING;
+    private static volatile long STARTED_AT_ELAPSED = 0L;
+    private static volatile long WAKE_AT_ELAPSED = 0L;
+    private static volatile long LAST_WAKE_LATENCY_MS = -1L;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<String> pendingCmds = new ArrayList<>();
 
-    private AudioInput audio;
+    private volatile AudioInput audio;
+    private final ServiceEvents events = new ServiceEvents(this);
     private TtsPlayer tts;
     private PowerManager.WakeLock wake;
     private ExecutorService cmdExec;
@@ -79,8 +83,12 @@ public class SpeakerService extends Service {
     private volatile boolean coreReady;
     private volatile boolean coreInitStarted;
     private volatile boolean speaking;
-    /** 音乐是因本次语音唤醒临时暂停的；若本轮未触发显式切歌/暂停指令，回到 sleep 后自动续播。 */
-    private volatile boolean musicPausedByVoice;
+    private volatile boolean destroyed;
+    private final Runnable restoreDialogVolume = () -> {
+        if (!destroyed && !speaking && "sleep".equals(this.curState)) {
+            MusicPlayer.get(this).endDialog(true);
+        }
+    };
     /** 麦克风静音：采集线程/唤醒/上行全部停掉，但常驻服务与音乐继续运行。 */
     private volatile boolean micMuted;
     private volatile String curState = "sleep";
@@ -94,67 +102,29 @@ public class SpeakerService extends Service {
     private final List<Runnable> pendingAfterSpeak = new ArrayList<>();
     private Runnable afterSpeakCheck;
 
-    private final CoreBridge.Listener coreListener = new CoreBridge.Listener() {
-        @Override
-        public void onEvent(String type, JSONObject json) {
-            handleEvent(type, json);
-        }
-    };
+    private final ServiceBindings bindings = new ServiceBindings(this::handleEvent, this::onConfigChanged);
 
-    private final Prefs.Listener prefsListener = new Prefs.Listener() {
-        @Override
-        public void onConfigChanged(JSONObject cfg) {
-            if (cfg == null) {
-                return;
-            }
-            CoreBridge.get().setConfig(cfg.toString());
-            JSONObject camCfg = cfg.optJSONObject("camera");
-            boolean allowPhoto = camCfg != null && camCfg.optBoolean("allowPhoto", false);
-            if (allowPhoto != lastAllowPhoto) {
-                lastAllowPhoto = allowPhoto;
-                // 权限授权回调里 Prefs 写入会走到这里；主线程重抬一次前台，把 camera 类型加上/去掉
-                main.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (RUNNING) {
-                            enterForeground();
-                        }
+    private void onConfigChanged(JSONObject cfg) {
+        JSONObject camCfg = cfg.optJSONObject("camera");
+        boolean allowPhoto = camCfg != null && camCfg.optBoolean("allowPhoto", false);
+        if (allowPhoto != lastAllowPhoto) {
+            lastAllowPhoto = allowPhoto;
+            // 权限授权回调里 Prefs 写入会走到这里；主线程重抬一次前台，把 camera 类型加上/去掉
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (!destroyed && RUNNING) {
+                        enterForeground();
                     }
-                });
-            }
-            AudioInput a = audio;
-            if (a != null) {
-                a.setGain(Prefs.getFloat(SpeakerService.this, "audio.inputGain", 2.2f));
-                a.setDynamics(Prefs.getBool(SpeakerService.this, "audio.dynamicsOn", true));
-                a.setAec(Prefs.getBool(SpeakerService.this, "audio.aec", true));
-                boolean wakeOn = Prefs.getBool(SpeakerService.this, "wake.enabled", true);
-                a.setKws(wakeOn);
-                String words = LocalKws.wordsInput(SpeakerService.this);
-                String level = WakeWords.normalizeLevel(
-                        Prefs.getString(SpeakerService.this, "wake.level", ""));
-                float sens = Prefs.getFloat(SpeakerService.this, "wake.sensitivity", 0.62f);
-                float kwsThr = Prefs.getFloat(SpeakerService.this, "wake.kwsThreshold",
-                        WakeWords.DEFAULT_KWS_THRESHOLD);
-                float kwsBoost = Prefs.getFloat(SpeakerService.this, "wake.kwsScore",
-                        WakeWords.DEFAULT_KWS_BOOST);
-                // 比较「实际生效值」而不是原始字段：档位模式下改门限/加权不再触发重载。
-                float wantThr = WakeWords.effectiveKwsThreshold(level, sens, kwsThr);
-                float wantBoost = WakeWords.effectiveKwsBoost(level, kwsBoost);
-                boolean thrChanged = Math.abs(wantThr - LocalKws.get().inputThreshold()) > 1e-4f;
-                boolean boostChanged = Math.abs(wantBoost - LocalKws.get().inputBoost()) > 1e-4f;
-                boolean levelChanged = !level.equals(LocalKws.get().inputLevel());
-                if (!words.equals(LocalKws.get().inputWords())
-                        || levelChanged || thrChanged || boostChanged) {
-                    // 唤醒词/灵敏度档位/门限/加权改过：重载关键词（模型不重下），不用重启服务
-                    LocalKws.get().reload(SpeakerService.this);
                 }
-            }
-            if (AsrModelManager.get(SpeakerService.this).isInstalled()
-                    && !LocalAsr.get().isReady()) {
-                LocalAsr.get().init(SpeakerService.this);
-            }
+            });
         }
-    };
+        ServiceCapture.configure(SpeakerService.this, audio);
+        if (AsrModelManager.get(SpeakerService.this).isInstalled()
+                && !LocalAsr.get().isReady()) {
+            LocalAsr.get().init(SpeakerService.this);
+        }
+    }
 
     // ---- 静态入口 ----
 
@@ -203,6 +173,20 @@ public class SpeakerService extends Service {
     }
 
     /** 当前麦克风采集链路/AEC 状态（设置页与运行日志诊断用）。 */
+    public static long uptimeMs() {
+        long started = STARTED_AT_ELAPSED;
+        return started > 0 ? Math.max(0L, android.os.SystemClock.elapsedRealtime() - started) : 0L;
+    }
+
+    public static long lastWakeLatencyMs() {
+        return LAST_WAKE_LATENCY_MS;
+    }
+
+    public static boolean isSpeaking() {
+        SpeakerService s = INSTANCE;
+        return s != null && s.speaking;
+    }
+
     public static String audioDiagnostics() {
         SpeakerService s = INSTANCE;
         if (s == null || s.audio == null) {
@@ -451,12 +435,17 @@ public class SpeakerService extends Service {
 
     // ---- 生命周期 ----
 
+    public static int activeBindingsCount() {
+        return ServiceBindings.activeCount();
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         BootTrace.mark(this, "svc:onCreate");
         INSTANCE = this;
         RUNNING = true;
+        STARTED_AT_ELAPSED = android.os.SystemClock.elapsedRealtime();
         micMuted = Prefs.micMuted(this);
         broadcastRunning(this);
         Notifier.createChannel(this);
@@ -479,14 +468,13 @@ public class SpeakerService extends Service {
         audio = new AudioInput(this, new AudioInput.Callback() {
             @Override
             public void onError(String msg) {
-                broadcastError("mic", msg);
+                events.broadcastError("mic", msg);
             }
         });
         // 唤醒提示音：预合成苹果风双音峰鸣，唤醒事件到来时零等待播放
         WakeAck.get().preload(this);
         BootTrace.mark(this, "svc:audio");
-        CoreBridge.get().addListener(coreListener);
-        Prefs.addListener(prefsListener);
+        bindings.attach();
         try {
             if (Prefs.getBool(this, "web.enabled", true)) {
                 com.tangbao.speaker.web.WebAdminService.sync(this);
@@ -545,11 +533,13 @@ public class SpeakerService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
+        main.removeCallbacks(restoreDialogVolume);
+        MusicPlayer.get(this).endDialog(false);
         Logs.i(TAG, "destroy");
         RUNNING = false;
         // 1) 反注册监听，避免销毁过程中还收到事件
-        CoreBridge.get().removeListener(coreListener);
-        Prefs.removeListener(prefsListener);
+        bindings.detach();
         // 2) 停采集与播报（先关麦克风，再关核心）
         main.post(new Runnable() {
             @Override
@@ -629,6 +619,7 @@ public class SpeakerService extends Service {
             // 未成功进前台时 stopForeground 会抛异常
         }
         INSTANCE = null;
+        STARTED_AT_ELAPSED = 0L;
         broadcastRunning(this);
         super.onDestroy();
     }
@@ -660,11 +651,11 @@ public class SpeakerService extends Service {
             String json = Prefs.configJson(this);
             ok = CoreBridge.get().init(this, json);
             if (!ok) {
-                broadcastError("core", "语音核心初始化失败（native 库可能未打包）");
+                events.broadcastError("core", "语音核心初始化失败（native 库可能未打包）");
             }
             CoreBridge.get().startEventPump();
             if (ok && !CoreBridge.get().start()) {
-                broadcastError("core", "语音核心启动失败");
+                events.broadcastError("core", "语音核心启动失败");
             }
             if (ok) {
                 // 端侧唤醒词引擎（sherpa KWS，内置 4 组唤醒词 + 自定义词）：结果经 kws_ready 回报核心。
@@ -679,7 +670,7 @@ public class SpeakerService extends Service {
         } catch (Throwable t) {
             // native 库加载失败 / 内存不足 / 唤醒词模板损坏
             Logs.e(TAG, "core init crash", t);
-            broadcastError("core", "语音核心初始化异常：" + t.getClass().getSimpleName());
+            events.broadcastError("core", "语音核心初始化异常：" + t.getClass().getSimpleName());
         }
         if (INSTANCE != this) {
             // 初始化期间服务已被停止（用户快速开关）：把刚起的核心收回，不残留采集
@@ -733,6 +724,10 @@ public class SpeakerService extends Service {
      * 播放前先给采集线程设保守静默上限，并退出通话音频模式避免切路由吞音。
      */
     private void playWakeAckAndListen() {
+        if (NightPolicy.quiet(this)) {
+            onWakeAckDone();
+            return;
+        }
         WakeAck ack = WakeAck.get();
         final AudioInput ain = audio;
         if (ain != null) {
@@ -765,36 +760,23 @@ public class SpeakerService extends Service {
         enqueueCmd("{\"cmd\":\"wake_ack_done\"}");
     }
 
-    private void pauseMusicIfPlaying() {
-        main.post(new Runnable() {
-            @Override
-            public void run() {
-                MusicPlayer mp = MusicPlayer.get(SpeakerService.this);
-                if (mp.isPlaying()) {
-                    musicPausedByVoice = true;
-                    mp.pause();
-                }
-            }
+    private void beginDialogPlayback() {
+        main.removeCallbacks(restoreDialogVolume);
+        main.post(() -> {
+            if (!destroyed) MusicPlayer.get(this).beginDialog();
         });
     }
 
-    private void resumeMusicIfPausedByVoice() {
-        if (!musicPausedByVoice) {
-            return;
-        }
-        main.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (!musicPausedByVoice || speaking || !"sleep".equals(curState)) {
-                    return;
-                }
-                musicPausedByVoice = false;
-                MusicPlayer mp = MusicPlayer.get(SpeakerService.this);
-                if (mp.isPaused()) {
-                    mp.resume();
-                }
-            }
-        }, 260L);
+    private void cancelDialogPlayback() {
+        main.removeCallbacks(restoreDialogVolume);
+        main.post(() -> {
+            if (!destroyed) MusicPlayer.get(this).endDialog(false);
+        });
+    }
+
+    private void scheduleDialogRestore() {
+        main.removeCallbacks(restoreDialogVolume);
+        if (!destroyed) main.postDelayed(restoreDialogVolume, 260L);
     }
 
     private static boolean isExplicitMusicSkillIntent(String intent) {
@@ -830,7 +812,7 @@ public class SpeakerService extends Service {
     }
 
     private void stopMusicOnGoodbye() {
-        musicPausedByVoice = false;
+        cancelDialogPlayback();
         main.post(new Runnable() {
             @Override
             public void run() {
@@ -1032,25 +1014,7 @@ public class SpeakerService extends Service {
     }
 
     private void startAudio() {
-        AudioInput a = audio;
-        if (a == null || micMuted) {
-            return;
-        }
-        if (!Perms.hasMic(this)) {
-            broadcastError("mic", "缺少录音权限，无法聆听");
-            return;
-        }
-        try {
-            a.setGain(Prefs.getFloat(this, "audio.inputGain", 2.2f));
-            a.setDynamics(Prefs.getBool(this, "audio.dynamicsOn", true));
-            a.setAec(Prefs.getBool(this, "audio.aec", true));
-            a.setKws(Prefs.getBool(this, "wake.enabled", true));
-            a.start();
-        } catch (Throwable t) {
-            // AudioRecord 构造/线程创建失败（设备无麦克风、被占用）
-            Logs.e(TAG, "start audio failed", t);
-            broadcastError("mic", "麦克风启动失败");
-        }
+        if (!destroyed && !micMuted) ServiceCapture.start(this, audio, events);
     }
 
     // ---- 事件派发 ----
@@ -1066,25 +1030,21 @@ public class SpeakerService extends Service {
         }
         if ("state".equals(type)) {
             curState = json.optString("state", "");
-            AudioInput a = audio;
-            if (a != null) {
-                // sleep / waked 保持待机采集（VOICE_RECOGNITION），避免切 IN_COMMUNICATION 掐断「我在」；
-                // thinking / speaking / followup 开启通话 AEC 链路（为播报打断提前就绪）；
-                // listening 沿用当前采集链路：唤醒后保持 VOICE_RECOGNITION 零重开（消除 150~350ms
-                // 重开断流 + 200ms 切源重标定丢字），追问/打断后保持 VOICE_COMMUNICATION 同样零重开。
-                if ("sleep".equals(curState) || "waked".equals(curState) || curState.length() == 0) {
-                    a.setVoiceSession(false);
-                } else if ("thinking".equals(curState) || "speaking".equals(curState)
-                        || "followup".equals(curState)) {
-                    a.setVoiceSession(true);
-                }
-                a.setAcceptingCommands("listening".equals(curState) || "waked".equals(curState));
-                a.setSpeaking(speaking || "speaking".equals(curState));
+            long nowWake = android.os.SystemClock.elapsedRealtime();
+            if ("waked".equals(curState)) {
+                WAKE_AT_ELAPSED = nowWake;
+            } else if ("listening".equals(curState) && WAKE_AT_ELAPSED > 0) {
+                LAST_WAKE_LATENCY_MS = Math.max(0L, nowWake - WAKE_AT_ELAPSED);
+                WAKE_AT_ELAPSED = 0L;
             }
+            ServiceCapture.onState(audio, curState, speaking);
             if ("listening".equals(curState) && !micMuted) {
-                pauseMusicIfPlaying();
+                beginDialogPlayback();
+            } else if ("thinking".equals(curState) || "speaking".equals(curState)) {
+                // 文字入口/模拟指令不经过 listening 也会直接思考播报，同样需要对正在播放的音乐降音
+                beginDialogPlayback();
             } else if ("sleep".equals(curState)) {
-                resumeMusicIfPausedByVoice();
+                scheduleDialogRestore();
             }
             try {
                 Intent i = new Intent(ACTION_STATE).setPackage(getPackageName());
@@ -1101,14 +1061,14 @@ public class SpeakerService extends Service {
                 return;
             }
             // 核心已保留打断语句，不能播放应答音或静音采集。
-            broadcastEvent(type, json.toString(), null);
+            events.broadcastEvent(type, json.toString(), null);
             return;
         }
         if ("wake".equals(type)) {
             if (micMuted) {
                 return;
             }
-            pauseMusicIfPlaying();
+            beginDialogPlayback();
             playWakeAckAndListen();
         }
         if ("speak_start".equals(type)) {
@@ -1128,9 +1088,9 @@ public class SpeakerService extends Service {
             return;
         }
         if ("music_play".equals(type) || "musicPlay".equals(type)) {
-            musicPausedByVoice = false;
+            cancelDialogPlayback();
             onMusicPlayEvent(json);
-            broadcastEvent("music_play", json.toString(), null);
+            events.broadcastEvent("music_play", json.toString(), null);
             return;
         }
         if ("diag".equals(type)) {
@@ -1153,14 +1113,14 @@ public class SpeakerService extends Service {
         } else if ("skill".equals(type) || "musicResult".equals(type) || "music_result".equals(type)
                 || "musicUrl".equals(type) || "music_url".equals(type)) {
             if ("skill".equals(type) && isExplicitMusicSkillIntent(json.optString("intent", ""))) {
-                musicPausedByVoice = false;
+                cancelDialogPlayback();
             }
             SkillRouter.get(this).onEvent(type, json);
         } else if ("cmd_result".equals(type) && json.optBoolean("ok", false)
                 && "weather_locate".equals(json.optString("cmd", ""))) {
             persistLocatedWeather(json);
         }
-        broadcastEvent(type, json.toString(), null);
+        events.broadcastEvent(type, json.toString(), null);
     }
 
     /** weather_locate 异步完成后顺手落盘，避免用户离开天气设置页就丢失新定位。 */
@@ -1221,7 +1181,7 @@ public class SpeakerService extends Service {
             pendingMusicCloudSpoke = true;
         }
         // 先转发给 UI（字幕要立刻出现），再做播放侧动作
-        broadcastEvent("speak_start", json.toString(), null);
+        events.broadcastEvent("speak_start", json.toString(), null);
         speaking = true;
         AudioInput spkIn = audio;
         if (spkIn != null) {
@@ -1258,6 +1218,7 @@ public class SpeakerService extends Service {
             return;
         }
         speaking = false;
+        if ("sleep".equals(curState)) scheduleDialogRestore();
         AudioInput spkOut = audio;
         if (spkOut != null) {
             spkOut.setSpeaking("speaking".equals(curState));
@@ -1282,7 +1243,7 @@ public class SpeakerService extends Service {
         } catch (Throwable t) {
             j = new JSONObject();
         }
-        broadcastEvent("speak_end", j.toString(), null);
+        events.broadcastEvent("speak_end", j.toString(), null);
         boolean itr = j.optBoolean("interrupted", interrupted);
         if (!itr) {
             main.postDelayed(new Runnable() {
@@ -1336,7 +1297,7 @@ public class SpeakerService extends Service {
             return;
         }
         if (cmd.contains("\"start_listen\"")) {
-            pauseMusicIfPlaying();
+            beginDialogPlayback();
         }
         ExecutorService ex = cmdExec;
         if (ex == null || ex.isShutdown()) {
@@ -1367,7 +1328,7 @@ public class SpeakerService extends Service {
                                 } catch (Throwable ignored) {
                                 }
                             }
-                            broadcastEvent("cmd_result", r, cmd);
+                            events.broadcastEvent("cmd_result", r, cmd);
                             if (cmd.contains("\"diag\"")) {
                                 try {
                                     Intent i = new Intent(ACTION_DIAG).setPackage(getPackageName());
@@ -1540,33 +1501,6 @@ public class SpeakerService extends Service {
             i.putExtra(EXTRA_JSON, j.toString());
             c.getApplicationContext().sendBroadcast(i);
         } catch (Throwable ignored) {
-        }
-    }
-
-    private void broadcastEvent(String type, String json, String cmd) {
-        try {
-            Intent i = new Intent(ACTION_EVENT).setPackage(getPackageName());
-            i.putExtra(EXTRA_TYPE, type);
-            i.putExtra(EXTRA_JSON, json == null ? "{}" : json);
-            if (cmd != null) {
-                i.putExtra(EXTRA_CMD, cmd);
-            }
-            sendBroadcast(i);
-        } catch (Throwable t) {
-            // 广播队列溢出或应用被冻结
-            Logs.w(TAG, "broadcast event failed", t);
-        }
-    }
-
-    private void broadcastError(String code, String msg) {
-        try {
-            JSONObject j = new JSONObject();
-            j.put("type", "error");
-            j.put("code", code == null ? "unknown" : code);
-            j.put("msg", msg == null ? "" : msg);
-            broadcastEvent("error", j.toString(), null);
-        } catch (Throwable t) {
-            Logs.w(TAG, "broadcast error failed", t);
         }
     }
 

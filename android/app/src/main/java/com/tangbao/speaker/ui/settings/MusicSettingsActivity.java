@@ -50,7 +50,7 @@ import java.util.concurrent.Executors;
 public class MusicSettingsActivity extends Activity {
 
     private static final int REQ_IMPORT_JSON = 1501;
-    private static final int MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_IMPORT_BYTES = 4 * 1024 * 1024;
     private static final String[] MODES = {"lx_api", "lx_source", "direct"};
     private static final String[] SOURCES = {"all", "kw", "wy", "tx", "kg", "mg"};
     private static final String[] QUALITIES = {"128k", "320k", "flac"};
@@ -426,7 +426,7 @@ public class MusicSettingsActivity extends Activity {
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
-                            Toast2.show(MusicSettingsActivity.this, "读取文件失败或文件过大");
+                            Toast2.show(MusicSettingsActivity.this, "读取文件失败或文件超过 4MB 上限");
                         }
                     });
                     return;
@@ -674,6 +674,10 @@ public class MusicSettingsActivity extends Activity {
                 new AppDialog.OnSubmit() {
                     @Override
                     public boolean onSubmit(String raw) {
+                        if (raw.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_IMPORT_BYTES) {
+                            Toast2.show(MusicSettingsActivity.this, "音源内容超过 4MB 上限");
+                            return false;
+                        }
                         final String content = raw.trim();
                         if (content.length() == 0) {
                             Toast2.show(MusicSettingsActivity.this, "请先粘贴音源内容");

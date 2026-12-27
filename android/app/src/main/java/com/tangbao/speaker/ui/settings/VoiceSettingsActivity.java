@@ -79,6 +79,14 @@ public class VoiceSettingsActivity extends Activity {
     private SettingsRow meterRow;
     private boolean meterOn;
 
+    private final LocalKws.Listener kwsListener = new LocalKws.Listener() {
+        @Override
+        public void onKwsChanged() {
+            refreshKwsRow();
+            rebuildWordGrid();
+        }
+    };
+
     private BroadcastReceiver evReceiver;
 
     @Override
@@ -103,6 +111,7 @@ public class VoiceSettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        LocalKws.get().addListener(kwsListener);
         refreshKwsRow();
         rebuildWordGrid();
         refreshAecRow();
@@ -110,6 +119,7 @@ public class VoiceSettingsActivity extends Activity {
 
     @Override
     protected void onPause() {
+        LocalKws.get().removeListener(kwsListener);
         super.onPause();
         setMeter(false);
         IOSSwitch sw = findSwitch(meterRow);
@@ -382,6 +392,7 @@ public class VoiceSettingsActivity extends Activity {
     }
 
     private void onWordToggle(int idx, boolean checked) {
+        syncWordStateFromPrefs();
         List<String> customs = customWords();
         if (!checked) {
             int otherOn = customs.size();
@@ -400,6 +411,7 @@ public class VoiceSettingsActivity extends Activity {
     }
 
     private void removeCustomWord(String word) {
+        syncWordStateFromPrefs();
         List<String> customs = customWords();
         customs.remove(word);
         int enabledBuiltins = 0;
@@ -433,6 +445,7 @@ public class VoiceSettingsActivity extends Activity {
             return;
         }
         rebuildWordGrid();
+        refreshKwsRow();
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -606,6 +619,7 @@ public class VoiceSettingsActivity extends Activity {
             }
         }
         JSONArray arr = new JSONArray();
+        int builtinCount = 0;
         // 保留当前启用的内置词
         JSONArray cur = Prefs.words(this);
         if (cur != null) {
@@ -613,6 +627,7 @@ public class VoiceSettingsActivity extends Activity {
                 String w = cur.optString(i, "").trim();
                 if (isBuiltinWord(w) && !contains(arr, w)) {
                     arr.put(w);
+                    builtinCount++;
                 }
             }
         }
@@ -629,8 +644,11 @@ public class VoiceSettingsActivity extends Activity {
             Toast2.show(this, "保存唤醒词失败");
             return false;
         }
-        Toast2.show(this, "已保存，正在重载唤醒词");
+        Toast2.show(this, builtinCount == 0
+                ? "已保存（未勾选内置词，内置唤醒词不会生效）"
+                : "已保存，正在重载唤醒词");
         rebuildWordGrid();
+        refreshKwsRow();
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -653,19 +671,30 @@ public class VoiceSettingsActivity extends Activity {
         if (kwsRow == null) {
             return;
         }
-        boolean ready = LocalKws.get().isReady();
+        LocalKws kws = LocalKws.get();
+        if (kws.isLoading()) {
+            kwsRow.value("正在更新");
+            kwsRow.subtitle("正在应用唤醒词：" + kws.targetWordsLabel() + "…");
+            return;
+        }
+        boolean ready = kws.isReady();
         kwsRow.value(ready ? "已加载" : "未就绪");
         if (ready) {
-            String sub = "生效：" + LocalKws.get().activeWords()
-                    + " · 门限 " + Math.round(LocalKws.get().threshold() * 100f) + "%"
-                    + " · 增益 :" + String.format(Locale.US, "%.2f", LocalKws.get().boost());
-            int dropped = LocalKws.get().droppedFrames();
+            String sub = "生效：" + kws.activeWords()
+                    + " · 门限 " + Math.round(kws.threshold() * 100f) + "%"
+                    + " · 增益 :" + String.format(Locale.US, "%.2f", kws.boost());
+            int dropped = kws.droppedFrames();
             if (dropped > 0) {
                 sub += " · 丢帧 " + dropped;
             }
+            if (kws.loadError().length() > 0) {
+                sub += "\n" + kws.loadError();
+            } else if (!kws.warnings().isEmpty()) {
+                sub += "\n" + kws.warnings().get(0);
+            }
             kwsRow.subtitle(sub);
         } else {
-            String why = LocalKws.get().reason();
+            String why = kws.reason();
             kwsRow.subtitle(why.length() == 0 ? "正在加载唤醒引擎…" : why);
         }
     }

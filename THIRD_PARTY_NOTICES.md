@@ -9,6 +9,7 @@
 | QuickJS Wrapper | <https://github.com/HarlonWang/quickjs-wrapper> | `wrapper-android-2.0.0.aar`、`wrapper-java-2.0.0.jar`，运行洛雪自定义音源 JS 脚本 | Apache-2.0 | © Harlon Wang |
 | QuickJS 引擎 | <https://github.com/bellard/quickjs> | 由 QuickJS Wrapper 内置的 JavaScript 引擎 | MIT | © Fabrice Bellard、Charlie Gordon 及 QuickJS 贡献者 |
 | pinyin4j | <https://github.com/belerweb/pinyin4j>（Maven `com.belerweb:pinyin4j:2.5.1`） | 中文自定义唤醒词转带调拼音音素 | GPL-2.0 | © pinyin4j contributors |
+| Shizuku-API | <https://github.com/RikkaApps/Shizuku-API>（Maven `dev.rikka.shizuku:api:13.1.5`、`dev.rikka.shizuku:provider:13.1.5`） | 高级选项（默认关闭）的 Shizuku Binder 状态、授权申请与撤销入口 | MIT | © Rikka |
 | holiday-cn | <https://github.com/NateScarlet/holiday-cn> | 中国法定节假日与调休 JSON 数据，用于闹钟规则 | CC0-1.0 | © NateScarlet |
 
 ## 核实说明

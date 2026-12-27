@@ -45,6 +45,8 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
     private SettingsRow modelRow;
     private SettingsSection paramSec;
     private SettingsRow doubaoStatusRow;
+    private SettingsRow visionStatusRow;
+    private String visionLabel = "";
     private SettingsRow testLlmRow;
     private boolean doubaoLoggedIn;
     private String doubaoHint = "";
@@ -98,7 +100,7 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
         Ui.clickable(dsPush, new Runnable() {
             @Override
             public void run() {
-                String t = CredentialParser.parseDeepSeekToken(RemoteSession.get().capturedToken);
+                String t = CredentialParser.parseDeepSeekToken(RemoteSession.getCapturedToken(RemoteAiSettingsActivity.this));
                 if (t.isEmpty()) {
                     Toast2.show(RemoteAiSettingsActivity.this, "还没有抓到的 Token，可去「Cookie 与 Token」抓取，或点上方手动输入");
                     return;
@@ -116,7 +118,7 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
         Ui.clickable(pushCookieRow, new Runnable() {
             @Override
             public void run() {
-                String c = CredentialParser.extractDoubaoCookie(RemoteSession.get().capturedCookie);
+                String c = CredentialParser.extractDoubaoCookie(RemoteSession.getCapturedCookie(RemoteAiSettingsActivity.this));
                 if (c.isEmpty()) {
                     Toast2.show(RemoteAiSettingsActivity.this, "助手里还没有抓到豆包 Cookie，请点下方手动粘贴");
                     return;
@@ -154,6 +156,7 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
                                     @Override
                                     public void run() {
                                         try { api.doubaoLogout(); } catch (Throwable ignored) {}
+                                        RemoteSession.setCapturedCookie(RemoteAiSettingsActivity.this, "");
                                         refreshDoubaoStatus();
                                     }
                                 });
@@ -161,6 +164,10 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
                         });
             }
         });
+
+        SettingsSection visionSec = p.section("图片接收服务");
+        visionStatusRow = visionSec.row(IconDraw.PHOTO, "实际图片接收服务", "查询中…", false);
+        p.note("显示照片实际发送到的服务；在音箱或网页关闭「允许 AI 拍照」后不会再上传。");
 
         testLlmRow = p.section("连通性测试").row(IconDraw.BOLT, "测试能否对话", "向音箱当前大模型发一句「你好」", true);
         testLlmRow.iconColor(Theme.ACCENT);
@@ -180,6 +187,29 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
     protected void bindRows() {
         refreshStatusTexts();
         refreshParamSection();
+        refreshVisionStatus();
+    }
+
+    private void refreshVisionStatus() {
+        bg.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject v = api.getVisionStatus();
+                    visionLabel = v.optString("label", "");
+                } catch (Throwable t) {
+                    visionLabel = "无法读取图片接收服务状态";
+                }
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (visionStatusRow != null) {
+                            visionStatusRow.subtitle(visionLabel.isEmpty() ? "未知" : visionLabel);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     private void refreshStatusTexts() {
@@ -288,6 +318,7 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
+                            RemoteSession.setCapturedToken(RemoteAiSettingsActivity.this, token);
                             Toast2.show(RemoteAiSettingsActivity.this, "DeepSeek Token 已写入音箱");
                             loadConfig(null);
                         }
@@ -319,6 +350,7 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
+                            RemoteSession.setCapturedCookie(RemoteAiSettingsActivity.this, cookie);
                             doubaoLoggedIn = r.optBoolean("loggedIn", true);
                             doubaoHint = r.optString("accountHint", "");
                             runBound(null);

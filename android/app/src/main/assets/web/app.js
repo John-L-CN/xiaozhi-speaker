@@ -546,6 +546,51 @@
     return p;
   }
 
+  async function refreshVisionStatus() {
+    const el = $("#vision-actual");
+    if (!el) return;
+    try {
+      const r = await api("/api/vision/status");
+      el.textContent = r.label || "未知";
+      el.dataset.route = r.route || "";
+    } catch (e) {
+      el.textContent = "无法读取（" + e.message + "）";
+    }
+  }
+
+  async function refreshAdvancedShizuku() {
+    const sw = $("#adv-shizuku-switch");
+    if (!sw) return;
+    try {
+      const r = await api("/api/advanced/shizuku");
+      sw.checked = !!r.enabled;
+      sw.dataset.code = r.code || "";
+      $("#adv-shizuku-state").textContent = (r.label || "未知") + (r.usable ? " · 高级能力可用" : " · 高级能力未启用");
+      const svc = r.serviceAvailable ? "Shizuku 服务可用" : "Shizuku 服务未连接";
+      $("#adv-shizuku-detail").textContent = svc + " · 身份 " + (r.identityLabel || "未知")
+        + " · " + (r.detail || "") + " · 当前可执行授权动作：" + (r.canRequestPermission ? "是" : "否");
+    } catch (e) {
+      $("#adv-shizuku-state").textContent = "读取失败（" + e.message + "）";
+    }
+  }
+
+  function bindAdvancedShizuku() {
+    const sw = $("#adv-shizuku-switch");
+    if (!sw) return;
+    sw.addEventListener("change", async () => {
+      try {
+        await api("/api/advanced/shizuku", { method: "POST", json: { enabled: sw.checked } });
+        await refreshAdvancedShizuku();
+        toast(sw.checked ? "已开启高级选项（未自动请求授权）" : "已关闭高级选项");
+      } catch (e) {
+        toast(e.message);
+        refreshAdvancedShizuku();
+      }
+    });
+    const btn = $("#btn-adv-shizuku-refresh");
+    if (btn) btn.addEventListener("click", () => refreshAdvancedShizuku());
+  }
+
   async function patchConfig(patchObj, quiet = false) {
     const res = await api("/api/config", { method: "PATCH", json: patchObj });
     state.cfg = res.config;
@@ -584,7 +629,10 @@
     } else if (tab === "wake") {
       loadTemplates().catch(() => {});
     } else if (tab === "ai") {
+      refreshVisionStatus();
       if (typeof window.loadMemories === "function") window.loadMemories();
+    } else if (tab === "system") {
+      refreshAdvancedShizuku();
     }
     if (tab === "logs") {
       startLogPolling();
@@ -611,6 +659,10 @@
     }
     showLogin(false);
     await loadInitial();
+    const hashTab = (location.hash || "").replace(/^#/, "");
+    if (hashTab && Object.prototype.hasOwnProperty.call(TAB_TITLES, hashTab)) {
+      switchTab(hashTab);
+    }
     startPolling();
   }
 
@@ -675,6 +727,8 @@
     if (typeof refreshAllTriggers === "function") {
       refreshAllTriggers();
     }
+    refreshVisionStatus();
+    refreshAdvancedShizuku();
 
     $$("[data-seg]").forEach((seg) => {
       const path = seg.dataset.seg;
@@ -947,6 +1001,42 @@
     $("#ov-svc-switch").checked = !!(svc.enabled || svc.running);
     $("#ov-svc-state").textContent = svc.running ? "运行中" : (svc.enabled ? "已启用（启动中）" : "未开启");
     $("#ov-svc-sub").textContent = "录音权限：" + (svc.micPermission ? "已授予" : "未授予") + " · 相册权限：" + (svc.imagesPermission ? "已授予" : "未授予");
+    if ($("#ov-runtime-sub")) {
+      const rt = st.runtime || {};
+      const upd = rt.updatedAtMs ? new Date(rt.updatedAtMs).toLocaleTimeString("zh-CN", { hour12: false }) : "--";
+      const upMin = Math.floor((rt.uptimeMs || 0) / 60000);
+      const aec = rt.aecPathActive ? "AEC 已启用" : (rt.aecEffectApi ? "AEC 接口可用" : "AEC 未启用");
+      const mem = rt.pssKb ? (rt.pssKb / 1024).toFixed(0) + "MB（堆 " + ((rt.heapUsedKb || 0) / 1024).toFixed(0) + "MB）" : "未知";
+      $("#ov-runtime-sub").textContent = "运行 " + upMin + " 分钟 · 内存 " + mem + " · 线程 " + (rt.threads || 0)
+        + " · 音频源 " + (rt.audioSource || "未知")
+        + " · " + (rt.micMuted ? "麦克风已静音" : (svc.micPermission === false ? "麦克风未授权" : (String(rt.audioSource || "").indexOf("未启动") >= 0 ? "麦克风未启动" : "麦克风开启")))
+        + " · " + aec + " · " + (rt.playing ? "播报/播放中" : "空闲")
+        + " · 监听 配置" + (rt.configListeners || 0) + "/核心" + (rt.coreListeners || 0)
+        + " · 更新 " + upd
+        + " · 唤醒候选 " + (eng.kwsCandidates || 0) + "（通过 " + (eng.kwsAccepted || 0)
+        + " / 拒绝 " + (eng.kwsRejected || 0) + " / 丢帧 " + (eng.kwsDroppedFrames || 0)
+        + (eng.lastWakeLatencyMs >= 0 ? " / 唤醒耗时 " + eng.lastWakeLatencyMs + "ms" : "")
+        + " · 追问误触发 " + ((svc && svc.falseBargeCount) || 0) + "）"
+        + (rt.lastError ? " · 最近错误：" + rt.lastError : "");
+    }
+    if ($("#ov-stage-sub")) {
+      const sg = st.stage || {};
+      const parts = [];
+      if (sg.asr_ms != null) parts.push("识别 " + sg.asr_ms + "ms");
+      if (sg.organize_ms != null) parts.push("纠错 " + sg.organize_ms + "ms");
+      if (sg.llm_first_token_ms != null) parts.push("模型首字 " + sg.llm_first_token_ms + "ms");
+      if (sg.llm_ms != null) parts.push("模型共 " + sg.llm_ms + "ms");
+      if (sg.tool_ms != null) parts.push("工具 " + sg.tool_ms + "ms");
+      const labels = { asr_ms: "识别", organize_ms: "纠错", llm_first_token_ms: "首字", llm_ms: "模型", tool_ms: "工具", tts_split_ms: "分句", tts_synth_ms: "合成", tts_play_ms: "播放" };
+      for (const [key, label] of Object.entries(labels)) {
+        const t = sg.timings && sg.timings[key];
+        if (t && t.count > 0) parts.push(label + " P50/P95 " + t.p50 + "/" + t.p95 + "ms（" + t.count + " 次）");
+      }
+      if (sg.web_mode) parts.push("会话 " + sg.web_mode + " · " + (sg.prompt_bytes || 0) + " 字节");
+      if (sg.rate_limit_remaining_ms) parts.push("限流剩余 " + Math.ceil(sg.rate_limit_remaining_ms / 1000) + "s");
+      if (sg.login_invalid) parts.push("登录/凭据已失效，请更新 Cookie 或 Token");
+      $("#ov-stage-sub").textContent = parts.length ? ("阶段：" + parts.join(" · ")) : "阶段：暂无数据";
+    }
 
     if ($("#ov-xz-state")) {
       const provName = { doubao_web: "豆包网页版", deepseek_web: "DeepSeek 网页版", deepseek: "DeepSeek 官方" }[
@@ -1571,7 +1661,9 @@
 
     // 音乐
     $("#btn-music-import").addEventListener("click", () => {
-      const content = $("#music-import-json").value.trim();
+      const raw = $("#music-import-json").value;
+      if (new Blob([raw]).size > 4 * 1024 * 1024) return toast("音源内容超过 4MB 上限");
+      const content = raw.trim();
       if (!content) return toast("先粘贴洛雪音源 .js / JSON 内容");
       api("/api/music/import", { method: "POST", json: { content } })
         .then((r) => {
@@ -1583,9 +1675,14 @@
     $("#music-import-file").addEventListener("change", async (e) => {
       const f = e.target.files[0];
       if (!f) return;
-      $("#music-import-json").value = await f.text();
-      $("#btn-music-import").click();
       e.target.value = "";
+      if (f.size > 4 * 1024 * 1024) return toast("文件超过 4MB 上限");
+      try {
+        $("#music-import-json").value = await f.text();
+        $("#btn-music-import").click();
+      } catch (err) {
+        toast("读取音源文件失败");
+      }
     });
     async function saveManualMusicSource(asNew) {
       const mp = (collectPrefixPatch("music").music) || {};
@@ -2406,6 +2503,7 @@
   $$("#nav .nav-item").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   bindConfigControls();
   bindActions();
+  bindAdvancedShizuku();
   bindLogActions();
   checkAuthAndBoot().catch((e) => toast(e.message));
 })();

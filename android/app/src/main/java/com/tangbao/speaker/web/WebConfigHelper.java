@@ -124,6 +124,18 @@ public final class WebConfigHelper {
             if (asr.has("doubaoOrganize")) {
                 asr.put("doubaoOrganize", asr.optBoolean("doubaoOrganize", true));
             }
+            if (asr.has("endpoint")) {
+                asr.put("endpoint", asr.optString("endpoint", "").trim());
+            }
+            if (asr.has("apiKey")) {
+                asr.put("apiKey", asr.optString("apiKey", "").trim());
+            }
+            if (asr.has("model")) {
+                asr.put("model", asr.optString("model", "").trim());
+            }
+            if (asr.has("language")) {
+                asr.put("language", asr.optString("language", "").trim());
+            }
         }
 
         JSONObject llm = p.optJSONObject("llm");
@@ -213,6 +225,18 @@ public final class WebConfigHelper {
             }
             if (tts.has("rate")) {
                 tts.put("rate", round(clamp(tts.optDouble("rate", 0.5), 0.0, 1.0), 2));
+            }
+            if (tts.has("endpoint")) {
+                tts.put("endpoint", tts.optString("endpoint", "").trim());
+            }
+            if (tts.has("apiKey")) {
+                tts.put("apiKey", tts.optString("apiKey", "").trim());
+            }
+            if (tts.has("model")) {
+                tts.put("model", tts.optString("model", "").trim());
+            }
+            if (tts.has("voice")) {
+                tts.put("voice", tts.optString("voice", "").trim());
             }
             if (tts.has("doubaoVoice")) {
                 String dv = tts.optString("doubaoVoice", "").trim();

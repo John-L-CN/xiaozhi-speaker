@@ -439,3 +439,46 @@ pub extern "system" fn Java_com_tangbao_speaker_core_CoreBridge_nativeNotifyPlay
 ) {
     let _ = with_engine(|e| e.notify_playback(playing != 0));
 }
+
+/// 工具线程同步调用 Java `CoreBridge.privilegedBridge(String, String)`：返回 Java 侧 JSON 结果。
+/// 复用缓存的 CoreBridge 实例引用（不用 FindClass），避免原生线程类加载器与 jclass 缓存问题。
+pub(crate) fn call_privileged_from_core(
+    op: &str,
+    value: &str,
+) -> Result<serde_json::Value, String> {
+    let vm = JVM
+        .get()
+        .ok_or_else(|| "JVM 未初始化，无法调用本机高级能力桥接".to_string())?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("附加 JVM 线程失败：{}", e))?;
+    let j_op = env.new_string(op).map_err(|e| format!("构造操作参数失败：{}", e))?;
+    let j_val = env.new_string(value).map_err(|e| format!("构造能力参数失败：{}", e))?;
+    let bridge = BRIDGE_OBJ
+        .get()
+        .ok_or_else(|| "CoreBridge 实例引用未就绪，无法调用高级能力".to_string())?;
+    let call_res = env.call_method(
+        bridge.as_obj(),
+        "privilegedBridge",
+        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        &[JValue::Object(&j_op), JValue::Object(&j_val)],
+    );
+    let ret = match call_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+            return Err(format!("调用高级能力桥接异常：{}", e));
+        }
+    };
+    let obj = ret.l().map_err(|e| format!("高级能力返回类型异常：{}", e))?;
+    if obj.is_null() {
+        return Err("高级能力桥接返回空结果".into());
+    }
+    let jstr = JString::from(obj);
+    let raw: String = env
+        .get_string(&jstr)
+        .map(|s| s.into())
+        .map_err(|e| format!("读取高级能力结果失败：{}", e))?;
+    serde_json::from_str(&raw).map_err(|e| format!("高级能力结果 JSON 解析失败：{}", e))
+}

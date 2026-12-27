@@ -1,6 +1,6 @@
 [package]
 name = "tangbao_core"
-version = "1.12.28"
+version = "1.12.29"
 edition = "2021"
 description = "糖包音箱 Rust 核心：唤醒词 / VAD / 打断仲裁 / 语音服务编排"
 license = "MIT"
@@ -14,6 +14,7 @@ base64 = "0.22"
 jni = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+webpki-roots = "1"
 ureq = { version = "2.10", features = ["tls"] }
 tungstenite = { version = "0.24", features = ["handshake", "rustls-tls-webpki-roots"] }
 symphonia = { version = "0.5", default-features = false, features = ["aac", "mp3", "isomp4"] }

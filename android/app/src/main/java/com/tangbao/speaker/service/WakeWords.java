@@ -35,6 +35,26 @@ public final class WakeWords {
     public static final float MIN_KWS_THRESHOLD = 0.05f;
     public static final float MAX_KWS_THRESHOLD = 0.60f;
 
+    /** KWS 波束搜索宽度：实测宽于 4 在多「豆包…」等共享前缀词上会把不同词串到同一标签，固定为 4。 */
+    public static final int MAX_ACTIVE_PATHS = 4;
+
+    /**
+     * 自定义唤醒词行门限微调：非内置词声学区分度通常弱于内置词，行级门限取档位门限的 0.7 倍
+     * （下限 0.08，上限不超过原门限；0 表示自动时保持 0 跟随全局），内置词仍用原门限。
+     */
+    public static float customKwsThreshold(float baseThreshold) {
+        float t = clampKwsThreshold(baseThreshold);
+        if (!(t > 0f)) {
+            return 0f;
+        }
+        return Math.max(0.08f, Math.min(t, t * 0.7f));
+    }
+
+    /** 自定义唤醒词行加权下限 3.0（不超过 MAX_KWS_BOOST）；用户已写更高加权则保留。 */
+    public static float customKwsBoost(float baseBoost) {
+        return Math.min(MAX_KWS_BOOST, Math.max(clampKwsBoost(baseBoost), 3.0f));
+    }
+
     /** 端侧关键词加权（写进 keywords.txt 的 {@code :} boosting score，越大越容易被叫醒）。 */
     public static final float DEFAULT_KWS_BOOST = 2.5f;
     public static final float MIN_KWS_BOOST = 1.0f;
@@ -314,7 +334,7 @@ public final class WakeWords {
                 String why = validateLine(entry, validTokens);
                 if (why == null) {
                     String line = normalizeLine(entry);
-                    lines.add(tune(line, thr, bst));
+                    lines.add(tune(line, customKwsThreshold(thr), customKwsBoost(bst)));
                     labels.add(labelOf(line));
                 } else {
                     warnings.add("忽略无效唤醒词「" + entry + "」：" + why);
@@ -325,7 +345,7 @@ public final class WakeWords {
                 if (autoLine != null) {
                     String why = validateLine(autoLine, validTokens);
                     if (why == null) {
-                        lines.add(tune(autoLine, thr, bst));
+                        lines.add(tune(autoLine, customKwsThreshold(thr), customKwsBoost(bst)));
                         labels.add(entry);
                     } else {
                         warnings.add("自定义唤醒词「" + entry + "」无法发音：" + why);
@@ -479,6 +499,20 @@ public final class WakeWords {
     public static String firstLabel(String raw) {
         Built b = build(raw, null);
         return b.labels.isEmpty() ? "" : b.labels.get(0);
+    }
+
+    /** 唤醒词输入串 → 人话标签串（顿号分隔），用于加载中预览目标唤醒词。 */
+    public static String labelsText(String raw) {
+        String s = raw == null || raw.trim().length() == 0 ? DEFAULT_WAKE_WORDS : raw;
+        List<String> labels = build(s, null).labels;
+        StringBuilder sb = new StringBuilder();
+        for (String l : labels) {
+            if (sb.length() > 0) {
+                sb.append('、');
+            }
+            sb.append(l);
+        }
+        return sb.toString();
     }
 
 }

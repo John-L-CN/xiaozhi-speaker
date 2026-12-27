@@ -35,7 +35,7 @@ public class DebugReceiver extends BroadcastReceiver {
             try {
                 Intent i = new Intent(Intent.ACTION_MAIN);
                 i.setClassName(context, activity);
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                 context.startActivity(i);
                 Log.i("XZDebug", "started " + activity);
             } catch (Throwable t) {
@@ -55,6 +55,24 @@ public class DebugReceiver extends BroadcastReceiver {
         }
         if (words != null) {
             setWords(context, words);
+            return;
+        }
+        if (intent.getBooleanExtra("kws_bench", false)) {
+            runKwsBench(context, intent);
+            return;
+        }
+        if (intent.getBooleanExtra("removeAdmin", false)) {
+            try {
+                android.app.admin.DevicePolicyManager dpm = (android.app.admin.DevicePolicyManager)
+                        context.getSystemService(Context.DEVICE_POLICY_SERVICE);
+                if (dpm != null && dpm.isAdminActive(com.tangbao.speaker.service.DeviceControl.adminComponent(context))) {
+                    dpm.removeActiveAdmin(com.tangbao.speaker.service.DeviceControl.adminComponent(context));
+                }
+                Log.i("XZDebug", "removeAdmin done active="
+                        + com.tangbao.speaker.service.DeviceControl.isAdminActive(context));
+            } catch (Throwable t) {
+                Log.w("XZDebug", "removeAdmin failed", t);
+            }
             return;
         }
         // 调试用：把一段 16 kHz 单声道 WAV 当麦克风喂进整条链路（模拟人说话）
@@ -97,6 +115,169 @@ public class DebugReceiver extends BroadcastReceiver {
         if (!CoreBridge.get().isInited() || "{\"ok\":true}".equals(r)) {
             SpeakerService.command(context, cmd);
         }
+    }
+
+    /** 仅 debug：受控声源→AudioRecord(指定源/可选 NS)→LocalKws.feed 基准测试，不保存原始音频。 */
+    private static void runKwsBench(final Context context, final Intent intent) {
+        final int secs = intent.getIntExtra("secs", 12);
+        final int src = intent.getIntExtra("src", 6);
+        final boolean useNs = intent.getBooleanExtra("ns", false);
+        final float gain = intent.getFloatExtra("gain", 1.0f);
+        final String wav = intent.getStringExtra("play");
+        final String wav2 = intent.getStringExtra("play2");
+        final float playVol = intent.getFloatExtra("playVol", 1.0f);
+        final long intervalMs = intent.getLongExtra("intervalMs", 2200L);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                android.media.AudioRecord r = null;
+                android.media.audiofx.NoiseSuppressor ns = null;
+                final java.util.List<String> playLines = new java.util.ArrayList<String>();
+                final boolean[] playingDone = new boolean[]{false};
+                try {
+                    LocalKws.get().init(context);
+                    int minBuf = android.media.AudioRecord.getMinBufferSize(16000,
+                            android.media.AudioFormat.CHANNEL_IN_MONO,
+                            android.media.AudioFormat.ENCODING_PCM_16BIT);
+                    r = new android.media.AudioRecord(src, 16000,
+                            android.media.AudioFormat.CHANNEL_IN_MONO,
+                            android.media.AudioFormat.ENCODING_PCM_16BIT,
+                            Math.max(minBuf, 2560));
+                    r.startRecording();
+                    boolean nsAvail = android.media.audiofx.NoiseSuppressor.isAvailable();
+                    boolean nsOn = false;
+                    if (useNs && nsAvail) {
+                        try {
+                            ns = android.media.audiofx.NoiseSuppressor.create(r.getAudioSessionId());
+                            if (ns != null) {
+                                ns.setEnabled(true);
+                                nsOn = ns.getEnabled();
+                            }
+                        } catch (Throwable t) {
+                            Log.w("XZBench", "ns create failed", t);
+                        }
+                    }
+                    final android.media.AudioRecord recRef = r;
+                    final boolean nsOnFinal = nsOn;
+                    Thread pt = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                java.util.List<short[]> clips = new java.util.ArrayList<short[]>();
+                                if (wav != null) clips.add(readWav(new File(wav)));
+                                if (wav2 != null) clips.add(readWav(new File(wav2)));
+                                int idx = 0;
+                                long end = android.os.SystemClock.elapsedRealtime() + secs * 1000L - 1500L;
+                                while (android.os.SystemClock.elapsedRealtime() < end) {
+                                    if (clips.isEmpty()) break;
+                                    short[] pcm = clips.get(idx % clips.size());
+                                    idx++;
+                                    int sr = 16000;
+                                    android.media.AudioTrack tr = new android.media.AudioTrack(
+                                            android.media.AudioManager.STREAM_NOTIFICATION, sr,
+                                            android.media.AudioFormat.CHANNEL_OUT_MONO,
+                                            android.media.AudioFormat.ENCODING_PCM_16BIT,
+                                            pcm.length * 2, android.media.AudioTrack.MODE_STATIC);
+                                    tr.setStereoVolume(playVol, playVol);
+                                    tr.write(pcm, 0, pcm.length);
+                                    tr.play();
+                                    Thread.sleep(pcm.length / 16L + intervalMs);
+                                    try {
+                                        tr.stop();
+                                    } catch (Throwable ignored) {
+                                    }
+                                    tr.release();
+                                }
+                            } catch (Throwable t) {
+                                playLines.add("play err " + t);
+                            } finally {
+                                playingDone[0] = true;
+                            }
+                        }
+                    }, "xz-bench-play");
+                    pt.start();
+
+                    short[] buf = new short[320];
+                    long start = android.os.SystemClock.elapsedRealtime();
+                    long frames = 0, framesTotal = 0, decodeNsSum = 0, decodeMsMax = 0, lastProgress = start;
+                    double sqSum = 0, peakDb = -120, sqMeanSum = 0;
+                    StringBuilder hits = new StringBuilder();
+                    while (android.os.SystemClock.elapsedRealtime() - start < secs * 1000L) {
+                        int n = recRef.read(buf, 0, 320);
+                        if (n <= 0) continue;
+                        short[] out = new short[n];
+                        double sq = 0;
+                        for (int i = 0; i < n; i++) {
+                            int v = Math.round(buf[i] * gain);
+                            if (v > 32767) v = 32767;
+                            if (v < -32768) v = -32768;
+                            out[i] = (short) v;
+                            sq += (double) v * (double) v;
+                        }
+                        double rms = Math.sqrt(sq / n) / 32768.0;
+                        double db = rms > 0 ? 20 * Math.log10(rms) : -120;
+                        if (db > peakDb) peakDb = db;
+                        sqSum += sq / n;
+                        sqMeanSum += sq / n;
+                        frames++;
+                        framesTotal++;
+                        long t0 = android.os.SystemClock.elapsedRealtimeNanos();
+                        String hit = LocalKws.get().feed(out, n);
+                        long dtMs = (android.os.SystemClock.elapsedRealtimeNanos() - t0) / 1000000L;
+                        decodeNsSum += (android.os.SystemClock.elapsedRealtimeNanos() - t0);
+                        if (dtMs > decodeMsMax) decodeMsMax = dtMs;
+                        if (hit != null) {
+                            long rel = android.os.SystemClock.elapsedRealtime() - start;
+                            if (hits.length() > 0) hits.append(",");
+                            hits.append(hit).append("@").append(rel).append("ms");
+                        }
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        if (now - lastProgress >= 2000L) {
+                            lastProgress = now;
+                            Log.i("XZBench", String.format(java.util.Locale.US,
+                                    "progress +%ds last2sFeedFrames=%d avgFeedMs=%.2f",
+                                    (now - start) / 1000L, frames,
+                                    frames > 0 ? (decodeNsSum / 1000000.0 / frames) : 0.0));
+                            frames = 0;
+                            decodeNsSum = 0;
+                        }
+                    }
+                    playingDone[0] = true;
+                    pt.join(5000L);
+                    double meanDb = framesTotal > 0 ? 10 * Math.log10((sqMeanSum / framesTotal) / (32768.0 * 32768.0)) : -120;
+                    try {
+                        r.stop();
+                    } catch (Throwable ignored) {
+                    }
+                    r.release();
+                    r = null;
+                    if (ns != null) {
+                        ns.release();
+                        ns = null;
+                    }
+                    Log.i("XZBench", String.format(java.util.Locale.US,
+                            "RESULT src=%d nsWanted=%d nsAvail=%d nsOn=%d gain=%.2f meanDb=%.1f peakDb=%.1f maxFeedMs=%d hits=[%s] playErr=%s",
+                            src, useNs ? 1 : 0, nsAvail ? 1 : 0, nsOnFinal ? 1 : 0, gain, meanDb, peakDb, decodeMsMax,
+                            hits.toString(), playLines.toString()));
+                } catch (Throwable t) {
+                    Log.w("XZBench", "bench failed", t);
+                } finally {
+                    if (r != null) {
+                        try {
+                            r.stop();
+                        } catch (Throwable ignored) {
+                        }
+                        r.release();
+                    }
+                    if (ns != null) {
+                        try {
+                            ns.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        }, "xz-kws-bench").start();
     }
 
     /** 写入唤醒词并热重载 KWS（逗号分隔；支持「拼音 @标签」自定义行）。 */

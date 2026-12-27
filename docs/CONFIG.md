@@ -41,7 +41,7 @@
   "weather": { "city": "北京", "lat": 39.9042, "lon": 116.4074, "refreshMin": 30, "unit": "c" },
   "ui": {
     "subtitles": true, "captionLines": 3, "clock24h": true,
-    "brightness": 0.85, "nightDim": true, "screenOffMin": 0,
+    "brightness": 0.85, "nightDim": true, "nightQuiet": false, "screenOffMin": 0,
     "clockStyle": "hero", "lyrics": true,
     "lyricPosition": "bottom", "lyricAlign": "center"
   },
@@ -61,6 +61,10 @@
   }
 }
 ```
+
+### 夜间显示与语音（`ui`）
+
+按设备当地时间 22:00 至次日 07:00 生效。`nightDim` 默认开启，首页窗口亮度最高为 15%，原亮度更低时保持不变。`nightQuiet` 默认关闭，开启后跳过唤醒应答音，对话播报使用 35% 增益。系统语音引擎可能自行处理音量参数。这两项设置不修改系统音量、闹钟或系统亮度。
 
 ### 摄像头（`camera`）
 
@@ -91,7 +95,7 @@
 | `llm.apiKey` | `""` | 官方 API Key；`provider=deepseek_web` 时保存 DeepSeek 网页 Token（App「粘贴 DeepSeek Token」手动填入，或由「糖包遥控器」推送；支持粘贴 `localStorage.userToken` / 整段 JSON / `Bearer ...`，Rust 端自动规范化；`doubao_web` 不使用，走豆包共享 Cookie） |
 | `llm.model` | `"doubao-fast"` | 默认 LLM 的模型标识；`doubao_web` 可选 `doubao-fast` / `doubao-turbo` / `doubao-pro` / `doubao-lite` / `doubao-auto` / `doubao-think`；`deepseek_web` 为 `deepseek-web` |
 | `llm.reasoningEffort` | `"none"` | 思考等级（OpenAI 兼容 `reasoning_effort`）：`"none"`（默认关闭思考，语音最快）/ `"default"`（不传，按模型默认）/ `"minimal"` / `"low"` / `"medium"` / `"high"` |
-| `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置（OpenAI 兼容视觉接口）。拍照识图优先规则：显式填写 `visionEndpoint` 时优先走自定义视觉接口；留空时 `doubao_web` 走豆包网页原生图片上传识图（两步上传 + `10052` 图片块）、`deepseek_web` 走 DeepSeek 网页 Vision 原生识图（上传 PoW + `upload_file` + `fetch_files` + `model_type="vision"`，返回工具结果 `visionSource` 标明实际通路）；其它官方 API 通道留空复用主 `llm` 的 `endpoint`/`apiKey`/`model` |
+| `llm.visionEndpoint` / `llm.visionApiKey` / `llm.visionModel` | `""` | 可选多模态视觉模型配置（OpenAI 兼容视觉接口）。拍照识图优先规则：显式填写 `visionEndpoint` 时优先走自定义视觉接口；留空时 `doubao_web` 走豆包网页原生图片上传识图（两步上传 + `10052` 图片块）、`deepseek_web` 走 DeepSeek 网页 Vision 原生识图（上传 PoW + `upload_file` + `fetch_files` + `model_type="vision"`，返回工具结果 `visionSource` 标明实际通路）；其它官方 API 通道留空复用主 `llm` 的 `endpoint`/`apiKey`/`model`。视觉密钥隔离：显式填写 `visionApiKey` 时只使用它；留空且视觉地址与主 `llm.endpoint` 协议+主机+端口同源时才复用主 `apiKey`，跨来源不发送主密钥（免密服务可省略 Authorization，需要鉴权时会收到 401） |
 | `llm.memoryEnabled` | `true` | 直连模式长期记忆总开关；持久化保存在 `{files_dir}/direct_memory.json`（最多 60 条，单条 ≤ 200 字） |
 | `llm.webSearchEnabled` | `true` | 直连模式联网搜索总开关 |
 | `llm.webSearchMode` | `"auto"` | `"auto"`（通义千问走自带联网 `enable_search`，其余接口（含逆向豆包 / 逆向 DeepSeek）自动挂载本地 `web_search` 工具）/ `"native"` / `"tool"` |
@@ -221,6 +225,26 @@
 - `album.videoSource`：视频来源，默认 `builtin://default_loop`（内置循环视频，前 5 秒正放 + 倒放；**1280×720 / 24fps / H.264 High@4.1 / CRF 18** 高保真编码，无音轨，faststart）。播放音乐时的卡顿已在线程层修复（MediaPlayer 移出主线程），无需再降分辨率。
 - `album.htmlSource`：HTML 来源，默认 `builtin://starry_night`（内置《星月夜》）。
 - `album.folder`：相册目录绝对路径（`photos` 模式使用）。
+
+### 高级选项与 Shizuku（`advanced`）
+
+默认全部关闭。所有开关**只在本机「设置 → 系统 → 高级选项」修改**（Web 后台只读展示状态），修改后随配置 JSON 同步到 Rust 核心，实时决定对应工具是否挂载给模型；执行时 Java 侧按当前 `Prefs` 再复核一次。
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `advanced.shizuku.enabled` | `false` | Shizuku 高级选项总开关；关闭时不绑定 UserService，所有 Shizuku 高级工具不挂载、调用拒绝，基础音箱能力不受影响 |
+| `advanced.caps.power` | `false` | 允许模型使用 `system_display_power`（`sleep` 设备真休眠 / `lock` 亮屏守卫下锁屏关面板） |
+| `advanced.caps.nav` | `false` | 允许模型使用 `system_nav_key`（`back` / `home` / `recents`） |
+| `advanced.caps.media` | `false` | 允许模型使用 `system_media_key`（`play_pause` / `next` / `prev`） |
+| `advanced.caps.volume` | `false` | 允许模型使用 `system_volume_key`（`volume_up` / `volume_down` / `volume_mute`）；实测 ROM 可能忽略注入的音量键，实际经 `AudioManager` 调媒体流并回读前后音量 |
+| `advanced.caps.appLaunch` | `false` | 允许模型使用 `system_open_allowed_app`，仅启动 `advanced.appAllowlist` 清单内的包名 |
+| `advanced.appAllowlist` | `""` | 逗号分隔的包名允许清单，精确匹配，默认空清单（任何应用都不允许） |
+
+安全边界：
+
+- Shizuku 权限（binder 存活 + `checkSelfPermission`）与总开关、单项能力同时满足才执行；Shizuku 撤销权限时服务端会结束本应用进程以清理权限缓存。
+- 执行端使用 Shizuku `UserService` 固定 argv 命令数组：按键仅传整数 keycode（通用 `input keyevent` 接口只放行白名单键码，电源/休眠走独立固定入口），应用启动只传 `PackageManager` 解析后的显式组件名并校验字符集，从不拼接模型文本到 shell。
+- Shizuku 13.1.5 库最低声明 API 24；`minSdk 19` 下 API<24 设备直接判 `unsupported_sdk`，不加载高版本 Binder 接口。第二种授权方式待负责人确认方案。
 
 ## 闹钟规则（`Alarm.rules`，多选 OR）
 

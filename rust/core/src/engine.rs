@@ -11,10 +11,10 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -35,10 +35,12 @@ use crate::net::{asr, deepseek_web, doubao, doubao_tts, llm, tts, weather};
 use crate::skills;
 use crate::state::{now_ms, BargeMode, EchoGate, Session, State};
 use crate::tools;
+use crate::turn::{execute_tool_once, stage_budget_ms, strip_wake_words, ASR_BUDGET_MS, LLM_ROUND_BUDGET_MS, TURN_TOTAL_BUDGET_MS};
+use crate::speech::{run_sentence_tts_worker, SentenceSplitter};
 
 const FRAME: usize = 320; // 20ms @16k
-const HOP: usize = 160; // 10ms @16k
-const SR: u32 = 16000;
+pub(crate) const HOP: usize = 160; // 10ms @16k
+pub(crate) const SR: u32 = 16000;
 /// 播报排空后进入追问窗口的额外静音保护（Java 侧 OnDrained 已等过硬件缓冲，80ms 足够）。
 const FOLLOWUP_GUARD_MS: u64 = 80;
 /// 单轮录音的硬上限（防录音失控）：按本轮总录音长度计，超过才强制收尾。
@@ -52,29 +54,31 @@ const LISTEN_TIMEOUT_MS: u64 = 8000;
 /// 聆听中稳态噪声识别：观察窗口 1s（50 帧），满 0.8s 后若整段都高于原人声门槛
 /// 且波动幅度 < 4.5dB，判定为环境底噪（如切到 VOICE_COMMUNICATION 后电平整体抬高），
 /// 重新标定底噪并丢弃这段噪声，避免它被当成「用户一直在说话」拖到 60s 硬上限才收尾。
-const LISTEN_RMS_WINDOW: usize = 50;
-const STEADY_NOISE_MIN_FRAMES: usize = 40;
-const STEADY_NOISE_RANGE_DB: f32 = 4.5;
+pub(crate) const LISTEN_RMS_WINDOW: usize = 50;
+pub(crate) const STEADY_NOISE_MIN_FRAMES: usize = 40;
+pub(crate) const STEADY_NOISE_RANGE_DB: f32 = 4.5;
 /// 说完话后的底噪回落识别：观察窗口内整段都比「本轮人声峰值」低 >= 10 dB 且波动 < 8 dB，
 /// 判定为抬高的背景噪声（例如 AGC 尾段或切音源后的底噪），重标定底噪并保留已录语音尽快收尾。
-const POST_SPEECH_STEADY_RANGE_DB: f32 = 8.0;
-const POST_SPEECH_DROP_FROM_PEAK_DB: f32 = 10.0;
+pub(crate) const POST_SPEECH_STEADY_RANGE_DB: f32 = 8.0;
+pub(crate) const POST_SPEECH_DROP_FROM_PEAK_DB: f32 = 10.0;
 /// 聆听期底噪余量（dB）：比默认 6dB 略宽，减少轻微环境噪声误判为人声。
-const NOISE_MARGIN_DB: f32 = 7.0;
+pub(crate) const NOISE_MARGIN_DB: f32 = 7.0;
 /// 相对人声门限：确认开口后，比本轮平滑人声电平低 >= 14dB 的帧视为环境噪声而非继续说话。
-const SPEECH_REL_DROP_DB: f32 = 14.0;
+pub(crate) const SPEECH_REL_DROP_DB: f32 = 14.0;
 /// 静音收尾防抖：说话确认后，偶发 < 120ms 的噪声尖峰不重置静音计时。
-const VOICE_DEBOUNCE_MS: u32 = 120;
+pub(crate) const VOICE_DEBOUNCE_MS: u32 = 120;
+/// 开口确认和静默占比计时必须使用相同的人声时长。
+pub(crate) const VOICE_CONFIRM_MS: u32 = 160;
 /// 滚动 2s 窗口（100 帧）用第 20 百分位（p20）追踪真实环境底噪。
-const LISTEN_FLOOR_WINDOW: usize = 100;
-/// 滚动 2.5s 静默占比兜底：若最近 2.5s 内 >= 80% 为非人声且 >= 1.6s 没有持续 >= 200ms 开口，
+pub(crate) const LISTEN_FLOOR_WINDOW: usize = 100;
+/// 滚动 2.5s 静默占比兜底：若最近 2.5s 内 >= 80% 为非人声且 >= 1.6s 没有确认开口，
 /// 即使中间夹杂偶发噪声尖峰也收尾结束聆听。
-const QUIET_WINDOW_FRAMES: usize = 125;
-const QUIET_WINDOW_RATIO: f32 = 0.80;
+pub(crate) const QUIET_WINDOW_FRAMES: usize = 125;
+pub(crate) const QUIET_WINDOW_RATIO: f32 = 0.80;
 /// 唤醒应答「我在」期间等待 Java 回调 `wake_ack_done` 的兜底超时；
 /// 正常约 0.5s 内就会收到精确的播完通知，超时仅防异常状态下永久卡在 Waked。
 const WAKED_FALLBACK_MS: u64 = 2000;
-const DIRECT_THINKING_TIMEOUT_MS: u64 = 45_000;
+const DIRECT_THINKING_TIMEOUT_MS: u64 = TURN_TOTAL_BUDGET_MS;
 const ENROLL_TAKE_MAX_MS: u32 = 3000;
 const ENROLL_TAKE_END_SILENCE_MS: u32 = 600;
 const ENROLL_TAKES: usize = 3;
@@ -95,6 +99,11 @@ pub struct Shared {
     tts_gen: AtomicU64,
     /// 工作线程需要尽快放弃当前回合
     interrupt: AtomicBool,
+    /// 轮次号只增不减；active_turn 指向当前仍有效的轮次（0 表示无有效轮次）
+    turn_seq: AtomicU64,
+    active_turn: AtomicU64,
+    /// 阶段三耗时与会话诊断（ASR/模型首字/工具耗时、会话模式、字节数、限流与登录状态）
+    stage_metrics: Mutex<metrics::StageMetrics>,
     pub playing: AtomicBool,
 }
 
@@ -109,12 +118,70 @@ impl Shared {
             tts_eos: AtomicBool::new(true),
             tts_gen: AtomicU64::new(0),
             interrupt: AtomicBool::new(false),
+            turn_seq: AtomicU64::new(0),
+            active_turn: AtomicU64::new(0),
+            stage_metrics: Mutex::default(),
             playing: AtomicBool::new(false),
         }
     }
 
     pub fn files_dir(&self) -> PathBuf {
         self.files_dir.lock().unwrap().clone()
+    }
+
+    /// 开启新轮次：旧轮次立即失效，同时中止旧的网络流与 TTS 队列。
+    pub fn new_turn(&self) -> u64 {
+        let id = self.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.active_turn.store(id, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
+        self.tts_clear();
+        id
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_interrupt(&self, value: bool) {
+        self.interrupt.store(value, Ordering::SeqCst);
+    }
+
+    pub(crate) fn interrupt_flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.interrupt
+    }
+
+    /// 合并更新阶段三诊断字段（仅数值/状态，不含凭据或对话正文）。
+    pub(crate) fn set_stage_metrics(&self, patch: Value) {
+        self.stage_metrics.lock().unwrap_or_else(|e| e.into_inner())
+            .update(patch, Instant::now());
+    }
+
+    pub(crate) fn stage_metrics(&self) -> Value {
+        self.stage_metrics.lock().unwrap_or_else(|e| e.into_inner())
+            .snapshot(Instant::now())
+    }
+
+    pub fn active_turn(&self) -> u64 {
+        self.active_turn.load(Ordering::SeqCst)
+    }
+
+    pub fn is_turn(&self, id: u64) -> bool {
+        id != 0 && self.active_turn.load(Ordering::SeqCst) == id
+    }
+
+    pub fn invalidate_turn(&self, id: u64) {
+        if id != 0 {
+            let _ = self.active_turn.compare_exchange(
+                id,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    pub fn invalidate_active_turn(&self) {
+        self.active_turn.store(0, Ordering::SeqCst);
     }
 
     pub fn push_event(&self, e: Event) {
@@ -205,6 +272,17 @@ impl Shared {
         self.tts_eos.store(true, Ordering::Release);
     }
 
+    fn tts_clear_generation(&self, expected: Option<u64>) {
+        let Some(gen) = expected else { return };
+        let mut pcm = self.tts_pcm.lock().unwrap();
+        if self.tts_gen.compare_exchange(
+            gen, gen.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok() {
+            pcm.clear();
+            self.tts_eos.store(true, Ordering::Release);
+        }
+    }
+
     pub fn tts_clear(&self) {
         self.tts_gen.fetch_add(1, Ordering::AcqRel);
         self.tts_pcm.lock().unwrap().clear();
@@ -231,51 +309,21 @@ impl Shared {
     }
 }
 
-// ───────────────────────── 重采样（带状态） ─────────────────────────
-
-struct Stream {
-    sr_in: u32,
-    pos: f32,
-    prev: f32,
-}
-
-impl Stream {
-    fn new(sr_in: u32) -> Stream {
-        Stream { sr_in: if sr_in == 0 { SR } else { sr_in }, pos: 0.0, prev: 0.0 }
-    }
-
-    fn push(&mut self, pcm: &[i16], gain: f32) -> Vec<f32> {
-        let g = gain.clamp(0.1, 4.0);
-        let mut buf: Vec<f32> = Vec::with_capacity(pcm.len() + 1);
-        buf.push(self.prev);
-        for s in pcm {
-            buf.push((*s as f32 / 32768.0) * g);
-        }
-        if self.sr_in == SR {
-            self.prev = *buf.last().unwrap();
-            return buf[1..].to_vec();
-        }
-        let step = self.sr_in as f32 / SR as f32;
-        let mut out = Vec::with_capacity((buf.len() as f32 / step) as usize + 2);
-        let mut pos = self.pos;
-        while (pos as usize) + 1 < buf.len() {
-            let i = pos as usize;
-            let frac = pos - i as f32;
-            out.push(buf[i] * (1.0 - frac) + buf[i + 1] * frac);
-            pos += step;
-        }
-        self.pos = (pos - (buf.len() - 1) as f32).max(0.0);
-        self.prev = *buf.last().unwrap();
-        out
-    }
-}
+mod capture;
+#[cfg(test)]
+mod replay;
+mod metrics;
+mod commands;
+mod playback;
+mod recognition;
+use capture::Stream;
 
 // ───────────────────────── 音频路径状态 ─────────────────────────
 
 pub struct AudioPath {
     pub cfg: Config,
-    vad: Vad,
-    kws: Kws,
+    pub(crate) vad: Vad,
+    pub(crate) kws: Kws,
     /// 远场动态范围处理器（线性域，输入 16 kHz PCM）。
     dynamics: DynamicsProcessor,
     /// 运行时自动增益开关（由配置与 Java 状态同步共同维护）。
@@ -283,32 +331,36 @@ pub struct AudioPath {
     stream: Stream,
     pending: Vec<f32>,
     pub rec: Vec<f32>,
-    preroll: VecDeque<f32>,
+    pub(crate) preroll: VecDeque<f32>,
     pub had_speech: bool,
     /// 独立于 VAD 内部噪声底的「真实环境底噪」：VAD 在持续高环境声时会把噪声底冻结在
     /// 旧值（本机增益后底噪约 -30dBFS，冷启动时 VAD 初值却是 -56），于是永久判「说话中」。
     /// 睡眠与追问保护期用本基线，聆听时用它判断人声开口 / 静音收尾。
-    ambient_db: f32,
-    ambient_ready: bool,
+    pub(crate) ambient_db: f32,
+    pub(crate) ambient_ready: bool,
     /// 待机期环境声连续高于 ambient_db 的时长；够久（>=1.5s）才认为环境底噪真的变响了
-    ambient_loud_ms: u32,
-    listen_ambient_db: f32,
+    pub(crate) ambient_loud_ms: u32,
+    pub(crate) listen_ambient_db: f32,
     /// 本轮聆听中连续低于「人声门槛」的毫秒数（替代 VAD silent_ms 做说完判定）
-    voice_idle_ms: u32,
+    pub(crate) voice_idle_ms: u32,
     /// 本轮聆听中连续高于人声门槛的毫秒数（需持续够久才置 had_speech，滤掉切音源瞬间的爆音）
-    voice_run_ms: u32,
+    pub(crate) voice_run_ms: u32,
+    /// 本轮录音中累计高于人声门槛的有效人声毫秒数（不含预录缓存与尾部静音）
+    pub(crate) utterance_voiced_ms: u32,
+    /// 打断时带入录音的预录缓存毫秒数
+    pub(crate) utterance_preroll_ms: u32,
     /// 聆听/追问中的近期帧 RMS（dBFS），用于识别并重新标定稳态环境噪声
-    listen_rms: VecDeque<f32>,
+    pub(crate) listen_rms: VecDeque<f32>,
     /// 本轮已确认人声的峰值 RMS（dBFS），用于区分「仍在说话」和「说完后抬高的底噪」
-    listen_speech_peak_db: f32,
+    pub(crate) listen_speech_peak_db: f32,
     /// 本轮平滑人声电平（抗单帧爆音），用于双门限相对人声收尾判定
-    listen_speech_ref_db: f32,
+    pub(crate) listen_speech_ref_db: f32,
     /// 滚动 2s RMS 窗口（p20 动态底噪追踪）
-    listen_floor_win: VecDeque<f32>,
+    pub(crate) listen_floor_win: VecDeque<f32>,
     /// 滚动 2.5s 是否有声历史（抗周期性短噪声的静默占比兜底）
-    listen_voiced_hist: VecDeque<bool>,
-    /// 距上次持续 >= 200ms 人声的毫秒数
-    ms_since_sustained_speech: u32,
+    pub(crate) listen_voiced_hist: VecDeque<bool>,
+    /// 距上次确认人声的毫秒数
+    pub(crate) ms_since_sustained_speech: u32,
     /// 上次打印聆听诊断日志的 elapsed_ms（每 5s 一条，便于现场排障）
     last_listen_diag_ms: u32,
     /// 上次 Java 上报的采集源名称（切换源时触发重新标定）
@@ -321,28 +373,33 @@ pub struct AudioPath {
     /// 唤醒应答「我在」兜底截止时间（0 = 未在应答中）
     waked_deadline: u64,
     pub followup_deadline: u64,
-    followup_guard_until_ms: u64,
+    pub(crate) followup_guard_until_ms: u64,
     /// 追问窗口内本轮录音缓存是否已初始化。
     followup_recording_started: bool,
     last_wake_ms: u64,
-    gate: EchoGate,
+    pub(crate) gate: EchoGate,
     pub(crate) state: State,
-    thinking_since_ms: u64,
+    pub(crate) thinking_since_ms: u64,
+    pub(crate) playback_started_ms: u64,
     /// 强回声下退回关键词打断。
-    force_keyword_barge: bool,
+    pub(crate) force_keyword_barge: bool,
     /// 实时打断后的观察窗口：窗口内没有有效识别结果就记一次「疑似回声误打断」
-    barge_suspect_until_ms: u64,
+    pub(crate) barge_suspect_until_ms: u64,
     /// 连续疑似回声误打断次数（60s 内）
-    false_barge_count: u32,
-    last_false_barge_ms: u64,
-    /// 实时打断后这一轮录到的语音时长（0 = 没录到人声）
-    barge_last_utterance_ms: u32,
+    pub(crate) false_barge_count: u32,
+    pub(crate) last_false_barge_ms: u64,
+    /// 实时打断后这一轮录到的有效人声时长（不含预录缓存和尾部静音；0 = 没录到人声）
+    pub(crate) barge_last_utterance_ms: u32,
     pub server_ended_turn: bool,
     pub end_after_playback: bool,
-    level_db: f32,
+    pub(crate) level_db: f32,
     pub session: Session,
     /// 端侧 ASR：本轮录音留在这里等 Java 取走识别
     pub pending_utterance: Option<(u64, Vec<f32>)>,
+    /// 当前聆听/对话轮次 ID（0 = 未分配）
+    pub(crate) turn_id: u64,
+    /// 端侧待识别录音所属轮次 ID
+    pub(crate) pending_turn: u64,
     /// 端侧 ASR 引擎是否可用（Java 上报）
     pub asr_local_ready: bool,
     /// 端侧唤醒词引擎（sherpa-onnx KWS）是否可用：可用时唤醒/唤醒词打断都由 Java 判定，
@@ -359,7 +416,7 @@ pub struct AudioPath {
     enroll_speech: bool,
     enroll_silent_ms: u32,
     templates: Vec<Template>,
-    wake_dir: PathBuf,
+    pub(crate) wake_dir: PathBuf,
     last_weather_ms: u64,
     /// 最近一次模糊搜索命中的歌单列表（用于「播放第二个」等多轮选播）
     pub last_playlists: Vec<music::Playlist>,
@@ -390,6 +447,8 @@ impl AudioPath {
             listen_ambient_db: -60.0,
             voice_idle_ms: 0,
             voice_run_ms: 0,
+            utterance_voiced_ms: 0,
+            utterance_preroll_ms: 0,
             listen_rms: VecDeque::new(),
             listen_speech_peak_db: -90.0,
             listen_speech_ref_db: -90.0,
@@ -410,6 +469,7 @@ impl AudioPath {
             gate,
             state: State::Sleep,
             thinking_since_ms: 0,
+            playback_started_ms: 0,
             force_keyword_barge: false,
             barge_suspect_until_ms: 0,
             false_barge_count: 0,
@@ -420,6 +480,8 @@ impl AudioPath {
             level_db: -90.0,
             session: Session::default(),
             pending_utterance: None,
+            turn_id: 0,
+            pending_turn: 0,
             asr_local_ready: false,
             kws_external: false,
             aec_path: false,
@@ -442,6 +504,13 @@ impl AudioPath {
     }
 
     pub fn set_state(&mut self, shared: &Shared, s: State) {
+        // 轮数只限制一次连续追问，独立于本地历史和网页服务端的请求计数。
+        if self.state == State::Sleep && matches!(s, State::Waked | State::Listening | State::Thinking) {
+            self.session.turns = 0;
+        }
+        if s != State::Thinking {
+            self.pending_utterance = None;
+        }
         if s == State::Thinking {
             self.thinking_since_ms = now_ms();
         }
@@ -479,43 +548,6 @@ impl AudioPath {
         self.cfg = cfg;
     }
 
-    /// 同步 Java 侧采集状态的动态增益开关/冻结/清零请求。
-    pub fn set_gain_state(&mut self, auto_gain_on: bool, frozen: bool, reset_gain: bool) {
-        if self.auto_gain_on != auto_gain_on {
-            if !auto_gain_on {
-                self.dynamics.reset();
-            }
-            self.auto_gain_on = auto_gain_on;
-        }
-        self.dynamics.set_frozen(frozen);
-        if reset_gain {
-            self.dynamics.reset_gain();
-        }
-    }
-
-    /// 原地处理一帧麦克风 PCM 后送入 VAD/KWS/录音流水线。
-    pub fn process_mic_frame(&mut self, pcm: &mut [i16], shared: &Shared, tx: &Sender<Job>) {
-        if self.auto_gain_on {
-            self.dynamics.process(pcm);
-        }
-        self.pcm_in_with_gain(pcm, 1.0, shared, tx);
-    }
-
-    fn pcm_in(&mut self, pcm: &[i16], shared: &Shared, tx: &Sender<Job>) {
-        let gain = self.cfg.audio.input_gain;
-        self.pcm_in_with_gain(pcm, gain, shared, tx);
-    }
-
-    fn pcm_in_with_gain(&mut self, pcm: &[i16], gain: f32, shared: &Shared, tx: &Sender<Job>) {
-        let samples = self.stream.push(pcm, gain);
-        self.pending.extend_from_slice(&samples);
-        let now = now_ms();
-        while self.pending.len() >= FRAME {
-            let frame: Vec<f32> = self.pending.drain(0..FRAME).collect();
-            self.on_frame(&frame, now, shared, tx);
-        }
-    }
-
     fn on_frame(&mut self, frame: &[f32], now: u64, shared: &Shared, tx: &Sender<Job>) {
         let vf = self.vad.push(frame);
         self.level_db = vf.rms_db;
@@ -547,6 +579,31 @@ impl AudioPath {
             let ended = self.enroll_speech && self.enroll_silent_ms >= ENROLL_TAKE_END_SILENCE_MS;
             if too_long || ended {
                 self.finish_take(shared);
+            }
+            return;
+        }
+
+        // 采集源切换后立即消耗过渡帧，不能等追问确认开口后才清除录音。
+        if self.listen_reanchor_frames > 0
+            && (self.state == State::Listening
+                || (self.state == State::Followup && now <= self.followup_deadline))
+        {
+            self.listen_reanchor_frames -= 1;
+            self.listen_reanchor_sum_db += vf.rms_db;
+            self.listen_reanchor_count += 1;
+            self.voice_run_ms = 0;
+            self.voice_idle_ms = 0;
+            self.rec.clear();
+            self.utterance_voiced_ms = 0;
+            self.utterance_preroll_ms = 0;
+            if self.listen_reanchor_frames == 0 && self.listen_reanchor_count > 0 {
+                let avg = self.listen_reanchor_sum_db / self.listen_reanchor_count as f32;
+                self.listen_ambient_db = avg;
+                self.ambient_db = avg;
+                self.ambient_ready = true;
+                self.listen_reanchor_sum_db = 0.0;
+                self.listen_reanchor_count = 0;
+                self.listen_rms.clear();
             }
             return;
         }
@@ -585,24 +642,6 @@ impl AudioPath {
                 return;
             }
             State::Listening => {
-                if self.listen_reanchor_frames > 0 {
-                    self.listen_reanchor_frames -= 1;
-                    self.listen_reanchor_sum_db += vf.rms_db;
-                    self.listen_reanchor_count += 1;
-                    self.voice_run_ms = 0;
-                    self.voice_idle_ms = 0;
-                    self.rec.clear();
-                    if self.listen_reanchor_frames == 0 && self.listen_reanchor_count > 0 {
-                        let avg = self.listen_reanchor_sum_db / self.listen_reanchor_count as f32;
-                        self.listen_ambient_db = avg;
-                        self.ambient_db = avg;
-                        self.ambient_ready = true;
-                        self.listen_reanchor_sum_db = 0.0;
-                        self.listen_reanchor_count = 0;
-                        self.listen_rms.clear();
-                    }
-                    return;
-                }
                 if self.absorb_steady_noise(vf.rms_db, shared) {
                     return;
                 }
@@ -638,6 +677,7 @@ impl AudioPath {
                         msg: "唤醒后未检测到语音，回到待机".into(),
                     });
                     self.rec.clear();
+                    shared.invalidate_turn(self.turn_id);
                     self.set_state(shared, State::Sleep);
                 }
             }
@@ -650,6 +690,8 @@ impl AudioPath {
                 }
                 if !self.followup_recording_started {
                     self.followup_recording_started = true;
+                    self.turn_id = shared.new_turn();
+                    self.pending_turn = 0;
                     self.vad.clear_speech();
                     self.voice_idle_ms = 0;
                     self.voice_run_ms = 0;
@@ -673,8 +715,16 @@ impl AudioPath {
                 }
                 self.rec.extend_from_slice(frame);
                 let frame_ms = (frame.len() * 1000 / SR as usize).max(1) as u32;
-                let (_voiced, _thr_db) = self.eval_listen_frame(vf.rms_db, frame_ms);
+                let (_voiced, thr_db) = self.eval_listen_frame(vf.rms_db, frame_ms);
                 if self.had_speech {
+                    shared.push_event(Event::Log {
+                        level: "debug".into(),
+                        msg: format!(
+                            "追问开口 guard_end+{}ms rms={:.1} floor={:.1} thr={:.1} run={}ms aec={}",
+                            now.saturating_sub(self.followup_guard_until_ms),
+                            vf.rms_db, self.listen_ambient_db, thr_db, self.voice_run_ms, self.aec_path
+                        ),
+                    });
                     // 确认用户开口后切到 Listening（STT 只在该状态被接受），
                     // 录音缓存与上行都不重置，句首已经完整保留。
                     if self.state == State::Followup {
@@ -695,6 +745,7 @@ impl AudioPath {
                     self.had_speech = false;
                     self.vad.clear_speech();
                     self.followup_recording_started = false;
+                    shared.invalidate_turn(self.turn_id);
                     self.set_state(shared, State::Sleep);
                 }
             }
@@ -718,6 +769,7 @@ impl AudioPath {
                     {
                         // 弱网长时间无响应：兜底恢复到待机，防止 UI/状态机卡死在思考中
                         self.thinking_since_ms = 0;
+                        shared.invalidate_active_turn();
                         shared.interrupt.store(true, Ordering::SeqCst);
                         shared.tts_clear();
                         shared.playing.store(false, Ordering::SeqCst);
@@ -726,348 +778,6 @@ impl AudioPath {
                     }
                 }
             }
-        }
-    }
-
-    /// 聆听/追问单帧语音与静音判定（双门限 + 滚动 p20 底噪 + 静默占比历史）。
-    fn eval_listen_frame(&mut self, rms_db: f32, frame_ms: u32) -> (bool, f32) {
-        self.track_listen_floor(rms_db);
-        let noise_thr = self.listen_ambient_db + NOISE_MARGIN_DB;
-        let rel_thr = if self.had_speech && self.listen_speech_ref_db > -80.0 {
-            self.listen_speech_ref_db - SPEECH_REL_DROP_DB
-        } else {
-            -120.0
-        };
-        let thr_db = noise_thr.max(rel_thr);
-        let voiced = self.ambient_ready && rms_db > thr_db;
-        if voiced {
-            self.voice_run_ms = self.voice_run_ms.saturating_add(frame_ms);
-            if self.voice_run_ms >= 160 {
-                self.had_speech = true;
-            }
-            if self.voice_run_ms >= 80 && rms_db > self.listen_speech_peak_db {
-                self.listen_speech_peak_db = rms_db;
-            }
-            if self.voice_run_ms >= 160 {
-                if self.listen_speech_ref_db <= -80.0 {
-                    self.listen_speech_ref_db = rms_db;
-                } else if rms_db > self.listen_speech_ref_db {
-                    // 限幅上升（<= +4dB/帧），防止单次关门/拍桌把相对门限顶高
-                    let capped = rms_db.min(self.listen_speech_ref_db + 4.0);
-                    self.listen_speech_ref_db += 0.25 * (capped - self.listen_speech_ref_db);
-                } else {
-                    self.listen_speech_ref_db += 0.02 * (rms_db - self.listen_speech_ref_db);
-                }
-            }
-            if self.voice_run_ms >= 200 {
-                self.ms_since_sustained_speech = 0;
-            } else {
-                self.ms_since_sustained_speech = self.ms_since_sustained_speech.saturating_add(frame_ms);
-            }
-            // 防抖：说完话后偶发 < 120ms 的噪声尖峰不重置静音收尾计时
-            if self.voice_run_ms >= VOICE_DEBOUNCE_MS || !self.had_speech {
-                self.voice_idle_ms = 0;
-            } else {
-                self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
-            }
-        } else {
-            self.voice_run_ms = 0;
-            self.voice_idle_ms = self.voice_idle_ms.saturating_add(frame_ms);
-            self.ms_since_sustained_speech = self.ms_since_sustained_speech.saturating_add(frame_ms);
-        }
-        if self.listen_voiced_hist.len() >= QUIET_WINDOW_FRAMES {
-            self.listen_voiced_hist.pop_front();
-        }
-        self.listen_voiced_hist.push_back(voiced);
-        (voiced, thr_db)
-    }
-
-    /// 用滚动 2s 窗口的第 20 百分位（p20）追踪真实底噪：
-    /// 变安静时快速向下跟随；变吵时仅当 p20 仍比本轮人声低 >= 10dB 才缓慢上调，
-    /// 避免连续长句把自己吞掉，同时能在嘈杂房间里自动抬高门限摆脱 60s 卡死。
-    fn track_listen_floor(&mut self, rms_db: f32) {
-        if self.listen_floor_win.len() >= LISTEN_FLOOR_WINDOW {
-            self.listen_floor_win.pop_front();
-        }
-        self.listen_floor_win.push_back(rms_db);
-        if self.listen_floor_win.len() < 40 || self.listen_floor_win.len() % 10 != 0 {
-            return;
-        }
-        let mut sorted: Vec<f32> = self.listen_floor_win.iter().copied().collect();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let idx = sorted.len() / 5; // 20th percentile
-        let p20 = sorted[idx];
-        if !self.ambient_ready {
-            self.listen_ambient_db = p20;
-            self.ambient_db = p20;
-            self.ambient_ready = true;
-            return;
-        }
-        if p20 < self.listen_ambient_db {
-            self.listen_ambient_db += 0.25 * (p20 - self.listen_ambient_db);
-            self.ambient_db = self.listen_ambient_db;
-        } else if self.had_speech
-            && self.listen_speech_ref_db > -80.0
-            && self.listen_speech_ref_db - p20 >= 10.0
-        {
-            self.listen_ambient_db += 0.18 * (p20 - self.listen_ambient_db);
-            self.ambient_db = self.listen_ambient_db;
-        }
-    }
-
-    fn listen_quiet_ratio(&self) -> f32 {
-        if self.listen_voiced_hist.is_empty() {
-            return 0.0;
-        }
-        let quiet = self.listen_voiced_hist.iter().filter(|&&v| !v).count();
-        quiet as f32 / self.listen_voiced_hist.len() as f32
-    }
-
-    /// 聆听/追问时识别「稳态抬高的环境噪声」并重新标定底噪。
-    ///
-    /// AudioRecord 从 MIC 切到 VOICE_COMMUNICATION、HAL AGC 抬升或房间噪声变响时，
-    /// 环境电平可能整体高出旧 listen_ambient_db 6dB 以上；这种信号几乎没有语音的
-    /// 音节起伏（1s 窗口内波动 < 4.5dB）。若照旧按人声处理，voice_idle_ms 永远归零，
-    /// 只能等 MAX_UTTERANCE_MS(60s) 强制收尾，把一整段噪声送给云端。
-    /// 返回 true 表示本帧已判为噪声，调用方应跳过本帧的录音/开口判定。
-    fn absorb_steady_noise(&mut self, rms_db: f32, shared: &Shared) -> bool {
-        if self.listen_rms.len() >= LISTEN_RMS_WINDOW {
-            self.listen_rms.pop_front();
-        }
-        self.listen_rms.push_back(rms_db);
-        if self.listen_rms.len() < STEADY_NOISE_MIN_FRAMES {
-            return false;
-        }
-        let mut min = f32::INFINITY;
-        let mut max = f32::NEG_INFINITY;
-        let mut sum = 0.0f32;
-        for &v in &self.listen_rms {
-            if v < min {
-                min = v;
-            }
-            if v > max {
-                max = v;
-            }
-            sum += v;
-        }
-        let mean = sum / self.listen_rms.len() as f32;
-        if min <= self.listen_ambient_db + 6.0 {
-            return false;
-        }
-        let range = max - min;
-        // 情况 1：整段窗口波动极小（< 4.5dB）且从开口到现在从未出现明显高出当前噪声底的人声峰值
-        // （含「尚未开口」及「刚切源就被稳态噪声误触发 had_speech」）→ 判定为纯稳态环境噪声，
-        // 重标定底噪并丢弃这段噪声。
-        let no_real_speech_peak = !self.had_speech
-            || (self.listen_speech_peak_db - mean < 6.0);
-        if range < STEADY_NOISE_RANGE_DB && no_real_speech_peak {
-            self.listen_ambient_db = mean;
-            self.ambient_db = mean;
-            self.ambient_ready = true;
-            self.ambient_loud_ms = 0;
-            self.voice_run_ms = 0;
-            self.voice_idle_ms = 0;
-            self.had_speech = false;
-            self.listen_speech_peak_db = -90.0;
-            self.rec.clear();
-            self.listen_rms.clear();
-            shared.push_event(Event::Log {
-                level: "debug".into(),
-                msg: format!("聆听中检测到稳态环境噪声（{:.1} dBFS），已重新标定底噪", mean),
-            });
-            return true;
-        }
-        // 情况 2：已确认说过话后，观察窗口明显低于本轮人声峰值（>= 10dB）且波动平缓（< 8dB），
-        // 说明用户已经说完，只是底噪被 AGC 或切音源抬高了。此时只重标定底噪并保留录音，
-        // 绝不清空 self.rec / self.had_speech，让静音计时正常收尾上传。
-        if self.had_speech
-            && range < POST_SPEECH_STEADY_RANGE_DB
-            && self.listen_speech_peak_db - max >= POST_SPEECH_DROP_FROM_PEAK_DB
-        {
-            let window_ms = (self.listen_rms.len() as u32) * 20;
-            self.listen_ambient_db = mean;
-            self.ambient_db = mean;
-            self.ambient_ready = true;
-            self.ambient_loud_ms = 0;
-            self.voice_run_ms = 0;
-            self.voice_idle_ms = self.voice_idle_ms.max(window_ms);
-            self.listen_rms.clear();
-            shared.push_event(Event::Log {
-                level: "debug".into(),
-                msg: format!(
-                    "说完后检测到抬高底噪（{:.1} dBFS，较人声峰值 {:.1} dBFS 低），已重标定底噪并保留录音收尾",
-                    mean, self.listen_speech_peak_db
-                ),
-            });
-        }
-        false
-    }
-
-    fn track_ambient(&mut self, rms_db: f32, alpha: f32) {
-        if !self.ambient_ready {
-            self.ambient_db = rms_db;
-            self.ambient_ready = true;
-        } else {
-            self.ambient_db += alpha * (rms_db - self.ambient_db);
-        }
-    }
-
-    /// 睡眠/待机用：环境变安静时快速跟随；变吵时先观察 1.5s（短于此的唤醒词/偶发声
-    /// 不抬高底噪），确认是持续环境噪声后才快速跟随。这样冷启动时开机环境很安静、
-    /// 随后房间变吵（风扇/电视）也不会让底噪长期停在旧值，导致聆听把噪声误判成人声。
-    fn track_ambient_quiet(&mut self, rms_db: f32, alpha_down: f32) {
-        if !self.ambient_ready {
-            self.ambient_db = rms_db;
-            self.ambient_ready = true;
-            self.ambient_loud_ms = 0;
-        } else if rms_db <= self.ambient_db {
-            self.ambient_db += alpha_down * (rms_db - self.ambient_db);
-            self.ambient_loud_ms = 0;
-        } else {
-            self.ambient_loud_ms = self.ambient_loud_ms.saturating_add(20);
-            if self.ambient_loud_ms >= 1_500 {
-                self.ambient_db += 0.12 * (rms_db - self.ambient_db);
-            }
-        }
-    }
-
-    /// 播报期间的人声打断仲裁；返回 true 表示已触发打断。
-    fn handle_barge_in(&mut self, frame: &[f32], vf: &crate::dsp::vad::VadFrame, now: u64, shared: &Shared) -> bool {
-        let configured = BargeMode::parse(&self.cfg.dialog.barge_in);
-        if configured == BargeMode::Off {
-            return false;
-        }
-        // 已因无 AEC 降级：按唤醒词模式继续走（KWS 可用时由 Java 的 wake_hit 触发，
-        // 不可用时走下面的 MFCC/DTW 关键词路径），而不是直接放弃打断。
-        let mode = if self.force_keyword_barge && configured == BargeMode::Any {
-            BargeMode::Keyword
-        } else {
-            configured
-        };
-        // 回声门始终在跑：既是判据，也用于标定回声基线
-        let gate_hit = self.gate.feed_with_aec(vf.rms_db, now, self.aec_path);
-
-        match mode {
-            BargeMode::Any => {
-                // 没有硬件 AEC 的设备：外放回声和真人说话在能量上无法可靠区分。
-                // 这里自动降级成「唤醒词打断」，宁可少打断，也不要反复被自己打断。
-                if !self.force_keyword_barge
-                    && self.cfg.dialog.barge_auto_fallback
-                    && self.gate.echo_is_strong()
-                    && !self.aec_path
-                {
-                    self.force_keyword_barge = true;
-                    let msg = format!(
-                        "检测到强回声（比环境底高 {:.0}dB）且当前采集链路未启用 AEC，实时打断已自动降级为唤醒词打断",
-                        self.gate.baseline_db() - self.vad.noise_db()
-                    );
-                    shared.push_event(Event::Log { level: "warn".into(), msg: msg.clone() });
-                    shared.push_event(Event::Notice { level: "warn".into(), msg });
-                    return false;
-                }
-                if gate_hit {
-                    self.interrupt(shared, "any", 1.0, now);
-                    return true;
-                }
-            }
-            BargeMode::Keyword => {
-                if self.kws_external {
-                    // 唤醒词打断由 Java 的 KWS 判定（命令 wake_hit），这里只保留回声门标定
-                    let _ = gate_hit;
-                    return false;
-                }
-                // 关键词打断：既要命中唤醒词，又要明显高于回声基线，
-                // 避免外放被自己的 TTS 触发（无 AEC 设备的关键防线）。
-                let over_echo = vf.rms_db > self.gate.baseline_db() + 6.0;
-                if over_echo {
-                    for chunk in frame.chunks(HOP) {
-                        if let Some(hit) = self.kws.push(chunk) {
-                            self.interrupt(shared, "keyword", hit.score, now);
-                            return true;
-                        }
-                    }
-                }
-                let _ = gate_hit;
-            }
-            BargeMode::Off => {}
-        }
-        false
-    }
-
-    fn interrupt(&mut self, shared: &Shared, mode: &str, score: f32, now: u64) {
-        let baseline = self.gate.baseline_db();
-        let thr = self.gate.threshold_db();
-        shared.interrupt.store(true, Ordering::SeqCst);
-        shared.tts_clear();
-        shared.playing.store(false, Ordering::SeqCst);
-        self.gate.end();
-        shared.push_event(Event::Log {
-            level: "info".into(),
-            msg: format!(
-                "触发打断({})：level={:.1}dB baseline={:.1}dB thr={:.1}dB",
-                mode, self.level_db, baseline, thr
-            ),
-        });
-        // 先停止旧音轨，直接接续输入。关键词解码有延迟，保留较长的上下文。
-        shared.push_event(Event::SpeakEnd { interrupted: true });
-        shared.push_event(Event::BargeIn { mode: mode.to_string(), score });
-        self.pending_utterance = None;
-        let mut prefix = std::mem::take(&mut self.preroll);
-        if mode == "any" {
-            let keep_ms = self.cfg.dialog.barge_min_ms.clamp(400, 1200) as usize + 180;
-            let skip = prefix.len().saturating_sub(keep_ms * SR as usize / 1000);
-            prefix.drain(..skip);
-        }
-        self.begin_listen(shared, now);
-        self.rec.extend(prefix);
-        // 异步关键词解码返回时，短指令可能已经说完。让缓存也参与端点判定。
-        self.had_speech = self.rec.len() >= SR as usize / 5;
-        if mode == "any" {
-            // 实时打断后 4.5s 内没有任何有效识别：大概率是外放回声误触发
-            self.barge_suspect_until_ms = now + 4500;
-        }
-    }
-
-    /// 收到有效识别结果：本次打断是真人说话，撤销「疑似回声」观察。
-    pub fn clear_barge_suspect(&mut self) {
-        self.barge_suspect_until_ms = 0;
-        self.barge_last_utterance_ms = 0;
-    }
-
-    /// 实时打断后迟迟没有识别结果：累计误打断次数，连续两次就降级为唤醒词打断。
-    fn check_barge_suspect(&mut self, shared: &Shared, now: u64) {
-        if self.barge_suspect_until_ms == 0 || now <= self.barge_suspect_until_ms {
-            return;
-        }
-        self.barge_suspect_until_ms = 0;
-        let heard_ms = self.barge_last_utterance_ms;
-        self.barge_last_utterance_ms = 0;
-        // 用户只是打断让它闭嘴、并没有说话：这是正常用法，不算误触发。
-        // 只有「录到一小段声音但没有识别出文字」才像外放回声。
-        if heard_ms == 0 || heard_ms >= 600 {
-            return;
-        }
-        if now.saturating_sub(self.last_false_barge_ms) > 60_000 {
-            self.false_barge_count = 0;
-        }
-        self.false_barge_count = self.false_barge_count.saturating_add(1);
-        self.last_false_barge_ms = now;
-        shared.push_event(Event::Log {
-            level: "warn".into(),
-            msg: format!(
-                "实时打断后 4.5s 内没有识别结果（第 {} 次），疑似外放回声自激",
-                self.false_barge_count
-            ),
-        });
-        if self.false_barge_count >= 2
-            && !self.force_keyword_barge
-            && self.cfg.dialog.barge_auto_fallback
-            && !self.aec_path
-        {
-            self.force_keyword_barge = true;
-            let msg = "连续两次打断后没有识别到人声，已自动把实时打断降级为唤醒词打断".to_string();
-            shared.push_event(Event::Log { level: "warn".into(), msg: msg.clone() });
-            shared.push_event(Event::Notice { level: "warn".into(), msg });
         }
     }
 
@@ -1115,13 +825,17 @@ impl AudioPath {
         self.set_state(shared, State::Waked);
     }
 
-    fn begin_listen(&mut self, shared: &Shared, now: u64) {
+    pub(crate) fn begin_listen(&mut self, shared: &Shared, now: u64) {
+        self.turn_id = shared.new_turn();
+        self.pending_turn = 0;
         self.waked_deadline = 0;
         self.followup_recording_started = false;
         self.rec.clear();
         self.had_speech = false;
         self.voice_idle_ms = 0;
         self.voice_run_ms = 0;
+        self.utterance_voiced_ms = 0;
+        self.utterance_preroll_ms = 0;
         self.listen_rms.clear();
         self.listen_speech_peak_db = -90.0;
         self.listen_speech_ref_db = -90.0;
@@ -1144,20 +858,31 @@ impl AudioPath {
     }
 
     /// 只改内部状态（状态事件由调用方自行发送，避免重复）。
-    fn set_state_state_only(&mut self, s: State) {
+    pub(crate) fn set_state_state_only(&mut self, s: State) {
         self.state = s;
     }
 
     fn finalize_utterance(&mut self, shared: &Shared, tx: &Sender<Job>, _now: u64) {
         let pcm = std::mem::take(&mut self.rec);
         let ms = pcm.len() * 1000 / SR as usize;
+        // 把总时长拆成有效人声、预录缓存和尾部静音，回声疑似判定只认有效人声，
+        // 避免短促回声加上 1.6s 收尾静音后被当成「说了超过 2 秒」而漏计。
+        let voiced_ms = std::mem::take(&mut self.utterance_voiced_ms);
+        let preroll_ms = std::mem::take(&mut self.utterance_preroll_ms);
+        let tail_ms = self.voice_idle_ms;
+        let turn_id = self.turn_id;
+        if turn_id == 0 || !shared.is_turn(turn_id) {
+            // 旧轮次的录音在新请求/打断/停止后才收尾：直接丢弃，不覆盖新状态。
+            self.had_speech = false;
+            return;
+        }
         if ms < 250 || !self.had_speech {
             self.set_state(shared, State::Sleep);
             return;
         }
         self.had_speech = false;
         if self.barge_suspect_until_ms > 0 {
-            self.barge_last_utterance_ms = ms as u32;
+            self.barge_last_utterance_ms = voiced_ms;
         }
         shared.interrupt.store(false, Ordering::SeqCst);
         // 端侧识别：把录音留给 Java 取走，等 asr_result 回来
@@ -1167,15 +892,20 @@ impl AudioPath {
         {
             let id = _now;
             self.pending_utterance = Some((id, pcm));
+            self.pending_turn = turn_id;
             self.set_state(shared, State::Thinking);
             shared.push_event(Event::Utterance {
                 id,
                 samples: (ms as u64) * 16,
                 sample_rate: 16_000,
+                turn_id,
             });
             shared.push_event(Event::Log {
                 level: "debug".into(),
-                msg: format!("录音 {} ms 交给端侧识别", ms),
+                msg: format!(
+                    "录音 {} ms（人声 {} ms、预录 {} ms、尾部静音 {} ms）交给端侧识别",
+                    ms, voiced_ms, preroll_ms, tail_ms
+                ),
             });
             return;
         }
@@ -1183,9 +913,12 @@ impl AudioPath {
         self.set_state(shared, State::Thinking);
         shared.push_event(Event::Log {
             level: "debug".into(),
-            msg: format!("录音 {} ms，送去识别", ms),
+            msg: format!(
+                "录音 {} ms（人声 {} ms、预录 {} ms、尾部静音 {} ms），送去识别 followup={} idle={}ms",
+                ms, voiced_ms, preroll_ms, tail_ms, self.followup_recording_started, tail_ms
+            ),
         });
-        let _ = tx.send(Job::Utterance(pcm));
+        let _ = tx.send(Job::Utterance(pcm, self.followup_recording_started, turn_id));
     }
 
     /// 本地媒体（音乐/绘本）开始播放：立即退出实时对话，回到待机。
@@ -1212,41 +945,8 @@ impl AudioPath {
         self.waked_deadline = 0;
         self.followup_deadline = 0;
         self.followup_recording_started = false;
+        shared.invalidate_turn(self.turn_id);
         self.set_state(shared, State::Sleep);
-    }
-
-    fn on_playback_start(&mut self) {
-        // 用播报前的环境噪声底判断这台设备有没有可用的硬件 AEC
-        self.gate.begin(now_ms(), self.vad.noise_db());
-    }
-
-    fn on_playback_end(&mut self, shared: &Shared) {
-        self.gate.end();
-        let stop_now = self.server_ended_turn || self.end_after_playback;
-        self.server_ended_turn = false;
-        self.end_after_playback = false;
-        if self.state != State::Speaking {
-            return;
-        }
-        shared.playing.store(false, Ordering::SeqCst);
-        shared.push_event(Event::SpeakEnd { interrupted: false });
-        let continuous =
-            !stop_now && self.cfg.dialog.continuous && self.session.turns < self.cfg.dialog.max_turns.max(1);
-        if continuous {
-            let now = now_ms();
-            self.vad.clear_speech();
-            self.followup_guard_until_ms = now + FOLLOWUP_GUARD_MS;
-            self.followup_deadline = now + FOLLOWUP_GUARD_MS + self.cfg.dialog.followup_ms as u64;
-            self.followup_recording_started = false;
-            self.rec.clear();
-            self.had_speech = false;
-            self.set_state(shared, State::Followup);
-        } else {
-            self.rec.clear();
-            self.had_speech = false;
-            self.vad.clear_speech();
-            self.set_state(shared, State::Sleep);
-        }
     }
 
     // ── 唤醒词模板 ──
@@ -1420,14 +1120,16 @@ fn save_templates(dir: &Path, all: &[Template]) -> std::io::Result<()> {
 // ───────────────────────── 工作线程 ─────────────────────────
 
 pub enum Job {
-    Utterance(Vec<f32>),
-    /// 端侧识别出来的文本
-    AsrText(String),
+    Utterance(Vec<f32>, bool, u64), // PCM、是否由自动追问窗口发起、轮次 ID
+    /// 端侧识别或文字入口的文本、轮次 ID
+    AsrText(String, u64),
     Cmd(String, Value),
     Shutdown,
 }
 
+#[derive(Clone)]
 struct Brain {
+    web: Arc<Mutex<crate::net::web_dialog::WebDialog>>,
     shared: Arc<Shared>,
     audio: Arc<Mutex<AudioPath>>,
     /// 应用私有目录：豆包 ASR/LLM/TTS 的凭据与长期记忆写在这里
@@ -1441,75 +1143,11 @@ impl Brain {
 
     fn handle(&self, job: Job) {
         match job {
-            Job::Utterance(pcm) => self.utterance(pcm),
-            Job::AsrText(text) => self.handle_text(text),
+            Job::Utterance(pcm, followup, turn_id) => self.utterance(pcm, followup, turn_id),
+            Job::AsrText(text, turn_id) => self.handle_text(text, turn_id),
             Job::Cmd(cmd, args) => self.command(&cmd, args),
             Job::Shutdown => {}
         }
-    }
-
-    fn utterance(&self, pcm: Vec<f32>) {
-        let cfg = self.cfg();
-        self.shared.interrupt.store(false, Ordering::SeqCst);
-
-        let doubao = cfg.asr.provider.eq_ignore_ascii_case("doubao");
-        if !doubao && cfg.asr.endpoint.is_empty() {
-            self.shared.push_event(Event::error(
-                "config",
-                "未配置语音识别服务，请到「语音服务」里填写 ASR 地址",
-            ));
-            self.to_sleep();
-            return;
-        }
-
-        let pcm16 = resample::to_i16(&pcm);
-        let result = if doubao {
-            crate::net::doubao::transcribe(&self.files_dir, &pcm16)
-        } else {
-            asr::transcribe(
-                &asr::AsrConfig {
-                    endpoint: cfg.asr.endpoint.clone(),
-                    api_key: cfg.asr.api_key.clone(),
-                    model: cfg.asr.model.clone(),
-                    language: cfg.asr.language.clone(),
-                    timeout_ms: 60_000,
-                },
-                &pcm16,
-                SR,
-            )
-        };
-        let text = match result {
-            Ok(t) => t.trim().to_string(),
-            Err(e) => {
-                self.shared.push_event(Event::error("asr", e));
-                self.to_sleep();
-                return;
-            }
-        };
-        // 豆包输入法的「智能文字整理 / 智能纠错」：ASR 定稿后的二次处理。
-        // 失败不影响识别结果，沿用原始文本继续对话。
-        let text = if doubao && cfg.asr.doubao_organize && !text.is_empty() {
-            match crate::net::doubao::organize_text(&self.files_dir, &text) {
-                Ok(t2) if !t2.trim().is_empty() => t2,
-                Ok(_) => text,
-                Err(e) => {
-                    self.shared.push_event(Event::Log {
-                        level: "warn".into(),
-                        msg: format!("豆包智能整理失败，沿用原始识别：{}", e),
-                    });
-                    text
-                }
-            }
-        } else {
-            text
-        };
-
-        if text.is_empty() {
-            self.shared.push_event(Event::error("asr", "没听清，请再说一次"));
-            self.to_sleep();
-            return;
-        }
-        self.handle_text(text);
     }
 
     fn apply_failover_switch(&self, switched: bool, used_id: &str, used_name: &str) {
@@ -1599,14 +1237,24 @@ impl Brain {
         Ok(res)
     }
 
-    fn handle_playlist_voice(&self, cfg: &Config, intent: &skills::Intent) -> bool {
+    fn handle_playlist_voice(&self, cfg: &Config, intent: &skills::Intent, turn_id: u64) -> bool {
+        if !self.shared.is_turn(turn_id) {
+            return true;
+        }
         match intent {
             skills::Intent::PlaylistSearch { query } => {
-                match self.exec_playlist_search(&cfg.music, query, 5) {
+                let found = self.exec_playlist_search(&cfg.music, query, 5);
+                if !self.shared.is_turn(turn_id) {
+                    return true;
+                }
+                match found {
                     Ok(list) => {
                         let reply = format_playlist_search_speech(query, &list);
                         self.audio.lock().unwrap().end_after_playback = false;
-                        self.shared.push_event(Event::ReplyFinal { text: reply.clone() });
+                        self.shared.push_event(Event::ReplyFinal {
+                            text: reply.clone(),
+                            turn_id: self.shared.active_turn(),
+                        });
                         self.speak(cfg, &reply);
                     }
                     Err(e) => {
@@ -1626,8 +1274,17 @@ impl Brain {
                     "好的，现在为你搜索歌单".to_string()
                 };
                 self.shared.push_event(Event::MusicCue { text: hint });
-                match self.resolve_target_playlist(&cfg.music, "", "", "", *index, &kw) {
-                    Ok(target) => match self.exec_playlist_play(&cfg.music, &target, mode) {
+                let resolved = self.resolve_target_playlist(&cfg.music, "", "", "", *index, &kw);
+                if !self.shared.is_turn(turn_id) {
+                    return true;
+                }
+                match resolved {
+                    Ok(target) => {
+                        let played = self.exec_playlist_play(&cfg.music, &target, mode);
+                        if !self.shared.is_turn(turn_id) {
+                            return true;
+                        }
+                        match played {
                         Ok(res) => {
                             let switched_source_id = if res.switched {
                                 res.used_source_id.clone()
@@ -1649,7 +1306,8 @@ impl Brain {
                             self.shared.push_event(Event::error("music", &e));
                             self.speak(cfg, &msg);
                         }
-                    },
+                        }
+                    }
                     Err(e) => {
                         self.shared.push_event(Event::error("music", &e));
                         self.speak(cfg, &e);
@@ -1662,10 +1320,24 @@ impl Brain {
     }
 
     /// 已经拿到用户说的话（不管来自云端 ASR 还是端侧 ASR）：技能 → 端侧直连 LLM。
-    fn handle_text(&self, text: String) {
+    fn handle_text(&self, text: String, turn_id: u64) {
+        if turn_id == 0 || !self.shared.is_turn(turn_id) {
+            return;
+        }
         self.shared.interrupt.store(false, Ordering::SeqCst);
+        // 任何来源的有效识别结果都说明用户确实说了话，撤销打断后的回声观察。
+        self.audio.lock().unwrap().clear_barge_suspect();
         let cfg = self.cfg();
-        self.shared.push_event(Event::AsrFinal { text: text.clone() });
+        let text = strip_wake_words(&text, &cfg.wake.words);
+        if text.is_empty() {
+            // 只喊了唤醒词/打断词：不再把唤醒词交给 LLM 编回答，回到等待追问/待机。
+            self.after_turn(&cfg);
+            return;
+        }
+        self.shared.push_event(Event::AsrFinal {
+            text: text.clone(),
+            turn_id,
+        });
 
         // 本地技能优先：倒计时/音量/音乐/绘本/报时这类操作要求零延迟或直达音箱本地接口，
         // 命中就直接执行，不再走云端大模型。
@@ -1692,7 +1364,7 @@ impl Brain {
                         self.speak(&cfg, msg);
                         return;
                     }
-                    self.handle_playlist_voice(&cfg, &intent);
+                    self.handle_playlist_voice(&cfg, &intent, turn_id);
                     return;
                 }
                 skills::Intent::BookPlay { query, random } => {
@@ -1718,7 +1390,11 @@ impl Brain {
                         random: *random || query.is_none(),
                         ..BookPlayRequest::default()
                     };
-                    match book::resolve_play(&cfg.book, &req) {
+                    let book_res = book::resolve_play(&cfg.book, &req);
+                    if !self.shared.is_turn(turn_id) {
+                        return;
+                    }
+                    match book_res {
                         Ok(r) => {
                             self.shared.push_event(Event::MusicPlay {
                                 track: r.track,
@@ -1743,6 +1419,9 @@ impl Brain {
                     return;
                 }
                 _ if intent.is_local() => {
+                    if !self.shared.is_turn(turn_id) {
+                        return;
+                    }
                     self.shared.push_event(Event::Skill {
                         intent: serde_json::to_value(&intent).unwrap_or(json!({})),
                     });
@@ -1769,14 +1448,26 @@ impl Brain {
             return;
         }
 
-        self.handle_direct_llm(&cfg, text);
+        self.handle_direct_llm(&cfg, text, turn_id);
     }
 
     /// 直连模式主通路：LLM Function Calling 工具循环（上限 5 轮）+ 按句并发流式 TTS 流水线。
-    fn handle_direct_llm(&self, cfg: &Config, user_text: String) {
+    fn handle_direct_llm(&self, cfg: &Config, user_text: String, turn_id: u64) {
         const MAX_TOOL_ROUNDS: usize = 5;
+        if !self.shared.is_turn(turn_id) {
+            return;
+        }
+        let turn_deadline = Instant::now() + Duration::from_millis(TURN_TOTAL_BUDGET_MS);
 
-        let history: Vec<(String, String)> = self.audio.lock().unwrap().session.history.clone();
+        let history = {
+            let audio = self.audio.lock().unwrap();
+            let history = &audio.session.history;
+            if crate::net::reverse_llm::is_reverse_provider(&cfg.llm.provider) {
+                history[history.len().saturating_sub(2)..].to_vec()
+            } else {
+                history.clone()
+            }
+        };
         let tools_schema = tools::openai_tools_schema(&self.audio);
 
         let now_epoch_ms = std::time::SystemTime::now()
@@ -1785,25 +1476,32 @@ impl Brain {
             .unwrap_or(0);
         let (today, min_of_day) = civil::local_parts(now_epoch_ms, 480);
         let (hh, mm) = (min_of_day / 60, min_of_day % 60);
-        let mut sys_prompt = format!(
-            "{}\n当前本机时间：{} {:02}:{:02}（{}）。如需控制音箱（音量、亮度、亮灭屏、打开/关闭应用、播歌、歌单、设闹钟、绘本、拍照等），请直接调用对应工具，完成后用简短自然的口语告知用户。",
-            cfg.llm.system_prompt.trim(),
+        // 用户手册：人设、设备能力与长期记忆。每分钟变化的当前时间单独拼在末尾，
+        // 不计入手册指纹，避免时间变化被误判成手册修改而反复重建会话。
+        let mut manual = format!(
+            "{}\n如需控制音箱（音量、亮度、亮灭屏、打开/关闭应用、播歌、歌单、设闹钟、绘本、拍照等），请直接调用对应工具，完成后用简短自然的口语告知用户。",
+            cfg.llm.system_prompt.trim()
+        );
+        manual.push_str("\n普通回复将直接朗读。用自然口语概述信息，省略网址、引用编号、代码、模板变量和内部字段名。工具调用仍严格遵循工具格式。");
+        if cfg.llm.memory_enabled {
+            let mem_block = memory::format_for_system_prompt(&self.files_dir);
+            if !mem_block.is_empty() {
+                manual.push('\n');
+                manual.push_str(&mem_block);
+            }
+            manual.push_str("\n如果用户明确让你记住某件事，或提到重要的长期偏好、家人信息、习惯，可调用 memory_save 保存；如果让你忘掉某件事，可调用 memory_delete。");
+        }
+        if tools::should_mount_search_tool(&cfg.llm) {
+            manual.push_str("\n遇到今天的新闻、实时价格、近期事件、赛事结果或你不确定的最新信息时，请主动调用 web_search 联网查询后再用简短口语回答。");
+        }
+        let dynamic = format!(
+            "当前本机时间：{} {:02}:{:02}（{}）。",
             today.iso(),
             hh,
             mm,
             today.weekday_cn()
         );
-        if cfg.llm.memory_enabled {
-            let mem_block = memory::format_for_system_prompt(&self.files_dir);
-            if !mem_block.is_empty() {
-                sys_prompt.push('\n');
-                sys_prompt.push_str(&mem_block);
-            }
-            sys_prompt.push_str("\n如果用户明确让你记住某件事，或提到重要的长期偏好、家人信息、习惯，可调用 memory_save 保存；如果让你忘掉某件事，可调用 memory_delete。");
-        }
-        if tools::should_mount_search_tool(&cfg.llm) {
-            sys_prompt.push_str("\n遇到今天的新闻、实时价格、近期事件、赛事结果或你不确定的最新信息时，请主动调用 web_search 联网查询后再用简短口语回答。");
-        }
+        let sys_prompt = format!("{}\n{}", manual, dynamic);
 
         let mut messages: Vec<llm::ChatMessage> = Vec::with_capacity(history.len() + 6);
         messages.push(llm::ChatMessage::system(sys_prompt));
@@ -1819,7 +1517,7 @@ impl Brain {
         }
         messages.push(llm::ChatMessage::user(user_text.clone()));
 
-        let lcfg = llm::LlmConfig {
+        let mut lcfg = llm::LlmConfig {
             provider: cfg.llm.provider.clone(),
             files_dir: self.files_dir.clone(),
             endpoint: cfg.llm.endpoint.clone(),
@@ -1830,7 +1528,7 @@ impl Brain {
             temperature: cfg.llm.temperature,
             reasoning_effort: cfg.llm.reasoning_effort.clone(),
             enable_native_search: tools::should_use_native_search(&cfg.llm),
-            timeout_ms: 60_000,
+            timeout_ms: LLM_ROUND_BUDGET_MS,
         };
 
         let use_stream_tts = cfg.tts.engine == "doubao"
@@ -1841,28 +1539,48 @@ impl Brain {
         let mut splitter = SentenceSplitter::new();
         let mut tts_tx: Option<Sender<String>> = None;
         let mut tts_handle: Option<JoinHandle<(bool, Option<String>)>> = None;
-        if use_stream_tts {
-            let stream_gen = self.shared.tts_next_gen();
+        // 失败或超时时只回收本次请求创建的流，旧请求不能清掉后来轮次的 PCM。
+        let stream_gen = use_stream_tts.then(|| self.shared.tts_next_gen());
+        if let Some(stream_gen) = stream_gen {
             let (stx, srx) = channel::<String>();
             let shared_c = self.shared.clone();
             let audio_c = self.audio.clone();
             let cfg_c = cfg.clone();
             let files_c = self.files_dir.clone();
             tts_handle = Some(thread::spawn(move || {
-                run_sentence_tts_worker(srx, stream_gen, shared_c, audio_c, cfg_c, files_c)
+                run_sentence_tts_worker(srx, stream_gen, turn_id, shared_c, audio_c, cfg_c, files_c)
             }));
             tts_tx = Some(stx);
         }
 
         let mut final_reply = String::new();
         let mut any_end_conv = false;
+        // 同一轮内已执行过的工具调用，重试或模型重复输出同样参数时直接复用结果，不重复产生副作用。
+        let mut executed: Vec<((String, String), String)> = Vec::new();
 
         for round in 0..MAX_TOOL_ROUNDS {
-            if self.shared.interrupt.load(Ordering::SeqCst) {
+            if !self.shared.is_turn(turn_id)
+                || self.shared.interrupt.load(Ordering::SeqCst)
+            {
+                self.web.lock().unwrap().clear();
                 drop(tts_tx);
-                self.shared.tts_clear();
+                self.shared.tts_clear_generation(stream_gen);
                 return;
             }
+            let round_started = Instant::now();
+            let now_i = round_started;
+            let round_budget = stage_budget_ms(turn_deadline, LLM_ROUND_BUDGET_MS, now_i);
+            if round_budget < 800 {
+                self.web.lock().unwrap().clear();
+                drop(tts_tx);
+                self.shared.tts_clear_generation(stream_gen);
+                if self.shared.is_turn(turn_id) {
+                    self.shared.push_event(Event::error("llm", "本轮处理超时，请再说一次"));
+                    self.to_sleep();
+                }
+                return;
+            }
+            lcfg.timeout_ms = round_budget;
             {
                 let mut a = self.audio.lock().unwrap();
                 a.thinking_since_ms = now_ms();
@@ -1870,8 +1588,18 @@ impl Brain {
 
             let shared = self.shared.clone();
             let audio_ref = self.audio.clone();
+            let mut budget_hit = false;
+            let mut first_delta_at: Option<Instant> = None;
+            let mut split_metric_recorded = false;
             let mut sink = |delta: &str| -> bool {
-                if shared.interrupt.load(Ordering::SeqCst) {
+                if !shared.is_turn(turn_id) || shared.interrupt.load(Ordering::SeqCst) {
+                    return false;
+                }
+                if first_delta_at.is_none() && !delta.is_empty() {
+                    first_delta_at = Some(Instant::now());
+                }
+                if Instant::now() >= turn_deadline {
+                    budget_hit = true;
                     return false;
                 }
                 if let Ok(mut a) = audio_ref.try_lock() {
@@ -1881,33 +1609,119 @@ impl Brain {
                 }
                 shared.push_event(Event::ReplyDelta {
                     text: delta.to_string(),
+                    turn_id,
                 });
                 if let Some(ref tx) = tts_tx {
-                    for seg in splitter.push(delta) {
+                    let segs = splitter.push(delta);
+                    if !segs.is_empty() && !split_metric_recorded {
+                        split_metric_recorded = true;
+                        let split_ms = first_delta_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                        shared.set_stage_metrics(json!({ "tts_split_ms": split_ms }));
+                    }
+                    for seg in segs {
                         let _ = tx.send(seg);
                     }
                 }
                 true
             };
 
-            let turn = match llm::stream_chat_with_tools(&lcfg, &messages, &tools_schema, &mut sink) {
+            let monitor = self.shared.clone();
+            let stream_guard = crate::net::http::watch_stream(move || {
+                !monitor.is_turn(turn_id) || monitor.interrupted() || Instant::now() >= turn_deadline
+            });
+            let result = if crate::net::reverse_llm::is_reverse_provider(&lcfg.provider) {
+                let mut web = self.web.lock().unwrap();
+                let cancel_shared = self.shared.clone();
+                let cancelled = || {
+                    !cancel_shared.is_turn(turn_id)
+                        || cancel_shared.interrupt.load(Ordering::SeqCst)
+                        || Instant::now() >= turn_deadline
+                };
+                let result = crate::net::reverse_llm::dialog_turn(
+                    &mut web, &lcfg, &manual, &dynamic, &messages, &tools_schema, &cancelled, &mut sink,
+                );
+                if let Some(stats) = web.last_route {
+                    self.shared.push_event(Event::Log {
+                        level: "info".into(),
+                        msg: format!(
+                            "[WebDialog] mode={} prompt_bytes={} manual={} tools={} replay={} ok={}",
+                            stats.mode,
+                            stats.bytes,
+                            u8::from(stats.manual),
+                            stats.tools,
+                            u8::from(stats.replay),
+                            result.is_ok()
+                        ),
+                    });
+                    self.shared.set_stage_metrics(json!({
+                        "web_mode": stats.mode,
+                        "prompt_bytes": stats.bytes,
+                        "rate_limit_remaining_ms": web.cooldown_remaining_ms(),
+                    }));
+                }
+                result
+            } else {
+                self.web.lock().unwrap().clear();
+                llm::stream_chat_with_tools(&lcfg, &messages, &tools_schema, &mut sink)
+            };
+            drop(stream_guard);
+            let turn = match result {
                 Ok(t) => t,
                 Err(e) => {
+                    self.web.lock().unwrap().clear();
                     drop(tts_tx);
-                    if self.shared.interrupt.load(Ordering::SeqCst) {
-                        self.shared.tts_clear();
+                    if !self.shared.is_turn(turn_id)
+                        || self.shared.interrupt.load(Ordering::SeqCst)
+                    {
+                        self.shared.tts_clear_generation(stream_gen);
                         return;
                     }
-                    self.shared.tts_clear();
-                    self.shared.push_event(Event::error("llm", e));
+                    let login_hint = e.contains("登录")
+                        || e.to_ascii_lowercase().contains("cookie")
+                        || e.to_ascii_lowercase().contains("token")
+                        || e.contains("鉴权")
+                        || e.contains("未授权");
+                    if login_hint {
+                        self.shared.set_stage_metrics(json!({ "login_invalid": true }));
+                    }
+                    self.shared.tts_clear_generation(stream_gen);
+                    if Instant::now() >= turn_deadline {
+                        self.shared
+                            .push_event(Event::error("llm", "本轮处理超时，请再说一次"));
+                    } else {
+                        self.shared.push_event(Event::error("llm", e));
+                    }
                     self.to_sleep();
                     return;
                 }
             };
+            let llm_ms = round_started.elapsed().as_millis() as u64;
+            let first_ms = first_delta_at
+                .map(|t| t.saturating_duration_since(round_started).as_millis() as u64)
+                .unwrap_or(llm_ms);
+            self.shared.set_stage_metrics(json!({
+                "llm_ms": llm_ms,
+                "llm_first_token_ms": first_ms,
+                "login_invalid": false,
+            }));
 
-            if self.shared.interrupt.load(Ordering::SeqCst) {
+            if budget_hit {
+                self.web.lock().unwrap().clear();
                 drop(tts_tx);
-                self.shared.tts_clear();
+                self.shared.tts_clear_generation(stream_gen);
+                if self.shared.is_turn(turn_id) {
+                    self.shared
+                        .push_event(Event::error("llm", "本轮处理超时，请再说一次"));
+                    self.to_sleep();
+                }
+                return;
+            }
+            if !self.shared.is_turn(turn_id)
+                || self.shared.interrupt.load(Ordering::SeqCst)
+            {
+                self.web.lock().unwrap().clear();
+                drop(tts_tx);
+                self.shared.tts_clear_generation(stream_gen);
                 return;
             }
 
@@ -1936,28 +1750,61 @@ impl Brain {
             ));
             let capture = crate::camera::photo_capture();
             for tc in &turn.tool_calls {
-                if self.shared.interrupt.load(Ordering::SeqCst) {
+                // 工具执行前复查轮次：被新请求/打断/超时/停止取代的轮次不再执行动作。
+                if !self.shared.is_turn(turn_id)
+                    || self.shared.interrupt.load(Ordering::SeqCst)
+                {
+                    self.web.lock().unwrap().clear();
                     drop(tts_tx);
-                    self.shared.tts_clear();
+                    self.shared.tts_clear_generation(stream_gen);
                     return;
                 }
                 {
                     let mut a = self.audio.lock().unwrap();
                     a.thinking_since_ms = now_ms();
                 }
-                let exec = tools::call_tool_for_direct(
-                    &self.shared,
-                    &self.audio,
+                let tool_left = turn_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                if tool_left < 800 {
+                    self.web.lock().unwrap().clear();
+                    drop(tts_tx);
+                    self.shared.tts_clear_generation(stream_gen);
+                    if self.shared.is_turn(turn_id) {
+                        self.shared.push_event(Event::error("tool", "本轮处理超时，动作已取消"));
+                        self.to_sleep();
+                    }
+                    return;
+                }
+                let tool_started = Instant::now();
+                let mut end_conv = false;
+                let result_str = execute_tool_once(
+                    &mut executed,
                     &tc.name,
                     &tc.arguments,
-                    capture,
+                    || {
+                        let exec = tools::call_tool_for_direct_budget(
+                            &self.shared,
+                            &self.audio,
+                            &tc.name,
+                            &tc.arguments,
+                            capture,
+                            tool_left.max(1_000),
+                        );
+                        if exec.ends_conversation {
+                            end_conv = true;
+                        }
+                        serde_json::to_string(&exec.content).unwrap_or_else(|_| "{}".into())
+                    },
                 );
-                if exec.ends_conversation {
+                if end_conv {
                     any_end_conv = true;
                     // 提前写入 end_after_playback，避免极短语音在 join 返回前就触发 on_playback_end 竞态
                     self.audio.lock().unwrap().end_after_playback = true;
                 }
-                let result_str = serde_json::to_string(&exec.content).unwrap_or_else(|_| "{}".into());
+                self.shared.set_stage_metrics(json!({
+                    "tool_ms": tool_started.elapsed().as_millis() as u64,
+                }));
                 messages.push(llm::ChatMessage::tool_result(tc.id.clone(), result_str));
             }
 
@@ -1968,8 +1815,11 @@ impl Brain {
 
         // 关闭唯一 TTS 通道；若已被打断，立即清缓冲并返回，绝不 join 阻塞 Brain 线程
         drop(tts_tx);
-        if self.shared.interrupt.load(Ordering::SeqCst) {
-            self.shared.tts_clear();
+        if !self.shared.is_turn(turn_id)
+            || self.shared.interrupt.load(Ordering::SeqCst)
+        {
+            self.web.lock().unwrap().clear();
+            self.shared.tts_clear_generation(stream_gen);
             return;
         }
 
@@ -1982,12 +1832,18 @@ impl Brain {
             }
         }
 
-        if self.shared.interrupt.load(Ordering::SeqCst) {
-            self.shared.tts_clear();
+        if !self.shared.is_turn(turn_id)
+            || self.shared.interrupt.load(Ordering::SeqCst)
+        {
+            self.web.lock().unwrap().clear();
+            self.shared.tts_clear_generation(stream_gen);
             return;
         }
 
         let reply = final_reply.trim().to_string();
+        if any_end_conv || reply.is_empty() {
+            self.web.lock().unwrap().clear();
+        }
         if reply.is_empty() {
             if any_end_conv {
                 self.to_sleep();
@@ -1998,12 +1854,22 @@ impl Brain {
             return;
         }
 
+        // 写历史与字幕前再查一次轮次，延迟返回的旧回答不能覆盖新对话。
+        if !self.shared.is_turn(turn_id) {
+            self.web.lock().unwrap().clear();
+            self.shared.tts_clear_generation(stream_gen);
+            return;
+        }
         self.shared.push_event(Event::ReplyFinal {
             text: reply.clone(),
+            turn_id,
         });
 
         {
             let mut a = self.audio.lock().unwrap();
+            if !self.shared.is_turn(turn_id) {
+                return;
+            }
             a.session.push("user", &user_text);
             a.session.push("assistant", &reply);
             a.session.turns += 1;
@@ -2025,96 +1891,12 @@ impl Brain {
             self.shared.push_event(Event::error("tts", err));
         }
 
-        self.speak_system(cfg, &reply);
-    }
-
-    fn speak_system(&self, cfg: &Config, text: &str) {
-        self.shared.push_event(Event::SpeakStart {
-            engine: "system".into(),
-            sample_rate: 0,
-            text: text.to_string(),
-            rate: cfg.tts.rate,
-        });
-        {
-            let mut a = self.audio.lock().unwrap();
-            a.set_state_state_only(State::Speaking);
-            a.on_playback_start();
-        }
-        self.shared.playing.store(true, Ordering::SeqCst);
-        self.shared.push_event(Event::State {
-            state: State::Speaking.as_str().to_string(),
-            since_ms: now_ms(),
-        });
-    }
-
-    /// 播报（整段）：豆包 TTS / 云端 TTS 直接推 PCM 并标记 EOS；失败或系统引擎走 Android 系统 TTS。
-    fn speak(&self, cfg: &Config, text: &str) {
-        let mut cloud_ok = false;
-        let synth_res = if cfg.tts.engine == "doubao" {
-            Some(doubao_tts::synthesize(
-                &self.files_dir,
-                &cfg.tts.doubao_voice,
-                cfg.tts.doubao_speed,
-                text,
-                Some(&self.shared.interrupt),
-            ))
-        } else if cfg.tts.engine == "cloud" && !cfg.tts.endpoint.is_empty() {
-            Some(tts::synthesize(
-                &tts::TtsConfig {
-                    endpoint: cfg.tts.endpoint.clone(),
-                    api_key: cfg.tts.api_key.clone(),
-                    model: cfg.tts.model.clone(),
-                    voice: cfg.tts.voice.clone(),
-                    speed: cfg.tts.speed,
-                    timeout_ms: 60_000,
-                },
-                text,
-            ))
+        let parts = crate::speech::fallback_speech_parts(&reply);
+        if parts.is_empty() {
+            self.to_sleep();
         } else {
-            None
-        };
-
-        if let Some(res) = synth_res {
-            match res {
-                Ok(out) if !out.pcm.is_empty() => {
-                    self.shared.tts_begin_stream(out.sample_rate);
-                    self.shared.tts_push(&out.pcm, out.sample_rate);
-                    self.shared.tts_finish_stream();
-                    cloud_ok = true;
-                    self.shared.push_event(Event::SpeakStart {
-                        engine: "cloud".into(),
-                        sample_rate: out.sample_rate,
-                        text: String::new(),
-                        rate: 0.0,
-                    });
-                    self.shared.push_event(Event::SpeakStreamEnd);
-                }
-                Ok(_) => {
-                    self.shared.push_event(Event::error("tts", "语音合成返回空音频，改用系统语音"));
-                }
-                Err(e) => {
-                    self.shared.push_event(Event::Notice {
-                        level: "warn".into(),
-                        msg: format!("{}，改用系统语音", e),
-                    });
-                    self.shared.push_event(Event::error("tts", format!("语音合成失败（{}），改用系统语音", e)));
-                }
-            }
+            self.speak_system(cfg, &parts.join(" "));
         }
-        if !cloud_ok {
-            self.speak_system(cfg, text);
-            return;
-        }
-        {
-            let mut a = self.audio.lock().unwrap();
-            a.set_state_state_only(State::Speaking);
-            a.on_playback_start();
-        }
-        self.shared.playing.store(true, Ordering::SeqCst);
-        self.shared.push_event(Event::State {
-            state: State::Speaking.as_str().to_string(),
-            since_ms: now_ms(),
-        });
     }
 
 /// 本地技能执行后是否应直接回待机（不进入连续对话追问窗口）。
@@ -2131,6 +1913,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
 
     /// 一轮结束：连续对话开着就进 Followup 窗口，否则回 Sleep。
     fn after_turn(&self, cfg: &Config) {
+        self.shared.invalidate_active_turn();
         let mut a = self.audio.lock().unwrap();
         a.rec.clear();
         a.had_speech = false;
@@ -2138,6 +1921,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
         if cfg.dialog.continuous && a.session.turns < cfg.dialog.max_turns.max(1) {
             let now = now_ms();
             a.followup_guard_until_ms = now;
+            a.listen_reanchor_frames = 0;
             a.followup_deadline = now + cfg.dialog.followup_ms as u64;
             a.followup_recording_started = false;
             a.set_state(&shared, State::Followup);
@@ -2147,758 +1931,12 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
     }
 
     fn to_sleep(&self) {
+        self.shared.invalidate_active_turn();
         let mut a = self.audio.lock().unwrap();
         a.rec.clear();
         a.had_speech = false;
         let shared = self.shared.clone();
         a.set_state(&shared, State::Sleep);
-    }
-
-    fn command(&self, cmd: &str, args: Value) {
-        match cmd {
-            "weather_refresh" => self.weather_refresh(true),
-            "weather_locate" => self.weather_locate(args),
-            "holiday_refresh" => {
-                let years: Vec<i32> = args
-                    .get("years")
-                    .and_then(|x| x.as_array())
-                    .map(|a| a.iter().filter_map(|y| y.as_i64()).map(|y| y as i32).collect())
-                    .unwrap_or_else(|| vec![2025, 2026, 2027]);
-                let mut h = self.shared.holidays.lock().unwrap();
-                match h.refresh(&years, 15_000) {
-                    Ok(ok) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({ "years": ok, "reply": format!("已更新 {} 年节假日", ok.len()) }),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": e }),
-                    }),
-                }
-            }
-            "test_llm" => {
-                let cfg = self.cfg();
-                if !cfg.llm_is_reverse() && cfg.llm.endpoint.is_empty() {
-                    self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": "未配置 LLM 地址" }),
-                    });
-                    return;
-                }
-                let lcfg = llm::LlmConfig {
-                    provider: cfg.llm.provider.clone(),
-                    files_dir: self.files_dir.clone(),
-                    endpoint: cfg.llm.endpoint.clone(),
-                    api_key: cfg.llm.api_key.clone(),
-                    model: cfg.llm.model.clone(),
-                    system_prompt: "你是智能音箱的语音助手，用一句话回答。".into(),
-                    max_tokens: cfg.llm.max_tokens.max(512),
-                    temperature: 0.6,
-                    reasoning_effort: cfg.llm.reasoning_effort.clone(),
-                    enable_native_search: false,
-                    timeout_ms: 30_000,
-                };
-                let mut sink = |_d: &str| true;
-                let r = llm::stream_chat(&lcfg, &[], "你好，简单介绍一下你自己", &mut sink);
-                match r {
-                    Ok(t) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({ "reply": t.trim() }),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": e }),
-                    }),
-                }
-            }
-            "music_search" => {
-                let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if kw.is_empty() {
-                    self.shared.push_event(Event::MusicResult {
-                        keyword: String::new(),
-                        tracks: json!([]),
-                    });
-                    return;
-                }
-                let mut mcfg = self.cfg().music;
-                if let Some(req_src) = args.get("source").and_then(|v| v.as_str()) {
-                    if let Some(norm) = music::normalize_source_code(req_src) {
-                        mcfg.source = norm.to_string();
-                    }
-                }
-                match music::search_with_failover(&mcfg, &kw) {
-                    Ok((tracks, used_id, used_name, switched)) => {
-                        self.apply_failover_switch(switched, &used_id, &used_name);
-                        self.shared.push_event(Event::MusicResult {
-                            keyword: kw,
-                            tracks: serde_json::to_value(&tracks).unwrap_or(json!([])),
-                        });
-                    }
-                    Err(e) => {
-                        self.shared.push_event(Event::MusicResult {
-                            keyword: kw,
-                            tracks: json!([]),
-                        });
-                        self.shared.push_event(Event::error("music", e));
-                    }
-                }
-            }
-            "music_resolve" => {
-                let cfg = self.cfg();
-                let track: music::Track = serde_json::from_value(
-                    args.get("track").cloned().unwrap_or(json!({})),
-                )
-                .unwrap_or_default();
-                match music::resolve_with_failover(&cfg.music, &track) {
-                    Ok((url, used_id, used_name, switched)) => {
-                        self.apply_failover_switch(switched, &used_id, &used_name);
-                        self.shared.push_event(Event::MusicUrl {
-                            ok: true,
-                            url,
-                            name: track.name,
-                            artist: track.artist,
-                            msg: String::new(),
-                        });
-                    }
-                    Err(e) => self.shared.push_event(Event::MusicUrl {
-                        ok: false,
-                        url: String::new(),
-                        name: track.name,
-                        artist: track.artist,
-                        msg: e,
-                    }),
-                }
-            }
-            "music_play_query" => {
-                let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let play_mode = args
-                    .get("playMode")
-                    .or_else(|| args.get("play_mode"))
-                    .and_then(|v| v.as_str())
-                    .and_then(music::normalize_play_mode)
-                    .unwrap_or("")
-                    .to_string();
-                let mut mcfg = self.cfg().music;
-                if let Some(req_src) = args.get("source").and_then(|v| v.as_str()) {
-                    if let Some(norm) = music::normalize_source_code(req_src) {
-                        mcfg.source = norm.to_string();
-                    }
-                }
-                match music::search_and_resolve_with_failover(&mcfg, &kw) {
-                    Ok(res) => {
-                        self.apply_failover_switch(res.switched, &res.used_source_id, &res.used_source_name);
-                        let switched_source_id = if res.switched { res.used_source_id } else { String::new() };
-                        self.shared.push_event(Event::MusicPlay {
-                            track: res.track,
-                            url: res.url,
-                            tracks: res.tracks,
-                            switched_source_id,
-                            play_mode,
-                            playlist_name: String::new(),
-                        });
-                    }
-                    Err(e) => {
-                        self.shared.push_event(Event::MusicUrl {
-                            ok: false,
-                            url: String::new(),
-                            name: kw,
-                            artist: String::new(),
-                            msg: e.clone(),
-                        });
-                        self.shared.push_event(Event::error("music", e));
-                    }
-                }
-            }
-            "music_playlist_search" => {
-                let kw = args
-                    .get("keyword")
-                    .or_else(|| args.get("query"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 10) as usize;
-                let mut mcfg = self.cfg().music;
-                if let Some(req_src) = args.get("source").and_then(|v| v.as_str()) {
-                    if let Some(norm) = music::normalize_source_code(req_src) {
-                        mcfg.source = norm.to_string();
-                    }
-                }
-                match self.exec_playlist_search(&mcfg, &kw, limit) {
-                    Ok(playlists) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({
-                            "keyword": kw,
-                            "count": playlists.len(),
-                            "playlists": playlists,
-                            "reply": format!("找到 {} 个相关歌单", playlists.len()),
-                        }),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": e }),
-                    }),
-                }
-            }
-            "music_playlist_play" => {
-                let mcfg = self.cfg().music;
-                let pid = args
-                    .get("id")
-                    .or_else(|| args.get("playlistId"))
-                    .or_else(|| args.get("playlist_id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let psrc = args.get("source").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let pname = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let kw = args
-                    .get("keyword")
-                    .or_else(|| args.get("query"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let idx = args.get("index").and_then(|v| v.as_u64()).map(|n| n as u32);
-                let mode = args
-                    .get("playMode")
-                    .or_else(|| args.get("play_mode"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("order");
-                match self.resolve_target_playlist(&mcfg, &pid, &psrc, &pname, idx, &kw) {
-                    Ok(target) => match self.exec_playlist_play(&mcfg, &target, mode) {
-                        Ok(res) => {
-                            let switched_source_id = if res.switched {
-                                res.used_source_id.clone()
-                            } else {
-                                String::new()
-                            };
-                            let pl_name = res.playlist.name.clone();
-                            let pmode = res.play_mode.clone();
-                            let total = res.tracks.len();
-                            self.shared.push_event(Event::MusicPlay {
-                                track: res.track.clone(),
-                                url: res.url.clone(),
-                                tracks: res.tracks.clone(),
-                                switched_source_id,
-                                play_mode: pmode.clone(),
-                                playlist_name: pl_name.clone(),
-                            });
-                            self.shared.push_event(Event::CmdResult {
-                                cmd: cmd.into(),
-                                ok: true,
-                                data: json!({
-                                    "playlist": res.playlist,
-                                    "playlistName": pl_name,
-                                    "playMode": pmode,
-                                    "track": res.track,
-                                    "url": res.url,
-                                    "tracks": res.tracks,
-                                    "total": total,
-                                    "reply": format!("正在播放歌单《{}》", pl_name),
-                                }),
-                            });
-                        }
-                        Err(e) => {
-                            self.shared.push_event(Event::error("music", &e));
-                            self.shared.push_event(Event::CmdResult {
-                                cmd: cmd.into(),
-                                ok: false,
-                                data: json!({ "reply": e }),
-                            });
-                        }
-                    },
-                    Err(e) => {
-                        self.shared.push_event(Event::error("music", &e));
-                        self.shared.push_event(Event::CmdResult {
-                            cmd: cmd.into(),
-                            ok: false,
-                            data: json!({ "reply": e }),
-                        });
-                    }
-                }
-            }
-            "skill_voice_playlist" => {
-                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let cfg = self.cfg();
-                let has_cached_pl = !self.audio.lock().unwrap().last_playlists.is_empty();
-                let intent = if has_cached_pl {
-                    parse_contextual_playlist_index(&text)
-                        .map(|(idx, mode)| skills::Intent::PlaylistPlay {
-                            query: None,
-                            index: Some(idx),
-                            play_mode: mode,
-                        })
-                        .unwrap_or_else(|| skills::parse(&text))
-                } else {
-                    skills::parse(&text)
-                };
-                self.handle_playlist_voice(&cfg, &intent);
-            }
-            "music_source_test" => {
-                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let cfg = self.cfg();
-                match music::test_source(&cfg.music, &id) {
-                    Ok(reply) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({ "id": id, "reply": reply }),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "id": id, "reply": e }),
-                    }),
-                }
-            }
-            "book_test" => {
-                let mut bcfg = self.cfg().book;
-                if let Some(u) = args.get("baseUrl").and_then(|v| v.as_str()) {
-                    bcfg.base_url = u.trim().to_string();
-                }
-                if let Some(t) = args.get("token").and_then(|v| v.as_str()) {
-                    bcfg.token = t.trim().to_string();
-                }
-                match book::test_connection(&bcfg) {
-                    Ok((count, reply)) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({ "count": count, "reply": reply }),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": e }),
-                    }),
-                }
-            }
-            "book_list" => {
-                let cfg = self.cfg();
-                let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as u32;
-                match book::list_books(&cfg.book, &kw, limit) {
-                    Ok(books) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({
-                            "count": books.len(),
-                            "books": books,
-                            "reply": format!("共获取 {} 本绘本", books.len())
-                        }),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": e }),
-                    }),
-                }
-            }
-            "book_play" => {
-                let cfg = self.cfg();
-                let req = BookPlayRequest {
-                    query: args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
-                    album: args.get("album").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
-                    chapter: args.get("chapter").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
-                    album_id: args.get("albumId").or_else(|| args.get("album_id")).and_then(|v| v.as_u64()).unwrap_or(0),
-                    chapter_id: args.get("chapterId").or_else(|| args.get("chapter_id")).and_then(|v| v.as_u64()).unwrap_or(0),
-                    index: args.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                    random: args.get("random").and_then(|v| v.as_bool()).unwrap_or(false),
-                    resume: args.get("resume").and_then(|v| v.as_bool()).unwrap_or(false),
-                };
-                match book::resolve_play(&cfg.book, &req) {
-                    Ok(r) => {
-                        self.shared.push_event(Event::MusicPlay {
-                            track: r.track.clone(),
-                            url: r.url.clone(),
-                            tracks: r.tracks.clone(),
-                            switched_source_id: String::new(),
-                            play_mode: String::new(),
-                            playlist_name: String::new(),
-                        });
-                        self.shared.push_event(Event::CmdResult {
-                            cmd: cmd.into(),
-                            ok: true,
-                            data: json!({
-                                "album": r.album_title,
-                                "chapter": r.chapter_title,
-                                "index": r.chapter_index,
-                                "totalChapters": r.total_chapters,
-                                "track": r.track,
-                                "url": r.url,
-                                "tracks": r.tracks,
-                                "reply": format!("正在播放《{}》- {}", r.album_title, r.chapter_title),
-                            }),
-                        });
-                    }
-                    Err(e) => {
-                        self.shared.push_event(Event::error("book", &e));
-                        self.shared.push_event(Event::CmdResult {
-                            cmd: cmd.into(),
-                            ok: false,
-                            data: json!({ "reply": e }),
-                        });
-                    }
-                }
-            }
-            "test_tts" => {
-                let cfg = self.cfg();
-                let text = args
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("你好，我是糖包音箱，当前语音合成工作正常。")
-                    .to_string();
-                let eng = args
-                    .get("engine")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&cfg.tts.engine);
-                if eng == "doubao" {
-                    let voice = args
-                        .get("doubaoVoice")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&cfg.tts.doubao_voice);
-                    let speed = args
-                        .get("doubaoSpeed")
-                        .and_then(|v| v.as_f64())
-                        .map(|f| f as f32)
-                        .unwrap_or(cfg.tts.doubao_speed);
-                    match doubao_tts::synthesize(&self.files_dir, voice, speed, &text, None) {
-                        Ok(out) => {
-                            let n = out.pcm.len();
-                            self.shared.tts_begin_stream(out.sample_rate);
-                            self.shared.tts_push(&out.pcm, out.sample_rate);
-                            self.shared.tts_finish_stream();
-                            self.shared.push_event(Event::SpeakStart {
-                                engine: "cloud".into(),
-                                sample_rate: out.sample_rate,
-                                text: String::new(),
-                                rate: 0.0,
-                            });
-                            self.shared.push_event(Event::SpeakStreamEnd);
-                            {
-                                let mut a = self.audio.lock().unwrap();
-                                a.set_state_state_only(State::Speaking);
-                                a.on_playback_start();
-                            }
-                            self.shared.push_event(Event::CmdResult {
-                                cmd: cmd.into(),
-                                ok: true,
-                                data: json!({ "reply": format!("豆包语音合成成功（{} 采样点 / {} Hz）", n, out.sample_rate) }),
-                            });
-                        }
-                        Err(e) => self.shared.push_event(Event::CmdResult {
-                            cmd: cmd.into(),
-                            ok: false,
-                            data: json!({ "reply": e }),
-                        }),
-                    }
-                } else if eng == "cloud" && !cfg.tts.endpoint.is_empty() {
-                    match tts::synthesize(
-                        &tts::TtsConfig {
-                            endpoint: cfg.tts.endpoint.clone(),
-                            api_key: cfg.tts.api_key.clone(),
-                            model: cfg.tts.model.clone(),
-                            voice: cfg.tts.voice.clone(),
-                            speed: cfg.tts.speed,
-                            timeout_ms: 60_000,
-                        },
-                        &text,
-                    ) {
-                        Ok(out) => {
-                            let n = out.pcm.len();
-                            self.shared.tts_begin_stream(out.sample_rate);
-                            self.shared.tts_push(&out.pcm, out.sample_rate);
-                            self.shared.tts_finish_stream();
-                            self.shared.push_event(Event::SpeakStart {
-                                engine: "cloud".into(),
-                                sample_rate: out.sample_rate,
-                                text: String::new(),
-                                rate: 0.0,
-                            });
-                            self.shared.push_event(Event::SpeakStreamEnd);
-                            {
-                                let mut a = self.audio.lock().unwrap();
-                                a.set_state_state_only(State::Speaking);
-                                a.on_playback_start();
-                            }
-                            self.shared.push_event(Event::CmdResult {
-                                cmd: cmd.into(),
-                                ok: true,
-                                data: json!({ "reply": format!("已合成 {} 个采样点", n) }),
-                            });
-                        }
-                        Err(e) => self.shared.push_event(Event::CmdResult {
-                            cmd: cmd.into(),
-                            ok: false,
-                            data: json!({ "reply": e }),
-                        }),
-                    }
-                } else {
-                    self.shared.push_event(Event::SpeakStart {
-                        engine: "system".into(),
-                        sample_rate: 0,
-                        text: text.clone(),
-                        rate: cfg.tts.rate,
-                    });
-                    self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({ "reply": "已交给系统语音播报" }),
-                    });
-                }
-            }
-            "remote_voice_pcm" => {
-                // 手机「遥控器」App 录好的 16kHz 单声道 PCM16（base64 小端字节），
-                // 直接走与唤醒词完全相同的 utterance 链路：ASR → 本地技能 / LLM → 音箱端 TTS 播报。
-                let b64 = args.get("pcmB64").and_then(|x| x.as_str()).unwrap_or("");
-                let bytes = match base64::engine::general_purpose::STANDARD.decode(b64) {
-                    Ok(b) if b.len() >= 3200 && b.len() % 2 == 0 && b.len() <= 4 * 1024 * 1024 => b,
-                    _ => {
-                        self.shared.push_event(Event::error("asr", "遥控语音 PCM 长度异常或 base64 无效"));
-                        return;
-                    }
-                };
-                let pcm: Vec<f32> = bytes
-                    .chunks_exact(2)
-                    .map(|c| (i16::from_le_bytes([c[0], c[1]]) as f32) / 32768.0)
-                    .collect();
-                self.shared.push_event(Event::Log {
-                    level: "info".into(),
-                    msg: format!("收到手机遥控语音（{} 样本），开始识别", pcm.len()),
-                });
-                self.utterance(pcm);
-            }
-            "test_asr" => {
-                let cfg = self.cfg();
-                let prov = args
-                    .get("provider")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&cfg.asr.provider);
-                if prov.eq_ignore_ascii_case("doubao") {
-                    // 发送 0.5 秒静音到豆包 ASR 验证凭据注册/WS 连通性（未识别到语音亦代表链路连通）
-                    let silence = vec![0i16; 8_000];
-                    match doubao::transcribe(&self.files_dir, &silence) {
-                        Ok(t) => self.shared.push_event(Event::CmdResult {
-                            cmd: cmd.into(),
-                            ok: true,
-                            data: json!({ "reply": format!("豆包 ASR 连通正常（{}）", t) }),
-                        }),
-                        Err(e) if e.contains("没有识别到语音") => {
-                            self.shared.push_event(Event::CmdResult {
-                                cmd: cmd.into(),
-                                ok: true,
-                                data: json!({ "reply": "豆包 ASR 服务连通正常（凭据有效）" }),
-                            });
-                        }
-                        Err(e) => self.shared.push_event(Event::CmdResult {
-                            cmd: cmd.into(),
-                            ok: false,
-                            data: json!({ "reply": e }),
-                        }),
-                    }
-                } else {
-                    let ep = args
-                        .get("endpoint")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&cfg.asr.endpoint);
-                    let key = args
-                        .get("apiKey")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&cfg.asr.api_key);
-                    let model = args
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&cfg.asr.model);
-                    let lang = args
-                        .get("language")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&cfg.asr.language);
-                    if ep.trim().is_empty() {
-                        self.shared.push_event(Event::CmdResult {
-                            cmd: cmd.into(),
-                            ok: false,
-                            data: json!({ "reply": "未配置自定义 ASR 地址" }),
-                        });
-                        return;
-                    }
-                    let silence = vec![0i16; 8_000];
-                    let acfg = asr::AsrConfig {
-                        endpoint: ep.to_string(),
-                        api_key: key.to_string(),
-                        model: model.to_string(),
-                        language: lang.to_string(),
-                        timeout_ms: 20_000,
-                    };
-                    match asr::transcribe(&acfg, &silence, 16_000) {
-                        Ok(t) => self.shared.push_event(Event::CmdResult {
-                            cmd: cmd.into(),
-                            ok: true,
-                            data: json!({ "reply": format!("自定义 ASR 连通正常（{}）", t) }),
-                        }),
-                        Err(e) if e.contains("没有识别到语音") || e.contains("空") => {
-                            self.shared.push_event(Event::CmdResult {
-                                cmd: cmd.into(),
-                                ok: true,
-                                data: json!({ "reply": "自定义 ASR 接口连通正常" }),
-                            });
-                        }
-                        Err(e) => self.shared.push_event(Event::CmdResult {
-                            cmd: cmd.into(),
-                            ok: false,
-                            data: json!({ "reply": e }),
-                        }),
-                    }
-                }
-            }
-            "list_llm_models" => {
-                let cfg = self.cfg();
-                let prov = cfg.llm.provider.trim().to_ascii_lowercase();
-                if prov == "deepseek_web" || prov == "doubao_web" {
-                    let models: Vec<&str> = if prov == "deepseek_web" {
-                        vec!["deepseek-web"]
-                    } else {
-                        vec![
-                            "doubao-fast",
-                            "doubao-turbo",
-                            "doubao-pro",
-                            "doubao-lite",
-                            "doubao-auto",
-                            "doubao-think",
-                        ]
-                    };
-                    self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({
-                            "models": models,
-                            "count": models.len(),
-                            "reply": format!("已拉取 {} 个模型", models.len())
-                        }),
-                    });
-                    return;
-                }
-                let ep = args
-                    .get("endpoint")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&cfg.llm.endpoint);
-                let key = args
-                    .get("apiKey")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&cfg.llm.api_key);
-                match llm::list_models(ep, key, 20_000) {
-                    Ok(models) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({
-                            "models": models,
-                            "count": models.len(),
-                            "reply": format!("已拉取 {} 个模型", models.len())
-                        }),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": e }),
-                    }),
-                }
-            }
-            "doubao_tts_qr_start" => match doubao_tts::qr_start(&self.files_dir) {
-                Ok(r) => self.shared.push_event(Event::CmdResult {
-                    cmd: cmd.into(),
-                    ok: true,
-                    data: serde_json::to_value(r).unwrap_or(json!({})),
-                }),
-                Err(e) => self.shared.push_event(Event::CmdResult {
-                    cmd: cmd.into(),
-                    ok: false,
-                    data: json!({ "reply": e }),
-                }),
-            },
-            "doubao_tts_qr_poll" => {
-                let token = args
-                    .get("token")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                match doubao_tts::qr_poll(&self.files_dir, token) {
-                    Ok(r) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: serde_json::to_value(r).unwrap_or(json!({})),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": e }),
-                    }),
-                }
-            }
-            "deepseek_web_login" => {
-                let mobile = args.get("mobile").and_then(|v| v.as_str()).unwrap_or("");
-                let area_code = args.get("areaCode").and_then(|v| v.as_str()).unwrap_or("+86");
-                let email = args.get("email").and_then(|v| v.as_str()).unwrap_or("");
-                let password = args.get("password").and_then(|v| v.as_str()).unwrap_or("");
-                match deepseek_web::login_password(mobile, area_code, email, password) {
-                    Ok(token) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({ "token": token }),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": e }),
-                    }),
-                }
-            }
-            "deepseek_web_send_sms_code" => {
-                let mobile = args.get("mobile").and_then(|v| v.as_str()).unwrap_or("");
-                match deepseek_web::send_sms_verification_code(mobile) {
-                    Ok(secs) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({
-                            "sendWindowSecs": secs,
-                            "message": format!("验证码已发送，{} 秒后可重发", secs)
-                        }),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": e }),
-                    }),
-                }
-            }
-            "deepseek_web_login_sms" => {
-                let mobile = args.get("mobile").and_then(|v| v.as_str()).unwrap_or("");
-                let area_code = args.get("areaCode").and_then(|v| v.as_str()).unwrap_or("+86");
-                let sms_code = args
-                    .get("smsCode")
-                    .or_else(|| args.get("code"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                match deepseek_web::login_with_mobile_sms(mobile, area_code, sms_code) {
-                    Ok(token) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: true,
-                        data: json!({ "token": token }),
-                    }),
-                    Err(e) => self.shared.push_event(Event::CmdResult {
-                        cmd: cmd.into(),
-                        ok: false,
-                        data: json!({ "reply": e }),
-                    }),
-                }
-            }
-            _ => {}
-        }
     }
 
     fn weather_locate(&self, args: Value) {
@@ -3017,6 +2055,17 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
 
 fn worker_loop(rx: Receiver<Job>, brain: Brain) {
     loop {
+        match rx.recv() {
+            Ok(Job::Shutdown) => break,
+            Ok(job) => brain.handle(job),
+            Err(_) => break,
+        }
+    }
+}
+
+/// 后台慢任务线程：天气定时刷新与网络测试/搜索等不阻塞实时语音工作线程。
+fn bg_worker_loop(rx: Receiver<Job>, brain: Brain) {
+    loop {
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Job::Shutdown) => break,
             Ok(job) => brain.handle(job),
@@ -3078,10 +2127,16 @@ pub struct Engine {
     audio: Arc<Mutex<AudioPath>>,
     tx: Sender<Job>,
     worker: Option<JoinHandle<()>>,
+    /// 慢网络/后台命令的有界队列（不阻塞实时语音工作线程）
+    bg_tx: SyncSender<Job>,
+    bg_worker: Option<JoinHandle<()>>,
     running: bool,
     pub cfg: Config,
     files_dir: PathBuf,
 }
+
+/// 后台慢命令队列容量：满时直接拒绝新命令，避免无限排队。
+const BG_QUEUE_CAP: usize = 8;
 
 impl Engine {
     pub fn new(cfg: Config, files_dir: PathBuf) -> Engine {
@@ -3093,15 +2148,32 @@ impl Engine {
         let audio = Arc::new(Mutex::new(AudioPath::new(cfg.clone(), wake_dir)));
         let (tx, rx) = channel();
         let brain = Brain {
+            web: Arc::new(Mutex::new(Default::default())),
             shared: shared.clone(),
             audio: audio.clone(),
             files_dir: files_dir.clone(),
         };
+        let bg_brain = brain.clone();
+        let (bg_tx, bg_rx) = sync_channel::<Job>(BG_QUEUE_CAP);
         let worker = thread::Builder::new()
             .name("tangbao-brain".into())
             .spawn(move || worker_loop(rx, brain))
             .ok();
-        Engine { shared, audio, tx, worker, running: false, cfg, files_dir }
+        let bg_worker = thread::Builder::new()
+            .name("tangbao-bg".into())
+            .spawn(move || bg_worker_loop(bg_rx, bg_brain))
+            .ok();
+        Engine {
+            shared,
+            audio,
+            tx,
+            worker,
+            bg_tx,
+            bg_worker,
+            running: false,
+            cfg,
+            files_dir,
+        }
     }
 
     pub fn start(&mut self) -> bool {
@@ -3123,6 +2195,7 @@ impl Engine {
     pub fn stop(&mut self) {
         self.running = false;
         self.shared.interrupt.store(true, Ordering::SeqCst);
+        self.shared.invalidate_active_turn();
         self.shared.tts_clear();
         let shared = self.shared.clone();
         let mut a = self.audio.lock().unwrap();
@@ -3130,6 +2203,7 @@ impl Engine {
     }
 
     pub fn set_config(&mut self, cfg: Config) {
+        book::invalidate_library(&self.cfg.book, &cfg.book);
         self.cfg = cfg.clone();
         self.audio.lock().unwrap().apply_cfg(cfg);
     }
@@ -3176,558 +2250,8 @@ impl Engine {
         self.shared.poll_event()
     }
 
-    pub fn tts_pcm_available(&self) -> usize {
-        self.shared.tts_available()
-    }
-
-    pub fn tts_pcm_read(&self, out: &mut [u8]) -> isize {
-        self.shared.tts_read(out)
-    }
-
-    /// Java 取走端侧识别的录音（i16）。返回实际采样数。
-    pub fn take_utterance(&mut self, dst: &mut [i16]) -> usize {
-        let a = self.audio.lock().unwrap();
-        match &a.pending_utterance {
-            Some((_, pcm)) => {
-                let n = pcm.len().min(dst.len());
-                for i in 0..n {
-                    let v = (pcm[i] * 32767.0).clamp(-32768.0, 32767.0) as i32;
-                    dst[i] = v as i16;
-                }
-                n
-            }
-            None => 0,
-        }
-    }
-
-    pub fn tts_pcm_clear(&self) {
-        self.shared.tts_clear();
-    }
-
-    /// Java 通知播放开始/结束。结束即视为一轮播报完成。
-    pub fn notify_playback(&mut self, playing: bool) {
-        if playing {
-            self.shared.playing.store(true, Ordering::SeqCst);
-            self.audio.lock().unwrap().on_playback_start();
-        } else {
-            self.shared.playing.store(false, Ordering::SeqCst);
-            let shared = self.shared.clone();
-            let mut a = self.audio.lock().unwrap();
-            a.on_playback_end(&shared);
-        }
-    }
-
     pub fn level_db(&self) -> f32 {
         self.audio.lock().unwrap().level_db
-    }
-
-    /// 同步命令（必须快速返回；网络类命令走工作线程）。
-    pub fn request(&mut self, raw: &str) -> String {
-        let v: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
-        let cmd = v.get("cmd").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        match cmd.as_str() {
-            "templates" => {
-                let a = self.audio.lock().unwrap();
-                let words = a.word_list();
-                json!({ "ok": true, "words": words, "ready": !a.templates.is_empty() }).to_string()
-            }
-            "enroll_start" => {
-                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("糖包糖包").to_string();
-                let shared = self.shared.clone();
-                self.audio.lock().unwrap().enroll_start(&shared, &name);
-                json!({ "ok": true }).to_string()
-            }
-            "enroll_stop" => {
-                let shared = self.shared.clone();
-                let ok = self.audio.lock().unwrap().enroll_stop(&shared);
-                json!({ "ok": true, "saved": ok }).to_string()
-            }
-            "enroll_cancel" => {
-                let mut a = self.audio.lock().unwrap();
-                a.enrolling = false;
-                a.enroll_buf.clear();
-                a.enroll_speech = false;
-                a.enroll_silent_ms = 0;
-                json!({ "ok": true }).to_string()
-            }
-            "delete_template" => {
-                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                let removed = self.audio.lock().unwrap().delete_template(&name);
-                json!({ "ok": removed }).to_string()
-            }
-            "alarm_next" => {
-                let a = v.get("alarm").cloned().unwrap_or(json!({}));
-                let now = v
-                    .get("nowMs")
-                    .and_then(|x| x.as_i64())
-                    .unwrap_or_else(|| civil::to_ms(civil::Date::new(2026, 1, 1), 0, 0, 480));
-                let tz = v.get("tzMin").and_then(|x| x.as_i64()).unwrap_or(480) as i32;
-                match serde_json::from_value::<Alarm>(a) {
-                    Ok(mut al) => {
-                        al.normalize();
-                        let h = self.shared.holidays.lock().unwrap();
-                        let ctx = AlarmCtx { holidays: &h, tz_min: tz };
-                        let desc = al.describe();
-                        match al.next_trigger(now, &ctx) {
-                            Some(f) => json!({
-                                "ok": true,
-                                "nextAtMs": f.at_ms,
-                                "date": f.date.iso(),
-                                "time": format!("{:02}:{:02}", f.hour, f.minute),
-                                "weekday": f.date.weekday_cn(),
-                                "rule": f.rule,
-                                "desc": desc,
-                            })
-                            .to_string(),
-                            None => json!({ "ok": true, "nextAtMs": 0, "desc": desc }).to_string(),
-                        }
-                    }
-                    Err(e) => json!({ "ok": false, "msg": e.to_string() }).to_string(),
-                }
-            }
-            "alarm_rules" => json!({
-                "ok": true,
-                "kinds": ["once", "daily", "weekdays", "legalWorkday", "legalRestDay",
-                          "interval", "monthlyDay", "specificDates", "shift", "bigSmallWeek"],
-            })
-            .to_string(),
-            "holiday_status" => self.shared.holidays.lock().unwrap().status_json(),
-            "wake_hit" => {
-                // 端侧唤醒词引擎命中（Java 的 sherpa-onnx KWS）
-                let word = v
-                    .get("word")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("糖包糖包")
-                    .to_string();
-                let score = v.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                let shared = self.shared.clone();
-                self.audio.lock().unwrap().external_wake(&shared, &word, score);
-                json!({ "ok": true, "word": word }).to_string()
-            }
-            "wake_ack_done" => {
-                // 「我在」应答音已实际播完（Java 按 AudioTrack 播放头确认），正式进入聆听
-                let shared = self.shared.clone();
-                let mut a = self.audio.lock().unwrap();
-                if a.state == State::Waked {
-                    let now = now_ms();
-                    a.waked_deadline = 0;
-                    a.begin_listen(&shared, now);
-                }
-                json!({ "ok": true, "state": a.state.as_str() }).to_string()
-            }
-            "kws_ready" => {
-                let ready = v.get("ready").and_then(|x| x.as_bool()).unwrap_or(false);
-                let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
-                self.audio.lock().unwrap().kws_external = ready;
-                if !ready && !reason.is_empty() {
-                    self.shared.push_event(Event::Log {
-                        level: "info".into(),
-                        msg: format!("端侧唤醒不可用（{}），继续用录制模板或点按唤醒", reason),
-                    });
-                }
-                json!({ "ok": true, "ready": ready }).to_string()
-            }
-            "audio_path" => {
-                // Java 采集链路打开/切换后上报：aec=true 表示实际走 VOICE_COMMUNICATION 的
-                // HAL AEC 或 AcousticEchoCanceler 已成功 enable，不依赖 isAvailable() 猜测。
-                let aec = v.get("aec").and_then(|x| x.as_bool()).unwrap_or(false);
-                let source = v.get("source").and_then(|x| x.as_str()).unwrap_or("");
-                let (changed, src_changed) = {
-                    let mut a = self.audio.lock().unwrap();
-                    let old = a.aec_path;
-                    a.aec_path = aec;
-                    let sc = !source.is_empty() && !a.last_audio_source.is_empty() && a.last_audio_source != source;
-                    if !source.is_empty() {
-                        a.last_audio_source = source.to_string();
-                    }
-                    // 聆听中且尚未确认开口时发生采集源切换（如 VOICE_RECOGNITION -> VOICE_COMMUNICATION）：
-                    // 吸收前 10 帧（200ms）过渡爆音并重标定新源的真实底噪。
-                    if sc && matches!(a.state, State::Waked | State::Listening | State::Followup) && !a.had_speech {
-                        a.listen_reanchor_frames = 10;
-                        a.listen_reanchor_sum_db = 0.0;
-                        a.listen_reanchor_count = 0;
-                        a.listen_rms.clear();
-                        a.voice_run_ms = 0;
-                        a.voice_idle_ms = 0;
-                    }
-                    (old != aec, sc)
-                };
-                if changed || src_changed {
-                    let msg = format!(
-                        "采集链路更新：source={} aec={}",
-                        if source.is_empty() { "unknown" } else { source },
-                        if aec { "可用" } else { "未启用" }
-                    );
-                    self.shared.push_event(Event::Log { level: "info".into(), msg });
-                }
-                json!({ "ok": true, "aec": aec }).to_string()
-            }
-            "asr_ready" => {
-                let ready = v.get("ready").and_then(|x| x.as_bool()).unwrap_or(false);
-                self.audio.lock().unwrap().asr_local_ready = ready;
-                json!({ "ok": true, "ready": ready }).to_string()
-            }
-            "asr_result" => {
-                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                let id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0) as u64;
-                let mut a = self.audio.lock().unwrap();
-                let ok = match &a.pending_utterance {
-                    Some((pid, _)) => id == 0 || *pid == id,
-                    None => false,
-                };
-                if ok {
-                    a.pending_utterance = None;
-                }
-                drop(a);
-                if !ok {
-                    return json!({ "ok": false, "msg": "没有待识别的录音" }).to_string();
-                }
-                if text.is_empty() {
-                    self.shared.push_event(Event::error("asr", "没听清，请再说一次"));
-                    let shared = self.shared.clone();
-                    let mut a = self.audio.lock().unwrap();
-                    a.set_state(&shared, State::Sleep);
-                    return json!({ "ok": false }).to_string();
-                }
-                {
-                    let mut a = self.audio.lock().unwrap();
-                    a.clear_barge_suspect();
-                }
-                let _ = self.tx.send(Job::AsrText(text));
-                json!({ "ok": true }).to_string()
-            }
-            "asr_failed" => {
-                let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("端侧识别失败");
-                {
-                    let mut a = self.audio.lock().unwrap();
-                    a.pending_utterance = None;
-                }
-                self.shared.push_event(Event::error("asr", reason.to_string()));
-                let shared = self.shared.clone();
-                let mut a = self.audio.lock().unwrap();
-                a.set_state(&shared, State::Sleep);
-                json!({ "ok": true }).to_string()
-            }
-            "asr_status" => {
-                let a = self.audio.lock().unwrap();
-                json!({
-                    "ok": true,
-                    "ready": a.asr_local_ready,
-                    "kwsReady": a.kws_external,
-                    "pending": a.pending_utterance.is_some(),
-                    "mode": "local",
-                })
-                .to_string()
-            }
-            "holiday_refresh" => {
-                let years: Vec<i32> = v
-                    .get("years")
-                    .and_then(|x| x.as_array())
-                    .map(|a| a.iter().filter_map(|y| y.as_i64()).map(|y| y as i32).collect())
-                    .unwrap_or_else(|| vec![2025, 2026, 2027]);
-                let _ = self.tx.send(Job::Cmd("holiday_refresh".into(), json!({ "years": years })));
-                json!({ "ok": true, "queued": true }).to_string()
-            }
-            "playback_started" => {
-                let shared = self.shared.clone();
-                let mut a = self.audio.lock().unwrap();
-                a.exit_conversation(&shared);
-                json!({ "ok": true, "state": a.state.as_str() }).to_string()
-            }
-            "stop_speak" => {
-                self.shared.interrupt.store(true, Ordering::SeqCst);
-                self.shared.tts_clear();
-                let shared = self.shared.clone();
-                let mut a = self.audio.lock().unwrap();
-                a.gate.end();
-                shared.push_event(Event::SpeakEnd { interrupted: true });
-                a.rec.clear();
-                a.had_speech = false;
-                a.set_state(&shared, State::Sleep);
-                json!({ "ok": true }).to_string()
-            }
-            "start_listen" => {
-                let shared = self.shared.clone();
-                let mut a = self.audio.lock().unwrap();
-                let now = now_ms();
-                a.begin_listen(&shared, now);
-                json!({ "ok": true }).to_string()
-            }
-            "skill_parse" => {
-                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                let intent = skills::parse(text);
-                json!({
-                    "ok": true,
-                    "intent": serde_json::to_value(&intent).unwrap_or(json!({})),
-                    "local": intent.is_local(),
-                })
-                .to_string()
-            }
-            "simulate_text" => {
-                // 调试/文字指令入口：跳过 ASR，直接把文本喂给技能解析
-                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                if text.is_empty() {
-                    return json!({ "ok": false, "msg": "text 为空" }).to_string();
-                }
-                let has_cached_pl = !self.audio.lock().unwrap().last_playlists.is_empty();
-                let intent = if has_cached_pl {
-                    parse_contextual_playlist_index(&text)
-                        .map(|(idx, mode)| skills::Intent::PlaylistPlay {
-                            query: None,
-                            index: Some(idx),
-                            play_mode: mode,
-                        })
-                        .unwrap_or_else(|| skills::parse(&text))
-                } else {
-                    skills::parse(&text)
-                };
-                let mut handled_local = false;
-                match &intent {
-                    skills::Intent::PlaylistSearch { .. } | skills::Intent::PlaylistPlay { .. } => {
-                        handled_local = true;
-                        let _ = self.tx.send(Job::Cmd(
-                            "skill_voice_playlist".into(),
-                            json!({ "text": text }),
-                        ));
-                    }
-                    skills::Intent::BookPlay { query, random } => {
-                        if self.audio.lock().unwrap().cfg.book.ready() {
-                            handled_local = true;
-                            let _ = self.tx.send(Job::Cmd(
-                                "book_play".into(),
-                                json!({
-                                    "query": query.clone().unwrap_or_default(),
-                                    "random": *random || query.is_none(),
-                                }),
-                            ));
-                        }
-                    }
-                    _ if intent.is_local() => {
-                        handled_local = true;
-                        self.shared.push_event(Event::Skill {
-                            intent: serde_json::to_value(&intent).unwrap_or(json!({})),
-                        });
-                    }
-                    _ => {}
-                }
-                if !handled_local {
-                    self.shared.push_event(Event::Log {
-                        level: "info".into(),
-                        msg: format!("非本地技能，交给对话引擎：{}", text),
-                    });
-                    {
-                        let shared = self.shared.clone();
-                        let mut a = self.audio.lock().unwrap();
-                        a.set_state(&shared, State::Thinking);
-                    }
-                    let _ = self.tx.send(Job::AsrText(text));
-                }
-                json!({ "ok": true, "local": handled_local }).to_string()
-            }
-            "diag" => {
-                let a = self.audio.lock().unwrap();
-                json!({
-                    "ok": true,
-                    "version": crate::VERSION,
-                    "vad_db": (a.level_db * 10.0).round() / 10.0,
-                    "templates": a.templates.len(),
-                    "kwsExternal": a.kws_external,
-                    "state": a.state.as_str(),
-                    "running": self.running,
-                })
-                .to_string()
-            }
-            "set_config" => {
-                if let Some(c) = v.get("json") {
-                    let mut cfg = self.cfg.clone();
-                    cfg.apply_json(&c.to_string());
-                    self.set_config(cfg);
-                }
-                json!({ "ok": true }).to_string()
-            }
-            "music_import" => {
-                let raw = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
-                let mut cfg = self.audio.lock().unwrap().cfg.clone();
-                let res = if music::is_lx_js_script(raw) {
-                    music::import_lx_script(raw, &self.files_dir.join("music_scripts"), &cfg.music)
-                        .map(|s| vec![s])
-                } else {
-                    music::parse_import_sources(raw, &cfg.music)
-                };
-                match res {
-                    Ok(sources) => {
-                        let count = cfg.music.upsert_sources(sources);
-                        let m = cfg.music.clone();
-                        self.set_config(cfg);
-                        json!({
-                            "ok": true,
-                            "count": count,
-                            "music": m,
-                        })
-                        .to_string()
-                    }
-                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-                }
-            }
-            "music_source_select" => {
-                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
-                let mut cfg = self.audio.lock().unwrap().cfg.clone();
-                match cfg.music.select_source(id) {
-                    Ok(()) => {
-                        let m = cfg.music.clone();
-                        self.set_config(cfg);
-                        json!({ "ok": true, "music": m }).to_string()
-                    }
-                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-                }
-            }
-            "music_source_delete" => {
-                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
-                let mut cfg = self.audio.lock().unwrap().cfg.clone();
-                let removed_file = cfg
-                    .music
-                    .sources
-                    .iter()
-                    .find(|s| s.id == id)
-                    .map(|s| s.script_file.clone())
-                    .unwrap_or_default();
-                match cfg.music.delete_source(id) {
-                    Ok(()) => {
-                        music::remove_script_if_unused(
-                            &self.files_dir.join("music_scripts"),
-                            &removed_file,
-                            &cfg.music.sources,
-                        );
-                        let m = cfg.music.clone();
-                        self.set_config(cfg);
-                        json!({ "ok": true, "music": m }).to_string()
-                    }
-                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-                }
-            }
-            "music_source_toggle" => {
-                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
-                let enabled = v.get("enabled").and_then(|x| x.as_bool());
-                let mut cfg = self.audio.lock().unwrap().cfg.clone();
-                match cfg.music.toggle_source(id, enabled) {
-                    Ok(now_on) => {
-                        let m = cfg.music.clone();
-                        self.set_config(cfg);
-                        json!({ "ok": true, "enabled": now_on, "music": m }).to_string()
-                    }
-                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-                }
-            }
-            "music_source_move" => {
-                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
-                let delta = v.get("delta").and_then(|x| x.as_i64()).map(|d| d as i32).unwrap_or_else(|| {
-                    match v.get("direction").and_then(|x| x.as_str()).unwrap_or("") {
-                        "up" => -1,
-                        "down" => 1,
-                        _ => 0,
-                    }
-                });
-                let mut cfg = self.audio.lock().unwrap().cfg.clone();
-                match cfg.music.move_source(id, delta) {
-                    Ok(()) => {
-                        let m = cfg.music.clone();
-                        self.set_config(cfg);
-                        json!({ "ok": true, "music": m }).to_string()
-                    }
-                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-                }
-            }
-            "music_source_save" => {
-                let src_val = v.get("source").cloned().unwrap_or_else(|| v.clone());
-                let src: music::MusicSource = match serde_json::from_value(src_val) {
-                    Ok(s) => s,
-                    Err(e) => return json!({ "ok": false, "msg": format!("参数错误：{}", e) }).to_string(),
-                };
-                let mut cfg = self.audio.lock().unwrap().cfg.clone();
-                match cfg.music.save_source(src) {
-                    Ok(saved) => {
-                        let m = cfg.music.clone();
-                        self.set_config(cfg);
-                        json!({ "ok": true, "source": saved, "music": m }).to_string()
-                    }
-                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-                }
-            }
-            "doubao_tts_status" => {
-                let st = doubao_tts::status_summary(&self.files_dir);
-                json!({
-                    "ok": true,
-                    "loggedIn": st.logged_in,
-                    "accountHint": st.account_hint,
-                    "updatedAtMs": st.updated_at_ms
-                })
-                .to_string()
-            }
-            "doubao_tts_voices" => {
-                let vs = doubao_tts::list_voices();
-                json!({
-                    "ok": true,
-                    "defaultVoice": doubao_tts::DEFAULT_VOICE,
-                    "voices": vs
-                })
-                .to_string()
-            }
-            "doubao_tts_set_cookie" => {
-                let raw = v.get("cookie").and_then(|x| x.as_str()).unwrap_or("");
-                match doubao_tts::set_cookie_raw(&self.files_dir, raw) {
-                    Ok(st) => json!({
-                        "ok": true,
-                        "loggedIn": st.logged_in,
-                        "accountHint": st.account_hint,
-                        "updatedAtMs": st.updated_at_ms
-                    })
-                    .to_string(),
-                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-                }
-            }
-            "doubao_tts_logout" => match doubao_tts::clear_creds(&self.files_dir) {
-                Ok(()) => json!({ "ok": true, "loggedIn": false }).to_string(),
-                Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-            },
-            "memory_list" => {
-                let items = memory::list(&self.files_dir);
-                json!({ "ok": true, "items": items }).to_string()
-            }
-            "memory_add" => {
-                let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
-                let category = v.get("category").and_then(|x| x.as_str()).unwrap_or("other");
-                match memory::save(&self.files_dir, content, category) {
-                    Ok(item) => json!({ "ok": true, "item": item }).to_string(),
-                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-                }
-            }
-            "memory_delete" => {
-                let key = v
-                    .get("id")
-                    .or_else(|| v.get("keyword"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                match memory::delete(&self.files_dir, key) {
-                    Ok(deleted) => json!({ "ok": true, "deleted": deleted }).to_string(),
-                    Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-                }
-            }
-            "memory_clear" => match memory::clear(&self.files_dir) {
-                Ok(()) => json!({ "ok": true }).to_string(),
-                Err(e) => json!({ "ok": false, "msg": e }).to_string(),
-            },
-            "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "test_asr"
-            | "remote_voice_pcm"
-            | "list_llm_models" | "doubao_tts_qr_start" | "doubao_tts_qr_poll"
-            | "deepseek_web_login" | "deepseek_web_send_sms_code" | "deepseek_web_login_sms"
-            | "music_search" | "music_resolve" | "music_play_query" | "music_source_test"
-            | "music_playlist_search" | "music_playlist_play" | "book_test"
-            | "book_list" | "book_play" => {
-                let _ = self.tx.send(Job::Cmd(cmd.clone(), v.clone()));
-                json!({ "ok": true, "queued": true }).to_string()
-            }
-            _ => json!({ "ok": false, "msg": format!("unknown command: {}", cmd) }).to_string(),
-        }
     }
 
     pub fn files_dir(&self) -> &Path {
@@ -3738,210 +2262,15 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.tx.send(Job::Shutdown);
+        // 后台队列可能已满：阻塞投递 Shutdown，保证后台线程最终退出，不会漏掉关闭信号。
+        let _ = self.bg_tx.send(Job::Shutdown);
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
-    }
-}
-
-// ───────────────────────── 流式分句器与有序 TTS 工作线程 ─────────────────────────
-
-/// 清洗 Markdown 符号与纯标点，避免 TTS 读出乱码字符。
-pub(crate) fn clean_for_tts(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        let trimmed = line.trim_start();
-        let body = trimmed
-            .trim_start_matches('#')
-            .trim_start_matches("- ")
-            .trim_start_matches("* ")
-            .trim_start_matches("• ")
-            .trim_start();
-        for ch in body.chars() {
-            if matches!(ch, '*' | '`' | '~' | '_') {
-                continue;
-            }
-            out.push(ch);
-        }
-        if !body.is_empty() {
-            out.push(' ');
+        if let Some(h) = self.bg_worker.take() {
+            let _ = h.join();
         }
     }
-    let cleaned = out.trim().to_string();
-    let has_readable = cleaned.chars().any(|c| {
-        c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c)
-    });
-    if has_readable {
-        cleaned
-    } else {
-        String::new()
-    }
-}
-
-/// 中文流式分句器：首句在 >= 12 字遇逗号即可提前切出以压低首音延迟，后续按强标点或 60 字阈值切分。
-pub(crate) struct SentenceSplitter {
-    buf: String,
-    first_emitted: bool,
-}
-
-impl SentenceSplitter {
-    pub fn new() -> Self {
-        Self {
-            buf: String::new(),
-            first_emitted: false,
-        }
-    }
-
-    pub fn push(&mut self, delta: &str) -> Vec<String> {
-        let mut emitted = Vec::new();
-        for ch in delta.chars() {
-            self.buf.push(ch);
-            let strong = matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '\n');
-            let soft = matches!(ch, '，' | ',' | '、' | '：' | ':');
-            let count = self.buf.chars().count();
-
-            let should_cut = if strong {
-                true
-            } else if !self.first_emitted && soft && count >= 12 {
-                true
-            } else {
-                count >= 60 && (soft || count >= 72)
-            };
-
-            if should_cut {
-                let piece = std::mem::take(&mut self.buf);
-                let cleaned = clean_for_tts(&piece);
-                if !cleaned.is_empty() {
-                    self.first_emitted = true;
-                    emitted.push(cleaned);
-                }
-            }
-        }
-        emitted
-    }
-
-    pub fn finish(&mut self) -> Option<String> {
-        let piece = std::mem::take(&mut self.buf);
-        let cleaned = clean_for_tts(&piece);
-        if cleaned.is_empty() {
-            None
-        } else {
-            self.first_emitted = true;
-            Some(cleaned)
-        }
-    }
-}
-
-/// 有序流式 TTS 工作线程：逐句合成并推入 `Shared::tts_pcm`，首句到达即发 `SpeakStart`，
-/// 全部完成后置 `tts_finish_stream()` 与 `Event::SpeakStreamEnd`。
-/// 返回 `(是否已通过流式 TTS 开始播报, 首句失败时的错误原因)`。
-fn run_sentence_tts_worker(
-    rx: Receiver<String>,
-    gen: u64,
-    shared: Arc<Shared>,
-    audio: Arc<Mutex<AudioPath>>,
-    cfg: Config,
-    files_dir: PathBuf,
-) -> (bool, Option<String>) {
-    let mut started = false;
-    let mut base_rate: u32 = 24_000;
-    let mut first_err: Option<String> = None;
-
-    let is_alive = || gen == shared.tts_current_gen() && !shared.interrupt.load(Ordering::SeqCst);
-
-    for sentence in rx {
-        if !is_alive() {
-            break;
-        }
-        let s = sentence.trim();
-        if s.is_empty() {
-            continue;
-        }
-        let synth = if cfg.tts.engine == "doubao" {
-            doubao_tts::synthesize(
-                &files_dir,
-                &cfg.tts.doubao_voice,
-                cfg.tts.doubao_speed,
-                s,
-                Some(&shared.interrupt),
-            )
-        } else {
-            tts::synthesize(
-                &tts::TtsConfig {
-                    endpoint: cfg.tts.endpoint.clone(),
-                    api_key: cfg.tts.api_key.clone(),
-                    model: cfg.tts.model.clone(),
-                    voice: cfg.tts.voice.clone(),
-                    speed: cfg.tts.speed,
-                    timeout_ms: 45_000,
-                },
-                s,
-            )
-        };
-
-        if !is_alive() {
-            break;
-        }
-
-        match synth {
-            Ok(out) if !out.pcm.is_empty() => {
-                if !started {
-                    base_rate = out.sample_rate.max(8_000);
-                    if !shared.tts_begin_stream_gen(gen, base_rate) {
-                        break;
-                    }
-                    if !shared.tts_push_gen(gen, &out.pcm, base_rate) {
-                        break;
-                    }
-                    if !is_alive() {
-                        break;
-                    }
-                    shared.push_event(Event::SpeakStart {
-                        engine: "cloud".into(),
-                        sample_rate: base_rate,
-                        text: String::new(),
-                        rate: 0.0,
-                    });
-                    {
-                        let mut a = audio.lock().unwrap();
-                        a.set_state_state_only(State::Speaking);
-                        a.on_playback_start();
-                    }
-                    shared.playing.store(true, Ordering::SeqCst);
-                    shared.push_event(Event::State {
-                        state: State::Speaking.as_str().to_string(),
-                        since_ms: now_ms(),
-                    });
-                    started = true;
-                } else if out.sample_rate == base_rate {
-                    if !shared.tts_push_gen(gen, &out.pcm, base_rate) {
-                        break;
-                    }
-                } else {
-                    let f = resample::to_f32(&out.pcm);
-                    let r = resample::resample_linear(&f, out.sample_rate, base_rate);
-                    let aligned = resample::to_i16(&r);
-                    if !shared.tts_push_gen(gen, &aligned, base_rate) {
-                        break;
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                if !started {
-                    first_err = Some(e);
-                    break;
-                } else if is_alive() {
-                    shared.push_event(Event::error("tts", format!("后续分句合成失败：{}", e)));
-                }
-            }
-        }
-    }
-
-    if started && is_alive() && shared.tts_finish_stream_gen(gen) {
-        shared.push_event(Event::SpeakStreamEnd);
-    }
-    (started, first_err)
 }
 
 #[cfg(test)]
@@ -4223,6 +2552,658 @@ mod barge_tests {
     }
 
     #[test]
+    fn short_echo_plus_tail_silence_is_counted_by_voiced_ms() {
+        let mut a = endpoint_audio_path("barge-suspect-voiced");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -60.0;
+        a.begin_listen(&shared, 1000);
+        a.barge_suspect_until_ms = 5500;
+        let mut now = 1020u64;
+        // 400ms 短促回声（带起伏，避免被判为稳态噪声）
+        for i in 0..20 {
+            let db = if i % 2 == 0 { -24.0 } else { -29.0 };
+            a.on_frame(&frame(db), now, &shared, &tx);
+            now += 20;
+        }
+        // 1.6s 尾部静音：总录音超过 2s，但有效人声只有 400ms
+        for _ in 0..85 {
+            a.on_frame(&frame(-78.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert!(matches!(rx.try_recv(), Ok(Job::Utterance(..))));
+        assert_eq!(a.barge_last_utterance_ms, 400);
+        let log = collect(&shared).into_iter().find_map(|e| match e {
+            Event::Log { msg, .. } if msg.contains("人声 400 ms") && msg.contains("尾部静音") => Some(msg),
+            _ => None,
+        });
+        assert!(log.is_some(), "收尾日志应分别记录人声、预录与尾部静音");
+        // 观察窗过后没有识别结果：短回声应累计一次疑似误打断，不能因总时长超过 2s 被跳过
+        a.state = State::Sleep;
+        a.on_frame(&frame(-80.0), 5520, &shared, &tx);
+        assert_eq!(a.false_barge_count, 1);
+    }
+
+    #[test]
+    fn event_queue_is_fifo_and_bounded() {
+        let shared = Shared::new();
+        for i in 0..600u32 {
+            shared.push_event(Event::Log { level: "debug".into(), msg: format!("n{i}") });
+        }
+        let mut msgs = Vec::new();
+        while let Some(ev) = shared.poll_event() {
+            if let Event::Log { msg, .. } = ev {
+                msgs.push(msg);
+            }
+        }
+        assert!(!msgs.is_empty() && msgs.len() <= 512, "len={}", msgs.len());
+        // 队列只丢弃最旧的一半，剩余顺序必须递增
+        let nums: Vec<u32> = msgs
+            .iter()
+            .map(|m| m.trim_start_matches('n').parse::<u32>().unwrap())
+            .collect();
+        assert!(nums.windows(2).all(|w| w[0] < w[1]), "顺序被打乱");
+        assert_eq!(*nums.last().unwrap(), 599);
+    }
+
+    #[test]
+    fn stage_metrics_merge_and_overwrite() {
+        let shared = Shared::new();
+        shared.set_stage_metrics(json!({"asr_ms": 120, "web_mode": "new"}));
+        shared.set_stage_metrics(json!({"llm_ms": 800, "web_mode": "resume"}));
+        let m = shared.stage_metrics();
+        assert_eq!(m["asr_ms"], 120);
+        assert_eq!(m["llm_ms"], 800);
+        assert_eq!(m["web_mode"], "resume");
+    }
+
+    #[test]
+    fn slow_background_command_does_not_block_local_controls() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while Instant::now() < deadline {
+                let (mut s, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                };
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{}",
+                    body.len(), body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let mut cfg = Config::default();
+        cfg.llm.provider = "custom".into();
+        cfg.llm.endpoint = format!("http://{}/v1", addr);
+        cfg.llm.api_key = "k".into();
+        let dir = std::env::temp_dir().join(format!("tangbao-bg-isolation-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::new(cfg, dir.clone());
+        let r = e.request(r#"{"cmd":"test_llm"}"#);
+        assert!(r.contains("\"queued\":true"), "{}", r);
+        // 慢请求占用后台线程时，实时本地控制必须立刻响应
+        let t0 = Instant::now();
+        let local = e.request(r#"{"cmd":"simulate_text","text":"暂停播放"}"#);
+        assert!(local.contains("\"local\":true"), "{}", local);
+        let vol = e.request(r#"{"cmd":"simulate_text","text":"音量调到 30"}"#);
+        assert!(vol.contains("\"local\":true"), "{}", vol);
+        let wake = e.request(r#"{"cmd":"wake_hit","word":"糖包糖包","score":1.0}"#);
+        assert!(wake.contains("\"ok\":true"), "{}", wake);
+        let diag = e.request(r#"{"cmd":"diag"}"#);
+        assert!(diag.contains("\"state\":\"waked\""), "{}", diag);
+        assert!(t0.elapsed() < Duration::from_millis(150), "realtime controls took {:?}", t0.elapsed());
+        // 有界队列：后台忙时继续塞满后应明确拒绝
+        let mut rejected = 0;
+        for _ in 0..10 {
+            let r = e.request(r#"{"cmd":"test_llm"}"#);
+            if r.contains("\"ok\":false") {
+                rejected += 1;
+            }
+        }
+        assert!(rejected >= 1, "队列应有上限并在满时拒绝");
+        drop(e);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_turn_invalidates_previous_turn() {
+        let shared = Shared::new();
+        let a = shared.new_turn();
+        assert!(shared.is_turn(a));
+        let b = shared.new_turn();
+        assert!(!shared.is_turn(a) && shared.is_turn(b));
+        assert!(shared.interrupt.load(Ordering::SeqCst));
+        shared.invalidate_turn(b);
+        assert!(!shared.is_turn(b));
+        shared.invalidate_active_turn();
+        assert_eq!(shared.active_turn(), 0);
+    }
+
+    #[test]
+    fn stale_recording_turn_is_dropped_after_new_request() {
+        let mut a = endpoint_audio_path("stale-turn");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -60.0;
+        a.begin_listen(&shared, 1000);
+        let mut now = 1020u64;
+        for i in 0..20 {
+            let db = if i % 2 == 0 { -24.0 } else { -29.0 };
+            a.on_frame(&frame(db), now, &shared, &tx);
+            now += 20;
+        }
+        // 新请求开启新轮次，旧的录音收尾不得提交识别
+        let _new = shared.new_turn();
+        for _ in 0..90 {
+            a.on_frame(&frame(-78.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert!(rx.try_recv().is_err(), "旧轮次录音不应再送去识别");
+    }
+
+    #[test]
+    fn failed_stream_only_clears_its_own_generation() {
+        let shared = Shared::new();
+        let old = shared.tts_next_gen();
+        let current = shared.tts_next_gen();
+        assert!(shared.tts_begin_stream_gen(current, 16000));
+        assert!(shared.tts_push_gen(current, &[1, 2], 16000));
+        shared.tts_clear_generation(Some(old));
+        assert_eq!(shared.tts_current_gen(), current);
+        assert!(!shared.tts_eos.load(Ordering::Acquire));
+        shared.tts_clear_generation(Some(current));
+        assert!(shared.tts_eos.load(Ordering::Acquire));
+        assert_eq!(shared.tts_available(), 0);
+        assert!(!shared.tts_push_gen(current, &[3], 16000));
+    }
+
+    #[test]
+    fn late_llm_response_cannot_clear_new_turn_audio() {
+        for engine in ["system", "doubao"] {
+            check_late_response(engine);
+        }
+    }
+
+    fn check_late_response(engine: &str) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config::default();
+        cfg.llm.provider = "openai".into();
+        cfg.llm.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        cfg.tts.engine = engine.into();
+        let dir = std::env::temp_dir().join(format!("tangbao-late-llm-{}-{}", engine, now_ms()));
+        let shared = Arc::new(Shared::new());
+        let brain = Brain {
+            shared: shared.clone(),
+            audio: Arc::new(Mutex::new(AudioPath::new_for_test(cfg.clone(), dir.clone()))),
+            files_dir: dir.clone(),
+            web: Arc::new(Mutex::new(Default::default())),
+        };
+        let a = shared.new_turn();
+        shared.set_interrupt(false);
+        let worker = thread::spawn(move || brain.handle_direct_llm(&cfg, "A".into(), a));
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(!worker.is_finished() && Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut length = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() { break; }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        assert!(length > 0);
+        reader.read_exact(&mut vec![0; length]).unwrap();
+
+        // A 已经发出请求。B 先拥有播放队列，再允许 A 返回。
+        let b = shared.new_turn();
+        shared.set_interrupt(false);
+        let gen = shared.tts_next_gen();
+        assert!(shared.tts_begin_stream_gen(gen, 16000));
+        assert!(shared.tts_push_gen(gen, &[11, 22], 16000));
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: [DONE]\n\n";
+        let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+        drop(socket);
+        worker.join().unwrap();
+        assert!(shared.is_turn(b));
+        assert_eq!(shared.tts_current_gen(), gen);
+        assert_eq!(shared.tts_pcm.lock().unwrap().iter().copied().collect::<Vec<_>>(), [11, 22]);
+        assert!(!collect(&shared).iter().any(|e| matches!(e,
+            Event::ReplyDelta { .. } | Event::ReplyFinal { .. } | Event::Skill { .. }
+        )));
+        if dir.exists() { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
+    #[test]
+    fn late_playback_drain_from_old_turn_does_not_touch_new_listening() {
+        let mut a = endpoint_audio_path("late-drain");
+        let shared = Shared::new();
+        a.state = State::Speaking;
+        a.turn_id = shared.new_turn();
+        a.begin_listen(&shared, 1000);
+        let new_turn = a.turn_id;
+        assert!(shared.is_turn(new_turn));
+        a.on_playback_end(&shared);
+        assert_eq!(a.state, State::Listening);
+        assert!(shared.is_turn(new_turn));
+    }
+
+    #[test]
+    fn duplicate_tool_call_is_not_executed_twice() {
+        let mut executed = Vec::new();
+        let mut runs = 0usize;
+        let first = crate::turn::execute_tool_once(
+            &mut executed,
+            "speaker_set_volume",
+            r#"{"volume":30}"#,
+            || {
+                runs += 1;
+                r#"{"ok":true}"#.to_string()
+            },
+        );
+        let second = crate::turn::execute_tool_once(
+            &mut executed,
+            "speaker_set_volume",
+            r#"{"volume":30}"#,
+            || {
+                runs += 1;
+                r#"{"ok":true,"second":true}"#.to_string()
+            },
+        );
+        assert_eq!(runs, 1, "重试不能重复执行同一工具");
+        assert_eq!(first, second);
+        let other = crate::turn::execute_tool_once(
+            &mut executed,
+            "speaker_set_volume",
+            r#"{"volume":40}"#,
+            || {
+                runs += 1;
+                r#"{"ok":true}"#.to_string()
+            },
+        );
+        assert_eq!(runs, 2);
+        assert_eq!(other, r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn stage_budget_caps_by_remaining_turn_budget() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(5);
+        let left = stage_budget_ms(deadline, 20_000, now).max(1);
+        assert!((4_900..=5_000).contains(&left), "left={left}");
+        assert_eq!(stage_budget_ms(deadline, 2_000, now), 2_000);
+        let past = now - Duration::from_secs(1);
+        assert_eq!(stage_budget_ms(past, 20_000, now), 0);
+    }
+
+    #[test]
+    fn thinking_timeout_invalidates_turn_and_allows_new_question() {
+        let mut a = endpoint_audio_path("turn-timeout");
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        let old_turn = shared.new_turn();
+        a.turn_id = old_turn;
+        a.state = State::Thinking;
+        a.thinking_since_ms = 1_000;
+        a.on_frame(&frame(-70.0), 1_000 + DIRECT_THINKING_TIMEOUT_MS + 20, &shared, &tx);
+        assert_eq!(a.state, State::Sleep);
+        assert!(!shared.is_turn(old_turn), "超时后旧轮次应失效");
+        let err = collect(&shared)
+            .into_iter()
+            .any(|e| matches!(e, Event::Error { code, .. } if code == "llm"));
+        assert!(err, "应提示模型回复超时");
+        // 超时后可立即重新提问，获得新轮次
+        a.begin_listen(&shared, 50_000);
+        let new_turn = a.turn_id;
+        assert!(new_turn != old_turn && shared.is_turn(new_turn));
+    }
+
+    #[test]
+    fn two_short_false_barges_downgrade_and_setting_change_restores() {
+        let mut a = endpoint_audio_path("barge-fallback");
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -60.0;
+        let mut start = 1000u64;
+        for round in 1..=2 {
+            a.begin_listen(&shared, start);
+            a.barge_suspect_until_ms = start + 4500;
+            let mut now = start + 20;
+            for i in 0..20 {
+                let db = if i % 2 == 0 { -24.0 } else { -29.0 };
+                a.on_frame(&frame(db), now, &shared, &tx);
+                now += 20;
+            }
+            for _ in 0..85 {
+                a.on_frame(&frame(-78.0), now, &shared, &tx);
+                now += 20;
+            }
+            a.state = State::Sleep;
+            a.on_frame(&frame(-80.0), start + 4600, &shared, &tx);
+            assert_eq!(a.false_barge_count, round);
+            start += 8000;
+        }
+        assert!(a.force_keyword_barge, "连续两次短回声后应降级为唤醒词打断");
+        let notice = collect(&shared)
+            .into_iter()
+            .any(|e| matches!(e, Event::Notice { .. }));
+        assert!(notice, "降级时应提示用户");
+
+        // 修改无关设置不能清掉降级状态
+        let mut cfg = a.cfg.clone();
+        cfg.dialog.followup_ms = cfg.dialog.followup_ms.saturating_add(100);
+        a.apply_cfg(cfg);
+        assert!(a.force_keyword_barge && a.false_barge_count == 2);
+
+        // 修改打断设置后恢复实时打断
+        let mut cfg = a.cfg.clone();
+        cfg.dialog.barge_auto_fallback = !cfg.dialog.barge_auto_fallback;
+        a.apply_cfg(cfg);
+        assert!(!a.force_keyword_barge && a.false_barge_count == 0);
+    }
+
+    #[test]
+    fn recognized_text_cancels_echo_suspect() {
+        let mut a = endpoint_audio_path("barge-recognized");
+        let shared = Shared::new();
+        let (tx, _rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -60.0;
+        a.begin_listen(&shared, 1000);
+        a.barge_suspect_until_ms = 5500;
+        a.barge_last_utterance_ms = 300;
+        // 用户只说“停”且被识别：撤销观察，不再计为误打断
+        a.clear_barge_suspect();
+        a.state = State::Sleep;
+        a.on_frame(&frame(-80.0), 5520, &shared, &tx);
+        assert_eq!(a.false_barge_count, 0);
+        assert!(!a.force_keyword_barge);
+        assert!(!collect(&shared)
+            .into_iter()
+            .any(|e| matches!(e, Event::Notice { .. })));
+    }
+
+    #[test]
+    fn followup_source_switch_does_not_erase_confirmed_audio() {
+        let mut a = endpoint_audio_path("followup-source-switch");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -85.0;
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        let mut now = a.followup_guard_until_ms;
+        a.listen_reanchor_frames = 10;
+        for _ in 0..10 {
+            a.on_frame(&frame(-47.0), now, &shared, &tx);
+            now += 20;
+        }
+        assert_eq!(a.state, State::Followup);
+        assert_eq!(a.listen_reanchor_frames, 0);
+        let onset = frame(-30.0);
+        for _ in 0..12 {
+            a.on_frame(&onset, now, &shared, &tx);
+            now += 20;
+        }
+        assert_eq!(a.state, State::Listening);
+        assert!(a.rec.ends_with(&onset.repeat(12)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn followup_digital_silence_and_noise_bursts_never_submit() {
+        let mut a = endpoint_audio_path("followup-silence");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.ambient_ready = true;
+        a.ambient_db = -100.0;
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        let start = a.followup_guard_until_ms;
+        for i in 0..=(a.followup_deadline - start) / 20 + 1 {
+            let db = match i % 60 {
+                0..=29 => -120.0,
+                30..=44 => -78.0,
+                45..=47 => -41.0,
+                _ => -94.0,
+            };
+            a.on_frame(&frame(db), start + i * 20, &shared, &tx);
+            assert_ne!(a.state, State::Listening, "frame {i}");
+        }
+        assert_eq!(a.state, State::Sleep);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn quiet_followup_keeps_first_syllable_at_different_delays() {
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        for delay in [0, 1000, 3000, 5000] {
+            let mut a = endpoint_audio_path("followup-quiet");
+            a.ambient_ready = true;
+            a.ambient_db = -82.0;
+            a.state = State::Speaking;
+            a.on_playback_end(&shared);
+            let start = a.followup_guard_until_ms;
+            for i in 0..delay / 20 {
+                a.on_frame(&frame(-85.0), start + i * 20, &shared, &tx);
+            }
+            let onset = frame(-53.0);
+            for i in 0..10 {
+                a.on_frame(&onset, start + delay + i * 20, &shared, &tx);
+            }
+            assert_eq!(a.state, State::Listening);
+            assert!(a.rec.ends_with(&onset.repeat(10)));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn late_speech_does_not_finish_on_its_first_confirmed_frame() {
+        for followup in [false, true] {
+            let mut a = endpoint_audio_path("late-onset");
+            let shared = Shared::new();
+            let (tx, rx) = channel();
+            a.ambient_ready = true;
+            a.ambient_db = -60.0;
+            let mut now = now_ms();
+            if followup {
+                a.state = State::Speaking;
+                a.on_playback_end(&shared);
+                now = a.followup_guard_until_ms;
+            } else {
+                a.begin_listen(&shared, now);
+            }
+            for _ in 0..150 {
+                a.on_frame(&frame(-60.0), now, &shared, &tx);
+                now += 20;
+            }
+            for i in 0..35 {
+                a.on_frame(&speech_frame(i), now, &shared, &tx);
+                now += 20;
+                assert!(rx.try_recv().is_err(), "followup={followup}, frame={i}");
+            }
+            assert_eq!(a.state, State::Listening);
+            for _ in 0..(END_SILENCE_MS / 20 + 1) {
+                a.on_frame(&frame(-60.0), now, &shared, &tx);
+                now += 20;
+            }
+            assert!(matches!(rx.try_recv(), Ok(Job::Utterance(_, auto, _)) if auto == followup));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn fresh_wake_restores_followup_without_erasing_history() {
+        let shared = Shared::new();
+        let mut a = endpoint_audio_path("fresh-wake");
+        a.cfg.wake.enabled = true;
+        a.session.push("user", "北京天气");
+        a.session.turns = a.cfg.dialog.max_turns;
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        assert_eq!(a.state, State::Sleep);
+        a.external_wake(&shared, "糖包糖包", 1.0);
+        assert_eq!(a.state, State::Waked);
+        assert_eq!(a.session.turns, 0);
+        assert_eq!(a.session.history.len(), 1);
+        a.session.turns = 1;
+        a.state = State::Speaking;
+        a.on_playback_end(&shared);
+        assert_eq!(a.state, State::Followup);
+        a.begin_listen(&shared, now_ms());
+        assert_eq!(a.session.turns, 1);
+        a.set_state(&shared, State::Sleep);
+        a.begin_listen(&shared, now_ms());
+        assert_eq!(a.session.turns, 0);
+    }
+
+    #[test]
+    fn local_controls_still_respond_while_interrupted_and_offline() {
+        let dir = std::env::temp_dir().join(format!("tangbao-offline-local-{}", now_ms()));
+        let mut e = Engine::new(Config::default(), dir.clone());
+        e.shared.interrupt.store(true, Ordering::SeqCst);
+        collect(&e.shared);
+        for text in ["暂停播放", "音量调到 30", "倒计时5分钟", "现在几点了"] {
+            let reply = e.request(&json!({"cmd":"simulate_text","text":text}).to_string());
+            let v: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(v["ok"], true, "text={}", text);
+            assert_eq!(v["local"], true, "本地技能应无需网络即可响应: {}", text);
+        }
+        let skills = collect(&e.shared)
+            .into_iter()
+            .filter(|ev| matches!(ev, Event::Skill { .. }))
+            .count();
+        assert_eq!(skills, 4, "暂停/音量/倒计时/报时应直接命中本地技能");
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wake_words_are_stripped_from_recognized_text() {
+        let words = vec!["糖包糖包".to_string(), "小智小智".to_string()];
+        assert_eq!(crate::turn::strip_wake_words("糖包糖包 放首歌", &words), "放首歌");
+        assert_eq!(crate::turn::strip_wake_words("糖包糖包，音量调到30", &words), "音量调到30");
+        assert_eq!(crate::turn::strip_wake_words("小智小智", &words), "");
+        assert_eq!(crate::turn::strip_wake_words("糖包糖包！糖包糖包 暂停", &words), "暂停");
+        assert_eq!(crate::turn::strip_wake_words("今天天气", &words), "今天天气");
+    }
+
+    #[test]
+    fn keyword_barge_preroll_is_bounded_and_keeps_following_command() {
+        let mut a = endpoint_audio_path("preroll-command");
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        a.state = State::Speaking;
+        // 1.4s 以上的外放/唤醒词缓存，只应保留最近 1.4s
+        for i in 0..90 {
+            a.on_frame(&frame(-34.0), i * 20, &shared, &tx);
+        }
+        assert_eq!(a.preroll.len(), SR as usize * 14 / 10);
+        a.external_wake(&shared, "糖包糖包", 1.0);
+        let preroll_ms = a.utterance_preroll_ms;
+        assert!(preroll_ms <= 1400 && preroll_ms >= 1200, "preroll_ms={preroll_ms}");
+        // 唤醒词之后紧接的真实指令继续追加到同一录音
+        let mut now = 90 * 20 + 20;
+        for _ in 0..15 {
+            a.on_frame(&speech_frame(0), now, &shared, &tx);
+            now += 20;
+        }
+        for _ in 0..85 {
+            a.on_frame(&frame(-78.0), now, &shared, &tx);
+            now += 20;
+        }
+        let job = rx.try_recv().expect("应按端点提交录音");
+        match job {
+            Job::Utterance(pcm, _, _) => {
+                let total_ms = pcm.len() * 1000 / SR as usize;
+                let voiced_ms = a.utterance_voiced_ms;
+                assert!(total_ms > preroll_ms as usize, "应包含后续指令");
+                let _ = voiced_ms;
+            }
+            _ => panic!("unexpected job"),
+        }
+    }
+
+    #[test]
+    fn only_current_asr_callback_can_consume_recording() {
+        let dir = std::env::temp_dir().join(format!("tangbao-asr-{}", now_ms()));
+        let mut e = Engine::new(Config::default(), dir.clone());
+        let turn_a = e.shared.new_turn();
+        {
+            let mut a = e.audio.lock().unwrap();
+            a.state = State::Thinking;
+            a.pending_utterance = Some((222, vec![0.5]));
+            a.pending_turn = turn_a;
+        }
+        collect(&e.shared);
+        for cmd in ["asr_failed", "asr_result"] {
+            for id in [json!(111), json!(0), Value::Null, json!(-1)] {
+                let reply = e.request(&json!({"cmd": cmd, "id": id, "text":"旧指令"}).to_string());
+                assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], false);
+                let a = e.audio.lock().unwrap();
+                assert_eq!(a.pending_utterance.as_ref().unwrap().0, 222);
+                assert_eq!(a.state, State::Thinking);
+            }
+        }
+        assert!(collect(&e.shared).is_empty());
+        let failed = r#"{"cmd":"asr_failed","id":222}"#;
+        assert!(e.request(failed).contains("\"ok\":true"));
+        assert_eq!(e.audio.lock().unwrap().state, State::Sleep);
+        assert!(e.request(failed).contains("\"ok\":false"));
+        let turn_b = e.shared.new_turn();
+        {
+            let mut a = e.audio.lock().unwrap();
+            a.state = State::Thinking;
+            a.pending_utterance = Some((333, vec![0.5]));
+            a.pending_turn = turn_b;
+        }
+        e.request(r#"{"cmd":"start_listen"}"#);
+        e.request(r#"{"cmd":"asr_failed","id":333}"#);
+        assert_eq!(e.audio.lock().unwrap().state, State::Listening);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn playback_started_command_wired() {
         let mut cfg = Config::default();
         cfg.wake.enabled = false;
@@ -4256,11 +3237,12 @@ mod barge_tests {
         let mut a = AudioPath::new_for_test(cfg, dir.clone());
         let shared = Shared::new();
         let (tx, rx) = channel();
+        a.turn_id = shared.new_turn();
         a.rec = vec![0.0f32; 16_000 * 2]; // 2 s 录音
         a.had_speech = true;
         a.finalize_utterance(&shared, &tx, 5000);
         assert!(
-            matches!(rx.try_recv(), Ok(Job::Utterance(_))),
+            matches!(rx.try_recv(), Ok(Job::Utterance(_, _, _))),
             "直连模式应交给 Rust 识别线程走豆包 ASR"
         );
         assert!(a.pending_utterance.is_none(), "不应走 sherpa 端侧回调路径");
@@ -4297,7 +3279,7 @@ mod barge_tests {
         }
         assert_eq!(a.state, State::Thinking, "说完话后的抬高底噪应在数秒内收尾，不应卡死到 60s");
         assert!(
-            matches!(rx.try_recv(), Ok(Job::Utterance(pcm)) if pcm.len() >= 30 * FRAME),
+            matches!(rx.try_recv(), Ok(Job::Utterance(pcm, _, _)) if pcm.len() >= 30 * FRAME),
             "必须保留用户刚才说的话并送去识别"
         );
     }
@@ -4402,7 +3384,7 @@ mod barge_tests {
         }
         assert_eq!(a.state, State::Thinking, "波动环境噪声下说完话也应在数秒内收尾");
         assert!(
-            matches!(rx.try_recv(), Ok(Job::Utterance(pcm)) if pcm.len() >= 40 * FRAME),
+            matches!(rx.try_recv(), Ok(Job::Utterance(pcm, _, _)) if pcm.len() >= 40 * FRAME),
             "必须保留用户语音并送去识别"
         );
     }
@@ -4534,6 +3516,16 @@ mod barge_tests {
         let end_idx = types.iter().position(|t| t == "speak_end").expect("missing speak_end");
         let barge_idx = types.iter().position(|t| t == "barge_in").expect("missing barge_in");
         assert!(end_idx < barge_idx, "speak_end 应先于 barge_in 发出: {:?}", types);
+    }
+
+    #[test]
+    fn long_url_never_reaches_a_sentence_even_when_split_per_character() {
+        let mut sp = SentenceSplitter::new();
+        let mut parts = Vec::new();
+        let input = format!("今天的结果可以在这里查看https://a.cn/{}?q=secret。气温25度！", "x".repeat(200));
+        for ch in input.chars() { parts.extend(sp.push(&ch.to_string())); }
+        parts.extend(sp.finish());
+        assert_eq!(parts.concat(), "今天的结果可以在这里查看。气温25度！");
     }
 
     #[test]

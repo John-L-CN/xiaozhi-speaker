@@ -663,7 +663,7 @@ pub fn describe_image(
     if !cfg.api_key.trim().is_empty() {
         headers.push(("Authorization", format!("Bearer {}", cfg.api_key.trim())));
     }
-    let resp = http::post_json(&url, &headers, &body, cfg.timeout_ms.max(30_000))?;
+    let resp = http::post_json(&url, &headers, &body, cfg.timeout_ms.max(1_000))?;
     if resp.status >= 400 {
         let msg = resp
             .text()
