@@ -8,6 +8,8 @@
 #![recursion_limit = "256"]
 
 pub mod alarm;
+#[cfg(all(target_os = "android", target_arch = "arm"))]
+mod android_arm;
 pub mod book;
 pub mod camera;
 pub mod civil;
