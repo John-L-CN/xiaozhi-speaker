@@ -1419,6 +1419,18 @@ public class MainActivity extends Activity {
                 if (checked != Theme.isDark()) toggleTheme();
             }
         });
+        SettingsSection otaSec = p.section("关于遥控器");
+        String ver = RemoteUpdater.get(this).installedVersionName();
+        SettingsRow updRow = otaSec.row(IconDraw.BOLT, "遥控器在线更新（OTA）",
+                "当前版本 v" + ver + " · 无需绑定音箱也能检查更新", true);
+        updRow.iconColor(Theme.GREEN);
+        Ui.clickable(updRow, new Runnable() {
+            @Override
+            public void run() {
+                startActivity(new Intent(MainActivity.this, RemoteUpdateActivity.class));
+            }
+        });
+
         p.note("音箱设置会同步到当前设备。遥控器外观只影响这部手机。");
         updateTargetRow();
         return p;

@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 遥控器 OTA：下载校验 APK 后拉起系统安装器（用户仍须确认） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="false"
@@ -70,5 +72,18 @@
             android:exported="false"
             android:label="网页后台"
             android:screenOrientation="portrait" />
+
+        <activity
+            android:name=".RemoteUpdateActivity"
+            android:exported="false"
+            android:label="应用更新"
+            android:screenOrientation="portrait" />
+
+        <!-- 仅向系统安装器只读暴露私有 updates 目录中的 APK -->
+        <provider
+            android:name=".UpdateFileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
