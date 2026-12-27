@@ -785,6 +785,7 @@ version = "1.12.32"
 dependencies = [
  "base64",
  "jni",
+ "libc",
  "serde",
  "serde_json",
  "symphonia",
