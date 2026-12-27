@@ -692,7 +692,7 @@ public final class LocalKws {
             KeywordSpotterConfig cfg = new KeywordSpotterConfig();
             cfg.featConfig = new FeatureConfig(16000, 80);
             cfg.modelConfig = mc;
-            cfg.maxActivePaths = 4;
+            cfg.maxActivePaths = WakeWords.MAX_ACTIVE_PATHS;
             cfg.keywordsFile = keywordsFile.getAbsolutePath();
             cfg.keywordsScore = boost;
             cfg.keywordsThreshold = thr;
@@ -767,7 +767,7 @@ public final class LocalKws {
         if (changed) {
             releaseLocal(oldK, oldS);
             Logs.i(TAG, "kws ready: " + activeWords + " threshold=" + threshold
-                    + thrNote + " boost=" + boost);
+                    + thrNote + " boost=" + boost + " maxPaths=" + WakeWords.MAX_ACTIVE_PATHS);
         }
         report(ready, reason);
     }

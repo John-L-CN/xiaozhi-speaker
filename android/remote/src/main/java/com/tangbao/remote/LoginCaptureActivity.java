@@ -23,7 +23,6 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
-import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
@@ -194,9 +193,14 @@ public class LoginCaptureActivity extends Activity {
         setContentView(root);
         connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         initWebView(webCard);
-        // 每次新打开都清空上一次会话的 Cookie 与 localStorage，避免直接抓到旧账号残留 Token
+        // 保留上次 WebView 登录态：Cookie 落盘持久化，localStorage(userToken) 不清空；只有用户主动点「清空换号」才清当前平台。
         if (savedInstanceState == null) {
-            clearLoginState();
+            try {
+                CookieManager.getInstance().flush();
+            } catch (Throwable ignored) {
+            }
+            tip.setText(LoginPagePolicy.loadingTip(KIND_DEEPSEEK.equals(kind))
+                    + "（若上次登录仍有效会自动读取返回；换号点右上角「清空换号」）");
         }
         loadStartUrl();
     }
@@ -281,7 +285,11 @@ public class LoginCaptureActivity extends Activity {
         if (!KIND_DEEPSEEK.equals(k) && !KIND_DOUBAO.equals(k)) return;
         kind = k;
         bar.title(KIND_DEEPSEEK.equals(kind) ? "登录 DeepSeek 取 Token" : "登录豆包取 Cookie");
-        clearLoginState();
+        candidateCookie = "";
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Throwable ignored) {
+        }
         loadStartUrl();
     }
 
@@ -363,21 +371,36 @@ public class LoginCaptureActivity extends Activity {
         out.putExtra(EXTRA_CREDENTIAL, credential);
         setResult(RESULT_OK, out);
         try {
-            CookieManager.getInstance().removeAllCookies(null);
+            // 抓到凭据后保留并落盘 WebView Cookie / localStorage，下次打开可直接复用登录态。
             CookieManager.getInstance().flush();
-            WebStorage.getInstance().deleteAllData();
         } catch (Throwable ignored) {
+        }
+        if (KIND_DEEPSEEK.equals(kind)) {
+            RemoteSession.setCapturedToken(this, CredentialParser.parseDeepSeekToken(credential));
+        } else {
+            RemoteSession.setCapturedCookie(this, CredentialParser.extractDoubaoCookie(credential));
         }
         finish();
     }
 
+    /** 只清除当前 kind 对应平台的 Cookie/Token，不影响另一个平台已保存的登录态。 */
     private void clearLoginState() {
         candidateCookie = "";
         try {
-            CookieManager.getInstance().removeAllCookies(null);
-            CookieManager.getInstance().flush();
-            WebStorage.getInstance().deleteAllData();
-            if (web != null) web.clearCache(true);
+            CookieManager cm = CookieManager.getInstance();
+            String[] urls = KIND_DEEPSEEK.equals(kind)
+                    ? new String[]{"https://chat.deepseek.com/", "https://www.deepseek.com/"}
+                    : DOUBAO_COOKIE_URLS;
+            for (String u : urls) {
+                String c = cm.getCookie(u);
+                for (String h : CredentialParser.expiredCookieHeaders(c)) {
+                    cm.setCookie(u, h);
+                }
+            }
+            if (KIND_DEEPSEEK.equals(kind) && web != null) {
+                web.evaluateJavascript("try{localStorage.removeItem('userToken');}catch(e){}", null);
+            }
+            cm.flush();
         } catch (Throwable ignored) {
         }
     }

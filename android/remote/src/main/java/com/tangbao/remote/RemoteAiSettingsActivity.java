@@ -100,7 +100,7 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
         Ui.clickable(dsPush, new Runnable() {
             @Override
             public void run() {
-                String t = CredentialParser.parseDeepSeekToken(RemoteSession.get().capturedToken);
+                String t = CredentialParser.parseDeepSeekToken(RemoteSession.getCapturedToken(RemoteAiSettingsActivity.this));
                 if (t.isEmpty()) {
                     Toast2.show(RemoteAiSettingsActivity.this, "还没有抓到的 Token，可去「Cookie 与 Token」抓取，或点上方手动输入");
                     return;
@@ -118,7 +118,7 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
         Ui.clickable(pushCookieRow, new Runnable() {
             @Override
             public void run() {
-                String c = CredentialParser.extractDoubaoCookie(RemoteSession.get().capturedCookie);
+                String c = CredentialParser.extractDoubaoCookie(RemoteSession.getCapturedCookie(RemoteAiSettingsActivity.this));
                 if (c.isEmpty()) {
                     Toast2.show(RemoteAiSettingsActivity.this, "助手里还没有抓到豆包 Cookie，请点下方手动粘贴");
                     return;
@@ -156,6 +156,7 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
                                     @Override
                                     public void run() {
                                         try { api.doubaoLogout(); } catch (Throwable ignored) {}
+                                        RemoteSession.setCapturedCookie(RemoteAiSettingsActivity.this, "");
                                         refreshDoubaoStatus();
                                     }
                                 });
@@ -317,6 +318,7 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
+                            RemoteSession.setCapturedToken(RemoteAiSettingsActivity.this, token);
                             Toast2.show(RemoteAiSettingsActivity.this, "DeepSeek Token 已写入音箱");
                             loadConfig(null);
                         }
@@ -348,6 +350,7 @@ public class RemoteAiSettingsActivity extends RemoteBaseActivity {
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
+                            RemoteSession.setCapturedCookie(RemoteAiSettingsActivity.this, cookie);
                             doubaoLoggedIn = r.optBoolean("loggedIn", true);
                             doubaoHint = r.optString("accountHint", "");
                             runBound(null);

@@ -263,5 +263,15 @@ public class WakeWordsTest {
         assertEquals("豆包你好、糖包糖包", WakeWords.labelsText("豆包你好,糖包糖包"));
         assertEquals("糖包糖包、你好糖包、糖包你好", WakeWords.labelsText(""));
         assertEquals("豆包你好", WakeWords.labelsText("d òu b āo n ǐ h ǎo @豆包你好"));
+        assertEquals(4, WakeWords.MAX_ACTIVE_PATHS);
+        assertEquals(0.084f, WakeWords.customKwsThreshold(0.12f), 1e-6);
+        assertEquals(0.105f, WakeWords.customKwsThreshold(0.15f), 1e-6);
+        assertEquals(0.08f, WakeWords.customKwsThreshold(0.10f), 1e-6);
+        assertEquals(0f, WakeWords.customKwsThreshold(0f), 1e-6);
+        assertEquals(3.0f, WakeWords.customKwsBoost(2.5f), 1e-6);
+        assertEquals(3.5f, WakeWords.customKwsBoost(3.5f), 1e-6);
+        WakeWords.Built tuned = WakeWords.build("豆包你好,糖包糖包", null, 0.12f, 2.5f);
+        assertTrue(tuned.keywordsText.contains("d òu b āo n ǐ h ǎo :3.00 #0.084 @豆包你好"));
+        assertTrue(tuned.keywordsText.contains("t áng b āo t áng b āo :2.50 #0.120 @糖包糖包"));
     }
 }

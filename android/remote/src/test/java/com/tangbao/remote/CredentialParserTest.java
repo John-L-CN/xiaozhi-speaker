@@ -43,4 +43,15 @@ public class CredentialParserTest {
         assertEquals("", CredentialParser.parseDeepSeekToken("null"));
         assertEquals("", CredentialParser.parseDeepSeekToken(""));
     }
+
+    @Test
+    public void expiredCookieHeadersOnlyTargetsNamedCookies() {
+        java.util.List<String> out = CredentialParser.expiredCookieHeaders(
+                "sessionid=abc; ttwid=xyz; broken; =bad");
+        assertEquals(java.util.Arrays.asList(
+                "sessionid=; Max-Age=0; Path=/",
+                "ttwid=; Max-Age=0; Path=/"), out);
+        assertTrue(CredentialParser.expiredCookieHeaders(null).isEmpty());
+        assertTrue(CredentialParser.expiredCookieHeaders("  ").isEmpty());
+    }
 }

@@ -11,7 +11,8 @@
 - 本轮补齐 3.8 明文 HTTP/写分段取消与有界可取消 DNS；3.15 表格/不可朗读短提示兜底；3.9/4.3 新增分句/合成/播放耗时与 P50/P95 真机非空截图核对；6.3 真机 20 次重建监听器/绑定/FD 稳定（3.8、5.3、6.3、7.4 已勾选完成范围）。DeepSeek 真实协议本地 HTTP 抓包覆盖首轮/续聊/工具/失效恢复/换账号/429 冷却。
 - 7.2/7.4 已实现 Shizuku 真休眠/锁屏与允许清单手机操作（UserService 固定 argv，不拼接模型文本，能力开关仅本机原生页可改）：7.4 已勾选完成；7.2 显示休眠电源状态已验，功耗对照/实屏目视/息屏唤醒词听感留人工核验。另修复 Web 保存 TTS/ASR 接口字段被白名单丢弃的真实配置 bug。
 - 最终装机与后续步骤：最终 release 已装 TB320FC 用户 0 保留不删，设备端 72h 采样器已在后台运行（每 5 分钟记录 PSS/线程/温度/电量）；其余全部需人工或跨天事项按 `MANUAL_QA_CHECKLIST.md` 编号统一核验。
-- 第 27 轮修复用户实测反馈：① 自定义唤醒词设置后运行状态仍显旧词、改词不重载/偶发丢词；③「关闭屏幕」系统设备管理员弹窗只闪一下。根因均已用平板日志实锤并修复，在临时 debug 包完成真机端到端验证后已卸载清理；经负责人明确要求，**已将含修复的 release 候选包覆盖安装到 TB320FC 用户 0**（保留数据与权限，SHA256 `f83bc06b…`，新进程 09:29:56 启动），供人工直接测试。真人声线喊自定义词的唤醒率与实机弹窗复核走人工清单 B7/E6。
+- 第 27 轮修复用户实测反馈：① 自定义唤醒词设置后运行状态仍显旧词、改词不重载/偶发丢词；③「关闭屏幕」系统设备管理员弹窗只闪一下。已修复并经负责人批准装机验证（人工清单 B7/E6）。
+- 第 28 轮继续处理用户反馈：**唤醒词不够灵敏需大声喊好几次**与**遥控器 DeepSeek/豆包 Cookie/Token 每次要重新登录**。灵敏度采用「自定义词行级独立门限/加权」（`maxActivePaths` 经实测加宽会串标签故保持 4）；遥控器凭据改为本机持久化并停止在打开/抓取成功时清空 WebView Cookie 与 localStorage。Rust 383+4、app 131、remote 14 全过；含灵敏度与第 27 轮修复的新 release（SHA256 `f63c14fe…`）已按测试流程覆盖装到 TB320FC 用户 0（保留配置与权限，服务运行中）供直接测试。遥控器候选包已本地构建，凭据持久化经临时 debug 包实测通过并已卸载。
 
 长期开发分支为 `optimize/web-dialog-speech`。每轮从该分支拉工作分支，PR 目标也选该分支。只有项目负责人明确同意发布，才可向 `main` 合并。发布基线为 1.12.28（`a942850`）。
 
@@ -135,7 +136,8 @@
 | 20（阶段六 6.4） | 360 单测、4 集成通过，3 在线跳过。慢网络命令与天气定时刷新迁出实时 Brain 到有界 `tangbao-bg`（容量 8，满则拒绝），`WebDialog` 改 `Arc<Mutex>` 支持共享；慢 LLM 并发时暂停/音量/唤醒 150ms 内响应且状态正确 | 6.2/6.3 剩余拆分仍待做 |
 | 25（阶段七 7.1 与网页界面核对） | Rust 374 单测、4 集成通过，3 在线跳过；app Java 123、remote Java 13 零失败零跳过；`node --check`、双端 assembleDebug 与 app assembleRelease（离线可复现，含 ARM64/ARM32 release 分包，minSdk 19 不变，APK 内核心 SHA256 与 jniLibs 一致）通过。TB320FC 用户 0 静音完成 Shizuku 授权/撤销闭环与 3 个网页页签截图核对 | 第二种授权方式待负责人确认；3.1–3.3 真人/噪声、24/72h、P50/P95 非空显示、遥控器与其他设置行目视核对仍开放 |
 | 26（可自动化项收口、7.2/7.4 与最终装机） | Rust 383 单测、4 集成通过，3 在线跳过；app Java 130、remote Java 13 零失败零跳过；`node --check`、cargo ndk ARM32/ARM64 release、app/remote assembleDebug+assembleRelease 全过；APK 内 `.so` 与 jniLibs 一致，R8 保留 UserService/AIDL Stub，minSdk 19 不变。TB320FC 完成本地 mock 无声端到端（3.15 文本核对、2.4 A/B+20 打断、3.8 黑洞 413ms 取消/离线技能、5.3 增益 0.15 循环、6.3 20 重建零泄漏、七阶段 P50/P95 非空截图）与 Shizuku 7.2 真休眠/7.4 能力门控验证 | 最终 release 已装 TB320FC 用户 0 保留不删并启动 72h 采样；剩余全部现场/账号/跨天项集中在 `docs/MANUAL_QA_CHECKLIST.md`；7.1 第二种授权方式待负责人确认 |
-| 27（自定义唤醒词与关闭屏幕权限弹窗修复） | 仅改 Java/Android 与 debug 工具，Rust 383 单测+4 集成、app Java 131（+`labelsText` 单测）、remote Java 13 全过；app assembleDebug/assembleRelease 通过，新候选 release arm64 SHA256 `f83bc06b…`（未装机）。TB320FC 临时 debug 包验证：无 SpeakerService 时 chip 改词单次重载且设置行自动刷新生效词；主设置页唤醒词不重进页面原地刷新；外部改词后点 chip 不再丢词；`豆包你好` 喂入命中；设备管理员激活页停留 >3s 不闪退、启用后自动 `lockNow` 真熄屏 `Asleep`、唤醒恢复 `Awake`；测完 debug 与授权全清，用户 0 原 release `08a96f…` 未动 | 负责人已批准并装机（09:29:56 覆盖 `install -r --user 0`，设备 `base.apk` SHA256 `f83bc06b…` 一致，新 PID 4087 服务/KWS/权限正常，采样器动态 `pidof` 下轮自动切新 PID）；真人声线自定义唤醒率（B7）与装机后管理员弹窗复核（E6）由负责人现场测试 |
+| 27（自定义唤醒词与关闭屏幕权限弹窗修复） | 仅改 Java/Android 与 debug 工具，Rust 383 单测+4 集成、app Java 131、remote Java 13 全过；debug 包真机 9 项断言全过；设备管理员页不再闪退 | 经负责人批准已装机供测（B7/E6） |
+| 28（自定义唤醒灵敏度与遥控器登录态持久化） | Rust 383+4、app 131、remote 14（+`expiredCookieHeaders` 单测）全过；app/remote assembleDebug+assembleRelease 通过，release 包内不含 debug 测试类（`XZBench`/`DebugReceiver` 均未打入），`minSdk=19` 不变。自定义词行级 `b≥3.0、thr=max(0.08, base×0.7)`、内置词保持原参数：合成多声线轻声 -32dB 严格同标签召回 11/22→15/22、错标签 0、含相似音硬负样本误触发 0/60。拒绝加宽 `maxActivePaths`（实测 mp≥5 连续流、mp≥7 新流均把多个「豆」词串到 `你好豆包` 标签）。新 release `f63c14fe…` 已覆盖装到用户 0 并核对 SHA256/服务/KWS；遥控器临时 debug 包实测 Cookie/Token 杀进程后仍在且登录抓取页开关不清已存凭据，测后卸载 | 真人正常音量喊自定义词的改善幅度需现场按 B8 实测；遥控器真账号 WebView 会话复用需用户在遥控器上登录一次后复核（A7）；遥控器 APK 未装到手机/未长期装平板 |
 
 ### 第 3 轮复测记录
 
@@ -380,4 +382,39 @@
 - 环境核对：用户 0 仅有 `com.tangbao.speaker`（`sha256sum` 设备 `base.apk` = `08a96fde4dea6781c71394574b91aee4bb888f0a3cee8b455c896584ee44eab9`，未卸载未覆盖）；900/901 无任何 tangbao；`forward`/`reverse` 均空；媒体音量恢复测试前用户设定的 1（通知 1、闹钟 9 未动），屏幕回到 `Asleep`；`device_policy` 无 tangbao 激活管理员；72h 采样器 PID 27528（PPID 1）仍在运行并按时写日志（期间用户在正式包开启了常驻聆听与音乐播放，采样曲线含用户正常使用段）。
 - 构建目录说明：重跑 `assembleRelease` 时 Gradle 清空了非标准命名文件，已从设备只读 pull 原包恢复 `TangbaoSpeaker-v1.12.28-manual-qa-arm64.apk`（26,328,409 字节，SHA256 `08a96f…`，即设备当前安装的旧包）；同目录新生成的 `app-arm64-v8a-release.apk` 是**含本轮修复的未装机候选包**（26,330,306 字节，SHA256 `f83bc06b81b7f657e5367283856a4a3c4ffafe2afcc80f45bff6ac9225335b73`）。
 - 未覆盖/边界：① 自定义词只用合成语音在引擎层验证过，真人声线、真实距离与勾选组合下的唤醒率需按人工清单 B7 实测；② 完全无前台 Activity 的后台场景拉起跳板 Activity 在 Android 15 可能受 `BAL_BLOCK` 限制（实测 `HOME` 后 `BAL_BLOCK`），但用户点屏唤醒及页面内操作场景有前台 Activity 已验证通过。
-- **覆盖装机回执（2026-12-27 09:29:56）**：负责人明确指示「覆盖安装新版本我测试」。已用 `adb install --no-incremental -r --user 0` 把候选包覆盖装到用户 0（未卸载、保留全部配置与麦克风/通知权限）：设备安装包 `sha256sum` = `f83bc06b81b7f657e5367283856a4a3c4ffafe2afcc80f45bff6ac9225335b73` 与本地候选完全一致；用户 0 仅 `com.tangbao.speaker`，900/901 无 tangbao，无 debug 包与端口转发；新进程 PID **4087**（09:29:56 启动），`/api/status` 实测 `running=true`、`micPermission=true`、`micMuted=false`、`kwsReady=true`（`wake.words` 保留为默认三词）；媒体音量保持 1。采样器脚本每轮用 `pidof com.tangbao.speaker` 动态取 PID（09:29:48 样本仍为旧 PID 14371，下一次 09:34:48 起自动记录新 PID 4087），脚本 PID 27528（PPID 1）持续运行。原包 `08a96f…` 副本仍保存在 `TangbaoSpeaker-v1.12.28-manual-qa-arm64.apk`（对应提交 `f0e1d0b`），如需回退可据此重装。人工核验清单 B7/E6 现已直接在平板上可操作。
+- **覆盖装机回执（2026-12-27 09:29:56）**：负责人明确指示「覆盖安装新版本我测试」。已用 `adb install --no-incremental -r --user 0` 把候选包覆盖装到用户 0（未卸载、保留全部配置与麦克风/通知权限）：设备安装包 `sha256sum` = `f83bc06b81b7f657e5367283856a4a3c4ffafe2afcc80f45bff6ac9225335b73` 与本地候选完全一致；用户 0 仅 `com.tangbao.speaker`，900/901 无 tangbao，无 debug 包与端口转发；新进程 PID **4087**（09:29:56 启动），`/api/status` 实测 `running=true`、`micPermission=true`、`micMuted=false`、`kwsReady=true`（`wake.words` 保留为默认三词）；媒体音量保持 1。采样器脚本每轮用 `pidof com.tangbao.speaker` 动态取 PID（09:29:48 样本仍为旧 PID 14371，下一次 09:34:48 起自动记录新 PID 4087），脚本 PID 27528（PPID 1）持续运行。原包 `08a96f…` 对应提交 `f0e1d0b`（注：后续重跑 `assembleRelease` 再次清理了 `outputs` 下的非标准命名副本，未再保留该文件；回退基线可按 `f0e1d0b` 重新构建）。人工核验清单 B7/E6 现已直接在平板上可操作。
+
+### 第 28 轮：自定义唤醒词灵敏度与遥控器登录态持久化（2026-12-27）
+
+#### 1. 唤醒词不够灵敏（用户已切 `sensitive` 档仍需大声喊好几次）
+
+- **现场排除非引擎因素**：平板当前 `wake.words` 为用户自设的 4 个「豆」系词（`豆包豆包、豆包你好、你好豆包、豆包同学`），`level=sensitive`（`kwsThreshold=0.12, boost=2.5`）。`/api/status` 与日志显示 `kwsRejected=0`（`WakeEvidence` 能量复核一次都没拒过）、`kwsDroppedFrames=0`（无推理丢帧）、每一次 `wake hit` 都伴随 Rust `Event wake` 进入唤醒——即没有被复核门或状态机吞掉，确实是 KWS 引擎本身没检出。
+- **走过的弯路（重要防误读）**：
+  - 起初在 PC 矩阵里只统计「任意非空 keyword 命中」，发现 `maxActivePaths` 从 4 加宽到 16 后远场命中率大涨；但在真机喂 4 个自定义词 WAV 时出现 3 个词全报成 `你好豆包` 的怪现象。用真机完全一致的 4 行 `keywords.txt` 字节和 WAV 在 PC 隔离复现：4 行共享前缀词下 `maxActivePaths≥7` 在**新流**也会把所有词输出成第 3 行标签 `你好豆包`，`mp=5/6` 在**连续复用流**（正是 `LocalKws` 用法）同样出现串标签；只有 **`mp=4`** 在新流与连续流都 100% 返回正确标签。故 **`maxActivePaths` 固定保持 4**（写为 `WakeWords.MAX_ACTIVE_PATHS` 常量并在注释说明原因，`kws ready` 日志带 `maxPaths=` 便于核查），不带着串词回归上线。
+  - 也测过线性前增益/纯 AGC 放大：在低信噪比（噪声随语音一起放大）下召回几乎不变（如 1/64→5/64），说明瓶颈不是单纯电平小；`numTrailingBlanks` 1/2/3/4 对纯词召回差异极小，唤醒词后**紧接指令**（如「豆包你好今天天气怎么样」）在 `tb=1` 下实际也全部正确命中对应唤醒词（脚本初版把元组第一列整句文本误当期望标签记成「错」，打印实际 `hits` 后确认全部命中正确词）。中文 3+3 变调补充行（`n í h ǎo`）也无增益。
+- **真正定位**：跨 **7 个不同 TTS 声线**在同一混响+低通+噪声条件下对比，`糖包糖包` 在 -30dBFS 轻声下中 `18/21`（86%），而 `豆包豆包`/`豆包你好` 只有 `8/21`、`7/21`（约 33%）——自定义「豆」音节对本模型本征区分度弱于内置词，统一套用内置词门限/加权太吃亏。
+- **修复（只调自定义词行级参数）**：`WakeWords` 新增纯函数 `customKwsThreshold(base)`（`max(0.08, min(base, base×0.7))`，`0` 自动档保持 `0`）与 `customKwsBoost(base)`（下限 3.0、不超过 `MAX_KWS_BOOST`、用户自写更高则保留）。`build` 中**非内置词**（中文自动拼音行与用户自写高级音素行）走该微调（`tune` 本身不覆盖用户手写的 `:`/`#`），**内置 `preset` 词保持原档位门限与 2.5 加权不变**。例：`base=0.12` 时自定义行写 `:3.00 #0.084`、内置行仍 `:2.50 #0.120`。
+- **效果与误触发验证（严格标签相等才算对）**：4 个「豆」词混合内置词，轻声 -32dB 档下正确召回从 `11/22`（50%）提升到 `15/22`（68%），错标签 `0`；15 句含「豆包/包子/你好/同学/红包」等相似音的**硬负样本**在净环境与嘈杂噪声下误触发均为 **`0/30` 与 `0/60`**（基线也是 0，未靠放宽误换来召回）。
+- **装机核对**：新 release `app-arm64-v8a-release.apk`（26,330,469 字节，SHA256 `f63c14fefc4284666200612633c5a76c69dffc35b46313e16700c8085afb66c0`）已用 `install --no-incremental -r --user 0` 覆盖装到用户 0（设备 `base.apk` `sha256sum` 一致）。`minSdk=19`/`targetSdk=34`，dex 含 `ScreenAdminActivity` 且**不含** debug 专用 `XZBench`/`DebugReceiver` 字节串，`libtangbao_core.so` 与 `jniLibs` 逐字节一致。装机后用户 4 个自定义词、`sensitive` 档位、麦克风权限与开麦状态全部保留（`running=true, micMuted=false`），`/api/wake/validate` 实测自定义行与内置行参数已分离。debug 包与测试麦克风授权已全部清除。
+- 仍需现场真人验证：真人正常音量下「豆」系词的唤醒改善幅度（人工清单 **B8**），若特定词本身难区分可在词表中搭配 1 个内置词（如 `糖包糖包`）作对照；不放宽门限去换虚高灵敏度以免重演 3.1–3.3 噪声误唤醒。
+
+#### 2. 遥控器 DeepSeek/豆包 Cookie/Token 每次要重新登录
+
+- **根因（三处代码叠加）**：
+  1. `RemoteSession.capturedCookie`/`capturedToken` 只是内存 `volatile` 字段，从不写 `SharedPreferences`，进程被杀即丢；
+  2. `LoginCaptureActivity` 在**每次打开 `onCreate` 时、切换 kind 的 `onNewIntent` 时、抓取成功 `finishWithCredential` 时**都调用 `removeAllCookies` + `WebStorage.deleteAllData()`（还 `clearCache`）——把 WebView 里豆包 Cookie 和 DeepSeek `localStorage.userToken` 主动全擦光，下次登录页必然是未登录态；
+  3. 因此即使音箱端会话还有效，遥控器抓取页一打开就被强制退出登录。
+- **修改**：
+  - **本机持久化**：`RemoteSession` 改为基于 `SharedPreferences` 的 `get/setCapturedCookie`、`get/setCapturedToken`（键 `captured_doubao_cookie`、`captured_deepseek_token`），自动推送与「切 DeepSeek 网页」两个开关也持久化（`cred_auto_push`/`cred_apply_provider`）。`CredentialsActivity` 状态文案改为「已保存 · …」，新增「清空 DeepSeek Token」行，手动编辑 Token 与 Cookie 一致支持自动推送；手动「填入」和「清空」均落盘。「清空豆包/Token」只清遥控器本地保存值，不动 WebView 登录会话。
+  - **`RemoteAiSettingsActivity` 同步**：「推送助手抓到的 Token/Cookie」改读持久化值；手动粘贴推送成功或 Token 写入成功后同步缓存到本机 `RemoteSession`（保持本机副本与音箱端一致）；在「退出音箱上的豆包账号」成功后同时清掉本机缓存的 Cookie。
+  - **WebView 会话保留**：`LoginCaptureActivity` 打开和切换平台时不再清 Cookie/localStorage（改为 `CookieManager.flush()` 落盘）；抓取成功时保留 Cookie 与 `localStorage.userToken` 并 `flush()` 持久化，同时直接写入 `RemoteSession`；只有用户主动点右上角「清空换号」才清理，且 `clearLoginState()` 改为**只过期当前平台域名下的 Cookie**（纯函数 `CredentialParser.expiredCookieHeaders` 生成 `name=; Max-Age=0; Path=/` 列表 + 对应域名 `setCookie`）和（DeepSeek 时）只 `localStorage.removeItem('userToken')`，不再全局 `removeAllCookies`/`WebStorage.deleteAllData()` 误伤另一平台登录。
+- **测试与实测证据**：
+  - JVM 单测：remote **14 项**全过（新增 `expiredCookieHeadersOnlyTargetsNamedCookies`），app **131 项**全过；Rust **383+4** 不变通过；app/remote `assembleDebug` 与 `assembleRelease` 全过。
+  - TB320FC 临时安装 `com.tangbao.remote.debug` 做纯 UI 端到端（**只用假测试值、不推送给真音箱，全程测试前后正式包豆包 `loggedIn=true` 未变**）：自动处理联想安全中心「读取应用列表」弹窗与软键盘遮挡干扰后，经对话框输入 Cookie/Token → 弹窗关闭且写入 `SharedPreferences` → `am force-stop` **彻底杀进程重进** → 两行状态均显示「已保存」（`已保存 · 23 字符（含登录态）`、`已保存 · Token 长度 16`）且 prefs 值一致 → 点开「WebView 登录抓取」进入 `LoginCaptureActivity` 再按返回回到 `CredentialsActivity` → 本地 Cookie/Token 仍完整未清。测后卸载 `com.tangbao.remote.debug` 并确认用户 0 只剩 `com.tangbao.speaker`。
+  - 未覆盖：用户**真账号**在 WebView 登录一次后隔几天/换页再开登录抓取是否免重登（需真人账号现场测，列入人工清单 **A7**；机制上 WebView Cookie 已 `flush()` 落盘且 localStorage 不再被删，满足持久条件）。
+  - 交付物：遥控器 release 包 `android/remote/build/outputs/apk/release/remote-release.apk`（SHA256 `a27a17cbde71cc6f9e2215a8fd786a190f4c5eace3c4929f454583a08c12849e`，`versionName=1.0.2`/`versionCode=12`，用仓库 debug 签名密钥签名），另存一份带版本号文件 `android/remote/build/qa-artifacts/TangbaoRemote-v1.0.2-release.apk`（放在 `outputs` 外避免 Gradle 打包清理）。若手机上已装不同签名的渠道版遥控器，需先备份后卸载再装。本轮未把它长期装在平板。
+
+#### 收尾与环境记录（含一次小插曲恢复）
+
+- 测试期间做声源对照台时，临时调用 `/api/service on:false` 停正式包聆听服务并关闭 debug 前台界面后，正式包进程失去前台服务保护被 ZUI 清理器回收，导致第一次 `/api/service on:true` 恢复请求落空（`Connection refused`）。立即拉起正式包 `HomeActivity` 使其 Web 服务上线，再调 `/api/service {"on":true}` 与 `/api/mic {"muted":false}` 恢复。已核对正式包 `running=true, enabled=true, micMuted=false, micPermission=true`，`service_on` 恢复常驻开启。声源对照台本身因真机系统并发录音与播放声学过弱未采到有效命中样本（`MIC` 源在 ZUI 裸电平比 `VOICE_RECOGNITION` 低约 20dB），相关结论均以 PC 模型严格评测与真机直接喂 PCM 为准，未拿无效数据充数。
+- 最终设备状态：用户 0 仅 `com.tangbao.speaker`（第 28 轮 release，SHA256 `f63c14fe…`），900/901 无任何 tangbao，app debug 与 remote debug 均已卸载；`forward`/`reverse` 为空；72h 采样器（PID 27528，PPID 1）运行中，最新样本自动跟踪当前正式包新 PID（如 10:29 样本 `pid=23227`）。媒体音量 1、通知音量 0（测试前实测为 0，已恢复）、闹钟 9 未动。

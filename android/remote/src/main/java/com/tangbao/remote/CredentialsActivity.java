@@ -50,6 +50,8 @@ public class CredentialsActivity extends Activity {
         super.onCreate(savedInstanceState);
         Theme.apply(this);
         Theme.applySystemBars(this);
+        autoPush = RemoteSession.prefs(this).getBoolean("cred_auto_push", true);
+        applyProvider = RemoteSession.prefs(this).getBoolean("cred_apply_provider", true);
 
         SettingsPage p = new SettingsPage(this, "Cookie 与 Token");
         setContentView(p);
@@ -97,13 +99,14 @@ public class CredentialsActivity extends Activity {
                 pasteClipboard("doubao");
             }
         });
-        SettingsRow clearRow = dbSec.row(IconDraw.TRASH, "清空豆包 Cookie", null, false);
+        SettingsRow clearRow = dbSec.row(IconDraw.TRASH, "清空豆包 Cookie", "只清本机保存的 Cookie，保留 WebView 登录页会话", false);
         clearRow.iconColor(Theme.RED);
         Ui.clickable(clearRow, new Runnable() {
             @Override
             public void run() {
-                RemoteSession.get().capturedCookie = "";
+                RemoteSession.setCapturedCookie(CredentialsActivity.this, "");
                 refreshStatus();
+                Toast2.show(CredentialsActivity.this, "已清空本机保存的豆包 Cookie");
             }
         });
 
@@ -140,10 +143,22 @@ public class CredentialsActivity extends Activity {
                 pasteClipboard("deepseek");
             }
         });
-        dsSec.switchRow(IconDraw.BOLT, "推送 Token 时切为 DeepSeek 网页版", null, true, new IOSSwitch.OnCheckedChange() {
+        SettingsRow dsClear = dsSec.row(IconDraw.TRASH, "清空 DeepSeek Token", "只清本机保存的 Token，保留 WebView 登录页会话", false);
+        dsClear.iconColor(Theme.RED);
+        Ui.clickable(dsClear, new Runnable() {
+            @Override
+            public void run() {
+                RemoteSession.setCapturedToken(CredentialsActivity.this, "");
+                refreshStatus();
+                Toast2.show(CredentialsActivity.this, "已清空本机保存的 DeepSeek Token");
+            }
+        });
+        dsSec.switchRow(IconDraw.BOLT, "推送 Token 时切为 DeepSeek 网页版", null, applyProvider, new IOSSwitch.OnCheckedChange() {
             @Override
             public void onChanged(boolean checked) {
                 applyProvider = checked;
+                RemoteSession.prefs(CredentialsActivity.this).edit()
+                        .putBoolean("cred_apply_provider", checked).apply();
             }
         });
 
@@ -177,6 +192,8 @@ public class CredentialsActivity extends Activity {
             @Override
             public void onChanged(boolean checked) {
                 autoPush = checked;
+                RemoteSession.prefs(CredentialsActivity.this).edit()
+                        .putBoolean("cred_auto_push", checked).apply();
             }
         });
 
@@ -195,22 +212,23 @@ public class CredentialsActivity extends Activity {
     private String scanRowText = "扫描局域网音箱加入多选";
 
     private void refreshStatus() {
-        RemoteSession s = RemoteSession.get();
-        cookieStatusRow.subtitle(s.capturedCookie.isEmpty() ? "未设置 · 点击手动粘贴或编辑"
-                : ("已就绪 · " + s.capturedCookie.length() + " 字符（" + (CredentialParser.hasDoubaoAuthCookie(s.capturedCookie) ? "含登录态" : "待确认") + "）"));
-        tokenStatusRow.subtitle(s.capturedToken.isEmpty() ? "未设置 · 点击手动输入"
-                : ("已就绪 · Token 长度 " + s.capturedToken.length()));
+        String cookie = RemoteSession.getCapturedCookie(this);
+        String token = RemoteSession.getCapturedToken(this);
+        cookieStatusRow.subtitle(cookie.isEmpty() ? "未设置 · 点击手动粘贴或编辑"
+                : ("已保存 · " + cookie.length() + " 字符（" + (CredentialParser.hasDoubaoAuthCookie(cookie) ? "含登录态" : "待确认") + "）"));
+        tokenStatusRow.subtitle(token.isEmpty() ? "未设置 · 点击手动输入"
+                : ("已保存 · Token 长度 " + token.length()));
     }
 
     private void openCookieEditor() {
         AppDialog.input(this, "豆包 Cookie", "支持 Cookie 原文、请求头或 Copy as cURL",
-                "粘贴 Cookie", RemoteSession.get().capturedCookie, InputType.TYPE_CLASS_TEXT, 3, true, "填入",
+                "粘贴 Cookie", RemoteSession.getCapturedCookie(this), InputType.TYPE_CLASS_TEXT, 3, true, "填入",
                 new AppDialog.OnSubmit() {
                     @Override
                     public boolean onSubmit(String text) {
                         String c = CredentialParser.extractDoubaoCookie(text);
                         if (c.isEmpty()) return false;
-                        RemoteSession.get().capturedCookie = c;
+                        RemoteSession.setCapturedCookie(CredentialsActivity.this, c);
                         refreshStatus();
                         if (autoPush) pushCredentials("doubao", true);
                         return true;
@@ -220,21 +238,22 @@ public class CredentialsActivity extends Activity {
 
     private void openTokenEditor() {
         AppDialog.input(this, "DeepSeek Token", "粘贴 userToken 或 localStorage.userToken JSON",
-                "粘贴 Token", RemoteSession.get().capturedToken, InputType.TYPE_CLASS_TEXT, 2, true, "填入",
+                "粘贴 Token", RemoteSession.getCapturedToken(this), InputType.TYPE_CLASS_TEXT, 2, true, "填入",
                 new AppDialog.OnSubmit() {
                     @Override
                     public boolean onSubmit(String text) {
                         String t = CredentialParser.parseDeepSeekToken(text);
                         if (t.isEmpty()) return false;
-                        RemoteSession.get().capturedToken = t;
+                        RemoteSession.setCapturedToken(CredentialsActivity.this, t);
                         refreshStatus();
+                        if (autoPush) pushCredentials("deepseek", true);
                         return true;
                     }
                 });
     }
 
     private void copyCookie() {
-        String c = CredentialParser.extractDoubaoCookie(RemoteSession.get().capturedCookie);
+        String c = CredentialParser.extractDoubaoCookie(RemoteSession.getCapturedCookie(this));
         if (c.isEmpty()) { Toast2.show(this, "Cookie 为空"); return; }
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         cm.setPrimaryClip(ClipData.newPlainText("豆包 Cookie", c));
@@ -242,7 +261,7 @@ public class CredentialsActivity extends Activity {
     }
 
     private void copyToken() {
-        String t = CredentialParser.parseDeepSeekToken(RemoteSession.get().capturedToken);
+        String t = CredentialParser.parseDeepSeekToken(RemoteSession.getCapturedToken(this));
         if (t.isEmpty()) { Toast2.show(this, "Token 为空"); return; }
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         cm.setPrimaryClip(ClipData.newPlainText("DeepSeek Token", t));
@@ -260,13 +279,13 @@ public class CredentialsActivity extends Activity {
         if ("deepseek".equals(kind)) {
             String t = CredentialParser.parseDeepSeekToken(raw);
             if (t.isEmpty()) { Toast2.show(this, "剪贴板里没识别到 Token"); return; }
-            RemoteSession.get().capturedToken = t;
+            RemoteSession.setCapturedToken(this, t);
             refreshStatus();
             if (autoPush) pushCredentials("deepseek", true);
         } else {
             String c = CredentialParser.extractDoubaoCookie(raw);
             if (c.isEmpty()) { Toast2.show(this, "剪贴板里没识别到 Cookie"); return; }
-            RemoteSession.get().capturedCookie = c;
+            RemoteSession.setCapturedCookie(this, c);
             refreshStatus();
             if (autoPush) pushCredentials("doubao", true);
         }
@@ -280,12 +299,12 @@ public class CredentialsActivity extends Activity {
         String cred = data.getStringExtra(LoginCaptureActivity.EXTRA_CREDENTIAL);
         if (cred == null || cred.isEmpty()) return;
         if (LoginCaptureActivity.KIND_DEEPSEEK.equals(kind)) {
-            RemoteSession.get().capturedToken = CredentialParser.parseDeepSeekToken(cred);
+            RemoteSession.setCapturedToken(this, CredentialParser.parseDeepSeekToken(cred));
             refreshStatus();
             Toast2.show(this, "已抓到 DeepSeek Token");
             if (autoPush) pushCredentials("deepseek", true);
         } else {
-            RemoteSession.get().capturedCookie = CredentialParser.extractDoubaoCookie(cred);
+            RemoteSession.setCapturedCookie(this, CredentialParser.extractDoubaoCookie(cred));
             refreshStatus();
             Toast2.show(this, "已抓到豆包 Cookie");
             if (autoPush) pushCredentials("doubao", true);
@@ -374,9 +393,9 @@ public class CredentialsActivity extends Activity {
             return;
         }
         final String cookie = kindFilter == null || "doubao".equals(kindFilter)
-                ? CredentialParser.extractDoubaoCookie(RemoteSession.get().capturedCookie) : "";
+                ? CredentialParser.extractDoubaoCookie(RemoteSession.getCapturedCookie(this)) : "";
         final String token = kindFilter == null || "deepseek".equals(kindFilter)
-                ? CredentialParser.parseDeepSeekToken(RemoteSession.get().capturedToken) : "";
+                ? CredentialParser.parseDeepSeekToken(RemoteSession.getCapturedToken(this)) : "";
         if (cookie.isEmpty() && token.isEmpty()) {
             if (!autoTriggered) Toast2.show(this, "还没有可推送的 Cookie 或 Token");
             return;
