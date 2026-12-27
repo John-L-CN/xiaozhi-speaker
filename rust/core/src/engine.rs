@@ -1900,7 +1900,8 @@ impl Brain {
     }
 
 /// 本地技能执行后是否应直接回待机（不进入连续对话追问窗口）。
-/// 播歌/续播/切歌类意图随后会进入搜索或音频播放，停在追问态容易误录环境音。
+/// 播歌/续播/切歌类意图随后会进入搜索或音频播放；屏幕开关是一次性指令，尤其熄屏后
+/// 停在追问态会在黑屏下继续开麦误录环境声并触发后续动作，都应直接回待机。
 fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
     matches!(
         intent,
@@ -1908,6 +1909,8 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
             | skills::Intent::MusicResume
             | skills::Intent::MusicPrev
             | skills::Intent::MusicNext
+            | skills::Intent::ScreenOn
+            | skills::Intent::ScreenOff
     )
 }
 
@@ -2398,6 +2401,12 @@ mod barge_tests {
         assert!(Brain::should_sleep_after_local_skill(&skills::Intent::MusicPrev));
         assert!(!Brain::should_sleep_after_local_skill(&skills::Intent::VolumeUp));
         assert!(!Brain::should_sleep_after_local_skill(&skills::Intent::AskTime));
+    }
+
+    #[test]
+    fn screen_power_skills_sleep_instead_of_followup() {
+        assert!(Brain::should_sleep_after_local_skill(&skills::Intent::ScreenOn));
+        assert!(Brain::should_sleep_after_local_skill(&skills::Intent::ScreenOff));
     }
 
     #[test]

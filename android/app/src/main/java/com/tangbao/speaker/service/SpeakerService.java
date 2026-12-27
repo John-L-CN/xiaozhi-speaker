@@ -201,6 +201,22 @@ public class SpeakerService extends Service {
         return s != null && s.audio != null && s.audio.hasAecPath();
     }
 
+    /** 技能确认语等场景：设置兜底麦克风/KWS 静默窗（不送核心、KWS 与上行），防止自激误录。 */
+    public static void muteMicFor(long ms) {
+        SpeakerService s = INSTANCE;
+        if (s != null && s.audio != null) {
+            s.audio.muteFor(ms);
+        }
+    }
+
+    /** 确认语实际播完后把静默窗收紧到指定尾音余量；传 0 立即恢复聆听。 */
+    public static void overrideMicMuteFor(long ms) {
+        SpeakerService s = INSTANCE;
+        if (s != null && s.audio != null) {
+            s.audio.overrideMuteFor(ms);
+        }
+    }
+
     /** 调试用：暂停采集投递（不停止采集线程）。 */
     public static void pauseAudioInput(boolean paused) {
         SpeakerService s = INSTANCE;
