@@ -10,8 +10,8 @@ import android.content.SharedPreferences;
 public final class RemoteSession {
 
     public static final String PREFS = "tangbao_remote_prefs";
-    public volatile String capturedCookie = "";
-    public volatile String capturedToken = "";
+    private static final String KEY_COOKIE = "captured_doubao_cookie";
+    private static final String KEY_TOKEN = "captured_deepseek_token";
 
     private static volatile RemoteSession instance;
 
@@ -29,6 +29,24 @@ public final class RemoteSession {
 
     public static SharedPreferences prefs(Context c) {
         return c.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static String getCapturedCookie(Context c) {
+        String v = prefs(c).getString(KEY_COOKIE, "");
+        return v == null ? "" : v;
+    }
+
+    public static void setCapturedCookie(Context c, String v) {
+        prefs(c).edit().putString(KEY_COOKIE, v == null ? "" : v).apply();
+    }
+
+    public static String getCapturedToken(Context c) {
+        String v = prefs(c).getString(KEY_TOKEN, "");
+        return v == null ? "" : v;
+    }
+
+    public static void setCapturedToken(Context c, String v) {
+        prefs(c).edit().putString(KEY_TOKEN, v == null ? "" : v).apply();
     }
 
     public static String targetHost(Context c) {

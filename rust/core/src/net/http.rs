@@ -7,8 +7,9 @@
 //!
 //! 超时策略（ureq 2.x 语义：`.timeout()` 会覆盖 `timeout_read`/`timeout_write`）：
 //! - 普通请求：`timeout_connect(t)` + `timeout(t)`，整体不超 `t`；
-//! - 流式请求：只设 `timeout_connect(t)` + `timeout_read(max(t, 60s))`，**不设整体上限**，
-//!   否则 LLM 长回复会被整体超时腰斩；逐行空闲超过 60s 才判定卡死。
+//! - 流式请求：连接和写超时 t，读超时 max(t, 5s)。
+//! - 对话 watch 作用域内：HTTPS 与明文 HTTP 读写均每 100ms 检查取消/截止；明文走同线程 HTTP/1.1
+//!   分段收发，DNS 走有界线程池并每 50ms 检查取消。
 
 use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
@@ -16,8 +17,8 @@ use std::time::Duration;
 /// 统一 User-Agent，方便服务端风控与日志区分设备。
 pub const USER_AGENT: &str = "TangbaoSpeaker/1.0 (Android)";
 
-/// 流式读取的最小读超时：LLM 组包间隔远小于 60s。
-const MIN_READ_TIMEOUT_MS: u64 = 60_000;
+/// 流式读取的最小读超时下限；实际读超时取调用方传入的 timeout_ms（默认 60s，轮次预算可收紧到数秒）。
+const MIN_READ_TIMEOUT_MS: u64 = 5_000;
 
 /// 响应体硬上限，防止异常服务端撑爆内存（TTS 音频远小于此值）。
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -81,11 +82,19 @@ pub fn join_api_path(endpoint: &str, path: &str) -> String {
 fn agent(timeout_ms: u64, headers: &[(&str, String)]) -> ureq::Agent {
     let t = Duration::from_millis(timeout_ms.max(1));
     let mut builder = ureq::AgentBuilder::new().timeout_connect(t).timeout(t);
+    if interruptible::watching() {
+        builder = builder
+            .tls_connector(std::sync::Arc::new(interruptible::Connector))
+            .resolver(interruptible::resolver());
+    }
     if !has_header(headers, "user-agent") {
         builder = builder.user_agent(USER_AGENT);
     }
     builder.build()
 }
+
+mod interruptible;
+pub(crate) use interruptible::watch_stream;
 
 fn stream_agent(timeout_ms: u64, headers: &[(&str, String)]) -> ureq::Agent {
     let t = Duration::from_millis(timeout_ms.max(1));
@@ -94,6 +103,11 @@ fn stream_agent(timeout_ms: u64, headers: &[(&str, String)]) -> ureq::Agent {
         .timeout_connect(t)
         .timeout_write(t)
         .timeout_read(read);
+    if interruptible::watching() {
+        builder = builder
+            .tls_connector(std::sync::Arc::new(interruptible::Connector))
+            .resolver(interruptible::resolver());
+    }
     if !has_header(headers, "user-agent") {
         builder = builder.user_agent(USER_AGENT);
     }
@@ -293,6 +307,9 @@ pub fn post_json(
     body: &[u8],
     timeout_ms: u64,
 ) -> Result<Resp, String> {
+    if interruptible::watching() && url.starts_with("http://") {
+        return interruptible::plain_post(url, headers, body, timeout_ms);
+    }
     let ag = agent(timeout_ms, headers);
     let mut req = ag.post(url);
     for (k, v) in headers {
@@ -313,6 +330,11 @@ pub fn post_multipart(
     timeout_ms: u64,
 ) -> Result<Resp, String> {
     let (boundary, body) = build_multipart_body(fields, file);
+    if interruptible::watching() && url.starts_with("http://") {
+        let mut mh: Vec<(&str, String)> = headers.to_vec();
+        mh.push(("Content-Type", format!("multipart/form-data; boundary={}", boundary)));
+        return interruptible::plain_post(url, &mh, &body, timeout_ms);
+    }
     let ag = agent(timeout_ms, headers);
     let mut req = ag.post(url);
     for (k, v) in headers {
@@ -333,6 +355,12 @@ pub fn post_stream(
     timeout_ms: u64,
     on_line: &mut dyn FnMut(&str) -> bool,
 ) -> Result<u16, String> {
+    if interruptible::cancelled() {
+        return Err("已取消".into());
+    }
+    if interruptible::watching() && url.starts_with("http://") {
+        return interruptible::plain_post_stream(url, headers, body, timeout_ms, on_line);
+    }
     let ag = stream_agent(timeout_ms, headers);
     let mut req = ag.post(url);
     for (k, v) in headers {
@@ -354,7 +382,11 @@ pub fn post_stream(
 
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
+        let result = reader.read_until(b'\n', &mut buf);
+        if interruptible::cancelled() {
+            return Err("已取消".into());
+        }
+        match result {
             Ok(0) => break,
             Ok(_) => {
                 // 用 lossy 解码：不因个别坏字节掐断整条流。

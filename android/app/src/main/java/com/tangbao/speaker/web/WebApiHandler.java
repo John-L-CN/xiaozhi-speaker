@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory;
 import android.media.AudioManager;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.os.Build;
+import android.os.Debug;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
@@ -134,6 +135,23 @@ public final class WebApiHandler implements HttpServer.Handler {
             }
             if ("/api/diag".equals(path) && isGet(req)) {
                 return handleDiag();
+            }
+            if ("/api/vision/status".equals(path) && isGet(req)) {
+                return handleVisionStatus();
+            }
+            if ("/api/advanced/shizuku".equals(path)) {
+                if (isGet(req)) {
+                    return ok(com.tangbao.speaker.shizuku.ShizukuBridge.statusJson(app));
+                }
+                if (isPost(req)) {
+                    JSONObject body = bodyJson(req);
+                    Object enabled = body.opt("enabled");
+                    if (!(enabled instanceof Boolean)) {
+                        return error(400, "enabled 必须为布尔值");
+                    }
+                    Prefs.setBool(app, com.tangbao.speaker.shizuku.ShizukuPolicy.PREFS_KEY, (Boolean) enabled);
+                    return ok(com.tangbao.speaker.shizuku.ShizukuBridge.statusJson(app));
+                }
             }
             if ("/api/update".equals(path) && isGet(req)) {
                 return ok(new JSONObject().put("update", updateJson()));
@@ -570,7 +588,7 @@ public final class WebApiHandler implements HttpServer.Handler {
         svc.put("running", svcRunning);
         svc.put("enabled", svcWanted);
         svc.put("micMuted", Prefs.micMuted(app));
-        svc.put("voiceState", svcRunning ? SpeakerService.currentState() : snap.voiceState);
+        svc.put("voiceState", svcRunning ? SpeakerService.currentState() : "sleep");
         svc.put("micPermission", Perms.hasMic(app));
         svc.put("imagesPermission", Perms.hasImages(app));
         svc.put("notifPermission", Perms.hasNotif(app));
@@ -587,6 +605,17 @@ public final class WebApiHandler implements HttpServer.Handler {
         svc.put("aecEffectApi", aecEffectApi);
         svc.put("aecPathActive", aecPathActive);
         svc.put("audioPath", SpeakerService.audioDiagnostics());
+        try {
+            if (CoreBridge.get().isInited()) {
+                JSONObject coreDiag = new JSONObject(CoreBridge.request("{\"cmd\":\"diag\"}"));
+                svc.put("ambientDb", coreDiag.optDouble("ambient_db", -120.0));
+                svc.put("noiseDb", coreDiag.optDouble("noise_db", -120.0));
+                svc.put("echoBaselineDb", coreDiag.optDouble("echo_baseline_db", -120.0));
+                svc.put("falseBargeCount", coreDiag.optInt("false_barge_count", 0));
+                svc.put("forceKeywordBarge", coreDiag.optBoolean("force_keyword_barge", false));
+            }
+        } catch (Throwable ignored) {
+        }
         root.put("service", svc);
         try {
             root.put("update", updateJson());
@@ -599,6 +628,13 @@ public final class WebApiHandler implements HttpServer.Handler {
         engines.put("kwsReason", LocalKws.get().reason());
         engines.put("kwsWords", LocalKws.get().activeWords());
         engines.put("kwsThreshold", LocalKws.get().threshold());
+        engines.put("kwsCandidates", LocalKws.get().candidateCount());
+        engines.put("kwsAccepted", LocalKws.get().acceptedCount());
+        engines.put("kwsRejected", LocalKws.get().rejectedCount());
+        engines.put("kwsDroppedFrames", LocalKws.get().droppedFrames());
+        engines.put("kwsQueuedFrames", LocalKws.get().queuedFrames());
+        engines.put("kwsLastDecodeMs", LocalKws.get().lastDecodeMs());
+        engines.put("lastWakeLatencyMs", SpeakerService.lastWakeLatencyMs());
         engines.put("bootTrace", BootTrace.dump(app));
         boolean asrReady = LocalAsr.get().isReady();
         String asrReason = LocalAsr.get().reason();
@@ -622,6 +658,8 @@ public final class WebApiHandler implements HttpServer.Handler {
         music.put("artist", mp.currentArtist());
         music.put("source", mp.currentSource());
         music.put("isBook", mp.isPictureBook());
+        music.put("dialogGain", mp.dialogGain());
+        music.put("appliedGain", mp.lastAppliedGain());
         music.put("playMode", mp.playMode());
         music.put("playModeText", mp.playModeText());
         music.put("playlistName", mp.playlistName());
@@ -666,6 +704,63 @@ public final class WebApiHandler implements HttpServer.Handler {
         webInfo.put("primaryUrl", server.primaryUrl());
         webInfo.put("mdns", "tangbao-speaker._http._tcp.local");
         root.put("web", webInfo);
+
+        // 运行诊断：运行时长、内存、线程、实际音频链路、麦克风/AEC、播放状态与更新时间
+        JSONObject runtime = new JSONObject();
+        runtime.put("updatedAtMs", System.currentTimeMillis());
+        runtime.put("uptimeMs", SpeakerService.uptimeMs());
+        try {
+            Debug.MemoryInfo mi = new Debug.MemoryInfo();
+            Debug.getMemoryInfo(mi);
+            runtime.put("pssKb", mi.getTotalPss());
+        } catch (Throwable ignored) {
+        }
+        Runtime rt = Runtime.getRuntime();
+        runtime.put("heapUsedKb", (rt.totalMemory() - rt.freeMemory()) / 1024L);
+        runtime.put("threads", Thread.activeCount());
+        runtime.put("configListeners", Prefs.listenerCount());
+        runtime.put("coreListeners", CoreBridge.get().listenerCount());
+        runtime.put("serviceBindings", SpeakerService.activeBindingsCount());
+        runtime.put("audioSource", SpeakerService.audioDiagnostics());
+        runtime.put("micMuted", svc.optBoolean("micMuted", false));
+        runtime.put("aecPathActive", aecPathActive);
+        runtime.put("aecEffectApi", aecEffectApi);
+        runtime.put("voiceState", svc.optString("voiceState", "sleep"));
+        boolean speaking = SpeakerService.isSpeaking() || "speaking".equals(svc.optString("voiceState", ""));
+        JSONObject musSt = music;
+        boolean musicPlaying = musSt != null && musSt.optBoolean("playing", false);
+        runtime.put("playing", speaking || musicPlaying);
+        runtime.put("lastError", err);
+        root.put("runtime", runtime);
+
+        // 阶段三诊断：各阶段耗时、会话模式、提示词字节、限流剩余与登录失效提示
+        JSONObject stage = new JSONObject();
+        try {
+            if (CoreBridge.get().isInited()) {
+                JSONObject cd = new JSONObject(CoreBridge.request("{\"cmd\":\"diag\"}"));
+                String[] keys = {"asr_ms", "organize_ms", "llm_ms", "llm_first_token_ms",
+                        "tool_ms", "web_mode", "prompt_bytes", "rate_limit_remaining_ms",
+                        "login_invalid", "timings"};
+                for (String k : keys) {
+                    if (cd.has(k)) stage.put(k, cd.opt(k));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        root.put("stage", stage);
+
+        // 服务健康检查
+        JSONObject health = new JSONObject();
+        health.put("checkedAtMs", System.currentTimeMillis());
+        boolean coreReady = CoreBridge.get().isInited();
+        boolean webBound = server.boundPort() > 0;
+        health.put("coreInited", coreReady);
+        health.put("serviceRunning", svcRunning);
+        health.put("webBound", webBound);
+        // 最近一次识别失败会保留到清空日志，不能用于判定当前服务是否在线。
+        health.put("ok", coreReady && svcRunning && webBound);
+        health.put("lastError", err);
+        root.put("health", health);
 
         // 设备元信息
         root.put("device", deviceInfoJson());
@@ -734,6 +829,8 @@ public final class WebApiHandler implements HttpServer.Handler {
         for (JSONObject ev : hub.recentEvents(0L)) {
             events.put(ev);
         }
+        status = LogExporter.sanitizeStatus(status);
+        events = LogExporter.sanitizeEvents(events);
 
         List<Logs.Entry> entries = Logs.snapshot();
         if (entries.size() > EXPORT_LOG_LIMIT) {
@@ -741,7 +838,7 @@ public final class WebApiHandler implements HttpServer.Handler {
                     entries.subList(entries.size() - EXPORT_LOG_LIMIT, entries.size()));
         }
         String threads = wantThreads ? LogExporter.captureThreads() : "";
-        String logcat = wantLogcat ? LogExporter.captureLogcat(1200) : "";
+        String logcat = wantLogcat ? LogExporter.redact(LogExporter.captureLogcat(1200)) : "";
 
         JSONObject meta = exportMetaJson(status);
         long now = System.currentTimeMillis();
@@ -765,12 +862,12 @@ public final class WebApiHandler implements HttpServer.Handler {
             texts.put("events.json", jsonText(events));
             texts.put("threads.txt", threads.length() == 0 ? "（未采集）\n" : threads);
             texts.put("logcat.txt", logcat.length() == 0 ? "（未采集）\n" : logcat);
-            String history = Logs.fileTail(2000);
+            String history = LogExporter.sanitizeLogText(Logs.fileTail(2000));
             if (history.length() > 0) {
                 texts.put("logs/history-tail.log", history);
             }
             Map<String, byte[]> raw = LogExporter.newRawMap();
-            byte[] live = Logs.dumpText(0L, Logs.V).getBytes("UTF-8");
+            byte[] live = LogExporter.sanitizeLogText(Logs.dumpText(0L, Logs.V)).getBytes("UTF-8");
             if (live.length > 0) {
                 raw.put("logs/app.log", live);
             }
@@ -943,6 +1040,13 @@ public final class WebApiHandler implements HttpServer.Handler {
         JSONObject o = new JSONObject(raw);
         o.put("serviceRunning", SpeakerService.isRunning());
         o.put("micDb", SpeakerService.lastMicDb());
+        o.put("kwsCandidates", LocalKws.get().candidateCount());
+        o.put("kwsAccepted", LocalKws.get().acceptedCount());
+        o.put("kwsRejected", LocalKws.get().rejectedCount());
+        o.put("kwsDroppedFrames", LocalKws.get().droppedFrames());
+        o.put("kwsQueuedFrames", LocalKws.get().queuedFrames());
+        o.put("kwsLastDecodeMs", LocalKws.get().lastDecodeMs());
+        o.put("lastWakeLatencyMs", SpeakerService.lastWakeLatencyMs());
         o.put("device", deviceInfoJson());
         // 播放期性能诊断：壁纸视频逐帧间隔 + 音乐播放时主线程帧间隔
         o.put("videoCadence", PerfDiag.lastVideoSummary());
@@ -1091,6 +1195,20 @@ public final class WebApiHandler implements HttpServer.Handler {
         }
         SpeakerService.command(app, new JSONObject().put("cmd", action).toString());
         return ok(new JSONObject().put("action", action));
+    }
+
+    /** 当前照片实际会发送到的视觉服务，供网页与遥控器展示。 */
+    private HttpServer.Response handleVisionStatus() throws JSONException {
+        ensureCoreNonMic();
+        JSONObject v = new JSONObject(CoreBridge.request("{\"cmd\":\"vision_status\"}"));
+        if (v.optBoolean("enabled", false)) {
+            boolean camOk = Perms.hasCamera(app);
+            v.put("cameraPermission", camOk);
+            if (!camOk) {
+                v.put("label", v.optString("label", "") + "（系统未授予相机权限，暂时无法拍照）");
+            }
+        }
+        return ok(v);
     }
 
     private HttpServer.Response handleSimulateText(HttpServer.Request req) throws JSONException {
@@ -1274,8 +1392,12 @@ public final class WebApiHandler implements HttpServer.Handler {
 
     private HttpServer.Response handleMusicImport(HttpServer.Request req) throws JSONException {
         JSONObject body = bodyJson(req);
-        String content = body.optString("content", "").trim();
-        if (content.length() == 0) {
+        String content = body.optString("content", "");
+        if (content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4 * 1024 * 1024) {
+            return error(400, "音源内容超过 4MB 上限，未做任何修改");
+        }
+        content = content.trim();
+        if (content.isEmpty()) {
             return error(400, "音源 JSON 内容不能为空");
         }
         ensureCoreNonMic();

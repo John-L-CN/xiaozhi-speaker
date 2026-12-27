@@ -2,6 +2,10 @@
 -keep class com.tangbao.speaker.service.LxScriptEngine { *; }
 -keep class com.whl.quickjs.** { *; }
 -keep class com.tangbao.speaker.update.UpdateFileProvider { *; }
+# Shizuku UserService 在独立高权限进程按类名反射实例化，AIDL Stub/Proxy 与实现类均不可改名
+-keep class com.tangbao.speaker.shizuku.ShizukuExecutorService { *; }
+-keep class com.tangbao.speaker.shizuku.IShizukuExecutor { *; }
+-keep class com.tangbao.speaker.shizuku.IShizukuExecutor$** { *; }
 -keepclasseswithmembernames class * {
     @android.webkit.JavascriptInterface <methods>;
 }

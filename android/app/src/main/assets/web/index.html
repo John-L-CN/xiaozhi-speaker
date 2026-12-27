@@ -62,6 +62,8 @@
               <div class="card-title">常驻聆听服务</div>
               <div class="stat-value" id="ov-svc-state">未运行</div>
               <div class="stat-sub" id="ov-svc-sub">麦克风权限：检测中</div>
+              <div class="stat-sub" id="ov-runtime-sub">运行数据加载中…</div>
+              <div class="stat-sub" id="ov-stage-sub">阶段耗时加载中…</div>
               <div class="btn-row" style="margin-top:12px;">
                 <label class="switch"><input type="checkbox" id="ov-svc-switch"><span class="slider"></span></label>
                 <span class="stat-sub">开关常驻聆听</span>
@@ -289,6 +291,12 @@
                   <div class="row-sub">开启后可对音箱说「看看我手里拿的是什么」（需授予相机权限）</div>
                 </div>
                 <label class="switch"><input type="checkbox" data-cfg="camera.allowPhoto"><span class="slider"></span></label>
+              </div>
+              <div class="row">
+                <div class="row-info">
+                  <div class="row-title">实际图片接收服务</div>
+                  <div class="row-sub" id="vision-actual">读取中…</div>
+                </div>
               </div>
             </div>
 
@@ -813,6 +821,10 @@
               <label class="switch"><input type="checkbox" data-cfg="ui.nightDim"><span class="slider"></span></label>
             </div>
             <div class="row">
+              <div class="row-info"><div class="row-title">夜间轻声</div><div class="row-sub">22:00 至次日 07:00 关闭唤醒应答音，对话播报音量降至 35%</div></div>
+              <label class="switch"><input type="checkbox" data-cfg="ui.nightQuiet"><span class="slider"></span></label>
+            </div>
+            <div class="row">
               <div class="row-info"><div class="row-title">自动息屏时间</div></div>
               <select data-cfg="ui.screenOffMin" style="width:130px;">
                 <option value="0">常亮不息屏</option>
@@ -951,6 +963,24 @@
               <button class="btn" id="btn-web-clear-pin">清除密码（免密）</button>
             </div>
             <div class="stat-sub" id="web-urls-list" style="margin-top:10px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">高级选项 · Shizuku（默认关闭）</div>
+            <div class="row">
+              <div class="row-info">
+                <div class="row-title">启用 Shizuku 高级能力</div>
+                <div class="row-sub" id="adv-shizuku-state">读取中…</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="adv-shizuku-switch"><span class="slider"></span></label>
+            </div>
+            <div class="stat-sub" id="adv-shizuku-detail" style="margin-top:8px;">正在读取 Shizuku 服务与授权状态…</div>
+            <div class="stat-sub" style="margin-top:8px;">
+              授权申请与撤销入口在音箱端「设置 → 高级选项」完成（也可在 Shizuku 应用的「应用管理」中撤销）；网页端不会触发后台权限弹窗。第二种授权方式待负责人确认后开放。
+            </div>
+            <div class="btn-row" style="margin-top:10px;">
+              <button class="btn" id="btn-adv-shizuku-refresh">刷新 Shizuku 状态</button>
+            </div>
           </div>
 
           <div class="card">

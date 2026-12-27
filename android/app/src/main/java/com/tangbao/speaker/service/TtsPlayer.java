@@ -84,6 +84,8 @@ public final class TtsPlayer {
                 return;
             }
             try {
+                float gain = NightPolicy.gain(NightPolicy.quiet(app));
+                track.setStereoVolume(gain, gain);
                 track.play();
             } catch (Throwable t) {
                 // AudioTrack 状态异常（上一次 flush 后未 play / 被系统回收）
@@ -421,6 +423,7 @@ public final class TtsPlayer {
             tts.setSpeechRate(0.6f + 0.8f * r);
             HashMap<String, String> params = new HashMap<>();
             params.put(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "xz" + g);
+            params.put(TextToSpeech.Engine.KEY_PARAM_VOLUME, String.valueOf(NightPolicy.gain(NightPolicy.quiet(app))));
             int ret = tts.speak(text, TextToSpeech.QUEUE_FLUSH, params);
             if (ret != TextToSpeech.SUCCESS) {
                 // 引擎繁忙或文本不可合成，直接当播完

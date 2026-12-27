@@ -203,6 +203,10 @@ public class RemoteMusicSettingsActivity extends RemoteBaseActivity {
         Ui.clickable(pasteRow, () -> AppDialog.input(this, "导入洛雪音源",
                 "粘贴 .js 脚本或 JSON 配置，服务端自动解析", "粘贴 .js / .json 内容",
                 InputType.TYPE_CLASS_TEXT, 6, true, "导入", text -> {
+                    if (text != null && text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_IMPORT_BYTES) {
+                        Toast2.show(this, "音源内容超过 4MB 上限");
+                        return false;
+                    }
                     String content = text == null ? "" : text.trim();
                     if (content.isEmpty()) {
                         Toast2.show(this, "音源内容不能为空");
@@ -322,13 +326,23 @@ public class RemoteMusicSettingsActivity extends RemoteBaseActivity {
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         final Uri uri = data.getData();
         bg.execute(() -> {
-            String content = readUriText(uri);
+            String content = null;
+            String err = null;
+            try {
+                content = readUriText(uri);
+            } catch (Throwable t) {
+                err = t.getMessage() != null ? t.getMessage() : "读取文件失败";
+            }
+            final String fContent = content;
+            final String fErr = err;
             ui.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                if (content == null || content.trim().isEmpty()) {
+                if (fErr != null) {
+                    Toast2.show(this, fErr);
+                } else if (fContent == null || fContent.trim().isEmpty()) {
                     Toast2.show(this, "文件为空或读取失败，请选择有效的 .js / .json 文件");
                 } else {
-                    importContent(content);
+                    importContent(fContent);
                 }
             });
         });
@@ -342,12 +356,17 @@ public class RemoteMusicSettingsActivity extends RemoteBaseActivity {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
-            while ((n = in.read(buf)) > 0 && bos.size() < MAX_IMPORT_BYTES) {
+            while ((n = in.read(buf)) > 0) {
+                if (bos.size() + n > MAX_IMPORT_BYTES) {
+                    throw new IllegalStateException("文件超过 4MB 上限，未导入任何音源");
+                }
                 bos.write(buf, 0, n);
             }
             String s = new String(bos.toByteArray(), StandardCharsets.UTF_8);
             if (!s.isEmpty() && s.charAt(0) == (char) 0xFEFF) s = s.substring(1);
             return s;
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Throwable t) {
             return null;
         } finally {

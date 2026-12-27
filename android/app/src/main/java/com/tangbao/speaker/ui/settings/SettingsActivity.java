@@ -69,9 +69,17 @@ public class SettingsActivity extends Activity {
     private TextView errorValue;
     private SettingsRow aiRow;
     private SettingsRow webRow;
+    private SettingsRow advancedRow;
 
     private BroadcastReceiver evReceiver;
     private boolean appliedDark;
+
+    private final LocalKws.Listener kwsListener = new LocalKws.Listener() {
+        @Override
+        public void onKwsChanged() {
+            loadTemplates();
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -97,11 +105,19 @@ public class SettingsActivity extends Activity {
             recreate();
             return;
         }
+        LocalKws.get().addListener(kwsListener);
         refreshStatus();
     }
 
     @Override
+    protected void onPause() {
+        LocalKws.get().removeListener(kwsListener);
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        LocalKws.get().removeListener(kwsListener);
         unregisterEvents();
         bg.shutdownNow();
         super.onDestroy();
@@ -292,6 +308,14 @@ public class SettingsActivity extends Activity {
         errorValue.setText(err.length() == 0 ? "无" : err);
         errorValue.setTextColor(err.length() == 0 ? Theme.TEXT_FAINT : Theme.RED);
 
+        if (advancedRow != null) {
+            boolean advOn = Prefs.getBool(this, com.tangbao.speaker.shizuku.ShizukuPolicy.PREFS_KEY, false);
+            String advSub = advOn
+                    ? "已开启 · " + com.tangbao.speaker.shizuku.ShizukuBridge.current(this).label
+                    : "Shizuku 授权与设备能力（默认关闭）";
+            advancedRow.subtitle(advSub);
+        }
+
         if (webRow != null) {
             boolean webOn = Prefs.getBool(this, "web.enabled", true);
             WebAdminServer srv = WebAdminServer.get(this);
@@ -309,6 +333,13 @@ public class SettingsActivity extends Activity {
 
     /** templates 走后台线程，回来再更新文案（request 是同步 JNI，不放在 UI 线程）。 */
     private void loadTemplates() {
+        if (LocalKws.get().isLoading()) {
+            if (wordsValue != null) {
+                wordsValue.setText("正在更新…");
+                wordsValue.setTextColor(Theme.TEXT_DIM);
+            }
+            return;
+        }
         if (LocalKws.get().isReady()) {
             if (wordsValue != null) {
                 String active = LocalKws.get().activeWords();
@@ -385,6 +416,13 @@ public class SettingsActivity extends Activity {
 
         SettingsSection sys = page.section("系统");
         link(sys, IconDraw.ALARM, "闹钟", "起床闹钟、贪睡与天气播报", AlarmListActivity.class);
+        advancedRow = sys.row(IconDraw.GEAR, "高级选项", "Shizuku 授权与设备能力（默认关闭）", true);
+        Ui.clickable(advancedRow, new Runnable() {
+            @Override
+            public void run() {
+                startActivity(new Intent(SettingsActivity.this, AdvancedSettingsActivity.class));
+            }
+        });
         webRow = sys.row(IconDraw.WIFI, "Web 后台管理", "局域网浏览器配置与远控", true);
         Ui.clickable(webRow, new Runnable() {
             @Override

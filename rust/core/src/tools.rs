@@ -10,13 +10,20 @@ use serde_json::{json, Value};
 
 use crate::book::{self, BookPlayRequest};
 use crate::camera::{self, PhotoCapture};
-use crate::config::LlmCfg;
+use crate::config::{Config, LlmCfg};
 use crate::engine::{AudioPath, Shared};
 use crate::event::Event;
 use crate::memory;
 use crate::music::{self, is_valid_http_url, Track};
 use crate::net::llm::{self, LlmConfig};
 use crate::net::search::{self, SearchConfig};
+
+/// 拍照识图单次总预算（秒表/上传 + 识别），必须小于核心 45 秒思考超时。
+pub const VISION_BUDGET_MS: u64 = 25_000;
+/// 联网搜索总预算（多个搜索源共享）。
+pub const SEARCH_BUDGET_MS: u64 = 12_000;
+/// 工具默认预算（未显式传入时）。
+pub const TOOL_DEFAULT_BUDGET_MS: u64 = 45_000;
 
 /// 一次工具调用的结构化结果。
 #[derive(Clone, Debug)]
@@ -52,6 +59,7 @@ enum Mount {
     Book,
     Memory,
     Search,
+    Advanced,
 }
 
 /// 一条工具定义：名称、说明、参数 Schema 生成器与挂载条件。
@@ -428,6 +436,70 @@ fn schema_web_search() -> Value {
     )
 }
 
+fn schema_system_display_power() -> Value {
+    object_schema(
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["sleep", "lock"],
+                "description": "sleep 进入设备真休眠；lock 在亮屏状态下锁屏并关闭面板"
+            }
+        }),
+        &["action"],
+    )
+}
+
+fn schema_system_nav_key() -> Value {
+    object_schema(
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["back", "home", "recents"],
+                "description": "系统导航：back 返回、home 回桌面、recents 最近任务"
+            }
+        }),
+        &["action"],
+    )
+}
+
+fn schema_system_media_key() -> Value {
+    object_schema(
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["play_pause", "next", "prev"],
+                "description": "媒体按键：play_pause 播放/暂停、next 下一首、prev 上一首"
+            }
+        }),
+        &["action"],
+    )
+}
+
+fn schema_system_volume_key() -> Value {
+    object_schema(
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["volume_up", "volume_down", "volume_mute"],
+                "description": "系统媒体音量按键：volume_up 加、volume_down 减、volume_mute 静音切换"
+            }
+        }),
+        &["action"],
+    )
+}
+
+fn schema_system_open_allowed_app() -> Value {
+    object_schema(
+        json!({
+            "package": {
+                "type": "string",
+                "description": "本机允许清单内应用的完整包名（必须在设备端高级选项允许清单中）"
+            }
+        }),
+        &["package"],
+    )
+}
+
 /// 工具注册表：顺序即暴露给模型的顺序。
 const TOOL_DEFS: &[ToolDef] = &[
     ToolDef {
@@ -550,6 +622,36 @@ const TOOL_DEFS: &[ToolDef] = &[
         schema: schema_web_search,
         mount: Mount::Search,
     },
+    ToolDef {
+        name: "system_display_power",
+        description: "控制设备显示电源（真休眠或锁屏关屏）；需本机开启对应高级能力并经 Shizuku 授权",
+        schema: schema_system_display_power,
+        mount: Mount::Advanced,
+    },
+    ToolDef {
+        name: "system_nav_key",
+        description: "模拟系统导航键：返回、回桌面、最近任务；需本机开启导航高级能力",
+        schema: schema_system_nav_key,
+        mount: Mount::Advanced,
+    },
+    ToolDef {
+        name: "system_media_key",
+        description: "模拟系统媒体按键：播放/暂停、下一首、上一首；需本机开启媒体按键高级能力",
+        schema: schema_system_media_key,
+        mount: Mount::Advanced,
+    },
+    ToolDef {
+        name: "system_volume_key",
+        description: "调整媒体音量：volume_up 加、volume_down 减、volume_mute 静音切换（走系统音量接口并回读数值）；需本机开启音量高级能力",
+        schema: schema_system_volume_key,
+        mount: Mount::Advanced,
+    },
+    ToolDef {
+        name: "system_open_allowed_app",
+        description: "启动设备端高级选项允许清单内的指定应用（按完整包名）；不在清单内一律拒绝",
+        schema: schema_system_open_allowed_app,
+        mount: Mount::Advanced,
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -569,6 +671,72 @@ impl PhotoVisionRoute {
     }
 }
 
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    }
+}
+
+/// 解析 URL 的 (协议, 主机, 端口)，忽略路径与查询串；只接受 http/https。
+fn url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = raw.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(v6) = host_port.strip_prefix('[') {
+        let end = v6.find(']')?;
+        let host = format!("[{}]", v6[..end].to_ascii_lowercase());
+        let after = &v6[end + 1..];
+        let port = if after.is_empty() {
+            default_port(&scheme)?
+        } else {
+            after.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        Some((scheme, host, port))
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        Some((
+            scheme,
+            host.to_ascii_lowercase(),
+            port.parse::<u16>().ok()?,
+        ))
+    } else {
+        let port = default_port(&scheme)?;
+        Some((scheme, host_port.to_ascii_lowercase(), port))
+    }
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    matches!((url_origin(a), url_origin(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// 独立视觉接口的凭据：
+/// - 显式填写 `vision_api_key` 时始终只用它；
+/// - 留空且视觉地址与主模型同源（协议 + 主机 + 端口一致）时才复用主密钥；
+/// - 跨来源时不携带主密钥，免密视觉服务可以正常调用，需要鉴权的服务直接返回 401。
+fn vision_api_key(llm: &LlmCfg, vision_endpoint: &str) -> String {
+    if !llm.vision_api_key.trim().is_empty() {
+        return llm.vision_api_key.trim().to_string();
+    }
+    let target = if vision_endpoint.trim().is_empty() {
+        llm.endpoint.as_str()
+    } else {
+        vision_endpoint
+    };
+    if !llm.api_key.trim().is_empty() && same_origin(target, &llm.endpoint) {
+        llm.api_key.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// 显式配置了独立视觉地址时优先走自定义 OpenAI 兼容视觉；否则逆向通道走各自网页原生识图。
 fn photo_vision_route(provider: &str, vision_endpoint: &str) -> PhotoVisionRoute {
     if !vision_endpoint.trim().is_empty() {
@@ -581,13 +749,170 @@ fn photo_vision_route(provider: &str, vision_endpoint: &str) -> PhotoVisionRoute
     }
 }
 
-fn mount_enabled(mount: Mount, book_ready: bool, allow_photo: bool, llm: &LlmCfg) -> bool {
+/// 去掉 URL 中的查询串与用户信息，只保留展示用的协议、主机、端口与路径。
+fn sanitize_endpoint(raw: &str) -> String {
+    let text = raw.trim();
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return text.split(['?', '#']).next().unwrap_or("").to_string();
+    };
+    let clean = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match clean.find('/') {
+        Some(i) => (&clean[..i], &clean[i..]),
+        None => (clean, ""),
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{}://{}{}", scheme, host_port, path)
+}
+
+/// 展示“实际图片接收服务”：与拍照调用使用同一套路由与凭据规则，返回可读标签和元数据。
+/// 不包含任何密钥或 Cookie 内容。
+pub fn vision_status_json(cfg: &Config) -> Value {
+    let llm = &cfg.llm;
+    if !cfg.camera.allow_photo {
+        return json!({
+            "ok": true,
+            "enabled": false,
+            "route": "off",
+            "service": "",
+            "model": "",
+            "credential": "none",
+            "label": "未开启 · 照片不会发送",
+        });
+    }
+    match photo_vision_route(&llm.provider, &llm.vision_endpoint) {
+        PhotoVisionRoute::DoubaoWeb => json!({
+            "ok": true,
+            "enabled": true,
+            "route": "doubao_web",
+            "service": "www.doubao.com",
+            "model": llm.model,
+            "credential": "cookie",
+            "label": "豆包网页版原生识图（www.doubao.com，使用豆包登录 Cookie）",
+        }),
+        PhotoVisionRoute::DeepseekWeb => json!({
+            "ok": true,
+            "enabled": true,
+            "route": "deepseek_web",
+            "service": "chat.deepseek.com",
+            "model": "deepseek-web",
+            "credential": "token",
+            "label": "DeepSeek 网页版原生识图（chat.deepseek.com，使用 DeepSeek 登录 Token）",
+        }),
+        PhotoVisionRoute::OpenAiCompatible => {
+            let target = if llm.vision_endpoint.trim().is_empty() {
+                llm.endpoint.trim().to_string()
+            } else {
+                llm.vision_endpoint.trim().to_string()
+            };
+            if target.is_empty() {
+                return json!({
+                    "ok": true,
+                    "enabled": true,
+                    "route": "unconfigured",
+                    "service": "",
+                    "model": "",
+                    "credential": "none",
+                    "label": "已开启拍照但未配置视觉服务地址（无法识图）",
+                });
+            }
+            let model = if llm.vision_model.trim().is_empty() {
+                llm.model.trim().to_string()
+            } else {
+                llm.vision_model.trim().to_string()
+            };
+            let (credential, cred_label) = if !llm.vision_api_key.trim().is_empty() {
+                ("vision_key", "使用独立视觉密钥")
+            } else if same_origin(&target, &llm.endpoint) {
+                if llm.api_key.trim().is_empty() {
+                    ("none", "未携带密钥（免密）")
+                } else {
+                    ("main_key_same_origin", "与主模型同源，复用主密钥")
+                }
+            } else if llm.api_key.trim().is_empty() {
+                ("none", "未携带密钥（免密）")
+            } else {
+                ("none", "跨来源不复用主密钥，不携带密钥")
+            };
+            let shown = sanitize_endpoint(&target);
+            json!({
+                "ok": true,
+                "enabled": true,
+                "route": "openai_compatible",
+                "service": shown,
+                "model": model,
+                "credential": credential,
+                "label": format!("自定义视觉服务（{}，模型 {}，{}）", shown, if model.is_empty() { "未指定" } else { &model }, cred_label),
+            })
+        }
+    }
+}
+
+fn mount_enabled(mount: Mount, name: &str, cfg: &Config) -> bool {
     match mount {
         Mount::Always => true,
-        Mount::Photo => allow_photo,
-        Mount::Book => book_ready,
-        Mount::Memory => llm.memory_enabled,
-        Mount::Search => should_mount_search_tool(llm),
+        Mount::Photo => cfg.camera.allow_photo,
+        Mount::Book => cfg.book.ready(),
+        Mount::Memory => cfg.llm.memory_enabled,
+        Mount::Search => should_mount_search_tool(&cfg.llm),
+        Mount::Advanced => advanced_tool_enabled(name, cfg),
+    }
+}
+
+fn advanced_tool_enabled(name: &str, cfg: &Config) -> bool {
+    let adv = &cfg.advanced;
+    if !adv.shizuku.enabled {
+        return false;
+    }
+    match name {
+        "system_display_power" => adv.caps.power,
+        "system_nav_key" => adv.caps.nav,
+        "system_media_key" => adv.caps.media,
+        "system_volume_key" => adv.caps.volume,
+        "system_open_allowed_app" => adv.caps.app_launch,
+        _ => false,
+    }
+}
+
+fn pkg_in_allowlist_csv(pkg: &str, csv: &str) -> bool {
+    !pkg.is_empty() && csv.split(',').any(|item| item.trim() == pkg)
+}
+
+fn execute_advanced_tool(audio: &Arc<Mutex<AudioPath>>, name: &str, args: &Value) -> ToolExecResult {
+    let (op, value): (&str, String) = match name {
+        "system_display_power" => (
+            "power",
+            args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        ),
+        "system_nav_key" => (
+            "key_nav",
+            args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        ),
+        "system_media_key" => (
+            "key_media",
+            args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        ),
+        "system_volume_key" => (
+            "key_vol",
+            args.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        ),
+        "system_open_allowed_app" => (
+            "launch",
+            args.get("package").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        ),
+        _ => return ToolExecResult::err(json!({ "ok": false, "error": "未知高级能力工具" })),
+    };
+    {
+        let cfg = audio.lock().unwrap().cfg.clone();
+        if !advanced_tool_enabled(name, &cfg) {
+            return ToolExecResult::err(json!({ "ok": false, "error": "该高级能力未在设备上开启" }));
+        }
+        if op == "launch" && !pkg_in_allowlist_csv(&value, &cfg.advanced.app_allowlist) {
+            return ToolExecResult::err(json!({ "ok": false, "error": "应用不在本机允许清单内" }));
+        }
+    }
+    match crate::jni_api::call_privileged_from_core(op, &value) {
+        Ok(v) => ToolExecResult::ok(v, false),
+        Err(e) => ToolExecResult::err(json!({ "ok": false, "error": e })),
     }
 }
 
@@ -623,14 +948,10 @@ pub fn should_mount_search_tool(llm: &LlmCfg) -> bool {
 
 /// 返回供 OpenAI Function Calling 使用的 `tools` 数组。
 pub fn openai_tools_schema(audio: &Arc<Mutex<AudioPath>>) -> Vec<Value> {
-    let (cfg, book_ready) = {
-        let a = audio.lock().unwrap();
-        (a.cfg.clone(), a.cfg.book.ready())
-    };
-    let allow_photo = cfg.camera.allow_photo;
+    let cfg = audio.lock().unwrap().cfg.clone();
     TOOL_DEFS
         .iter()
-        .filter(|def| mount_enabled(def.mount, book_ready, allow_photo, &cfg.llm))
+        .filter(|def| mount_enabled(def.mount, def.name, &cfg))
         .map(|def| {
             json!({
                 "type": "function",
@@ -728,7 +1049,23 @@ pub fn call_tool_for_direct(
     let Ok(args) = serde_json::from_str::<Value>(raw_arguments) else {
         return ToolExecResult::err(json!({ "ok": false, "error": "工具参数不是有效 JSON" }));
     };
-    execute_tool(shared, audio, name, &args, capture)
+    execute_tool(shared, audio, name, &args, capture, TOOL_DEFAULT_BUDGET_MS)
+}
+
+/// 带剩余轮次预算的工具调用入口：网络类工具不得超过剩余预算。
+pub fn call_tool_for_direct_budget(
+    shared: &Arc<Shared>,
+    audio: &Arc<Mutex<AudioPath>>,
+    raw_name: &str,
+    raw_arguments: &str,
+    capture: Option<PhotoCapture>,
+    budget_ms: u64,
+) -> ToolExecResult {
+    let name = raw_name.trim();
+    let Ok(args) = serde_json::from_str::<Value>(raw_arguments) else {
+        return ToolExecResult::err(json!({ "ok": false, "error": "工具参数不是有效 JSON" }));
+    };
+    execute_tool(shared, audio, name, &args, capture, budget_ms)
 }
 
 /// 统一工具执行内核。
@@ -738,6 +1075,7 @@ pub fn execute_tool(
     name: &str,
     args: &Value,
     capture: Option<PhotoCapture>,
+    budget_ms: u64,
 ) -> ToolExecResult {
     let Some(def) = TOOL_DEFS.iter().find(|def| def.name == name) else {
         return ToolExecResult::err(json!({ "ok": false, "error": "未知工具" }));
@@ -745,7 +1083,7 @@ pub fn execute_tool(
     {
         let a = audio.lock().unwrap();
         let cfg = &a.cfg;
-        if !mount_enabled(def.mount, cfg.book.ready(), cfg.camera.allow_photo, &cfg.llm) {
+        if !mount_enabled(def.mount, def.name, cfg) {
             return ToolExecResult::err(json!({ "ok": false, "error": "该工具当前未启用" }));
         }
     }
@@ -753,6 +1091,11 @@ pub fn execute_tool(
         return ToolExecResult::err(json!({ "ok": false, "error": reason }));
     }
     match name {
+        "system_display_power"
+        | "system_nav_key"
+        | "system_media_key"
+        | "system_volume_key"
+        | "system_open_allowed_app" => execute_advanced_tool(audio, name, args),
         "device_status" => {
             let (cfg, state_str) = {
                 let a = audio.lock().unwrap();
@@ -1229,9 +1572,9 @@ pub fn execute_tool(
             log_info(
                 shared,
                 &format!(
-                    "直连模式调用拍照工具：camera={} question={} vision={}",
+                    "直连模式调用拍照工具：camera={} question_len={} vision={}",
                     camera,
-                    short_text(&question),
+                    question.chars().count(),
                     route.label()
                 ),
             );
@@ -1242,19 +1585,20 @@ pub fn execute_tool(
                     return ToolExecResult::err(json!({ "ok": false, "error": e }));
                 }
             };
+            let vision_budget = budget_ms.min(VISION_BUDGET_MS).max(1_000);
             let vision_res = match route {
                 PhotoVisionRoute::DeepseekWeb => crate::net::deepseek_web::describe_image(
                     &cfg.llm.api_key,
                     &question,
                     &jpeg,
-                    90_000,
+                    vision_budget,
                 ),
                 PhotoVisionRoute::DoubaoWeb => crate::net::doubao_llm::describe_image(
                     &shared.files_dir(),
                     &cfg.llm.model,
                     &question,
                     &jpeg,
-                    90_000,
+                    vision_budget,
                 ),
                 PhotoVisionRoute::OpenAiCompatible => {
                     let v_ep = if cfg.llm.vision_endpoint.trim().is_empty() {
@@ -1267,11 +1611,7 @@ pub fn execute_tool(
                         shared.push_event(Event::error("camera", msg));
                         return ToolExecResult::err(json!({ "ok": false, "error": msg }));
                     }
-                    let v_key = if cfg.llm.vision_api_key.trim().is_empty() {
-                        cfg.llm.api_key.clone()
-                    } else {
-                        cfg.llm.vision_api_key.clone()
-                    };
+                    let v_key = vision_api_key(&cfg.llm, &v_ep);
                     let v_model = if cfg.llm.vision_model.trim().is_empty() {
                         cfg.llm.model.clone()
                     } else {
@@ -1288,7 +1628,7 @@ pub fn execute_tool(
                         temperature: 0.3,
                         reasoning_effort: "default".to_string(),
                         enable_native_search: false,
-                        timeout_ms: 45_000,
+                        timeout_ms: vision_budget,
                     };
                     llm::describe_image(&v_cfg, &jpeg, &question)
                 }
@@ -1514,15 +1854,19 @@ pub fn execute_tool(
             let query = pick_str(args, &["query", "q", "keyword"]);
             let count = args.get("count").and_then(|x| x.as_u64()).unwrap_or(5).clamp(1, 6) as usize;
             let llm_cfg = { audio.lock().unwrap().cfg.llm.clone() };
+            let search_budget = budget_ms.min(SEARCH_BUDGET_MS).max(1_000);
             let scfg = SearchConfig {
                 provider: llm_cfg.search_provider,
                 endpoint: llm_cfg.search_endpoint,
                 api_key: llm_cfg.search_api_key,
-                timeout_ms: 12_000,
+                timeout_ms: search_budget,
             };
-            log_info(shared, &format!("直连模式联网搜索：{}", short_text(&query)));
+            log_info(
+                shared,
+                &format!("直连模式联网搜索：{} 字", query.chars().count()),
+            );
             let search_started = std::time::Instant::now();
-            let res = search::web_search(&scfg, &query, count);
+            let res = search::web_search_cancellable(&scfg, &query, count, &|| shared.interrupted());
             let elapsed_ms = search_started.elapsed().as_millis();
             match res {
                 Ok(hits) => {
@@ -1582,6 +1926,11 @@ mod tests {
             "memory_save",
             "memory_delete",
             "web_search",
+            "system_display_power",
+            "system_nav_key",
+            "system_media_key",
+            "system_volume_key",
+            "system_open_allowed_app",
         ];
         assert_eq!(TOOL_DEFS.len(), expected.len());
         for (def, name) in TOOL_DEFS.iter().zip(expected) {
@@ -1592,6 +1941,54 @@ mod tests {
             assert!(schema.get("properties").is_some());
             assert!(!def.description.is_empty());
         }
+    }
+
+    #[test]
+    fn advanced_tools_default_off_and_capability_and_allowlist_gated() {
+        let (_shared, audio_default) = test_ctx(Config::default());
+        let default_names: Vec<String> = openai_tools_schema(&audio_default).iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect();
+        assert!(!default_names.iter().any(|n| n.starts_with("system_display_power") || n.starts_with("system_nav_key")));
+        for (name, args) in [
+            ("system_display_power", r#"{"action":"sleep"}"#),
+            ("system_nav_key", r#"{"action":"back"}"#),
+            ("system_media_key", r#"{"action":"play_pause"}"#),
+            ("system_volume_key", r#"{"action":"volume_up"}"#),
+            ("system_open_allowed_app", r#"{"package":"com.android.settings"}"#),
+        ] {
+            let res = execute_tool(&_shared, &audio_default, name, &serde_json::from_str(args).unwrap(), None, 5000);
+            let text = serde_json::to_string(&res.content).unwrap_or_default();
+            assert!(text.contains("未启用") || text.contains("error"), "default must reject {name}: {text}");
+        }
+
+        // 只开总开关不开单项能力仍不挂载；开单项能力但未配置清单仍拒绝越权包名。
+        let mut cfg = Config::default();
+        cfg.advanced.shizuku.enabled = true;
+        cfg.advanced.caps.nav = true;
+        cfg.advanced.caps.app_launch = true;
+        cfg.advanced.app_allowlist = "com.android.settings".into();
+        let (_s2, a2) = test_ctx(cfg);
+        let names: Vec<String> = openai_tools_schema(&a2).iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect();
+        assert!(names.iter().any(|n| n == "system_nav_key"));
+        assert!(!names.iter().any(|n| n == "system_display_power"));
+
+        // 非法枚举参数在 JNI 之前被 schema 拒绝。
+        let bad_enum = execute_tool(&_s2, &a2, "system_nav_key", &json!({"action":"shell"}), None, 5000);
+        assert_eq!(bad_enum.content["ok"], json!(false));
+
+        // 不在允许清单内的包名在 JNI 前拒绝。
+        let bad_pkg = execute_tool(&_s2, &a2, "system_open_allowed_app", &json!({"package":"com.other.app"}), None, 5000);
+        let bad_text = serde_json::to_string(&bad_pkg.content).unwrap();
+        assert!(bad_text.contains("允许清单"), "got={bad_text}");
+        assert!(pkg_in_allowlist_csv("com.android.settings", "com.android.settings, com.a.b"));
+        assert!(!pkg_in_allowlist_csv("com.a", "com.a.b, com.c"));
+
+        let parsed = Config::from_json(
+            r#"{"advanced":{"shizuku":{"enabled":true},"caps":{"power":true},"appAllowlist":"com.android.settings"}}"#,
+        );
+        assert!(parsed.advanced.shizuku.enabled && parsed.advanced.caps.power);
+        assert_eq!(parsed.advanced.app_allowlist, "com.android.settings");
     }
 
     #[test]
@@ -1788,5 +2185,299 @@ mod tests {
             photo_vision_route("custom", ""),
             PhotoVisionRoute::OpenAiCompatible
         );
+    }
+
+    fn mock_vision_server(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+            let mut buf = [0u8; 4096];
+            let mut req = Vec::new();
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"
+
+") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            String::from_utf8_lossy(&req).to_string()
+        });
+        (format!("http://{}/v1", addr), handle)
+    }
+
+    fn request_header(req: &str, name: &str) -> Option<String> {
+        req.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+    }
+
+    #[test]
+    fn vision_origin_rules_separate_keys() {
+        assert!(same_origin(
+            "https://api.x.com/v1",
+            "https://API.x.com:443/vision/v1"
+        ));
+        assert!(!same_origin(
+            "https://api.x.com/v1",
+            "http://api.x.com/v1"
+        ));
+        assert!(!same_origin(
+            "https://api.x.com/v1",
+            "https://api.x.com:8443/v1"
+        ));
+        assert!(!same_origin(
+            "https://api.x.com/v1",
+            "https://vision.x.com/v1"
+        ));
+        assert!(same_origin("http://[::1]:8080/a", "http://[::1]:8080/b"));
+    }
+
+    #[test]
+    fn cross_origin_vision_does_not_send_main_key() {
+        let (vision_url, srv) = mock_vision_server(
+            r#"{"choices":[{"message":{"content":"画面里有一台智能音箱"}}]}"#,
+        );
+        let mut cfg = Config::default();
+        cfg.camera.allow_photo = true;
+        cfg.llm.endpoint = "http://127.0.0.1:9/v1".into();
+        cfg.llm.api_key = "sk-main-secret".into();
+        cfg.llm.vision_endpoint = vision_url;
+        cfg.llm.vision_api_key = String::new();
+        cfg.llm.model = "gpt-4o-mini".into();
+        let (shared, audio) = test_ctx(cfg);
+        let res = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看到了什么","camera":0}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        let req = srv.join().unwrap();
+        assert!(!res.is_error, "unexpected error: {:?}", res.content);
+        assert!(
+            request_header(&req, "authorization").is_none(),
+            "跨来源不应把主密钥发给视觉服务: {}",
+            req
+        );
+    }
+
+    #[test]
+    fn same_origin_vision_reuses_main_key_and_explicit_key_wins() {
+        let (vision_url, srv) = mock_vision_server(
+            r#"{"choices":[{"message":{"content":"同源复用"}}]}"#,
+        );
+        let mut cfg = Config::default();
+        cfg.camera.allow_photo = true;
+        cfg.llm.endpoint = vision_url.clone();
+        cfg.llm.api_key = "sk-main".into();
+        cfg.llm.vision_endpoint = format!("{}/vision", vision_url.trim_end_matches("/v1"));
+        cfg.llm.model = "gpt-4o-mini".into();
+        let (shared, audio) = test_ctx(cfg);
+        let res = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看到了什么","camera":0}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        let req = srv.join().unwrap();
+        assert!(!res.is_error, "unexpected error: {:?}", res.content);
+        assert_eq!(
+            request_header(&req, "authorization").as_deref(),
+            Some("Bearer sk-main")
+        );
+
+        let (vision_url, srv2) = mock_vision_server(
+            r#"{"choices":[{"message":{"content":"独立密钥"}}]}"#,
+        );
+        let mut cfg = Config::default();
+        cfg.camera.allow_photo = true;
+        cfg.llm.endpoint = "http://127.0.0.1:9/v1".into();
+        cfg.llm.api_key = "sk-main".into();
+        cfg.llm.vision_endpoint = vision_url;
+        cfg.llm.vision_api_key = "sk-vision".into();
+        cfg.llm.model = "gpt-4o-mini".into();
+        let (shared, audio) = test_ctx(cfg);
+        let res = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看到了什么","camera":0}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        let req = srv2.join().unwrap();
+        assert!(!res.is_error, "unexpected error: {:?}", res.content);
+        assert_eq!(
+            request_header(&req, "authorization").as_deref(),
+            Some("Bearer sk-vision")
+        );
+    }
+
+    #[test]
+    fn vision_status_reports_actual_receiver() {
+        let mut cfg = Config::default();
+        assert_eq!(vision_status_json(&cfg)["route"], "off");
+        cfg.camera.allow_photo = true;
+        cfg.llm.provider = "doubao_web".into();
+        let v = vision_status_json(&cfg);
+        assert_eq!(v["route"], "doubao_web");
+        assert!(v["label"].as_str().unwrap().contains("www.doubao.com"));
+        cfg.llm.provider = "deepseek_web".into();
+        assert_eq!(vision_status_json(&cfg)["route"], "deepseek_web");
+        cfg.llm.provider = "openai".into();
+        cfg.llm.endpoint = "https://api.openai.com/v1".into();
+        cfg.llm.api_key = "sk-main".into();
+        cfg.llm.model = "gpt-4o-mini".into();
+        let v = vision_status_json(&cfg);
+        assert_eq!(v["route"], "openai_compatible");
+        assert_eq!(v["service"], "https://api.openai.com/v1");
+        assert_eq!(v["credential"], "main_key_same_origin");
+        assert!(!serde_json::to_string(&v).unwrap().contains("sk-main"));
+        cfg.llm.vision_endpoint = "https://vision.example.com/v1?key=secret".into();
+        let v = vision_status_json(&cfg);
+        assert_eq!(v["service"], "https://vision.example.com/v1");
+        assert_eq!(v["credential"], "none");
+        assert!(v["label"].as_str().unwrap().contains("跨来源"));
+        assert!(!serde_json::to_string(&v).unwrap().contains("secret"));
+        cfg.llm.vision_api_key = "sk-vision".into();
+        assert_eq!(vision_status_json(&cfg)["credential"], "vision_key");
+        cfg.llm.vision_endpoint = String::new();
+        cfg.llm.endpoint = String::new();
+        assert_eq!(vision_status_json(&cfg)["route"], "unconfigured");
+    }
+
+    #[test]
+    fn switching_vision_service_or_disabling_photo_drops_old_credentials() {
+        let (url_a, srv_a) =
+            mock_vision_server(r#"{"choices":[{"message":{"content":"A"}}]}"#);
+        let (url_b, srv_b) =
+            mock_vision_server(r#"{"choices":[{"message":{"content":"B"}}]}"#);
+        let mut cfg = Config::default();
+        cfg.camera.allow_photo = true;
+        cfg.llm.endpoint = "http://127.0.0.1:9/v1".into();
+        cfg.llm.model = "gpt-4o-mini".into();
+        cfg.llm.vision_endpoint = url_a;
+        cfg.llm.vision_api_key = "key-a".into();
+        let (shared, audio) = test_ctx(cfg);
+        let r1 = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看"}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        let req_a = srv_a.join().unwrap();
+        assert!(!r1.is_error);
+        assert_eq!(
+            request_header(&req_a, "authorization").as_deref(),
+            Some("Bearer key-a")
+        );
+
+        {
+            let mut a = audio.lock().unwrap();
+            a.cfg.llm.vision_endpoint = url_b;
+            a.cfg.llm.vision_api_key = "key-b".into();
+        }
+        let r2 = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看"}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        let req_b = srv_b.join().unwrap();
+        assert!(!r2.is_error);
+        assert_eq!(
+            request_header(&req_b, "authorization").as_deref(),
+            Some("Bearer key-b")
+        );
+        assert!(!req_b.contains("key-a"));
+
+        {
+            let mut a = audio.lock().unwrap();
+            a.cfg.camera.allow_photo = false;
+        }
+        let r3 = call_tool_for_direct(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看"}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+        );
+        assert!(r3.is_error);
+        let names: Vec<String> = openai_tools_schema(&audio)
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(!names.iter().any(|n| n == "camera_describe"));
+    }
+
+    #[test]
+    fn vision_request_respects_tool_budget() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_millis(1800));
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 2
+Connection: close
+
+{}",
+                );
+            }
+        });
+        let mut cfg = Config::default();
+        cfg.camera.allow_photo = true;
+        cfg.llm.vision_endpoint = format!("http://{}/v1", addr);
+        cfg.llm.model = "gpt-4o-mini".into();
+        let (shared, audio) = test_ctx(cfg);
+        let started = std::time::Instant::now();
+        let res = call_tool_for_direct_budget(
+            &shared,
+            &audio,
+            "camera_describe",
+            r#"{"question":"看"}"#,
+            Some(|_| Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])),
+            150,
+        );
+        let elapsed = started.elapsed();
+        assert!(res.is_error, "慢视觉服务应在预算内失败: {:?}", res.content);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1400),
+            "elapsed={:?}",
+            elapsed
+        );
+        let _ = srv.join();
     }
 }

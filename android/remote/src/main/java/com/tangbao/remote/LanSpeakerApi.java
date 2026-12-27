@@ -44,6 +44,10 @@ public final class LanSpeakerApi {
         return req("GET", "/api/status", null, null, 10000);
     }
 
+    public JSONObject getVisionStatus() throws ApiException {
+        return req("GET", "/api/vision/status", null, null, 10000);
+    }
+
     public JSONObject getConfig() throws ApiException {
         JSONObject o = req("GET", "/api/config", null, null, 10000);
         JSONObject c = o.optJSONObject("config");

@@ -1,5 +1,6 @@
 package com.tangbao.speaker.service;
 
+import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
@@ -52,20 +53,128 @@ public final class DeviceControl {
         }
     }
 
+    /**
+     * 激活设备管理员页的 Intent：严禁带 FLAG_ACTIVITY_NEW_TASK——Android 15 DeviceAdminAdd
+     * 检测到 NEW_TASK 会直接报「Cannot start ADD_DEVICE_ADMIN as a new task」并立即 finish（只闪一下）。
+     */
+    public static Intent adminIntent(Context c) {
+        Intent i = new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
+        i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent(c));
+        i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                "仅用于「关闭屏幕」语音指令：允许糖包音箱立即熄灭并锁定屏幕。");
+        return i;
+    }
+
     /** 打开系统的「激活设备管理员」确认页（只需确认一次，仅授予强制锁屏权限）。 */
     public static boolean requestAdmin(Context c) {
         try {
-            Intent i = new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
-            i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent(c));
-            i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                    "仅用于「关闭屏幕」语音指令：允许糖包音箱立即熄灭并锁定屏幕。");
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            c.startActivity(i);
+            ensureLifecycleTracker(c);
+            wakeDisplay(c);
+            Handler main = new Handler(Looper.getMainLooper());
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    launchAdminStep(c.getApplicationContext(), 0);
+                }
+            });
             return true;
         } catch (Throwable t) {
             Logs.w(TAG, "request device admin failed", t);
             return false;
         }
+    }
+
+    private static void launchAdminStep(final Context app, final int attempt) {
+        final Handler main = new Handler(Looper.getMainLooper());
+        Activity fg = currentForegroundActivity();
+        if (fg != null && !fg.isFinishing()) {
+            try {
+                fg.startActivity(adminIntent(app));
+                return;
+            } catch (Throwable t) {
+                Logs.w(TAG, "admin start from foreground activity failed", t);
+            }
+        }
+        if (fg == null && attempt == 0) {
+            // 用户刚点屏唤醒，Activity.onResume 回调可能还在排队：150ms 后再查一次，避免误走跳板。
+            main.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    launchAdminStep(app, 1);
+                }
+            }, 150L);
+            return;
+        }
+        try {
+            Intent it = new Intent(app, com.tangbao.speaker.ui.ScreenAdminActivity.class);
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            app.startActivity(it);
+        } catch (Throwable t) {
+            Logs.w(TAG, "admin trampoline start failed", t);
+        }
+    }
+
+    private static java.lang.ref.WeakReference<Activity> resumedActivity =
+            new java.lang.ref.WeakReference<>(null);
+    private static boolean lifecycleTracked;
+
+    /** 在 Application.onCreate 注册一次，记录当前前台 Activity 供拉起系统权限/管理员页使用。 */
+    public static void ensureLifecycleTracker(Context c) {
+        if (c == null) {
+            return;
+        }
+        Context app = c.getApplicationContext();
+        synchronized (DeviceControl.class) {
+            if (lifecycleTracked || !(app instanceof android.app.Application)) {
+                return;
+            }
+            lifecycleTracked = true;
+            ((android.app.Application) app).registerActivityLifecycleCallbacks(
+                    new android.app.Application.ActivityLifecycleCallbacks() {
+                        @Override
+                        public void onActivityCreated(Activity activity, android.os.Bundle savedInstanceState) {
+                        }
+
+                        @Override
+                        public void onActivityStarted(Activity activity) {
+                        }
+
+                        @Override
+                        public void onActivityResumed(Activity activity) {
+                            resumedActivity = new java.lang.ref.WeakReference<>(activity);
+                        }
+
+                        @Override
+                        public void onActivityPaused(Activity activity) {
+                            if (resumedActivity.get() == activity) {
+                                resumedActivity = new java.lang.ref.WeakReference<>(null);
+                            }
+                        }
+
+                        @Override
+                        public void onActivityStopped(Activity activity) {
+                        }
+
+                        @Override
+                        public void onActivitySaveInstanceState(Activity activity, android.os.Bundle outState) {
+                        }
+
+                        @Override
+                        public void onActivityDestroyed(Activity activity) {
+                        }
+                    });
+        }
+    }
+
+    private static Activity currentForegroundActivity() {
+        Activity a = resumedActivity.get();
+        if (a == null || a.isFinishing()) {
+            return null;
+        }
+        if (Build.VERSION.SDK_INT >= 17 && a.isDestroyed()) {
+            return null;
+        }
+        return a;
     }
 
     /**

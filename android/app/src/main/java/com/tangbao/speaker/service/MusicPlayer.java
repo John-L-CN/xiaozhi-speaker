@@ -664,8 +664,54 @@ public final class MusicPlayer {
         seekTo(currentPositionMs() + deltaMs);
     }
 
+    private final DialogPlayback dialog = new DialogPlayback();
+    private volatile float lastAppliedGain = 1f;
+
+    public float dialogGain() {
+        return dialog.gain(gen);
+    }
+
+    public float lastAppliedGain() {
+        return lastAppliedGain;
+    }
+
+    void beginDialog() {
+        if (!isPlaying()) return;
+        int g = gen;
+        boolean book = isPictureBook() && prepared && state == S_PLAYING;
+        dialog.begin(g, book);
+        if (book) pauseInternal();
+        else refreshDialogVolume(g);
+    }
+
+    void endDialog(boolean allowResume) {
+        int g = gen;
+        boolean restore = dialog.gain(g) != 1f;
+        boolean resumeBook = dialog.finish(g, isPaused());
+        if (restore) refreshDialogVolume(g);
+        if (allowResume && resumeBook && g == gen) resume();
+    }
+
+    private void refreshDialogVolume(final int g) {
+        postPlayer(() -> {
+            if (g != gen || hostPlayer == null || !prepared) return;
+            try {
+                float gain = dialog.gain(g);
+                hostPlayer.setVolume(gain, gain);
+                lastAppliedGain = gain;
+            } catch (IllegalStateException e) {
+                Logs.w(TAG, "dialog volume failed", e);
+            }
+        });
+    }
+
     /** 暂停（没有在放就忽略）。 */
     public void pause() {
+        dialog.manualControl();
+        pauseInternal();
+    }
+
+    private void pauseInternal() {
         if (!prepared || state != S_PLAYING) {
             return;
         }
@@ -700,6 +746,7 @@ public final class MusicPlayer {
 
     /** 继续播放（暂停中才有意义）。 */
     public void resume() {
+        dialog.manualControl();
         if (!prepared || state != S_PAUSED) {
             return;
         }
@@ -1305,6 +1352,9 @@ public final class MusicPlayer {
         boolean started = true;
         Throwable startErr = null;
         try {
+            float gain = dialog.gain(g);
+            mp.setVolume(gain, gain);
+            lastAppliedGain = gain;
             mp.start();
         } catch (Throwable t) {
             started = false;
@@ -1332,6 +1382,8 @@ public final class MusicPlayer {
                     return;
                 }
                 prepared = true;
+                // 准备回调排队时可能刚进入或退出对话，重新读取当前增益。
+                refreshDialogVolume(g);
                 durationMs = dur;
                 consecutiveErrors = 0;
                 state = S_PLAYING;

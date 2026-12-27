@@ -3912,11 +3912,17 @@ fn detect_js_platforms_all(raw: &str) -> Vec<String> {
 }
 
 /// 导入完整洛雪 `.js` 自定义源脚本并落盘到 `scripts_dir`，返回可序列化的 {@link MusicSource}。
+/// 音源导入内容上限（与遥控器 / Web 后台一致）。
+pub const MUSIC_IMPORT_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn import_lx_script(
     raw: &str,
     scripts_dir: &Path,
     defaults: &MusicConfig,
 ) -> Result<MusicSource, String> {
+    if raw.len() > MUSIC_IMPORT_MAX_BYTES {
+        return Err("导入文件超过 4MB 上限".into());
+    }
     let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err("导入的 JS 脚本内容为空".into());
@@ -3989,6 +3995,9 @@ pub fn parse_import_sources(
     raw: &str,
     defaults: &MusicConfig,
 ) -> Result<Vec<MusicSource>, String> {
+    if raw.len() > MUSIC_IMPORT_MAX_BYTES {
+        return Err("导入文件超过 4MB 上限".into());
+    }
     let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err("导入的文件内容为空".into());
@@ -4313,6 +4322,10 @@ mod tests {
         assert!(parse_import_config(r#"{"name":"坏源","base":"http:"}"#, &cur).is_err());
         assert!(parse_import_config(r#"{"name":"坏源2","base":"http://"}"#, &cur).is_err());
         assert!(parse_import_config(r#"if (u.startsWith("http://")) { return false; }"#, &cur).is_err());
+        let before = cur.sources.len();
+        let huge = "x".repeat(MUSIC_IMPORT_MAX_BYTES + 1);
+        assert!(parse_import_config(&huge, &cur).is_err());
+        assert_eq!(cur.sources.len(), before, "导入失败不得改动旧音源");
 
         let obf = "/* @name 混淆源 */\nvar _0x1234 = ['http://']; eval(function(p,a,c,k){});";
         let err = parse_import_config(obf, &cur).unwrap_err();

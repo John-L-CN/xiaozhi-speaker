@@ -19,6 +19,24 @@ use serde_json::{json, Value};
 use crate::net::http;
 
 const BASE_URL: &str = "https://chat.deepseek.com";
+
+#[cfg(test)]
+thread_local! {
+    static TEST_API_BASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn api_base() -> std::borrow::Cow<'static, str> {
+    #[cfg(test)]
+    if let Some(s) = TEST_API_BASE.with(|t| t.borrow().clone()) {
+        return std::borrow::Cow::Owned(s);
+    }
+    std::borrow::Cow::Borrowed(BASE_URL)
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_api_base(url: Option<String>) {
+    TEST_API_BASE.with(|t| *t.borrow_mut() = url);
+}
 const TARGET_PATH: &str = "/api/v0/chat/completion";
 const CLIENT_VERSION: &str = "2.4.2";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
@@ -166,11 +184,12 @@ fn pow_header(challenge: &Value, target_path: &str) -> Result<String, String> {
 // ───────────────────────── HTTP ─────────────────────────
 
 fn headers(token: &str, extra: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+    let base = api_base();
     let mut h: Vec<(&'static str, String)> = vec![
         ("Accept", "application/json".to_string()),
         ("Content-Type", "application/json".to_string()),
-        ("Origin", BASE_URL.to_string()),
-        ("Referer", format!("{}/", BASE_URL)),
+        ("Origin", base.to_string()),
+        ("Referer", format!("{}/", base)),
         ("User-Agent", USER_AGENT.to_string()),
         ("Authorization", format!("Bearer {}", token.trim())),
         ("x-client-version", CLIENT_VERSION.to_string()),
@@ -201,7 +220,7 @@ fn post_json_with(
     timeout_ms: u64,
     check_biz: bool,
 ) -> Result<Value, String> {
-    let url = format!("{}{}", BASE_URL, path);
+    let url = format!("{}{}", api_base(), path);
     let payload = serde_json::to_vec(body).map_err(|e| format!("DeepSeek 请求序列化失败：{}", e))?;
     let h = headers(token, extra);
     let resp = http::post_json(&url, &h, &payload, timeout_ms.max(15_000))?;
@@ -815,7 +834,7 @@ fn completion_stream(
     let challenge = new_pow_challenge(token, TARGET_PATH, timeout_ms)?;
     let pow = pow_header(&challenge, TARGET_PATH)?;
 
-    let url = format!("{}{}", BASE_URL, TARGET_PATH);
+    let url = format!("{}{}", api_base(), TARGET_PATH);
     let parent = cursor.take().map(|(_, id)| id);
     let body = build_completion_body(session_id, parent, prompt, thinking, search, model_type, ref_file_ids);
     let payload = serde_json::to_vec(&body).map_err(|e| format!("DeepSeek 请求序列化失败：{}", e))?;
@@ -823,7 +842,7 @@ fn completion_stream(
         token,
         &[
             ("Accept", "*/*".to_string()),
-            ("Referer", format!("{}/a/chat/s/{}", BASE_URL, session_id)),
+            ("Referer", format!("{}/a/chat/s/{}", api_base(), session_id)),
             ("x-ds-pow-response", pow),
         ],
     );
@@ -832,7 +851,7 @@ fn completion_stream(
         &url,
         &h,
         &payload,
-        timeout_ms.max(90_000),
+        timeout_ms.max(5_000),
         &mut |line| stream_loop(&mut parser, line, sink),
     )?;
     if parser.error.is_none() && status == 401 {

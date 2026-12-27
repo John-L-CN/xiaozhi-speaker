@@ -25,6 +25,32 @@ pub struct Config {
     /// Android 端自动更新开关（由 Java UpdateManager 读取；Rust 只负责保留字段）
     pub update: UpdateCfg,
     pub web: WebCfg,
+    pub advanced: AdvancedCfg,
+}
+
+/// 7.2 / 7.4 高级选项：默认全关；开关只在本机原生设置页开启并随配置 JSON 同步到核心。
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AdvancedCfg {
+    pub shizuku: AdvancedShizukuCfg,
+    pub caps: AdvancedCapsCfg,
+    pub app_allowlist: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AdvancedShizukuCfg {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AdvancedCapsCfg {
+    pub power: bool,
+    pub nav: bool,
+    pub media: bool,
+    pub volume: bool,
+    pub app_launch: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -238,6 +264,7 @@ pub struct UiCfg {
     pub clock24h: bool,
     pub brightness: f32,
     pub night_dim: bool,
+    pub night_quiet: bool,
     pub keep_screen_on: bool,
     pub screen_off_min: u32,
     pub clock_style: String,
@@ -312,6 +339,7 @@ impl Default for Config {
             camera: CameraCfg::default(),
             update: UpdateCfg::default(),
             web: WebCfg::default(),
+            advanced: AdvancedCfg::default(),
         }
     }
 }
@@ -438,6 +466,7 @@ impl Default for UiCfg {
             clock24h: true,
             brightness: 0.85,
             night_dim: true,
+            night_quiet: false,
             keep_screen_on: true,
             screen_off_min: 0,
             clock_style: "hero".to_string(),

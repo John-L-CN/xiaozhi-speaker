@@ -69,6 +69,19 @@ public final class CoreBridge {
         listeners.remove(l);
     }
 
+    public int listenerCount() {
+        return listeners.size();
+    }
+
+    /** 供 Rust 核心在工具线程同步调用本机高级能力（Shizuku 门控在 Java 侧复核）。 */
+    public String privilegedBridge(String op, String value) {
+        Context c = appCtx;
+        if (c == null) {
+            return "{\"ok\":false,\"error\":\"应用上下文未就绪\"}";
+        }
+        return com.tangbao.speaker.shizuku.ShizukuOps.get(c).bridge(op, value);
+    }
+
     /** 初始化（幂等）。filesDir 用于存放唤醒词模板。 */
     public synchronized boolean init(Context ctx, String configJson) {
         if (ctx != null && appCtx == null) {
