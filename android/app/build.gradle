@@ -8,8 +8,8 @@ android {
         applicationId 'com.tangbao.speaker'
         minSdk 19
         targetSdk 34
-        versionCode 50
-        versionName '1.12.28'
+        versionCode 51
+        versionName '1.12.29'
         resConfigs 'zh', 'en'
     }
 

@@ -1,5 +1,7 @@
 # 糖包音箱优化任务清单
 
+> **发版状态更新（2026-12-27）**：负责人明确指示将 `optimize/web-dialog-speech` 与 `fix/followup-noise` 一并合并进 `main` 并推送 Release 与 OTA。版本号升至 **`v1.12.29`**（音箱 `versionCode=51`，Rust `Cargo.toml` 同步 `1.12.29`；遥控器 `v1.0.3`/`versionCode=13` 附在 Release 中）。下文中「未批准发布 / 草稿 PR 未合并」为各轮历史记录，以本条与 git tag `v1.12.29` 为准；保留未完成的现场/账号/跨天 `[ ]` 项仍按 `MANUAL_QA_CHECKLIST.md` 由负责人现场核验。
+
 > **人工核验统一入口**：需现场人员/真实账号/授权样本/跨天观察的项目已集中到 **[docs/MANUAL_QA_CHECKLIST.md](MANUAL_QA_CHECKLIST.md)**。TB320FC 用户 0 已安装最终优化版 release 包 `com.tangbao.speaker` 并按要求**保留不删除**（900/901 未装测试包，默认配置全关）；本分支仍未批准合入 `main` 或对外发布。
 
 **第 3 轮真机验收仍未通过。** 继续核查 3.1–3.3 的无人追问、环境噪声与轻声漏听。保留第 2 轮基线 `c9a00ff`，暂缓第 4 轮，未批准发布。
