@@ -21,6 +21,7 @@ const MIN_ACTIVE_ENV: f32 = 0.0025;
 const ACTIVE_FULL_ENV: f32 = 0.006;
 const REFERENCE_RMS: f32 = 0.11;
 const MAX_LINEAR_GAIN: f32 = 10.0;
+const NOISE_LIMIT: f32 = 0.01; // -40 dBFS RMS，仅限制额外放大
 const PEAK_CEILING: f32 = 0.78;
 const LIMIT_KNEE: f32 = 0.82;
 const LIMIT_CEILING: f32 = 0.985;
@@ -108,6 +109,22 @@ impl DynamicsProcessor {
 
     /// 原地处理一段 PCM。按 8 样本子块更新包络/增益，逐样本应用增益与软限幅。
     pub fn process(&mut self, pcm: &mut [i16]) {
+        for frame in pcm.chunks_mut(320) {
+            self.process_frame(frame);
+        }
+    }
+
+    fn process_frame(&mut self, pcm: &mut [i16]) {
+        // 用原始帧识别 -90 dBFS 以下的填零，避免包络拖尾干扰判定。
+        let power = pcm.iter().map(|&s| (s as f32 / 32768.0).powi(2)).sum::<f32>()
+            / pcm.len() as f32;
+        let valid = power > 1e-9;
+        if valid && !self.frozen && !self.floor_initialized {
+            // 首帧按最多 20 ms 的实际能量初始化，避免快攻包络起步偏低。
+            self.env_power = power;
+            self.floor_env = self.envelope().max(1e-4);
+            self.floor_initialized = true;
+        }
         for chunk in pcm.chunks_mut(SUB_BLOCK) {
             let block_dt = chunk.len() as f32 / self.fs;
             let mut sum_sq = 0.0f32;
@@ -130,10 +147,7 @@ impl DynamicsProcessor {
                 };
                 let env = (self.env_power + 1e-12).sqrt();
 
-                if !self.floor_initialized {
-                    self.floor_env = env.max(1e-4);
-                    self.floor_initialized = true;
-                } else {
+                if valid {
                     let tau = if env < self.floor_env {
                         FLOOR_FALL_TAU_S
                     } else {
@@ -151,7 +165,7 @@ impl DynamicsProcessor {
                 let weight = ratio_weight * energy_weight;
 
                 let mut target_gain = 1.0f32;
-                if weight > 0.0 {
+                if valid && weight > 0.0 {
                     let desired = (REFERENCE_RMS / env.max(1e-6))
                         .clamp(1.0, MAX_LINEAR_GAIN);
                     target_gain = 1.0 + (desired - 1.0) * weight;
@@ -160,7 +174,7 @@ impl DynamicsProcessor {
                     target_gain = target_gain.min(peak_cap);
                 }
 
-                let in_gate = weight <= 1e-4 || env < MIN_ACTIVE_ENV;
+                let in_gate = !valid || weight <= 1e-4 || env < MIN_ACTIVE_ENV;
                 let tau_gain = if in_gate && self.gain > 1.0 {
                     GAIN_RELEASE_S
                 } else if target_gain < self.gain {
@@ -171,6 +185,8 @@ impl DynamicsProcessor {
                 let alpha_gain = (-block_dt / tau_gain).exp();
                 self.gain =
                     alpha_gain * self.gain + (1.0 - alpha_gain) * target_gain;
+                // 平滑后再约束，避免慢释放期间残留的高增益放大底噪。
+                self.gain = self.gain.min((NOISE_LIMIT / floor).max(1.0));
                 applied_gain = self.gain.min(PEAK_CEILING / peak.max(1e-4));
             }
 
@@ -209,6 +225,34 @@ mod tests {
 
     fn peak(pcm: &[i16]) -> f32 {
         pcm.iter().map(|&s| (s as f32 / 32768.0).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn padding_does_not_boost_returning_room_noise() {
+        let mut d = DynamicsProcessor::new(16_000.0);
+        d.process(&mut [1; 320]);
+        assert!(!d.floor_initialized);
+        let mut seed = 123u32;
+        for i in 0..400 {
+            let mut frame = [0; 320];
+            if !(200..300).contains(&i) {
+                for s in &mut frame {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *s = ((seed >> 16) % 641) as i16 - 320;
+                }
+            }
+            d.process(&mut frame);
+            assert!(d.gain() <= 1.01, "frame={i} gain={}", d.gain());
+        }
+    }
+
+    #[test]
+    fn estimated_noise_limits_boost() {
+        let mut d = DynamicsProcessor::new(16_000.0);
+        d.process(&mut [164; 320]);
+        d.process(&mut [1200; 3200]);
+        assert!(d.gain() > 1.0);
+        assert!(d.gain() * d.floor_env() <= NOISE_LIMIT + 1e-6);
     }
 
     #[test]
@@ -293,6 +337,8 @@ mod tests {
     #[test]
     fn reset_gain_keeps_converged_floor() {
         let mut d = DynamicsProcessor::new(16_000.0);
+        // 先建立安静房间的基准，再用轻声触发增益。
+        d.process(&mut tone(0.00056, 400));
         let mut warm = tone(0.005, 500);
         d.process(&mut warm);
         let floor = d.floor_env();

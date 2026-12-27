@@ -78,6 +78,8 @@ bash scripts/verify.sh
 
 ## 项目演进与历史说明
 
+感谢 **zanjie1999** 在 [工作咩闹钟 Android 版的自动增益优化（92fc1d3）](https://github.com/zanjie1999/workdayAlarmClockAndroid/commit/92fc1d3c021d1ee0e02956f7bc8a60889abbbdef) 中分享的思路。糖包在自己的 Rust 音频处理器中独立实现了数字静音隔离和底噪增益限制，并将静音保护扩展到语音活动检测（VAD）。
+
 本项目早期原型阶段曾参考并引用过「工作咩闹钟」（[zanjie1999/workdayAlarmClock](https://github.com/zanjie1999/workdayAlarmClock)）的部分代码与协议思路。此后项目下线了旧的云端通道，转向端侧直连 AI 架构，并重新设计了底层音频动态增益、工具层、唤醒词体系与包名；上述历史代码与协议实现已被完全弃用并移除，当前版本代码树不再包含工作咩闹钟源码或直译改写实现。
 
 当前代码树采用独立重构实现，并以完整的 **MIT License** 发布；历史提交记录保持公开留存，用于如实呈现项目演进过程。完整第三方依赖及许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
