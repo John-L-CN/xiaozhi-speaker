@@ -321,6 +321,7 @@ fn login_hint(code: i64, msg: &str) -> String {
 
 #[derive(Default)]
 struct DoubaoParser {
+    conversation: Option<String>,
     event: String,
     emitted: String,
     delta: String,
@@ -448,6 +449,15 @@ impl DoubaoParser {
         }
 
         let ev = self.event.to_ascii_uppercase();
+        for path in ["/conversation_id", "/conversation/conversation_id",
+                     "/message/conversation_id", "/content/conversation_id",
+                     "/conversation_info/conversation_id"] {
+            if let Some(id) = obj.pointer(path).and_then(|v| v.as_str())
+                .filter(|id| !id.is_empty() && !id.starts_with("local_") && *id != "0") {
+                self.conversation = Some(id.to_owned());
+                break;
+            }
+        }
         if ev == "STREAM_ERROR" || ev == "ERROR" || ev == "GATEWAY-ERROR" {
             let msg = obj
                 .get("error_msg")
@@ -587,6 +597,7 @@ fn post_completion_sse(
     body: &Value,
     timeout_ms: u64,
     sink: &mut dyn FnMut(&str) -> bool,
+    cursor: &mut Option<String>,
 ) -> Result<String, String> {
     let payload = serde_json::to_vec(body)
         .map_err(|e| format!("豆包请求体序列化失败：{}", e))?;
@@ -598,6 +609,9 @@ fn post_completion_sse(
         timeout_ms.max(60_000),
         &mut |line| main_loop(&mut parser, line, sink),
     )?;
+    if status == 429 {
+        return Err("网页模型请求过于频繁（HTTP 429），请稍后再试".into());
+    }
     if parser.error.is_none() && status >= 400 {
         parser.error = Some(if status == 401 || status == 403 {
             "豆包登录已过期或 Cookie 无效，请重新扫码登录或更新 Cookie".to_string()
@@ -616,6 +630,11 @@ fn post_completion_sse(
     if let Some(e) = parser.error {
         return Err(e);
     }
+    if parser.canceled || !parser.finished {
+        *cursor = None;
+    } else if parser.conversation.is_some() {
+        *cursor = parser.conversation;
+    }
     Ok(parser.emitted)
 }
 
@@ -631,11 +650,32 @@ pub fn chat(
         return Err("没有要说的话".to_string());
     }
     let cookie = doubao_tts::cookie_header(files_dir)?;
+    chat_in_session(&cookie, model, prompt, timeout_ms, sink, &mut None)
+}
+
+fn session_body(prompt: &str, model: &str, cursor: Option<&str>) -> Value {
+    let mut body = build_request_body(prompt, model);
+    if let Some(id) = cursor {
+        body["option"]["need_create_conversation"] = json!(false);
+        body["client_meta"]["conversation_id"] = json!(id);
+        body["client_meta"]["local_conversation_id"] = json!("");
+    }
+    body
+}
+
+pub(super) fn chat_in_session(
+    cookie: &str,
+    model: &str,
+    prompt: &str,
+    timeout_ms: u64,
+    sink: &mut dyn FnMut(&str) -> bool,
+    cursor: &mut Option<String>,
+) -> Result<String, String> {
     let tab_id = uuid_v4();
     let url = completion_url(&cookie, &tab_id);
     let headers = desktop_headers(&cookie, "text/event-stream");
-    let body = build_request_body(prompt, model);
-    post_completion_sse(&url, &headers, &body, timeout_ms, sink)
+    let body = session_body(prompt, model, cursor.as_deref());
+    post_completion_sse(&url, &headers, &body, timeout_ms, sink, cursor)
 }
 
 // ───────────────────────── 图片上传与识图 ─────────────────────────
@@ -833,7 +873,7 @@ pub fn describe_image(
     let url = completion_url(&cookie, &tab_id);
     let headers = desktop_headers(&cookie, "text/event-stream");
     let body = build_request_body_with_image(prompt, model, &uri, &cdn_url, w, h);
-    post_completion_sse(&url, &headers, &body, timeout_ms, &mut |_| true)
+    post_completion_sse(&url, &headers, &body, timeout_ms, &mut |_| true, &mut None)
 }
 
 #[cfg(test)]
@@ -916,4 +956,16 @@ mod tests {
         assert_eq!(cookie_value(c, "WEB_ID"), "123");
         assert_eq!(cookie_value(c, "missing"), "");
     }
+}
+
+#[test]
+fn only_server_conversation_ids_can_resume() {
+    let mut p = DoubaoParser::default();
+    p.feed(r#"data: {"conversation_id":"local_123"}"#);
+    assert!(p.conversation.is_none());
+    assert_eq!(session_body("你好", "", None)["option"]["need_create_conversation"], true);
+    p.feed(r#"data: {"conversation":{"conversation_id":"789"}}"#);
+    let b = session_body("继续", "", p.conversation.as_deref());
+    assert_eq!(b["client_meta"]["conversation_id"], "789");
+    assert_eq!(b["option"]["need_create_conversation"], false);
 }
