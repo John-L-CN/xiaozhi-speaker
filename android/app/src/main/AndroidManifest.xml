@@ -224,6 +224,12 @@
             android:exported="false" />
 
         <!-- 语音「关闭屏幕」：设备管理员仅申请 force-lock，用于 lockNow() 真正熄屏 -->
+        <activity
+            android:name=".ui.ScreenAdminActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/AdminTrampolineTheme" />
+
         <receiver
             android:name=".service.ScreenLockAdmin"
             android:exported="true"

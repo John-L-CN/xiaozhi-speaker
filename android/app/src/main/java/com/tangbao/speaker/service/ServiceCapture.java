@@ -16,25 +16,7 @@ final class ServiceCapture {
             a.setAec(Prefs.getBool(context, "audio.aec", true));
             boolean wakeOn = Prefs.getBool(context, "wake.enabled", true);
             a.setKws(wakeOn);
-            String words = LocalKws.wordsInput(context);
-            String level = WakeWords.normalizeLevel(
-                    Prefs.getString(context, "wake.level", ""));
-            float sens = Prefs.getFloat(context, "wake.sensitivity", 0.62f);
-            float kwsThr = Prefs.getFloat(context, "wake.kwsThreshold",
-                    WakeWords.DEFAULT_KWS_THRESHOLD);
-            float kwsBoost = Prefs.getFloat(context, "wake.kwsScore",
-                    WakeWords.DEFAULT_KWS_BOOST);
-            // 比较「实际生效值」而不是原始字段：档位模式下改门限/加权不再触发重载。
-            float wantThr = WakeWords.effectiveKwsThreshold(level, sens, kwsThr);
-            float wantBoost = WakeWords.effectiveKwsBoost(level, kwsBoost);
-            boolean thrChanged = Math.abs(wantThr - LocalKws.get().inputThreshold()) > 1e-4f;
-            boolean boostChanged = Math.abs(wantBoost - LocalKws.get().inputBoost()) > 1e-4f;
-            boolean levelChanged = !level.equals(LocalKws.get().inputLevel());
-            if (!words.equals(LocalKws.get().inputWords())
-                    || levelChanged || thrChanged || boostChanged) {
-                // 唤醒词/灵敏度档位/门限/加权改过：重载关键词（模型不重下），不用重启服务
-                LocalKws.get().reload(context);
-            }
+            // KWS 关键词/门限重载由 LocalKws 自身的 Prefs 监听统一处理，无需在此重复触发。
         }
     }
 
@@ -64,10 +46,7 @@ final class ServiceCapture {
             return;
         }
         try {
-            a.setGain(Prefs.getFloat(context, "audio.inputGain", 2.2f));
-            a.setDynamics(Prefs.getBool(context, "audio.dynamicsOn", true));
-            a.setAec(Prefs.getBool(context, "audio.aec", true));
-            a.setKws(Prefs.getBool(context, "wake.enabled", true));
+            configure(context, a);
             a.start();
         } catch (Throwable t) {
             // AudioRecord 构造/线程创建失败（设备无麦克风、被占用）

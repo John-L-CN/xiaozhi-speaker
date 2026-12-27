@@ -481,4 +481,18 @@ public final class WakeWords {
         return b.labels.isEmpty() ? "" : b.labels.get(0);
     }
 
+    /** 唤醒词输入串 → 人话标签串（顿号分隔），用于加载中预览目标唤醒词。 */
+    public static String labelsText(String raw) {
+        String s = raw == null || raw.trim().length() == 0 ? DEFAULT_WAKE_WORDS : raw;
+        List<String> labels = build(s, null).labels;
+        StringBuilder sb = new StringBuilder();
+        for (String l : labels) {
+            if (sb.length() > 0) {
+                sb.append('、');
+            }
+            sb.append(l);
+        }
+        return sb.toString();
+    }
+
 }

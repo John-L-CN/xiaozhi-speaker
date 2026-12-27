@@ -1,6 +1,8 @@
 package com.tangbao.speaker.service;
 
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
 
@@ -122,7 +124,68 @@ public final class LocalKws {
     private volatile int decodes;
     private volatile boolean paused;
 
+    /** 唤醒引擎状态变化监听（加载开始/结束/释放），回调在主线程。 */
+    public interface Listener {
+        void onKwsChanged();
+    }
+
+    private static final java.util.List<Listener> LISTENERS =
+            new java.util.concurrent.CopyOnWriteArrayList<Listener>();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile List<String> warnings = new ArrayList<String>();
+    private volatile String loadError = "";
+    private volatile boolean prefsHooked;
+    private volatile String lastPrefsSig = "";
+
     private LocalKws() {
+    }
+
+    public void addListener(Listener l) {
+        if (l != null && !LISTENERS.contains(l)) {
+            LISTENERS.add(l);
+        }
+    }
+
+    public void removeListener(Listener l) {
+        LISTENERS.remove(l);
+    }
+
+    public boolean isLoading() {
+        synchronized (lock) {
+            return loading;
+        }
+    }
+
+    public List<String> warnings() {
+        return warnings;
+    }
+
+    /** 非空表示最近一次重载未生效（例如仍沿用旧引擎），供设置页展示原因。 */
+    public String loadError() {
+        return loadError == null ? "" : loadError;
+    }
+
+    /** 当前 Prefs 期望生效的唤醒词人话标签（加载中预览用）。 */
+    public String targetWordsLabel() {
+        Context c = app;
+        if (c == null) {
+            return activeWords();
+        }
+        return WakeWords.labelsText(wordsInput(c));
+    }
+
+    private void notifyStateChanged() {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                for (Listener l : LISTENERS) {
+                    try {
+                        l.onKwsChanged();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        });
     }
 
     public boolean isReady() {
@@ -131,6 +194,27 @@ public final class LocalKws {
 
     public String reason() {
         return reason == null ? "" : reason;
+    }
+
+    private boolean configMatchesLocked(Context c) {
+        if (!ready || c == null) {
+            return false;
+        }
+        if (!wordsInput(c).equals(loadedWordsInput)) {
+            return false;
+        }
+        String level = WakeWords.normalizeLevel(Prefs.getString(c, "wake.level", ""));
+        if (!level.equals(loadedLevel)) {
+            return false;
+        }
+        float sens = Prefs.getFloat(c, "wake.sensitivity", 0.62f);
+        float manualThr = WakeWords.clampKwsThreshold(
+                Prefs.getFloat(c, "wake.kwsThreshold", WakeWords.DEFAULT_KWS_THRESHOLD));
+        float wantThr = WakeWords.effectiveKwsThreshold(level, sens, manualThr);
+        float wantBoost = WakeWords.effectiveKwsBoost(level,
+                Prefs.getFloat(c, "wake.kwsScore", WakeWords.DEFAULT_KWS_BOOST));
+        return Math.abs(wantThr - loadedThreshold) <= 1e-4f
+                && Math.abs(wantBoost - loadedBoost) <= 1e-4f;
     }
 
     /** 已生效的唤醒词（人话，逗号分隔）。 */
@@ -202,8 +286,46 @@ public final class LocalKws {
         if (ctx == null) {
             return;
         }
-        app = ctx.getApplicationContext();
-        requestLoad(false);
+        Context c = ctx.getApplicationContext();
+        app = c;
+        boolean drift;
+        synchronized (lock) {
+            ensurePrefsHookLocked(c);
+            drift = !loading && !configMatchesLocked(c);
+        }
+        requestLoad(drift);
+    }
+
+    private static String prefsSig(Context c) {
+        String level = Prefs.getString(c, "wake.level", "");
+        return wordsInput(c) + "\n" + level
+                + "\n" + Prefs.getFloat(c, "wake.sensitivity", 0.62f)
+                + "\n" + Prefs.getFloat(c, "wake.kwsThreshold", WakeWords.DEFAULT_KWS_THRESHOLD)
+                + "\n" + Prefs.getFloat(c, "wake.kwsScore", WakeWords.DEFAULT_KWS_BOOST);
+    }
+
+    /** 进程内直接监听唤醒配置变更并负责重载，不依赖 SpeakerService 是否已启动/绑定。 */
+    private void ensurePrefsHookLocked(Context c) {
+        if (prefsHooked) {
+            return;
+        }
+        prefsHooked = true;
+        lastPrefsSig = prefsSig(c);
+        Prefs.addListener(new Prefs.Listener() {
+            @Override
+            public void onConfigChanged(org.json.JSONObject cfg) {
+                Context a = app;
+                if (a == null) {
+                    return;
+                }
+                String sig = prefsSig(a);
+                if (sig.equals(lastPrefsSig)) {
+                    return;
+                }
+                lastPrefsSig = sig;
+                requestLoad(true);
+            }
+        });
     }
 
     /** 唤醒词 / 门限 / 灵敏度改过：按最新配置重载（模型文件不重下；旧引擎在加载期间继续工作）。 */
@@ -223,22 +345,24 @@ public final class LocalKws {
      */
     private void requestLoad(boolean force) {
         boolean start = false;
+        boolean notify = false;
         synchronized (lock) {
             if (loading) {
                 // 加载中又有 reload（或 release 后重新 init）：合并成结束后再加载一次；
                 // 加载线程存活期间永远不新开第二条加载线程，彻底避免并发互相 release。
                 if (force || cancelled) {
                     pendingReload = true;
+                    notify = true;
                 }
-                return;
+            } else if (force || !ready) {
+                loading = true;
+                pendingReload = false;
+                cancelled = false;
+                start = true;
             }
-            if (!force && ready) {
-                return;
-            }
-            loading = true;
-            pendingReload = false;
-            cancelled = false;
-            start = true;
+        }
+        if (notify || start) {
+            notifyStateChanged();
         }
         if (!start) {
             return;
@@ -264,13 +388,18 @@ public final class LocalKws {
                 myGen = ++generation;
             }
             loadOnce(myGen);
+            boolean finished = false;
             synchronized (lock) {
                 if (pendingReload) {
                     pendingReload = false;
-                    continue;
+                } else {
+                    loading = false;
+                    cancelled = false;
+                    finished = true;
                 }
-                loading = false;
-                cancelled = false;
+            }
+            notifyStateChanged();
+            if (finished) {
                 return;
             }
         }
@@ -306,6 +435,7 @@ public final class LocalKws {
             } catch (Throwable ignored) {
             }
         }
+        notifyStateChanged();
     }
 
     /**
@@ -609,6 +739,8 @@ public final class LocalKws {
                 activeWords = join(built.labels);
                 ready = true;
                 reason = "";
+                warnings = new ArrayList<String>(built.warnings);
+                loadError = "";
                 changed = true;
             } else {
                 // 加载失败：旧引擎（若仍在正常工作）继续用，不把正在工作的唤醒也停掉；
@@ -616,8 +748,14 @@ public final class LocalKws {
                 if (spotter == null || stream == null) {
                     ready = false;
                     reason = why.length() == 0 ? "唤醒引擎未就绪" : why;
+                    loadError = reason;
+                    warnings = new ArrayList<String>();
                 } else if (ready) {
                     reason = "";
+                    loadError = why.length() == 0
+                            ? "新唤醒词未生效，仍沿用原唤醒词"
+                            : "新唤醒词未生效，仍沿用原唤醒词：" + why;
+                    warnings = new ArrayList<String>();
                 }
             }
         }

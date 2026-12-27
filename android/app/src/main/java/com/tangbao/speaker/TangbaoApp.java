@@ -6,6 +6,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 
 import com.tangbao.speaker.data.Prefs;
+import com.tangbao.speaker.service.DeviceControl;
 import com.tangbao.speaker.service.LocalKws;
 import com.tangbao.speaker.update.UpdateManager;
 import com.tangbao.speaker.util.BootTrace;
@@ -22,6 +23,7 @@ public class TangbaoApp extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        DeviceControl.ensureLifecycleTracker(this);
         BootTrace.begin(this);
         Logs.init(this);
         BootTrace.mark(this, "app:Logs.init");

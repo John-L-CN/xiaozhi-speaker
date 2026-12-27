@@ -11,6 +11,7 @@
 - 本轮补齐 3.8 明文 HTTP/写分段取消与有界可取消 DNS；3.15 表格/不可朗读短提示兜底；3.9/4.3 新增分句/合成/播放耗时与 P50/P95 真机非空截图核对；6.3 真机 20 次重建监听器/绑定/FD 稳定（3.8、5.3、6.3、7.4 已勾选完成范围）。DeepSeek 真实协议本地 HTTP 抓包覆盖首轮/续聊/工具/失效恢复/换账号/429 冷却。
 - 7.2/7.4 已实现 Shizuku 真休眠/锁屏与允许清单手机操作（UserService 固定 argv，不拼接模型文本，能力开关仅本机原生页可改）：7.4 已勾选完成；7.2 显示休眠电源状态已验，功耗对照/实屏目视/息屏唤醒词听感留人工核验。另修复 Web 保存 TTS/ASR 接口字段被白名单丢弃的真实配置 bug。
 - 最终装机与后续步骤：最终 release 已装 TB320FC 用户 0 保留不删，设备端 72h 采样器已在后台运行（每 5 分钟记录 PSS/线程/温度/电量）；其余全部需人工或跨天事项按 `MANUAL_QA_CHECKLIST.md` 编号统一核验。
+- 第 27 轮修复用户实测反馈：① 自定义唤醒词设置后运行状态仍显旧词、改词不重载/偶发丢词；③「关闭屏幕」系统设备管理员弹窗只闪一下。根因均已用平板日志实锤并修复，在临时 debug 包完成真机端到端验证后已卸载清理；用户 0 的 `com.tangbao.speaker` 原包（SHA256 `08a96f…`）按要求**保留未动**，修复版 release 候选包已本地构建待负责人决定是否装机。真人声线喊自定义词的唤醒率仍需人工实测（人工清单 B7/E6）。
 
 长期开发分支为 `optimize/web-dialog-speech`。每轮从该分支拉工作分支，PR 目标也选该分支。只有项目负责人明确同意发布，才可向 `main` 合并。发布基线为 1.12.28（`a942850`）。
 
@@ -134,6 +135,7 @@
 | 20（阶段六 6.4） | 360 单测、4 集成通过，3 在线跳过。慢网络命令与天气定时刷新迁出实时 Brain 到有界 `tangbao-bg`（容量 8，满则拒绝），`WebDialog` 改 `Arc<Mutex>` 支持共享；慢 LLM 并发时暂停/音量/唤醒 150ms 内响应且状态正确 | 6.2/6.3 剩余拆分仍待做 |
 | 25（阶段七 7.1 与网页界面核对） | Rust 374 单测、4 集成通过，3 在线跳过；app Java 123、remote Java 13 零失败零跳过；`node --check`、双端 assembleDebug 与 app assembleRelease（离线可复现，含 ARM64/ARM32 release 分包，minSdk 19 不变，APK 内核心 SHA256 与 jniLibs 一致）通过。TB320FC 用户 0 静音完成 Shizuku 授权/撤销闭环与 3 个网页页签截图核对 | 第二种授权方式待负责人确认；3.1–3.3 真人/噪声、24/72h、P50/P95 非空显示、遥控器与其他设置行目视核对仍开放 |
 | 26（可自动化项收口、7.2/7.4 与最终装机） | Rust 383 单测、4 集成通过，3 在线跳过；app Java 130、remote Java 13 零失败零跳过；`node --check`、cargo ndk ARM32/ARM64 release、app/remote assembleDebug+assembleRelease 全过；APK 内 `.so` 与 jniLibs 一致，R8 保留 UserService/AIDL Stub，minSdk 19 不变。TB320FC 完成本地 mock 无声端到端（3.15 文本核对、2.4 A/B+20 打断、3.8 黑洞 413ms 取消/离线技能、5.3 增益 0.15 循环、6.3 20 重建零泄漏、七阶段 P50/P95 非空截图）与 Shizuku 7.2 真休眠/7.4 能力门控验证 | 最终 release 已装 TB320FC 用户 0 保留不删并启动 72h 采样；剩余全部现场/账号/跨天项集中在 `docs/MANUAL_QA_CHECKLIST.md`；7.1 第二种授权方式待负责人确认 |
+| 27（自定义唤醒词与关闭屏幕权限弹窗修复） | 仅改 Java/Android 与 debug 工具，Rust 383 单测+4 集成、app Java 131（+`labelsText` 单测）、remote Java 13 全过；app assembleDebug/assembleRelease 通过，新候选 release arm64 SHA256 `f83bc06b…`（未装机）。TB320FC 临时 debug 包验证：无 SpeakerService 时 chip 改词单次重载且设置行自动刷新生效词；主设置页唤醒词不重进页面原地刷新；外部改词后点 chip 不再丢词；`豆包你好` 喂入命中；设备管理员激活页停留 >3s 不闪退、启用后自动 `lockNow` 真熄屏 `Asleep`、唤醒恢复 `Awake`；测完 debug 与授权全清，用户 0 原 release `08a96f…` 未动 | 真人声线自定义唤醒率（B7）与修复版装机后的管理员弹窗（E6）待人工；是否把修复版 release 装到用户 0 待负责人决定（换包会重启进程改变采样 PID） |
 
 ### 第 3 轮复测记录
 
@@ -345,3 +347,36 @@
 - 一致性：pull 设备上已安装的 `base.apk` 计算 SHA256 为 `08a96fde4dea6781c71394574b91aee4bb888f0a3cee8b455c896584ee44eab9`，与本地 `app-arm64-v8a-release.apk`（及同目录带版本号副本 `TangbaoSpeaker-v1.12.28-manual-qa-arm64.apk`，大小 26,328,409 字节）完全相同。
 - 装机初始状态（供人工核验从头开始）：`versionName=1.12.28`、`versionCode=50`、`minSdk=19`；麦克风权限未授予（弹窗已按返回关闭，未授予录音权限）、Shizuku 总开关 `enabled=false`/`usable=false`/`permissionGranted=false`、5 项子能力全 false、允许清单空；媒体音量 `0/15`、通知 `1/15`、闹钟 `9/15`（均与测试前一致），屏幕 `mWakefulness=Asleep`。
 - 24/72 小时采样已启动：设备端 `/data/local/tmp/tb_soak_sampler.sh` 通过 `nohup` 后台独立运行（PID 27528，PPID 1，5 秒后复查仍在运行），每 300s 写一行到 `/data/local/tmp/tb_soak_72h.log`，共 864 次约 72h 自停；首行 `2026-12-27 06:44:41 pid=27392 pss_kb=95297 threads=45 level=100 ... temperature=300` 已落盘。读数时间、命令与提前停止方式见 `docs/MANUAL_QA_CHECKLIST.md` D1 与文末「24/72 小时常驻采样」。
+
+### 第 27 轮：自定义唤醒词与「关闭屏幕」权限弹窗实测修复（2026-12-27）
+
+#### 用户反馈与证据链
+
+- **反馈 1**：自定义唤醒词不生效——设置后设置页运行状态仍显示老唤醒词，新词没反应、老词有反应；「关闭后重新进入运行状态」变成新唤醒词，但新旧词都叫不醒。另用户补充「关闭屏幕」不是唤醒词发送，而是点屏唤醒后说的。
+- **反馈 3**：「关闭屏幕」让点屏幕上授予权限的系统弹窗，实际屏幕只闪了一下。
+
+**唤醒词根因（代码 + 设备日志交叉验证）**：
+
+1. 设置页刷新靠固定延时猜时间（`persistWakeWords` 450ms、`saveCustomWords` 700ms），而重载引擎耗时在 ~0.6s 以上（debug 首载实测 3.3s），读到的 `activeWords` 还是旧引擎值。完成回调也断了：`LocalKws.report` 对 `(ready, reason)` 去重导致重载成功不再上报，Rust `kws_ready` 分支也不发事件，`VoiceSettingsActivity` 等的 `kws_ready` 广播从不触发——之后加载完了界面也不会再刷新。
+2. 重载触发依赖 `SpeakerService.onConfigChanged` → `ServiceCapture.configure`。若服务未启动/未 attach 时改了 `wake.words`，`Prefs` 已落盘但无人调 `reload`；`LocalKws.init()` 在 `ready=true` 时直接返回也不比对配置漂移。日志实证：08:42:21 服务重启时无 `kws load`（沿用单例旧词，08:43:33 喊 `糖包糖包` 命中）；08:44:17 进语音设置页到 08:44:30 进程被最近任务清理（`ZuiMemoryCleaner_Recents`）前无任何 KWS 重载日志；08:44:31 冷启动才从磁盘读出 `豆包你好、你好豆包、豆包豆包` 生效。
+3. 08:44:32 那次 `activeWords` 只有 3 个自定义词（内置词未勾选），旧词 `糖包糖包` 不在 `keywords.txt` 里自然叫不醒；08:51:15–18 用户重新勾回内置词并去掉自定义后，`糖包糖包` 立即连续命中（08:51:23/40/51/54:21），而「关闭屏幕」期间是点屏进入聆听（无 `wake` 事件直接 `listening`），与用户补充一致。
+4. 加载失败但旧引擎仍在时，`loadOnce` 把 `reason` 清成 `""` 且不提示新词未生效；`VoiceSettingsActivity` 的 `wordEnabled` 数组只在本页 `rebuildWordGrid` 时同步，外部改 `wake.words` 后只刷文字不刷 chip/数组，下一次点 chip 会用旧数组覆盖掉其它已启用词（本轮真机测试实测踩出：误把默认 3 词覆盖成只剩 `糖包糖包`）。
+
+**弹窗一闪根因（实锤 logcat）**：`DeviceControl.screenOff` 在设备管理员未激活时调 `requestAdmin`，从 Service 上下文带 `Intent.FLAG_ACTIVITY_NEW_TASK` 启动 `DeviceAdminAdd`。Android 15（ZUI）该页面明确拒绝新任务启动：系统日志 `W DeviceAdminAdd: Cannot start ADD_DEVICE_ADMIN as a new task`，`08:46:26.187` 创建、`08:46:26.274` 以 `app-request` 自行 finish（仅 87ms），随后用户回到首页只看到一闪，而技能还在播报「请点击系统弹窗」。`08:50:42` 第二次同样复现。
+
+#### 修改内容
+
+- **唤醒重载收口到 `LocalKws`**：进程内自注册一个 `Prefs.Listener`，按 `wake.words/level/sensitivity/kwsThreshold/kwsScore` 签名（`prefsSig`）变化强制 `requestLoad(true)`，不再依赖 `SpeakerService` 是否运行；`ServiceCapture.configure` 去掉重复重载（单次改词只触发 1 次引擎加载），`ServiceCapture.start` 复用 `configure`；`LocalKws.init` 增加 `configMatchesLocked` 配置漂移检查（`ready=true` 但 Prefs 不一致也重载）。
+- **状态通知与失败透明**：新增 `LocalKws.Listener`（主线程回调）、`isLoading()`、`warnings()`、`loadError()`、`targetWordsLabel()`；通知在 `loaderLoop` 落锁提交 `loading=false` 之后再发，消除主线程读到旧 `loading` 的竞态。重载失败沿用旧引擎时保留 `loadError`（「新唤醒词未生效，仍沿用原唤醒词：…」），加载成功清空并保存 `built.warnings`。`WakeWords` 新增纯 Java `labelsText`（附 JVM 单测）。
+- **两处界面实时刷新**：主设置页 `SettingsActivity`「运行状态-唤醒词」与语音设置页「唤醒引擎」行订阅 `LocalKws.Listener`，加载中显示「正在更新 / 正在应用唤醒词：…」，完成自动刷新为最新「生效：…」，并展示 `loadError` 或首条告警（如自定义词跳过/回退默认）。`VoiceSettingsActivity` 在 `onWordToggle`/`removeCustomWord` 前先 `syncWordStateFromPrefs()`，`kwsListener` 同步 `rebuildWordGrid()`，杜绝外部改词后的旧数组覆盖；`saveCustomWords` 在未勾选任何内置词时 Toast 明示「内置唤醒词不会生效」。
+- **设备管理员页不闪退**：`DeviceControl.adminIntent` 不带 `FLAG_ACTIVITY_NEW_TASK`；优先用当前前台 `Activity.startActivity` 拉起（`TangbaoApp` 注册生命周期回调跟踪 resumed Activity，含一次 150ms 延迟复核避免刚点屏时 `onResume` 未回调竞态）；无前台 Activity 时用透明跳板 `ScreenAdminActivity`（`startActivityForResult` 内部不带 NEW_TASK）兜底；拉起前先 `wakeDisplay`。`SkillRouter` 提示语改为「点击启用」（对齐 ZUI 按钮「启用此设备管理应用」）。`src/debug` 的 `DebugReceiver` 新增 `removeAdmin` 开关（仅 debug 包，release 不含），解决测试发现系统拦截激活 admin 包卸载（`DELETE_FAILED_DEVICE_POLICY_MANAGER`）的清理问题。
+
+#### 验证与收尾
+
+- 本地离线测试：Rust **383 单测 + 4 集成通过，3 在线跳过**（未改 Rust）；Gradle `app` **131 项**、`remote` **13 项**全部通过（0 失败 0 跳过）；`:app:assembleDebug :app:assembleRelease :remote:assembleDebug` 通过；新 release 候选 arm64 `minSdk=19`、`targetSdk=34`、`versionName=1.12.28(50)`，dex 含 `ScreenAdminActivity`，包内 `libtangbao_core.so` 与 `jniLibs` 逐字节一致。
+- TB320FC 临时 debug 包验证（声链测试媒体音量 0 不出声；测完已卸载 debug 并移除其管理员授权）：
+  - 唤醒词 9 项自动断言全过：无 SpeakerService 时 chip 关 `糖包糖包` → Prefs 变为 `[你好糖包, 糖包你好]`，`kwsRow` 自动刷成 `生效：你好糖包、糖包你好` 且 `kws load timing` 仅 1 次；主设置页 `SettingsActivity` 不重进页面原地从 `糖包糖包、豆包你好` 变为 `你好糖包、糖包糖包、豆包你好`；外部改词后再点 chip 加词 Prefs 保留全部 3 词不丢词；直接喂 16kHz 合成 `豆包你好` 到真机 `LocalKws.feed`/`feedAndDispatch` 均 `raw hit=豆包你好`（另测过 `你好豆包` 同样命中；PC 同一模型不同音量/噪声下合成词也全中）。
+  - 关闭屏幕：前台触发后 `DeviceAdminAdd` 在 +3s 仍是 `topResumedActivity`，无 `Cannot start ADD_DEVICE_ADMIN` 警告、无提前 finish；点击「启用此设备管理应用」后 admin 激活且自动 `lockNow()` 熄屏（`mWakefulness=Asleep`）；已激活状态下 `screenOff` 直接真熄屏（`Asleep`），`KEYCODE_WAKEUP` 恢复 `Awake`。最后通过 `removeAdmin` 清至 `Enabled Device Admins` 无本包记录后再卸载 debug。
+- 环境核对：用户 0 仅有 `com.tangbao.speaker`（`sha256sum` 设备 `base.apk` = `08a96fde4dea6781c71394574b91aee4bb888f0a3cee8b455c896584ee44eab9`，未卸载未覆盖）；900/901 无任何 tangbao；`forward`/`reverse` 均空；媒体音量恢复测试前用户设定的 1（通知 1、闹钟 9 未动），屏幕回到 `Asleep`；`device_policy` 无 tangbao 激活管理员；72h 采样器 PID 27528（PPID 1）仍在运行并按时写日志（期间用户在正式包开启了常驻聆听与音乐播放，采样曲线含用户正常使用段）。
+- 构建目录说明：重跑 `assembleRelease` 时 Gradle 清空了非标准命名文件，已从设备只读 pull 原包恢复 `TangbaoSpeaker-v1.12.28-manual-qa-arm64.apk`（26,328,409 字节，SHA256 `08a96f…`，即设备当前安装的旧包）；同目录新生成的 `app-arm64-v8a-release.apk` 是**含本轮修复的未装机候选包**（26,330,306 字节，SHA256 `f83bc06b81b7f657e5367283856a4a3c4ffafe2afcc80f45bff6ac9225335b73`）。
+- 未覆盖/边界：① 自定义词只用合成语音在引擎层验证过，真人声线、真实距离与勾选组合下的唤醒率需按人工清单 B7 实测；② 完全无前台 Activity 的后台场景拉起跳板 Activity 在 Android 15 可能受 `BAL_BLOCK` 限制（实测 `HOME` 后 `BAL_BLOCK`），但用户点屏唤醒及页面内操作场景有前台 Activity 已验证通过；③ 是否把修复版 release 装到用户 0 待负责人拍板（覆盖安装会重启进程，采样器会改记新 PID，不影响脚本继续记录但分段解读）。

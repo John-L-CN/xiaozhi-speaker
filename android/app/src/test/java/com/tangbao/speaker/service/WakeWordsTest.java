@@ -257,4 +257,11 @@ public class WakeWordsTest {
         assertEquals(0.20f, WakeWords.effectiveKwsThreshold("", 0.2f, 0f), 1e-6);
         assertEquals(0.15f, WakeWords.effectiveKwsThreshold("", 0.5f, 0f), 1e-6);
     }
+
+    @Test
+    public void labelsTextJoinsCustomAndBuiltinLabels() {
+        assertEquals("豆包你好、糖包糖包", WakeWords.labelsText("豆包你好,糖包糖包"));
+        assertEquals("糖包糖包、你好糖包、糖包你好", WakeWords.labelsText(""));
+        assertEquals("豆包你好", WakeWords.labelsText("d òu b āo n ǐ h ǎo @豆包你好"));
+    }
 }

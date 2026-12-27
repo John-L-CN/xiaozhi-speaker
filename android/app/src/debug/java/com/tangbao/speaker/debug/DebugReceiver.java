@@ -57,6 +57,20 @@ public class DebugReceiver extends BroadcastReceiver {
             setWords(context, words);
             return;
         }
+        if (intent.getBooleanExtra("removeAdmin", false)) {
+            try {
+                android.app.admin.DevicePolicyManager dpm = (android.app.admin.DevicePolicyManager)
+                        context.getSystemService(Context.DEVICE_POLICY_SERVICE);
+                if (dpm != null && dpm.isAdminActive(com.tangbao.speaker.service.DeviceControl.adminComponent(context))) {
+                    dpm.removeActiveAdmin(com.tangbao.speaker.service.DeviceControl.adminComponent(context));
+                }
+                Log.i("XZDebug", "removeAdmin done active="
+                        + com.tangbao.speaker.service.DeviceControl.isAdminActive(context));
+            } catch (Throwable t) {
+                Log.w("XZDebug", "removeAdmin failed", t);
+            }
+            return;
+        }
         // 调试用：把一段 16 kHz 单声道 WAV 当麦克风喂进整条链路（模拟人说话）
         String wav = intent.getStringExtra("wav");
         if (wav != null) {

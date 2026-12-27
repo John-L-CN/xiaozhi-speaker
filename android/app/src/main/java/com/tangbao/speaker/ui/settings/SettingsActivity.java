@@ -74,6 +74,13 @@ public class SettingsActivity extends Activity {
     private BroadcastReceiver evReceiver;
     private boolean appliedDark;
 
+    private final LocalKws.Listener kwsListener = new LocalKws.Listener() {
+        @Override
+        public void onKwsChanged() {
+            loadTemplates();
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -98,11 +105,19 @@ public class SettingsActivity extends Activity {
             recreate();
             return;
         }
+        LocalKws.get().addListener(kwsListener);
         refreshStatus();
     }
 
     @Override
+    protected void onPause() {
+        LocalKws.get().removeListener(kwsListener);
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        LocalKws.get().removeListener(kwsListener);
         unregisterEvents();
         bg.shutdownNow();
         super.onDestroy();
@@ -318,6 +333,13 @@ public class SettingsActivity extends Activity {
 
     /** templates 走后台线程，回来再更新文案（request 是同步 JNI，不放在 UI 线程）。 */
     private void loadTemplates() {
+        if (LocalKws.get().isLoading()) {
+            if (wordsValue != null) {
+                wordsValue.setText("正在更新…");
+                wordsValue.setTextColor(Theme.TEXT_DIM);
+            }
+            return;
+        }
         if (LocalKws.get().isReady()) {
             if (wordsValue != null) {
                 String active = LocalKws.get().activeWords();
