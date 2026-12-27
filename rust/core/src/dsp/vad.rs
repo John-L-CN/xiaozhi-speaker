@@ -113,7 +113,9 @@ impl Vad {
         let rms = (acc / frame.len() as f64).sqrt() as f32;
         let rms_db = 20.0 * (rms + 1e-9).log10();
 
-        if !self.primed {
+        // 数字静音仍推进断句计时，但不能初始化或拉低环境噪声基准。
+        let valid = rms_db > -90.0;
+        if valid && !self.primed {
             // 启动初值取「首帧能量」与「绝对门限」中更小的那个：
             // 上电第一帧就有人说话时（例如刚开机就喊唤醒词），噪声底不会被
             // 说话声本身抬高，从而漏判整句话；代价是环境本来就很吵时头几秒会偏敏感。
@@ -123,7 +125,7 @@ impl Vad {
         }
 
         let thr = self.threshold_db();
-        let over = rms_db > thr;
+        let over = valid && rms_db > thr;
         self.last_over_threshold = over;
 
         if over {
@@ -147,7 +149,7 @@ impl Vad {
                     self.in_speech = false;
                 }
             }
-            if !self.in_speech {
+            if valid && !self.in_speech {
                 // 仅静音时跟随噪声底（一阶低通，dB 域）
                 let target = rms_db.clamp(-120.0, 0.0);
                 let a = self.cfg.noise_adapt.clamp(0.0, 1.0);
@@ -220,6 +222,24 @@ mod tests {
 
     fn frames(x: &[f32], flen: usize) -> Vec<&[f32]> {
         x.chunks_exact(flen).collect()
+    }
+
+    #[test]
+    fn padding_preserves_noise_and_ends_speech() {
+        let mut v = Vad::new(VadConfig::default());
+        v.push(&[0.0; 320]);
+        assert!(!v.primed);
+        v.push(&[0.0003; 320]);
+        let floor = v.noise_db();
+        for _ in 0..20 {
+            v.push(&[0.1; 320]);
+        }
+        assert!(v.is_speech());
+        for _ in 0..100 {
+            v.push(&[0.0; 320]);
+        }
+        assert!(!v.is_speech());
+        assert_eq!(floor, v.noise_db());
     }
 
     #[test]
