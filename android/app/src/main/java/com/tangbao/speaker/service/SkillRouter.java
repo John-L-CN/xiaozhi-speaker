@@ -305,6 +305,8 @@ public final class SkillRouter {
                     // 停止一切发声：音乐 + 技能确认语（云端播报由服务自己收口）
                     music.stop();
                     SkillTts.get(app).stop();
+                    // 若被停止的确认语曾设静默窗，及时解除避免播完后多静默数秒
+                    SpeakerService.overrideMicMuteFor(150L);
                     break;
                 default:
                     Logs.i(TAG, "unknown intent " + intent);
@@ -931,10 +933,21 @@ public final class SkillRouter {
     // ---------------------------------------------------------------- 工具
 
     private void say(String text) {
-        if (text != null && text.trim().length() > 0) {
-            SpeakerService.emitReplyText(app, text.trim());
+        String t = text == null ? "" : text.trim();
+        if (t.length() == 0) {
+            return;
         }
-        SkillTts.get(app).speak(text);
+        SpeakerService.emitReplyText(app, t);
+        // SkillTts 独立于核心 TTS 播放：先给兜底静默窗防止麦克风/KWS 收进自己的确认语，
+        // 真正播完（或引擎不可用回调）后收紧到 250ms 尾音余量即恢复待机唤醒。
+        long estMs = Math.max(1200L, Math.min(10000L, t.length() * 320L + 800L));
+        SpeakerService.muteMicFor(estMs);
+        SkillTts.get(app).speak(t, new Runnable() {
+            @Override
+            public void run() {
+                SpeakerService.overrideMicMuteFor(250L);
+            }
+        });
     }
 
     private static int clamp(int v, int lo, int hi) {
