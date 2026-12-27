@@ -1685,13 +1685,25 @@ impl Brain {
                         self.shared.set_stage_metrics(json!({ "login_invalid": true }));
                     }
                     self.shared.tts_clear_generation(stream_gen);
-                    if Instant::now() >= turn_deadline {
+                    let timed_out = Instant::now() >= turn_deadline;
+                    let (caption, spoken) = Self::llm_failure_feedback(&e, timed_out);
+                    if timed_out {
                         self.shared
                             .push_event(Event::error("llm", "本轮处理超时，请再说一次"));
                     } else {
                         self.shared.push_event(Event::error("llm", e));
                     }
-                    self.to_sleep();
+                    // 失败也必须给对话/字幕一个明确回复气泡，否则遥控器与网页看起来像消息没发出去；
+                    // 用本地系统 TTS 念简短原因（不依赖可能已失效的云端语音 Cookie），说完回待机。
+                    self.shared.push_event(Event::ReplyFinal {
+                        text: caption,
+                        turn_id,
+                    });
+                    {
+                        let mut a = self.audio.lock().unwrap();
+                        a.end_after_playback = true;
+                    }
+                    self.speak_system(&cfg, &spoken);
                     return;
                 }
             };
@@ -1915,6 +1927,36 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
 }
 
     /// 一轮结束：连续对话开着就进 Followup 窗口，否则回 Sleep。
+    /// LLM 失败时给字幕/对话列表看的文案与系统 TTS 口播短句（不含凭据原文，口播不念技术长串）。
+    pub(crate) fn llm_failure_feedback(err: &str, timed_out: bool) -> (String, String) {
+        let lower = err.to_ascii_lowercase();
+        if timed_out || lower.contains("timeout") || lower.contains("timed out") || err.contains("超时") {
+            return ("模型响应超时，请稍后再试".into(), "模型响应超时，请稍后再试".into());
+        }
+        if err.contains("DeepSeek") && (err.contains("Token") || err.contains("登录") || err.contains("鉴权")) {
+            return (
+                "DeepSeek 登录 Token 已失效，请在设置里重新粘贴 userToken".into(),
+                "DeepSeek 登录已失效，请重新粘贴令牌".into(),
+            );
+        }
+        if err.contains("没有返回内容") || err.contains("没有返回正文") {
+            return (
+                "模型未返回正文：可能是豆包登录 Cookie 失效，请重新登录豆包后再试".into(),
+                "模型没有返回内容，可能是豆包登录过期，请重新登录后再试".into(),
+            );
+        }
+        if err.contains("登录") || err.contains("Cookie") || err.contains("Token") || err.contains("鉴权") || err.contains("未授权") {
+            let cap = if err.trim().is_empty() { "模型登录已失效，请重新登录或更新凭据".to_string() } else { err.trim().to_string() };
+            return (cap, "模型登录已失效，请重新登录或更新凭据".into());
+        }
+        if err.contains("频繁") || err.contains("429") {
+            return ("模型请求过于频繁，请稍后再试".into(), "模型请求太频繁了，请稍后再试".into());
+        }
+        let clean: String = err.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+        let caption = if clean.is_empty() { "模型请求失败，请稍后再试".to_string() } else { format!("模型请求失败：{}", clean) };
+        (caption, "模型这次没有回复，请稍后再试".into())
+    }
+
     fn after_turn(&self, cfg: &Config) {
         self.shared.invalidate_active_turn();
         let mut a = self.audio.lock().unwrap();
@@ -2407,6 +2449,18 @@ mod barge_tests {
     fn screen_power_skills_sleep_instead_of_followup() {
         assert!(Brain::should_sleep_after_local_skill(&skills::Intent::ScreenOn));
         assert!(Brain::should_sleep_after_local_skill(&skills::Intent::ScreenOff));
+    }
+
+    #[test]
+    fn llm_failure_feedback_always_gives_actionable_caption_and_short_speech() {
+        let (c1, s1) = Brain::llm_failure_feedback("DeepSeek 登录 Token 已失效，请在设置里重新粘贴 userToken", false);
+        assert!(c1.contains("DeepSeek") && !s1.contains("userToken"));
+        let (c2, s2) = Brain::llm_failure_feedback("豆包没有返回内容", false);
+        assert!(c2.contains("Cookie") && s2.contains("豆包"));
+        let (c3, s3) = Brain::llm_failure_feedback("read timed out after 30000ms", false);
+        assert!(c3.contains("超时") && s3.contains("超时"));
+        let (c4, s4) = Brain::llm_failure_feedback("connection refused\n\nstack line", false);
+        assert!(!c4.contains('\n') && !s4.is_empty());
     }
 
     #[test]
