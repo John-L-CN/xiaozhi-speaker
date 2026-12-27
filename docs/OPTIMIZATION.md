@@ -420,3 +420,17 @@
 
 - 测试期间做声源对照台时，临时调用 `/api/service on:false` 停正式包聆听服务并关闭 debug 前台界面后，正式包进程失去前台服务保护被 ZUI 清理器回收，导致第一次 `/api/service on:true` 恢复请求落空（`Connection refused`）。立即拉起正式包 `HomeActivity` 使其 Web 服务上线，再调 `/api/service {"on":true}` 与 `/api/mic {"muted":false}` 恢复。已核对正式包 `running=true, enabled=true, micMuted=false, micPermission=true`，`service_on` 恢复常驻开启。声源对照台本身因真机系统并发录音与播放声学过弱未采到有效命中样本（`MIC` 源在 ZUI 裸电平比 `VOICE_RECOGNITION` 低约 20dB），相关结论均以 PC 模型严格评测与真机直接喂 PCM 为准，未拿无效数据充数。
 - 最终设备状态：用户 0 仅 `com.tangbao.speaker`（第 28 轮 release，SHA256 `f63c14fe…`），900/901 无任何 tangbao，app debug 与 remote debug 均已卸载；`forward`/`reverse` 为空；72h 采样器（PID 27528，PPID 1）运行中，最新样本自动跟踪当前正式包新 PID（如 10:29 样本 `pid=23227`）。媒体音量 1、通知音量 0（测试前实测为 0，已恢复）、闹钟 9 未动。
+
+### 第 29 轮：说再见后仍在聆听的收口修复（2026-12-27）
+
+- **现场证据（1.12.32 平板 `/api/status`）**：字幕序列显示用户说「再见」→ 助手回「再见，有需要随时叫我。」→ 12 秒后环境声「哈哈哈。」仍被当作下一轮对话识别并回答；检查时状态已回 `sleep`（后一次超时退出），说明告别语本身没有结束本轮会话。
+- **根因**：
+  1. Java `SpeakerService` 的 `isGoodbyeSpeech` 只触发 `stopMusicOnGoodbye()`（停音乐与恢复对话音量），不通知核心结束对话；
+  2. 核心 `skills::is_goodbye_command` 已定义并有单测，但生产代码无任何调用（仅测试引用）；
+  3. 「再见」不在 `STOP_WORDS` 里，`skills::parse` 归为 `Chat` 走 LLM；LLM 自行回复告别语而未触发 `end_after_playback` 时，`playback.rs:on_playback_end` 在连续对话开启且未达最大轮数下进入 `State::Followup`，继续免唤醒收音。
+  4. 同类地，`Intent::Stop`（停止/别说了/闭嘴/退下等）原不在 `should_sleep_after_local_skill` 中，执行后走 `after_turn` 也会回到追问窗口。
+- **修改**：
+  - `engine.rs:handle_text` 在 `AsrFinal` 后优先判断 `skills::is_goodbye_command(&text)`：清网页会话路由 `self.web.clear()`，本地输出固定告别字幕 `ReplyFinal`（晚安→「晚安，好梦。」其余→「再见，有需要随时叫我。」），写入会话历史并在调 `self.speak` 前提前置 `end_after_playback = true`，播完 `on_playback_end` 走 `State::Sleep` 分支（不依赖 `skills.enabled` 总开关，也不依赖云端 TTS/LLM 是否可用）。
+  - `should_sleep_after_local_skill` 增加 `skills::Intent::Stop`（本地技能开启时执行 `Stop` 后直接 `to_sleep`）；`commands.rs:simulate_text` 的本地 `Stop` 分支同步直接回 `State::Sleep` 并失效活动轮次。
+- **测试**：新增单测 `goodbye_command_speaks_farewell_and_sleeps_after_playback`（连续对话开启下「再见 / 拜拜！ / 晚安」均进入 `Speaking` 且 `end_after_playback=true`，模拟播完 `notify_playback(false)` 后回 `Sleep` 且发出对应 `ReplyFinal`；「停止」本地技能从 `Followup` 直接回 `Sleep`）与 `should_sleep_after_local_skill(Intent::Stop)` 断言。Rust `cargo test --offline --locked` 389 单测 + 4 集成全过（3 在线跳过）；Gradle 离线 `app` 131、`remote` 20 单测全过，双端 `assembleRelease` 通过，5 个 ABI 包内 `libtangbao_core.so` 与 `jniLibs` 逐字节一致，签名证书 SHA-256 `7a66d162…` 不变。
+- **TB320FC 真机验证（v1.12.33 arm64 覆盖安装用户 0）**：设备 `base.apk` SHA256 与本地 arm64 包一致（`cd346f6e…`）；服务恢复 `running=true, enabled=true, micMuted=false, micPermission=true`。通过 `/api/voice/simulate` 发「再见」：状态序列实测为 `thinking(0.23s) → speaking(1.38s) → sleep(3.00s)`，**全程未进入 `followup`**，字幕精确记录 `user:"再见"` 与 `assistant:"再见，有需要随时叫我。"`（均 `\u518d\u89c1` 等正确 UTF-8）。测试后用户 0 仅保留正式包、900/901 无 tangbao 包、forward/reverse 为空，72h 采样器（PID 27528）继续运行（换包重启瞬间一条样本记到 `pid=0` 属预期，后续样本自动跟踪新 PID）。仍需用户现场真人喊「再见」确认端侧 ASR 文本与告别听感（见人工清单）。

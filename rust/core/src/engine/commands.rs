@@ -1044,6 +1044,14 @@ impl Engine {
                         self.shared.push_event(Event::Skill {
                             intent: serde_json::to_value(&intent).unwrap_or(json!({})),
                         });
+                        if matches!(intent, skills::Intent::Stop) {
+                            self.shared.invalidate_active_turn();
+                            let shared = self.shared.clone();
+                            let mut a = self.audio.lock().unwrap();
+                            a.rec.clear();
+                            a.had_speech = false;
+                            a.set_state(&shared, State::Sleep);
+                        }
                     }
                     _ => {}
                 }

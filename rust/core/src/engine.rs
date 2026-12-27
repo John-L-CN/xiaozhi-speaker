@@ -1339,6 +1339,30 @@ impl Brain {
             turn_id,
         });
 
+        // 告别语本地直接收口：不依赖大模型自觉调结束工具，短答后播完回待机、不再进追问聆听。
+        if skills::is_goodbye_command(&text) {
+            self.web.lock().unwrap().clear();
+            let reply = if text.contains("晚安") {
+                "晚安，好梦。"
+            } else {
+                "再见，有需要随时叫我。"
+            };
+            self.shared.push_event(Event::ReplyFinal {
+                text: reply.to_string(),
+                turn_id,
+            });
+            {
+                let mut a = self.audio.lock().unwrap();
+                a.session.push("user", &text);
+                a.session.push("assistant", reply);
+                a.session.turns += 1;
+                // 提前置位，避免极短播报在 speak 返回前触发 on_playback_end 竞态
+                a.end_after_playback = true;
+            }
+            self.speak(&cfg, reply);
+            return;
+        }
+
         // 本地技能优先：倒计时/音量/音乐/绘本/报时这类操作要求零延迟或直达音箱本地接口，
         // 命中就直接执行，不再走云端大模型。
         if cfg.skills.enabled {
@@ -1923,6 +1947,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
             | skills::Intent::MusicNext
             | skills::Intent::ScreenOn
             | skills::Intent::ScreenOff
+            | skills::Intent::Stop
     )
 }
 
@@ -2449,6 +2474,78 @@ mod barge_tests {
     fn screen_power_skills_sleep_instead_of_followup() {
         assert!(Brain::should_sleep_after_local_skill(&skills::Intent::ScreenOn));
         assert!(Brain::should_sleep_after_local_skill(&skills::Intent::ScreenOff));
+        assert!(Brain::should_sleep_after_local_skill(&skills::Intent::Stop));
+    }
+
+    #[test]
+    fn goodbye_command_speaks_farewell_and_sleeps_after_playback() {
+        let mut cfg = Config::default();
+        cfg.wake.enabled = false;
+        cfg.dialog.continuous = true;
+        cfg.dialog.max_turns = 12;
+        cfg.tts.engine = "system".into();
+        cfg.llm.endpoint = String::new();
+        cfg.skills.enabled = true;
+        let dir = std::env::temp_dir().join(format!("tangbao-goodbye-test-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::new(cfg, dir.clone());
+        e.start();
+
+        for text in ["再见", "拜拜！", "晚安"] {
+            let tid = {
+                let shared = e.shared.clone();
+                let mut a = e.audio.lock().unwrap();
+                let tid = shared.new_turn();
+                a.turn_id = tid;
+                a.set_state(&shared, State::Listening);
+                tid
+            };
+            e.tx.send(Job::AsrText(text.to_string(), tid)).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let st = e.audio.lock().unwrap().state;
+                if st == State::Speaking {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(e.audio.lock().unwrap().state, State::Speaking, "{text} 应进入告别语播报");
+            assert!(e.audio.lock().unwrap().end_after_playback);
+
+            e.notify_playback(false);
+            assert_eq!(e.audio.lock().unwrap().state, State::Sleep, "{text} 播完应回 sleep 而非 followup");
+            let mut saw_reply = false;
+            while let Some(ev) = e.shared.poll_event() {
+                if let Event::ReplyFinal { text: r, .. } = ev {
+                    assert!(r.contains("再见") || r.contains("晚安"));
+                    saw_reply = true;
+                }
+            }
+            assert!(saw_reply, "{text} 应输出告别字幕 ReplyFinal");
+        }
+
+        // 「停止」类本地技能（Stop）同样直接回待机，不进追问窗口
+        {
+            let shared = e.shared.clone();
+            let mut a = e.audio.lock().unwrap();
+            let tid = shared.new_turn();
+            a.turn_id = tid;
+            a.set_state(&shared, State::Followup);
+            e.tx.send(Job::AsrText("停止".to_string(), tid)).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let st = e.audio.lock().unwrap().state;
+            if st == State::Sleep {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.audio.lock().unwrap().state, State::Sleep);
+
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
