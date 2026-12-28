@@ -256,6 +256,13 @@ public class HomeActivity extends Activity {
                 return;
             }
             String act = intent.getAction();
+            if (com.tangbao.speaker.data.LlmConfig.ACTION_CREDENTIAL_SAVED.equals(act)) {
+                updateOverlays();
+                if (overlay.getVisibility() == View.VISIBLE && guideCard.getVisibility() == View.VISIBLE) {
+                    Toast2.show(HomeActivity.this, "已收到豆包 Cookie，请在 AI 对话服务中选择豆包网页版");
+                }
+                return;
+            }
             if (SpeakerService.ACTION_STATE.equals(act)) {
                 String st = intent.getStringExtra("state");
                 if (st != null) {
@@ -681,39 +688,21 @@ public class HomeActivity extends Activity {
     private View buildGuideCard() {
         SoftCard card = new SoftCard(this);
         card.radius(Theme.R_SHEET).fill(Theme.CARD);
-        card.setPadding(Ui.dp(22f), Ui.dp(20f), Ui.dp(22f), Ui.dp(18f));
-
+        card.setPadding(Ui.dp(16f), Ui.dp(12f), Ui.dp(16f), Ui.dp(12f));
         LinearLayout col = Ui.column(this);
-        TextView title = Ui.text(this, "先配置 AI 对话服务", Theme.T_HEAD, Theme.TEXT, Theme.medium());
-        TextView sub = Ui.text(this, "默认使用逆向豆包网页版（第 2 步「豆包网页登录」后与豆包语音共用登录态）；也可切换逆向 DeepSeek 网页版（站内一键登录自动获取 Token）或官方接口。",
-                Theme.T_SUB, Theme.TEXT_DIM, Theme.regular());
-        LinearLayout.LayoutParams subLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        subLp.topMargin = Ui.dp(8f);
+        col.addView(Ui.text(this, "欢迎使用糖包音箱", Theme.T_HEAD, Theme.TEXT, Theme.medium()));
+        col.addView(RemoteGuide.steps(this));
 
-        LinearLayout btnRow = Ui.row(this);
-        LinearLayout.LayoutParams rowLp = Ui.llp(LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowLp.topMargin = Ui.dp(16f);
-
-        TextView btnDirect = pillButton("配置直连 AI →", Theme.ACCENT);
-        Ui.clickable(btnDirect, new Runnable() {
-            @Override
-            public void run() {
-                open(com.tangbao.speaker.ui.settings.DirectAiSettingsActivity.class);
-            }
-        });
-        btnRow.addView(btnDirect);
-
-        col.addView(title);
-        col.addView(sub, subLp);
-        col.addView(btnRow, rowLp);
-        guideWebHint = Ui.text(this, "", Theme.T_TINY, Theme.TEXT_FAINT, Theme.regular());
-        LinearLayout.LayoutParams gwhLp = Ui.llp(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        gwhLp.topMargin = Ui.dp(10f);
-        col.addView(guideWebHint, gwhLp);
-        card.addView(col, new FrameLayout.LayoutParams(
+        guideWebHint = Ui.text(this, "", Theme.T_SUB, Theme.ACCENT, Theme.medium());
+        guideWebHint.setPadding(0, Ui.dp(10f), 0, Ui.dp(10f));
+        Ui.clickable(guideWebHint, () -> open(com.tangbao.speaker.ui.settings.WebSettingsActivity.class));
+        col.addView(guideWebHint);
+        TextView direct = pillButton("使用自己的 API 或手动配置", Theme.ACCENT);
+        Ui.clickable(direct, () -> open(com.tangbao.speaker.ui.settings.DirectAiSettingsActivity.class));
+        col.addView(direct);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(col);
+        card.addView(scroll, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
         return card;
     }
@@ -1054,8 +1043,9 @@ public class HomeActivity extends Activity {
         }
         String cardLine = line.length() > 0 ? ("也可以用局域网浏览器访问 " + url + " 进行后台配置") : "";
         if (guideWebHint != null) {
-            guideWebHint.setText(cardLine);
-            guideWebHint.setVisibility(cardLine.length() > 0 ? View.VISIBLE : View.GONE);
+            guideWebHint.setText(!enabled ? "推送需要 Web 后台 · 点此开启"
+                    : url.isEmpty() ? "等待连接 · 点此检查 Wi-Fi 和 Web 后台"
+                    : "找不到音箱？手动绑定 " + url + " · 查看连接设置");
         }
         if (permWebHint != null) {
             permWebHint.setText(cardLine);
@@ -1204,6 +1194,7 @@ public class HomeActivity extends Activity {
             return;
         }
         IntentFilter f = new IntentFilter();
+        f.addAction(com.tangbao.speaker.data.LlmConfig.ACTION_CREDENTIAL_SAVED);
         f.addAction(SpeakerService.ACTION_EVENT);
         f.addAction(SpeakerService.ACTION_STATE);
         f.addAction(SpeakerService.ACTION_RUNNING);

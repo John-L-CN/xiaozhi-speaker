@@ -278,6 +278,9 @@ public final class WebApiHandler implements HttpServer.Handler {
                 if (!res.optBoolean("ok", false)) {
                     return error(400, res.optString("msg", "保存 Cookie 失败"));
                 }
+                app.sendBroadcast(new android.content.Intent(
+                        com.tangbao.speaker.data.LlmConfig.ACTION_CREDENTIAL_SAVED)
+                        .setPackage(app.getPackageName()));
                 return ok(res);
             }
             if ("/api/deepseek/token".equals(path) && isPost(req)) {

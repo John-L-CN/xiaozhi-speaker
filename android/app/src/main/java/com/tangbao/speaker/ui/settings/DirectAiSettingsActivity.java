@@ -177,6 +177,9 @@ public class DirectAiSettingsActivity extends Activity {
         page = new SettingsPage(this, "AI 对话服务");
         setContentView(page);
 
+        page.ghostButton("扫码下载糖包遥控器 · 查看推送步骤", () ->
+                com.tangbao.speaker.ui.RemoteGuide.show(this));
+        page.note("自有 API 请在第 1 步选择服务商，填写密钥和模型。自定义地址在高级设置中填写。第 2 步另选语音，豆包语音需要豆包 Cookie。");
         ensureDefaultEndpoint();
         buildLlmSection();
         buildTtsSection();
