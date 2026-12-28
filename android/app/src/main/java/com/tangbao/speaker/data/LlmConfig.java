@@ -23,6 +23,7 @@ import java.util.Locale;
  */
 public final class LlmConfig {
 
+    public static final String ACTION_CREDENTIAL_SAVED = "com.tangbao.speaker.CREDENTIAL_SAVED";
     public static final String PROVIDER_DOUBAO_WEB = "doubao_web";
     public static final String PROVIDER_DEEPSEEK_WEB = "deepseek_web";
 
