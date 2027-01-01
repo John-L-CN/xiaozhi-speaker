@@ -5,6 +5,18 @@ impl Brain {
         match cmd {
             "weather_refresh" => self.weather_refresh(true),
             "weather_locate" => self.weather_locate(args),
+            "weather_ip_preview" => {
+                // 只返回候选位置，确认前不更新天气缓存、配置或首页。
+                let result = weather::ip_locate();
+                self.shared.push_event(Event::CmdResult {
+                    cmd: cmd.into(),
+                    ok: result.is_ok(),
+                    data: match result {
+                        Ok((lat, lon, city)) => json!({"lat":lat,"lon":lon,"city":city}),
+                        Err(e) => json!({"msg":e}),
+                    },
+                });
+            }
             "holiday_refresh" => {
                 let years: Vec<i32> = args
                     .get("years")
@@ -1019,7 +1031,10 @@ impl Engine {
                     skills::parse(&text)
                 };
                 let mut handled_local = false;
+                let weather_query = matches!(intent, skills::Intent::AskWeather);
                 match &intent {
+                    // 天气由核心合成，需要同对话一样分配轮次并中止上一轮播放。
+                    skills::Intent::AskWeather => {}
                     skills::Intent::PlaylistSearch { .. } | skills::Intent::PlaylistPlay { .. } => {
                         handled_local = true;
                         let _ = self.tx.send(Job::Cmd(
@@ -1041,8 +1056,9 @@ impl Engine {
                     }
                     _ if intent.is_local() => {
                         handled_local = true;
-                        let event = self.audio.lock().unwrap().skill_event(&intent, &text);
-                        self.shared.push_event(event);
+                        self.shared.push_event(Event::Skill {
+                            intent: serde_json::to_value(&intent).unwrap_or(json!({})),
+                        });
                         if matches!(intent, skills::Intent::Stop) {
                             self.shared.invalidate_active_turn();
                             let shared = self.shared.clone();
@@ -1055,10 +1071,12 @@ impl Engine {
                     _ => {}
                 }
                 if !handled_local {
-                    self.shared.push_event(Event::Log {
-                        level: "info".into(),
-                        msg: format!("非本地技能，交给对话引擎（{} 字）", text.chars().count()),
-                    });
+                    if !weather_query {
+                        self.shared.push_event(Event::Log {
+                            level: "info".into(),
+                            msg: format!("非本地技能，交给对话引擎（{} 字）", text.chars().count()),
+                        });
+                    }
                     let (old_turn, was_speaking) = {
                         let a = self.audio.lock().unwrap();
                         (a.turn_id, a.state == State::Speaking)
@@ -1079,7 +1097,13 @@ impl Engine {
                         a.turn_id = turn_id;
                         a.set_state(&shared, State::Thinking);
                     }
-                    let _ = self.tx.send(Job::AsrText(text, turn_id));
+                    let job = if weather_query {
+                        handled_local = true;
+                        Job::Weather { text, turn_id, refresh: false }
+                    } else {
+                        Job::AsrText(text, turn_id)
+                    };
+                    let _ = self.tx.send(job);
                 }
                 json!({ "ok": true, "local": handled_local }).to_string()
             }
@@ -1293,7 +1317,7 @@ impl Engine {
                 Ok(()) => json!({ "ok": true }).to_string(),
                 Err(e) => json!({ "ok": false, "msg": e }).to_string(),
             },
-            "weather_refresh" | "weather_locate" | "test_llm" | "test_tts" | "test_asr"
+            "weather_refresh" | "weather_locate" | "weather_ip_preview" | "test_llm" | "test_tts" | "test_asr"
             | "list_llm_models" | "doubao_tts_qr_start" | "doubao_tts_qr_poll"
             | "deepseek_web_login" | "deepseek_web_send_sms_code" | "deepseek_web_login_sms"
             | "music_search" | "music_resolve" | "music_play_query" | "music_source_test"

@@ -520,17 +520,6 @@ impl AudioPath {
         }
     }
 
-    /// 语音和文字指令都用本次原文取预报，避免从上一轮 ASR 或屏幕实况猜日期。
-    fn skill_event(&self, intent: &skills::Intent, text: &str) -> Event {
-        let mut data = serde_json::to_value(intent).unwrap_or(json!({}));
-        if matches!(intent, skills::Intent::AskWeather) {
-            if let Some(reply) = self.last_weather.as_ref().and_then(|w| w.reply(text, now_ms())) {
-                data["reply"] = json!(reply);
-            }
-        }
-        Event::Skill { intent: data }
-    }
-
     fn apply_cfg(&mut self, cfg: Config) {
         if self.cfg.weather != cfg.weather {
             self.last_weather = None;
@@ -1137,12 +1126,14 @@ pub enum Job {
     Utterance(Vec<f32>, bool, u64), // PCM、是否由自动追问窗口发起、轮次 ID
     /// 端侧识别或文字入口的文本、轮次 ID
     AsrText(String, u64),
+    Weather { text: String, turn_id: u64, refresh: bool },
     Cmd(String, Value),
     Shutdown,
 }
 
 #[derive(Clone)]
 struct Brain {
+    bg_tx: SyncSender<Job>,
     web: Arc<Mutex<crate::net::web_dialog::WebDialog>>,
     shared: Arc<Shared>,
     audio: Arc<Mutex<AudioPath>>,
@@ -1159,6 +1150,7 @@ impl Brain {
         match job {
             Job::Utterance(pcm, followup, turn_id) => self.utterance(pcm, followup, turn_id),
             Job::AsrText(text, turn_id) => self.handle_text(text, turn_id),
+            Job::Weather { text, turn_id, refresh } => self.answer_weather(text, turn_id, refresh),
             Job::Cmd(cmd, args) => self.command(&cmd, args),
             Job::Shutdown => {}
         }
@@ -1395,6 +1387,10 @@ impl Brain {
                 skills::parse(&text)
             };
             match &intent {
+                skills::Intent::AskWeather => {
+                    self.answer_weather(text, turn_id, false);
+                    return;
+                }
                 skills::Intent::PlaylistSearch { .. } | skills::Intent::PlaylistPlay { .. } => {
                     if !cfg.music.ready() {
                         let msg = "还没有配置音乐源，请先在音乐设置里导入或配置音源";
@@ -1460,8 +1456,9 @@ impl Brain {
                     if !self.shared.is_turn(turn_id) {
                         return;
                     }
-                    let event = self.audio.lock().unwrap().skill_event(&intent, &text);
-                    self.shared.push_event(event);
+                    self.shared.push_event(Event::Skill {
+                        intent: serde_json::to_value(&intent).unwrap_or(json!({})),
+                    });
                     // 播歌/切歌/续播类意图随后即进入媒体播放，直接回待机，
                     // 避免搜歌或缓冲期间停留在追问窗口误录环境音。
                     if Self::should_sleep_after_local_skill(&intent) {
@@ -2022,7 +2019,37 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
         a.set_state(&shared, State::Sleep);
     }
 
+    /// 天气和对话共用用户选定的声音。冷启动缺少预报时只在后台刷新一次。
+    fn answer_weather(&self, text: String, turn_id: u64, refresh: bool) {
+        if !self.shared.is_turn(turn_id) {
+            return;
+        }
+        if !refresh {
+            self.shared.set_interrupt(false);
+        }
+        let cached = || self.audio.lock().unwrap().last_weather.as_ref()
+            .and_then(|w| w.reply(&text, now_ms()));
+        let reply = if let Some(reply) = cached() {
+            reply
+        } else if refresh {
+            self.weather_refresh(true);
+            cached().unwrap_or_else(|| "暂时没有查到这天的天气，请检查天气设置里的位置或稍后重试。".into())
+        } else {
+            let job = Job::Weather { text, turn_id, refresh: true };
+            if self.bg_tx.try_send(job).is_ok() {
+                return;
+            }
+            "正在处理其他请求，请稍后再问天气。".into()
+        };
+        if !self.shared.is_turn(turn_id) || self.shared.interrupted() {
+            return;
+        }
+        self.shared.push_event(Event::ReplyFinal { text: reply.clone(), turn_id });
+        self.speak_for_turn(&self.cfg(), &reply, turn_id);
+    }
+
     fn weather_locate(&self, args: Value) {
+        let previous = self.cfg().weather;
         let mut lat = args.get("lat").and_then(|x| x.as_f64()).unwrap_or(0.0);
         let mut lon = args.get("lon").and_then(|x| x.as_f64()).unwrap_or(0.0);
         let mut city = args
@@ -2059,6 +2086,15 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
             Ok(w) => {
                 {
                     let mut a = self.audio.lock().unwrap();
+                    if a.cfg.weather != previous {
+                        drop(a);
+                        self.shared.push_event(Event::CmdResult {
+                            cmd: "weather_locate".into(),
+                            ok: false,
+                            data: json!({"msg":"天气设置已更改，已忽略先前的定位结果"}),
+                        });
+                        return;
+                    }
                     a.cfg.weather.city = w.city.clone();
                     a.cfg.weather.lat = lat;
                     a.cfg.weather.lon = lon;
@@ -2234,14 +2270,15 @@ impl Engine {
         *shared.holidays.lock().unwrap() = Holidays::new(holiday::dir_of(&files_dir));
         let audio = Arc::new(Mutex::new(AudioPath::new(cfg.clone(), wake_dir)));
         let (tx, rx) = channel();
+        let (bg_tx, bg_rx) = sync_channel::<Job>(BG_QUEUE_CAP);
         let brain = Brain {
+            bg_tx: bg_tx.clone(),
             web: Arc::new(Mutex::new(Default::default())),
             shared: shared.clone(),
             audio: audio.clone(),
             files_dir: files_dir.clone(),
         };
         let bg_brain = brain.clone();
-        let (bg_tx, bg_rx) = sync_channel::<Job>(BG_QUEUE_CAP);
         let worker = thread::Builder::new()
             .name("tangbao-brain".into())
             .spawn(move || worker_loop(rx, brain))
@@ -2935,6 +2972,7 @@ Connection: close
         let dir = std::env::temp_dir().join(format!("tangbao-late-llm-{}-{}", engine, now_ms()));
         let shared = Arc::new(Shared::new());
         let brain = Brain {
+            bg_tx: sync_channel(1).0,
             shared: shared.clone(),
             audio: Arc::new(Mutex::new(AudioPath::new_for_test(cfg.clone(), dir.clone()))),
             files_dir: dir.clone(),
@@ -3273,10 +3311,7 @@ Connection: close
         assert_eq!(a.session.turns, 0);
     }
 
-    #[test]
-    fn weather_skill_passes_forecast_to_android_and_drops_it_on_location_change() {
-        let dir = std::env::temp_dir().join(format!("tangbao-weather-{}", now_ms()));
-        let mut e = Engine::new(Config::default(), dir.clone());
+    fn weather_fixture() -> weather::Weather {
         let today = civil::local_parts(now_ms() as i64, 480).0;
         let v = json!({
             "utc_offset_seconds":28800,
@@ -3287,13 +3322,35 @@ Connection: close
                 "temperature_2m_max":[10,9,8],"temperature_2m_min":[5,4,3]
             }
         });
-        e.audio.lock().unwrap().last_weather = Some(weather::parse_forecast(&v, "北京").unwrap());
-        for (text, expected) in [("明天天气怎么样", "北京明天小雨"), ("后天天气", "北京后天阴")] {
-            e.request(&json!({"cmd":"simulate_text","text":text}).to_string());
-            let event = collect(&e.shared).into_iter().find(|e| matches!(e, Event::Skill { .. })).unwrap();
-            let msg = serde_json::to_value(event).unwrap();
-            assert_eq!(msg["intent"], "askWeather");
-            assert!(msg["reply"].as_str().unwrap().starts_with(expected));
+        weather::parse_forecast(&v, "龙口市").unwrap()
+    }
+
+    #[test]
+    fn weather_text_request_speaks_once_and_drops_cache_on_location_change() {
+        let dir = std::env::temp_dir().join(format!("tangbao-weather-{}", now_ms()));
+        let mut cfg = Config::default();
+        cfg.tts.engine = "system".into();
+        cfg.dialog.continuous = true;
+        let mut e = Engine::new(cfg, dir.clone());
+        e.audio.lock().unwrap().last_weather = Some(weather_fixture());
+        for (text, expected) in [("明天天气怎么样", "龙口市明天小雨"), ("后天天气", "龙口市后天阴")] {
+            let res = e.request(&json!({"cmd":"simulate_text","text":text}).to_string());
+            assert_eq!(serde_json::from_str::<Value>(&res).unwrap()["local"], true);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while e.audio.lock().unwrap().state != State::Speaking {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            let tid = e.shared.active_turn();
+            let events = collect(&e.shared);
+            assert!(!events.iter().any(|ev| matches!(ev, Event::Skill { .. })));
+            assert_eq!(events.iter().filter(|ev| matches!(ev, Event::SpeakStart { .. })).count(), 1);
+            assert!(events.iter().any(|ev| matches!(ev, Event::ReplyFinal { text, turn_id }
+                if *turn_id == tid && text.starts_with(expected))));
+            assert!(events.iter().any(|ev| matches!(ev, Event::SpeakStart { text, engine, turn_id, .. }
+                if *turn_id == tid && engine == "system" && text.starts_with(expected))));
+            e.notify_playback(false);
+            assert_eq!(e.audio.lock().unwrap().state, State::Followup);
         }
         let mut cfg = e.cfg.clone();
         cfg.weather.lat += 0.1;
@@ -3301,6 +3358,82 @@ Connection: close
         assert!(e.audio.lock().unwrap().last_weather.is_none());
         drop(e);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn weather_voice_uses_configured_tts_and_discards_late_audio() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        for mode in ["pcm", "interrupted", "unavailable"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut cfg = Config::default();
+            cfg.skills.enabled = true;
+            cfg.tts.engine = "cloud".into();
+            cfg.tts.endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let shared = Arc::new(Shared::new());
+            let tid = shared.new_turn();
+            let mut audio = AudioPath::new_for_test(cfg, PathBuf::new());
+            audio.turn_id = tid;
+            audio.last_weather = Some(weather_fixture());
+            let brain = Brain {
+                bg_tx: sync_channel(1).0,
+                web: Arc::new(Mutex::new(Default::default())),
+                shared: shared.clone(),
+                audio: Arc::new(Mutex::new(audio)),
+                files_dir: PathBuf::new(),
+            };
+            let worker = thread::spawn(move || brain.handle_text("明天天气怎么样".into(), tid));
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                if let Ok((s, _)) = listener.accept() { break s; }
+                assert!(!worker.is_finished() && Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut len = 0;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() { break; }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let input = body["input"].as_str().unwrap();
+            assert!(input.starts_with("龙口市明天小雨"));
+            if mode == "interrupted" {
+                shared.new_turn();
+                shared.set_interrupt(false);
+            }
+            let status = if mode == "unavailable" { "503 Unavailable" } else { "200 OK" };
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").unwrap();
+            stream.write_all(&[1, 0, 2, 0]).unwrap();
+            drop(stream);
+            worker.join().unwrap();
+            let events = collect(&shared);
+            assert!(events.iter().any(|e| matches!(e, Event::ReplyFinal { text, .. } if text == input)));
+            let starts: Vec<_> = events.iter().filter_map(|ev| match ev {
+                Event::SpeakStart { engine, .. } => Some(engine.as_str()),
+                _ => None,
+            }).collect();
+            match mode {
+                "pcm" => {
+                    assert_eq!(starts, ["cloud"]);
+                    assert_eq!(shared.tts_pcm.lock().unwrap().iter().copied().collect::<Vec<_>>(), [1, 2]);
+                }
+                "interrupted" => {
+                    assert!(starts.is_empty());
+                    assert_eq!(shared.tts_available(), 0);
+                }
+                _ => assert_eq!(starts, ["system"]),
+            }
+        }
     }
 
     #[test]

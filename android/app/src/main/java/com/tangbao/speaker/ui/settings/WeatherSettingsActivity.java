@@ -24,6 +24,7 @@ import android.widget.TextView;
 
 import com.tangbao.speaker.data.Prefs;
 import com.tangbao.speaker.service.SpeakerService;
+import com.tangbao.speaker.ui.kit.AppDialog;
 import com.tangbao.speaker.ui.kit.IOSSlider;
 import com.tangbao.speaker.ui.kit.IconDraw;
 import com.tangbao.speaker.ui.kit.SettingsPage;
@@ -60,6 +61,9 @@ public class WeatherSettingsActivity extends Activity {
     private SettingsRow refreshRow;
     private TextView resultText;
     private BroadcastReceiver evReceiver;
+    private LocationListener activeListener;
+    private int locationRequest;
+    private boolean awaitingIp;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -74,7 +78,7 @@ public class WeatherSettingsActivity extends Activity {
         buildResultCard();
 
         page.note("城市名用中文或拼音都行（北京 / Shanghai）；填了城市后经纬度会自动补全。");
-        page.note("IP 定位可能显示运营商出口城市。位置不准时请手动填写市县名，保存后可问「明天天气怎么样」或「后天天气怎么样」。");
+        page.note("自动获取位置需要开启系统定位并授权。无定位服务时可手动填写市县名或查询 IP 位置。天气播报使用「AI 对话服务」里选择的声音。");
 
         registerEvents();
         renderStored();
@@ -82,6 +86,8 @@ public class WeatherSettingsActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        cancelLocation();
+        ui.removeCallbacksAndMessages(null);
         unregisterEvents();
         refreshThrottle.stop();
         bg.shutdownNow();
@@ -123,11 +129,28 @@ public class WeatherSettingsActivity extends Activity {
         });
 
         SettingsRow locateRow = sec.row(IconDraw.WEATHER_SUN, "自动获取位置",
-                "优先系统定位，无 GPS 时自动按网络 IP 定位", true);
+                "使用系统定位，未获取到位置时保留原设置", true);
         locateRow.setOnClickListener(new android.view.View.OnClickListener() {
             @Override
             public void onClick(android.view.View v) {
                 useLocation();
+            }
+        });
+        sec.valueRow(IconDraw.CLOUD, "查询 IP 位置", "仅供参考，确认后才替换原位置", new Runnable() {
+            @Override
+            public void run() {
+                if (awaitingIp) return;
+                cancelLocation();
+                awaitingIp = true;
+                final int request = locationRequest;
+                Toast2.show(WeatherSettingsActivity.this, "正在查询网络出口位置…");
+                SpeakerService.command(WeatherSettingsActivity.this, "{\"cmd\":\"weather_ip_preview\"}");
+                ui.postDelayed(() -> {
+                    if (request == locationRequest && awaitingIp) {
+                        awaitingIp = false;
+                        Toast2.show(WeatherSettingsActivity.this, "IP 查询超时，已保留原位置");
+                    }
+                }, 20000L);
             }
         });
     }
@@ -144,6 +167,7 @@ public class WeatherSettingsActivity extends Activity {
     }
 
     private void patchCityOnly(String city) {
+        cancelLocation();
         try {
             // 手动改城市时必须把旧经纬度清零，Rust 才会重新做地理编码而不是继续用旧坐标
             JSONObject w = new JSONObject()
@@ -156,8 +180,9 @@ public class WeatherSettingsActivity extends Activity {
     }
 
     private void useLocation() {
+        cancelLocation();
         if (!declared(Manifest.permission.ACCESS_COARSE_LOCATION)) {
-            locateByIp();
+            locationUnavailable();
             return;
         }
         if (Build.VERSION.SDK_INT >= 23
@@ -172,7 +197,7 @@ public class WeatherSettingsActivity extends Activity {
             applyCoords(best.getLatitude(), best.getLongitude());
             return;
         }
-        requestSingleOrFallbackIp();
+        requestSystemLocation();
     }
 
     private Location findLastKnown() {
@@ -186,12 +211,11 @@ public class WeatherSettingsActivity extends Activity {
                 for (String p : providers) {
                     try {
                         Location l = lm.getLastKnownLocation(p);
-                        // 跳过 15 分钟前的陈旧缓存，避免遮蔽新的 GPS/IP 定位结果
-                        if (l == null || l.getTime() <= 0
-                                || Math.abs(now - l.getTime()) > 15L * 60L * 1000L) {
+                        if (!usableLocation(l, now)) {
                             continue;
                         }
-                        if (best == null || l.getTime() > best.getTime()) {
+                        if (best == null || l.getAccuracy() < best.getAccuracy()
+                                || (l.getAccuracy() == best.getAccuracy() && l.getTime() > best.getTime())) {
                             best = l;
                         }
                     } catch (Throwable ignored) {
@@ -203,11 +227,35 @@ public class WeatherSettingsActivity extends Activity {
         return best;
     }
 
+    private static boolean usableLocation(Location l, long now) {
+        return l != null && l.hasAccuracy() && usableFix(l.getLatitude(), l.getLongitude(),
+                l.getAccuracy(), now - l.getTime());
+    }
+
+    static boolean usableFix(double lat, double lon, float accuracyMeters, long ageMs) {
+        return accuracyMeters > 0 && accuracyMeters <= 10000
+                && ageMs >= -5000L && ageMs <= 120000L
+                && Math.abs(lat) <= 90 && Math.abs(lon) <= 180
+                && (Math.abs(lat) >= 0.01 || Math.abs(lon) >= 0.01);
+    }
+
+    private void cancelLocation() {
+        locationRequest++;
+        awaitingIp = false;
+        if (activeListener != null) {
+            try {
+                ((LocationManager) getSystemService(Context.LOCATION_SERVICE)).removeUpdates(activeListener);
+            } catch (RuntimeException ignored) {
+            }
+            activeListener = null;
+        }
+    }
+
     @SuppressWarnings("MissingPermission")
-    private void requestSingleOrFallbackIp() {
+    private void requestSystemLocation() {
         LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         if (lm == null) {
-            locateByIp();
+            locationUnavailable();
             return;
         }
         java.util.List<String> enabled = new java.util.ArrayList<String>();
@@ -220,22 +268,17 @@ public class WeatherSettingsActivity extends Activity {
             }
         }
         if (enabled.isEmpty()) {
-            locateByIp();
+            locationUnavailable();
             return;
         }
         Toast2.show(this, "正在获取当前位置…");
-        final boolean[] done = {false};
         final LocationListener listener = new LocationListener() {
             @Override
             public void onLocationChanged(Location loc) {
-                if (done[0] || loc == null) {
+                if (this != activeListener || !usableLocation(loc, System.currentTimeMillis())) {
                     return;
                 }
-                done[0] = true;
-                try {
-                    lm.removeUpdates(this);
-                } catch (Throwable ignored) {
-                }
+                cancelLocation();
                 applyCoords(loc.getLatitude(), loc.getLongitude());
             }
 
@@ -251,35 +294,32 @@ public class WeatherSettingsActivity extends Activity {
             public void onProviderDisabled(String p) {
             }
         };
+        activeListener = listener;
         int requested = 0;
         for (String p : enabled) {
             try {
-                lm.requestSingleUpdate(p, listener, Looper.getMainLooper());
+                lm.requestLocationUpdates(p, 1000L, 0f, listener, Looper.getMainLooper());
                 requested++;
             } catch (Throwable ignored) {
             }
         }
         if (requested == 0) {
-            locateByIp();
+            cancelLocation();
+            locationUnavailable();
             return;
         }
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (done[0] || isFinishing()) {
-                    return;
-                }
-                done[0] = true;
-                try {
-                    lm.removeUpdates(listener);
-                } catch (Throwable ignored) {
-                }
-                locateByIp();
+                if (listener != activeListener) return;
+                cancelLocation();
+                locationUnavailable();
             }
-        }, 2500L);
+        }, 12000L);
     }
 
     private void applyCoords(final double lat, final double lon) {
+        final int request = locationRequest;
         Toast2.show(this, "已取到坐标，正在识别城市…");
         bg.execute(new Runnable() {
             @Override
@@ -293,7 +333,11 @@ public class WeatherSettingsActivity extends Activity {
                     if (geoCity != null && geoCity.length() > 0) {
                         req.put("city", geoCity);
                     }
-                    SpeakerService.command(WeatherSettingsActivity.this, req.toString());
+                    ui.post(() -> {
+                        if (request == locationRequest && !isFinishing()) {
+                            SpeakerService.command(WeatherSettingsActivity.this, req.toString());
+                        }
+                    });
                 } catch (Throwable ignored) {
                 }
             }
@@ -328,9 +372,32 @@ public class WeatherSettingsActivity extends Activity {
         }
     }
 
-    private void locateByIp() {
-        Toast2.show(this, "正在按网络 IP 自动定位…");
-        SpeakerService.command(this, "{\"cmd\":\"weather_locate\"}");
+    private void locationUnavailable() {
+        Toast2.show(this, "未取得系统位置，已保留原设置。请手填市县名或点「查询 IP 位置」");
+    }
+
+    private void onIpPreview(JSONObject o) {
+        if (!awaitingIp || isFinishing()) return;
+        awaitingIp = false;
+        if (!o.optBoolean("ok", false)) {
+            Toast2.show(this, o.optString("msg", "IP 查询失败，已保留原位置"));
+            return;
+        }
+        final int request = locationRequest;
+        String city = o.optString("city", "");
+        AppDialog.confirm(this, "确认 IP 定位",
+                "网络出口位于「" + city + "」，可能与实际位置不同。是否替换已保存的位置？",
+                "使用此位置", () -> {
+                    if (request != locationRequest || isFinishing()) return;
+                    try {
+                        JSONObject cmd = new JSONObject().put("cmd", "weather_locate")
+                                .put("lat", o.getDouble("lat")).put("lon", o.getDouble("lon"))
+                                .put("city", city);
+                        SpeakerService.command(this, cmd.toString());
+                    } catch (org.json.JSONException ignored) {
+                        locationUnavailable();
+                    }
+                }, "保留原位置", null);
     }
 
     /** 权限是否在 AndroidManifest 里声明过（没声明时 requestPermissions 会直接失败）。 */
@@ -465,6 +532,8 @@ public class WeatherSettingsActivity extends Activity {
                                 onWeather(o);
                             }
                         });
+                    } else if ("cmd_result".equals(type) && "weather_ip_preview".equals(o.optString("cmd"))) {
+                        ui.post(() -> onIpPreview(o));
                     } else if ("cmd_result".equals(type)
                             && "weather_locate".equals(o.optString("cmd", ""))) {
                         ui.post(new Runnable() {
@@ -509,7 +578,7 @@ public class WeatherSettingsActivity extends Activity {
         if (granted) {
             useLocation();
         } else {
-            locateByIp();
+            locationUnavailable();
         }
     }
 

@@ -294,9 +294,6 @@ public final class SkillRouter {
                 case "askDate":
                     askDate();
                     break;
-                case "askWeather":
-                    askWeather(j.optString("reply", ""));
-                    break;
                 case "askWebUrl":
                     askWebUrl();
                     break;
@@ -766,23 +763,6 @@ public final class SkillRouter {
         Calendar c = Calendar.getInstance();
         String w = wk[c.get(Calendar.DAY_OF_WEEK) - 1];
         say("今天是 " + f.format(c.getTime()) + "，星期" + w);
-    }
-
-    private void askWeather(String reply) {
-        if (!reply.isEmpty()) {
-            say(reply);
-            return;
-        }
-        // 缺少所问日期的预报时触发刷新，不能用屏幕上的实况代替。
-        String city = Prefs.getString(app, "weather.city", "");
-        try {
-            SpeakerService.command(app, "{\"cmd\":\"weather_refresh\"}");
-        } catch (Throwable t) {
-            Logs.w(TAG, "weather refresh dispatch failed", t);
-        }
-        say(city.length() > 0
-                ? "还没获取到" + city + "的天气，正在刷新，稍后再问我一次"
-                : "还没获取到天气，先到设置里填一下城市");
     }
 
     /** 播报本机 Web 后台访问地址（无屏设备实用技能）。 */
