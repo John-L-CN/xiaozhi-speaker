@@ -258,12 +258,13 @@ public final class WebConfigHelper {
             if (weather.has("city")) {
                 String city = weather.optString("city", "").trim();
                 weather.put("city", city);
-                String oldCity = current != null && current.optJSONObject("weather") != null
-                        ? current.optJSONObject("weather").optString("city", "") : "";
-                boolean hasCoords = weather.has("lat") && weather.has("lon")
-                        && (Math.abs(weather.optDouble("lat", 0.0)) >= 0.01
-                        || Math.abs(weather.optDouble("lon", 0.0)) >= 0.01);
-                if (city.length() > 0 && !city.equals(oldCity) && !hasCoords) {
+                JSONObject old = current == null ? null : current.optJSONObject("weather");
+                String oldCity = old == null ? "" : old.optString("city", "");
+                // Web 表单会把原来的 IP 坐标一并回传。只有用户也改了坐标时才沿用坐标定位。
+                boolean newCoords = weather.has("lat") && weather.has("lon")
+                        && (old == null || weather.optDouble("lat") != old.optDouble("lat")
+                        || weather.optDouble("lon") != old.optDouble("lon"));
+                if (city.length() > 0 && !city.equals(oldCity) && !newCoords) {
                     weather.put("lat", 0.0);
                     weather.put("lon", 0.0);
                 }

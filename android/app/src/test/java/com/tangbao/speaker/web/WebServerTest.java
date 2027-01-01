@@ -180,6 +180,23 @@ public class WebServerTest {
     }
 
     @Test
+    public void weatherCityChangeDiscardsOnlyUneditedIpCoordinates() throws Exception {
+        JSONObject old = new JSONObject().put("weather", new JSONObject()
+                .put("city", "杭州").put("lat", 30.27).put("lon", 120.15));
+        JSONObject form = new JSONObject(old.toString());
+        form.getJSONObject("weather").put("city", "义乌市");
+        JSONObject city = WebConfigHelper.sanitizePatch(form, old).getJSONObject("weather");
+        assertEquals(0, city.getDouble("lat"), 0);
+        assertEquals(0, city.getDouble("lon"), 0);
+        form.getJSONObject("weather").put("lat", 29.31).put("lon", 120.07);
+        JSONObject manual = WebConfigHelper.sanitizePatch(form, old).getJSONObject("weather");
+        assertEquals(29.31, manual.getDouble("lat"), 0);
+        assertEquals(120.07, manual.getDouble("lon"), 0);
+        assertEquals(30.27, WebConfigHelper.sanitizePatch(old, old)
+                .getJSONObject("weather").getDouble("lat"), 0);
+    }
+
+    @Test
     public void wakeLevelPatchDerivesAllEngineFields() throws Exception {
         JSONObject cur = new JSONObject("{}");
         JSONObject patch = new JSONObject("{\"wake\":{\"level\":\"sensitive\",\"kwsThreshold\":0.5},"

@@ -417,7 +417,7 @@ pub struct AudioPath {
     enroll_silent_ms: u32,
     templates: Vec<Template>,
     pub(crate) wake_dir: PathBuf,
-    last_weather_ms: u64,
+    last_weather: Option<weather::Weather>,
     /// 最近一次模糊搜索命中的歌单列表（用于「播放第二个」等多轮选播）
     pub last_playlists: Vec<music::Playlist>,
 }
@@ -493,7 +493,7 @@ impl AudioPath {
             enroll_silent_ms: 0,
             templates,
             wake_dir,
-            last_weather_ms: 0,
+            last_weather: None,
             last_playlists: Vec::new(),
         }
     }
@@ -520,7 +520,21 @@ impl AudioPath {
         }
     }
 
+    /// 语音和文字指令都用本次原文取预报，避免从上一轮 ASR 或屏幕实况猜日期。
+    fn skill_event(&self, intent: &skills::Intent, text: &str) -> Event {
+        let mut data = serde_json::to_value(intent).unwrap_or(json!({}));
+        if matches!(intent, skills::Intent::AskWeather) {
+            if let Some(reply) = self.last_weather.as_ref().and_then(|w| w.reply(text, now_ms())) {
+                data["reply"] = json!(reply);
+            }
+        }
+        Event::Skill { intent: data }
+    }
+
     fn apply_cfg(&mut self, cfg: Config) {
+        if self.cfg.weather != cfg.weather {
+            self.last_weather = None;
+        }
         let kcfg = KwsConfig { threshold: cfg.wake_threshold(), cooldown_ms: cfg.wake.cooldown_ms, ..KwsConfig::default() };
         self.kws = Kws::new(kcfg);
         self.kws.set_templates(self.templates.clone());
@@ -1446,9 +1460,8 @@ impl Brain {
                     if !self.shared.is_turn(turn_id) {
                         return;
                     }
-                    self.shared.push_event(Event::Skill {
-                        intent: serde_json::to_value(&intent).unwrap_or(json!({})),
-                    });
+                    let event = self.audio.lock().unwrap().skill_event(&intent, &text);
+                    self.shared.push_event(event);
                     // 播歌/切歌/续播类意图随后即进入媒体播放，直接回待机，
                     // 避免搜歌或缓冲期间停留在追问窗口误录环境音。
                     if Self::should_sleep_after_local_skill(&intent) {
@@ -2039,9 +2052,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                 }
             }
         } else if city.is_empty() {
-            city = weather::reverse_geocode(lat, lon)
-                .or_else(|| weather::ip_locate().ok().map(|(_, _, c)| c))
-                .unwrap_or_else(|| "当前位置".into());
+            city = weather::reverse_geocode(lat, lon).unwrap_or_else(|| "当前位置".into());
         }
 
         match weather::fetch(lat, lon, &city) {
@@ -2051,7 +2062,7 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                     a.cfg.weather.city = w.city.clone();
                     a.cfg.weather.lat = lat;
                     a.cfg.weather.lon = lon;
-                    a.last_weather_ms = now_ms();
+                    a.last_weather = Some(w.clone());
                 }
                 self.shared.push_event(Event::Weather {
                     city: w.city.clone(),
@@ -2086,9 +2097,9 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
 
     fn weather_refresh(&self, force: bool) {
         let cfg = self.cfg();
-        let due = force
-            || now_ms().saturating_sub(self.audio.lock().unwrap().last_weather_ms)
-                > (cfg.weather.refresh_min.max(5) as u64) * 60_000;
+        let due = force || self.audio.lock().unwrap().last_weather.as_ref().is_none_or(|w| {
+            now_ms().saturating_sub(w.updated_ms) > (cfg.weather.refresh_min.max(5) as u64) * 60_000
+        });
         if !due {
             return;
         }
@@ -2108,6 +2119,13 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
         }
         match weather::fetch(lat, lon, &city) {
             Ok(w) => {
+                // 地理编码和查询期间可能已切换城市，丢弃旧位置迟到的结果。
+                let mut a = self.audio.lock().unwrap();
+                if a.cfg.weather != cfg.weather {
+                    return;
+                }
+                a.last_weather = Some(w.clone());
+                drop(a);
                 self.shared.push_event(Event::Weather {
                     city: w.city,
                     temp: w.temp_c,
@@ -2116,7 +2134,6 @@ fn should_sleep_after_local_skill(intent: &skills::Intent) -> bool {
                     low: w.low,
                     desc: w.desc,
                 });
-                self.audio.lock().unwrap().last_weather_ms = now_ms();
             }
             Err(e) => self.shared.push_event(Event::error("weather", e)),
         }
@@ -3254,6 +3271,36 @@ Connection: close
         a.set_state(&shared, State::Sleep);
         a.begin_listen(&shared, now_ms());
         assert_eq!(a.session.turns, 0);
+    }
+
+    #[test]
+    fn weather_skill_passes_forecast_to_android_and_drops_it_on_location_change() {
+        let dir = std::env::temp_dir().join(format!("tangbao-weather-{}", now_ms()));
+        let mut e = Engine::new(Config::default(), dir.clone());
+        let today = civil::local_parts(now_ms() as i64, 480).0;
+        let v = json!({
+            "utc_offset_seconds":28800,
+            "current":{"temperature_2m":8,"wind_speed_10m":2,"weather_code":0},
+            "daily":{
+                "time":[today.iso(),today.add_days(1).iso(),today.add_days(2).iso()],
+                "weather_code":[0,61,3],
+                "temperature_2m_max":[10,9,8],"temperature_2m_min":[5,4,3]
+            }
+        });
+        e.audio.lock().unwrap().last_weather = Some(weather::parse_forecast(&v, "北京").unwrap());
+        for (text, expected) in [("明天天气怎么样", "北京明天小雨"), ("后天天气", "北京后天阴")] {
+            e.request(&json!({"cmd":"simulate_text","text":text}).to_string());
+            let event = collect(&e.shared).into_iter().find(|e| matches!(e, Event::Skill { .. })).unwrap();
+            let msg = serde_json::to_value(event).unwrap();
+            assert_eq!(msg["intent"], "askWeather");
+            assert!(msg["reply"].as_str().unwrap().starts_with(expected));
+        }
+        let mut cfg = e.cfg.clone();
+        cfg.weather.lat += 0.1;
+        e.set_config(cfg);
+        assert!(e.audio.lock().unwrap().last_weather.is_none());
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

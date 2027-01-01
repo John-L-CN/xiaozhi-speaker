@@ -1122,7 +1122,6 @@ public class SpeakerService extends Service {
         // 不 return：广播照旧发给 UI，设置页与主页还要看这些事件。
         if ("asr_final".equals(type)) {
             String userText = json.optString("text", "");
-            SkillRouter.get(this).rememberLastUserText(userText);
             if (isGoodbyeSpeech(userText)) {
                 stopMusicOnGoodbye();
             }
