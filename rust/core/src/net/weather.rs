@@ -1,7 +1,7 @@
 //! 天气：Open-Meteo 免费接口（无需 key）。
 //!
 //! - 地理编码：`geocoding-api.open-meteo.com/v1/search`；
-//! - 实况 + 当日最高最低：`api.open-meteo.com/v1/forecast`。
+//! - 实况与逐日预报：`api.open-meteo.com/v1/forecast`。
 //!
 //! 城市名是中文，URL 参数自己 percent-encode（不引第三方 crate）。
 
@@ -21,6 +21,53 @@ pub struct Weather {
     pub wind_kmh: f32,
     pub desc: String,
     pub updated_ms: u64,
+    offset_min: i32,
+    days: Vec<Day>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Day {
+    date: String,
+    desc: &'static str,
+    low: f64,
+    high: f64,
+}
+
+impl Weather {
+    /// 用地点当地日期匹配，跨午夜后不能继续按昨天的数组下标取值。
+    pub fn reply(&self, text: &str, now: u64) -> Option<String> {
+        let today = crate::civil::local_parts(now as i64, self.offset_min).0;
+        let mut parts = Vec::new();
+        let query = text.replace("大后天", "");
+        let requested = [
+            query.contains("今天"),
+            query.contains("明天") || query.contains("明后天"),
+            query.contains("后天"),
+            text.contains("大后天"),
+        ];
+        if !requested[1..].contains(&true) {
+            if ["下周", "周末", "未来", "几天", "昨天", "下星期", "下个星期", "下个月"]
+                .iter().any(|s| text.contains(s))
+            {
+                return Some("请指定今天、明天、后天或大后天查询天气".into());
+            }
+            if today == crate::civil::local_parts(self.updated_ms as i64, self.offset_min).0 {
+                return Some(format!("{}今天{}，最低 {} 度，最高 {} 度",
+                    self.city, self.desc, self.low.round() as i32, self.high.round() as i32));
+            }
+            return None;
+        }
+        for (i, label) in ["今天", "明天", "后天", "大后天"].iter().enumerate() {
+            if !requested[i] {
+                continue;
+            }
+            let date = today.add_days(i as i64).iso();
+            let day = self.days.iter().find(|d| d.date == date)?;
+            parts.push(format!("{}{}，最低 {} 度，最高 {} 度",
+                label, day.desc, day.low.round() as i32, day.high.round() as i32));
+        }
+        Some(format!("{}{}", self.city, parts.join("。")))
+    }
 }
 
 const GEOCODE_URL: &str = "https://geocoding-api.open-meteo.com/v1/search";
@@ -110,12 +157,29 @@ pub fn describe_code(code: u32) -> &'static str {
 
 // ─────────────────────── 响应解析（可离线单测） ───────────────────────
 
+fn short_city(city: &str) -> Option<&str> {
+    city.strip_suffix(['市', '县', '区']).filter(|s| s.chars().count() >= 2)
+}
+
 fn parse_geocode(v: &serde_json::Value, city: &str) -> Result<(f64, f64, String), String> {
-    let first = v
+    let results = v
         .get("results")
         .and_then(|r| r.as_array())
-        .and_then(|a| a.first())
         .ok_or_else(|| format!("找不到城市：{}", city))?;
+    let exact = results.iter().find(|r| r["name"].as_str() == Some(city));
+    let first = if let Some(short) = short_city(city) {
+        // 去掉后缀后可能只查到外省的同名村镇，不把这些结果冒充为指定市县。
+        let mut seats = results.iter().filter(|r| {
+            r["name"].as_str() == Some(short)
+                && matches!(r["feature_code"].as_str(), Some("PPLC" | "PPLA" | "PPLA2" | "PPLA3"))
+        });
+        exact.or_else(|| {
+            let seat = seats.next()?;
+            seats.next().is_none().then_some(seat)
+        })
+    } else {
+        exact.or_else(|| results.first())
+    }.ok_or_else(|| format!("无法确定{}的位置，请手动填写经纬度", city))?;
 
     let lat = first
         .get("latitude")
@@ -131,10 +195,10 @@ fn parse_geocode(v: &serde_json::Value, city: &str) -> Result<(f64, f64, String)
         .filter(|n| !n.trim().is_empty())
         .unwrap_or(city)
         .to_string();
-    Ok((lat, lon, name))
+    Ok((lat, lon, if short_city(city).is_some() { city.to_owned() } else { name }))
 }
 
-fn parse_forecast(v: &serde_json::Value, city: &str) -> Result<Weather, String> {
+pub(crate) fn parse_forecast(v: &serde_json::Value, city: &str) -> Result<Weather, String> {
     let current = v
         .get("current")
         .ok_or_else(|| "天气数据缺少 current 段".to_string())?;
@@ -168,6 +232,18 @@ fn parse_forecast(v: &serde_json::Value, city: &str) -> Result<Weather, String> 
         .and_then(|x| x.as_f64())
         .ok_or_else(|| "天气数据缺少当日最低温".to_string())? as f32;
 
+    let days = (0..4).filter_map(|i| {
+        let desc = describe_code(daily.get("weather_code")?.get(i)?.as_u64()? as u32);
+        if desc == "未知" {
+            return None;
+        }
+        Some(Day {
+            date: daily.get("time")?.get(i)?.as_str()?.to_owned(),
+            desc,
+            low: daily.get("temperature_2m_min")?.get(i)?.as_f64()?,
+            high: daily.get("temperature_2m_max")?.get(i)?.as_f64()?,
+        })
+    }).collect();
     Ok(Weather {
         city: city.to_string(),
         temp_c,
@@ -178,6 +254,8 @@ fn parse_forecast(v: &serde_json::Value, city: &str) -> Result<Weather, String> 
         wind_kmh,
         desc: describe_code(code).to_string(),
         updated_ms: now_ms(),
+        offset_min: (v["utc_offset_seconds"].as_i64().unwrap_or(0) / 60) as i32,
+        days,
     })
 }
 
@@ -189,8 +267,20 @@ pub fn geocode(city: &str) -> Result<(f64, f64, String), String> {
     if city.is_empty() {
         return Err("城市名为空".to_string());
     }
+    let results = search_city(city)?;
+    if let Some(short) = short_city(city) {
+        if !results["results"].as_array().is_some_and(|rows| {
+            rows.iter().any(|r| r["name"].as_str() == Some(city))
+        }) {
+            return parse_geocode(&search_city(short)?, city);
+        }
+    }
+    parse_geocode(&results, city)
+}
+
+fn search_city(city: &str) -> Result<serde_json::Value, String> {
     let url = format!(
-        "{}?name={}&count=1&language=zh&format=json",
+        "{}?name={}&count=10&language=zh&format=json",
         GEOCODE_URL,
         url_encode(city)
     );
@@ -198,14 +288,13 @@ pub fn geocode(city: &str) -> Result<(f64, f64, String), String> {
     if resp.status >= 400 {
         return Err(format!("城市查询失败（HTTP {}）", resp.status));
     }
-    let json = resp.json()?;
-    parse_geocode(&json, city)
+    resp.json()
 }
 
-/// 当前天气 + 当日最高最低。`city` 仅用于回填 `Weather::city`。
+/// 当前天气和今天至大后天的当地预报。
 pub fn fetch(lat: f64, lon: f64, city: &str) -> Result<Weather, String> {
     let url = format!(
-        "{}?latitude={}&longitude={}&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
+        "{}?latitude={}&longitude={}&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=4",
         FORECAST_URL, lat, lon
     );
     let resp = http::get(&url, &[], HTTP_TIMEOUT_MS)?;
@@ -268,7 +357,7 @@ pub fn ip_locate() -> Result<(f64, f64, String), String> {
 /// 解析 Nominatim 逆地理编码 JSON 提取城市名。
 pub fn parse_reverse_geocode(v: &serde_json::Value) -> Option<String> {
     let addr = v.get("address")?;
-    for k in ["city", "town", "municipality", "county", "state", "province"] {
+    for k in ["county", "city", "town", "municipality", "state", "province"] {
         if let Some(s) = addr.get(k).and_then(|x| x.as_str()) {
             let t = s.trim();
             if !t.is_empty() {
@@ -363,6 +452,65 @@ mod tests {
         assert!((lat - 39.9075).abs() < 1e-9);
         assert!((lon - 116.39723).abs() < 1e-9);
         assert_eq!(name, "北京市");
+    }
+
+    #[test]
+    fn county_name_beats_fuzzy_match_and_prefecture() {
+        let v = json!({"results": [
+            {"name":"义乌镇","latitude":31.0,"longitude":121.0},
+            {"name":"义乌市","latitude":29.31,"longitude":120.07}
+        ]});
+        assert_eq!(parse_geocode(&v, "义乌市").unwrap(), (29.31, 120.07, "义乌市".into()));
+        let rev = json!({"address":{"city":"金华市","county":"义乌市"}});
+        assert_eq!(parse_reverse_geocode(&rev).as_deref(), Some("义乌市"));
+    }
+
+    #[test]
+    fn county_suffix_fallback_requires_a_unique_administrative_seat() {
+        assert_eq!(short_city("义乌市"), Some("义乌"));
+        assert_eq!(short_city("沙县"), None);
+        let mut v = json!({"results":[
+            {"name":"义乌","feature_code":"PPL","latitude":31.0,"longitude":121.0},
+            {"name":"义乌","feature_code":"PPLA3","latitude":29.32,"longitude":120.08}
+        ]});
+        assert_eq!(parse_geocode(&v, "义乌市").unwrap(), (29.32, 120.08, "义乌市".into()));
+        v["results"][0]["feature_code"] = json!("PPLA2");
+        assert!(parse_geocode(&v, "义乌市").is_err());
+        v["results"][0]["feature_code"] = json!("PPL");
+        v["results"][1]["feature_code"] = json!("PPLA4");
+        assert!(parse_geocode(&v, "义乌市").is_err());
+    }
+
+    #[test]
+    fn forecast_by_local_date_never_substitutes_current_or_skips_missing_days() {
+        let v = json!({
+            "utc_offset_seconds": 28800,
+            "current":{"temperature_2m":4,"wind_speed_10m":8,"weather_code":0},
+            "daily":{
+                "time":["2026-12-31","2027-01-01","2027-01-02","2027-01-03"],
+                "weather_code":[2,61,73,45],
+                "temperature_2m_max":[7,5,2,3],
+                "temperature_2m_min":[2,1,-3,-1]
+            }
+        });
+        let now = crate::civil::to_ms(crate::civil::Date::new(2026, 12, 31), 23, 59, 480) as u64;
+        let mut w = parse_forecast(&v, "义乌市").unwrap();
+        w.updated_ms = now;
+        assert_eq!(w.reply("今天天气", now).unwrap(), "义乌市今天晴，最低 2 度，最高 7 度");
+        assert_eq!(w.reply("明天天气", now).unwrap(), "义乌市明天小雨，最低 1 度，最高 5 度");
+        assert_eq!(w.reply("后天天气", now).unwrap(), "义乌市后天中雪，最低 -3 度，最高 2 度");
+        assert_eq!(w.reply("大后天天气", now).unwrap(), "义乌市大后天雾，最低 -1 度，最高 3 度");
+        for text in ["明后天天气", "明天后天的天气"] {
+            let both = w.reply(text, now).unwrap();
+            assert!(both.contains("明天小雨") && both.contains("后天中雪"));
+        }
+        assert!(w.reply("明天天气", now + 60_000).unwrap().contains("明天中雪"));
+        assert!(w.reply("大后天天气", now + 60_000).is_none());
+        let mut incomplete = v;
+        incomplete["daily"]["weather_code"][1] = json!(null);
+        let w = parse_forecast(&incomplete, "义乌市").unwrap();
+        assert!(w.reply("明天天气", now).is_none());
+        assert!(w.reply("后天天气", now).unwrap().contains("后天中雪"));
     }
 
     #[test]

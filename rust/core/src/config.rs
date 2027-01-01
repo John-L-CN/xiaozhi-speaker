@@ -246,7 +246,7 @@ pub struct TtsCfg {
     pub doubao_speed: f32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WeatherCfg {
     pub city: String,

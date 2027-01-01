@@ -74,7 +74,7 @@ public class WeatherSettingsActivity extends Activity {
         buildResultCard();
 
         page.note("城市名用中文或拼音都行（北京 / Shanghai）；填了城市后经纬度会自动补全。");
-        page.note("天气播报只在闹钟「播报天气」或问「今天天气怎么样」时才会用到。");
+        page.note("IP 定位可能显示运营商出口城市。位置不准时请手动填写市县名，保存后可问「明天天气怎么样」或「后天天气怎么样」。");
 
         registerEvents();
         renderStored();
@@ -311,6 +311,10 @@ public class WeatherSettingsActivity extends Activity {
                 return "";
             }
             Address a = list.get(0);
+            String county = a.getSubLocality();
+            if (county != null && (county.endsWith("县") || county.endsWith("市"))) {
+                return county;
+            }
             String c = a.getLocality();
             if (c == null || c.trim().length() == 0) {
                 c = a.getSubAdminArea();

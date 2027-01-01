@@ -1041,9 +1041,8 @@ impl Engine {
                     }
                     _ if intent.is_local() => {
                         handled_local = true;
-                        self.shared.push_event(Event::Skill {
-                            intent: serde_json::to_value(&intent).unwrap_or(json!({})),
-                        });
+                        let event = self.audio.lock().unwrap().skill_event(&intent, &text);
+                        self.shared.push_event(event);
                         if matches!(intent, skills::Intent::Stop) {
                             self.shared.invalidate_active_turn();
                             let shared = self.shared.clone();

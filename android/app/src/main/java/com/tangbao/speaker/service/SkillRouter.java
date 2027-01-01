@@ -70,9 +70,8 @@ public final class SkillRouter {
     private final Context app;
     private final MusicPlayer music;
 
-    /** 最近一次 weather 事件（问「今天天气怎么样」时优先用它）。 */
+    /** 最近一次 weather 事件，供 Web 后台总览使用。 */
     private volatile JSONObject lastWeather;
-    private volatile String lastUserText = "";
 
     private BroadcastReceiver weatherReceiver;
 
@@ -296,7 +295,7 @@ public final class SkillRouter {
                     askDate();
                     break;
                 case "askWeather":
-                    askWeather();
+                    askWeather(j.optString("reply", ""));
                     break;
                 case "askWebUrl":
                     askWebUrl();
@@ -322,20 +321,6 @@ public final class SkillRouter {
     /** 音乐动作排到本轮播报结束后执行，避免一开播就把助手的确认语打断。 */
     private void deferMusic(Runnable action) {
         SpeakerService.runAfterSpeaking(app, action);
-    }
-
-    /** 记录最近一句用户语音转写文本（供本地预报类天气查询使用）。 */
-    public void rememberLastUserText(String text) {
-        lastUserText = text == null ? "" : text.trim();
-    }
-
-    private static boolean isForecastWeatherQuery(String text) {
-        if (text == null || text.length() == 0) {
-            return false;
-        }
-        return text.contains("明天") || text.contains("后天") || text.contains("大后天")
-                || text.contains("下周") || text.contains("周末") || text.contains("未来")
-                || text.contains("几天") || text.contains("预报");
     }
 
     /** 缓存最近一次天气（供 Web 后台总览使用）。 */
@@ -783,31 +768,12 @@ public final class SkillRouter {
         say("今天是 " + f.format(c.getTime()) + "，星期" + w);
     }
 
-    private void askWeather() {
-        JSONObject w = lastWeather;
-        if (w != null) {
-            String city = w.optString("city", "");
-            String desc = w.optString("desc", "");
-            double temp = w.optDouble("temp", Double.NaN);
-            double high = w.optDouble("high", Double.NaN);
-            double low = w.optDouble("low", Double.NaN);
-            StringBuilder sb = new StringBuilder();
-            if (city.length() > 0) {
-                sb.append(city);
-            }
-            if (desc.length() > 0) {
-                sb.append(desc).append('，');
-            }
-            if (!Double.isNaN(high) && !Double.isNaN(low)) {
-                sb.append("最低 ").append(Math.round(low)).append(" 度，最高 ")
-                        .append(Math.round(high)).append(" 度");
-            } else if (!Double.isNaN(temp)) {
-                sb.append(Math.round(temp)).append(" 度");
-            }
-            say(sb.length() == 0 ? "还没获取到天气" : sb.toString());
+    private void askWeather(String reply) {
+        if (!reply.isEmpty()) {
+            say(reply);
             return;
         }
-        // 没有事件缓存：顺手让核心刷一次，下次问就有数据了
+        // 缺少所问日期的预报时触发刷新，不能用屏幕上的实况代替。
         String city = Prefs.getString(app, "weather.city", "");
         try {
             SpeakerService.command(app, "{\"cmd\":\"weather_refresh\"}");
