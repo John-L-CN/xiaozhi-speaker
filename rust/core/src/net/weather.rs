@@ -261,11 +261,33 @@ pub(crate) fn parse_forecast(v: &serde_json::Value, city: &str) -> Result<Weathe
 
 // ─────────────────────── 网络入口 ───────────────────────
 
+// Open-Meteo 将烟台龙口的县级驻地收录为「东莱」。不可取同名村镇或搜索首项。
+fn longkou_alias(city: &str) -> bool {
+    let name = city.strip_suffix('市').unwrap_or(city);
+    let name = name.strip_prefix("山东省").or_else(|| name.strip_prefix("山东")).unwrap_or(name);
+    let name = name.strip_prefix("烟台市").or_else(|| name.strip_prefix("烟台")).unwrap_or(name);
+    name == "龙口"
+}
+
+fn parse_longkou(v: &serde_json::Value) -> Result<(f64, f64, String), String> {
+    let seat = v["results"].as_array().and_then(|rows| rows.iter().find(|r| {
+        r["name"] == "东莱" && r["country_code"] == "CN" && r["feature_code"] == "PPLA3"
+            && matches!(r["admin1"].as_str(), Some("山东" | "山东省"))
+            && matches!(r["admin2"].as_str(), Some("烟台" | "烟台市"))
+    })).ok_or_else(|| "未找到山东烟台龙口市，请手动填写经纬度".to_string())?;
+    let lat = seat["latitude"].as_f64().ok_or("龙口市缺少纬度")?;
+    let lon = seat["longitude"].as_f64().ok_or("龙口市缺少经度")?;
+    Ok((lat, lon, "龙口市".to_owned()))
+}
+
 /// Open-Meteo 地理编码 → (lat, lon, 规范化城市名)。
 pub fn geocode(city: &str) -> Result<(f64, f64, String), String> {
     let city = city.trim();
     if city.is_empty() {
         return Err("城市名为空".to_string());
+    }
+    if longkou_alias(city) {
+        return parse_longkou(&search_city("东莱")?);
     }
     let results = search_city(city)?;
     if let Some(short) = short_city(city) {
@@ -326,6 +348,9 @@ pub fn parse_ip_locate(v: &serde_json::Value) -> Result<(f64, f64, String), Stri
         .or_else(|| v.get("longitude"))
         .and_then(|x| x.as_f64())
         .ok_or_else(|| "定位结果缺少经度".to_string())?;
+    if lat.abs() > 90.0 || lon.abs() > 180.0 || (lat.abs() < 0.01 && lon.abs() < 0.01) {
+        return Err("定位结果坐标无效".into());
+    }
     let city = ["city", "regionName", "region", "country"]
         .iter()
         .find_map(|k| v.get(*k).and_then(|x| x.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()))
@@ -463,6 +488,27 @@ mod tests {
         assert_eq!(parse_geocode(&v, "义乌市").unwrap(), (29.31, 120.07, "义乌市".into()));
         let rev = json!({"address":{"city":"金华市","county":"义乌市"}});
         assert_eq!(parse_reverse_geocode(&rev).as_deref(), Some("义乌市"));
+    }
+
+    #[test]
+    fn longkou_uses_shandong_county_seat_only() {
+        for city in ["龙口", "龙口市", "烟台市龙口市", "山东龙口", "山东省烟台市龙口市"] {
+            assert!(longkou_alias(city));
+        }
+        for city in ["龙口镇", "湖北龙口", "龙口村", "东莱"] {
+            assert!(!longkou_alias(city));
+        }
+        let mut v = json!({"results":[
+            {"name":"东莱","feature_code":"PPL","admin1":"黑龙江","admin2":"哈尔滨市",
+             "country_code":"CN","latitude":45.72,"longitude":127.98},
+            {"name":"东莱","feature_code":"PPLA3","admin1":"山东","admin2":"烟台市",
+             "country_code":"CN","latitude":37.65,"longitude":120.52}
+        ]});
+        assert_eq!(parse_longkou(&v).unwrap(), (37.65, 120.52, "龙口市".into()));
+        v["results"][1]["admin2"] = json!("济南市");
+        assert!(parse_longkou(&v).is_err());
+        assert!(parse_ip_locate(&json!({"lat":0,"lon":0})).is_err());
+        assert!(parse_ip_locate(&json!({"lat":95,"lon":120})).is_err());
     }
 
     #[test]

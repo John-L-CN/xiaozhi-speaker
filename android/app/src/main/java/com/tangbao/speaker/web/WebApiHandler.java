@@ -1739,7 +1739,9 @@ public final class WebApiHandler implements HttpServer.Handler {
 
     private HttpServer.Response handleWeatherLocate(HttpServer.Request req) throws JSONException {
         JSONObject body = bodyJson(req);
-        JSONObject cmd = new JSONObject().put("cmd", "weather_locate");
+        boolean preview = body.optBoolean("preview", false);
+        String command = preview ? "weather_ip_preview" : "weather_locate";
+        JSONObject cmd = new JSONObject().put("cmd", command);
         if (body.has("lat") && body.has("lon")) {
             cmd.put("lat", body.optDouble("lat", 0.0));
             cmd.put("lon", body.optDouble("lon", 0.0));
@@ -1748,14 +1750,17 @@ public final class WebApiHandler implements HttpServer.Handler {
             cmd.put("city", body.optString("city", ""));
         }
         ensureCoreNonMic();
-        long after = hub.currentCmdSeq("weather_locate");
+        long after = hub.currentCmdSeq(command);
         CoreBridge.request(cmd.toString());
-        JSONObject res = hub.awaitCommandResult("weather_locate", after, 15_000L);
+        JSONObject res = hub.awaitCommandResult(command, after, preview ? 17_000L : 15_000L);
         if (res == null) {
             return error(504, "IP 定位超时，请稍后再试或手动输入城市");
         }
         if (!res.optBoolean("ok", false)) {
             return error(400, res.optString("msg", "定位失败"));
+        }
+        if (preview) {
+            return ok(new JSONObject().put("locate", res));
         }
         String city = res.optString("city", "").trim();
         double lat = res.optDouble("lat", 0.0);

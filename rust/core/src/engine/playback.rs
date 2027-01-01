@@ -71,6 +71,14 @@ impl Brain {
 
     /// 播报（整段）：豆包 TTS / 云端 TTS 直接推 PCM 并标记 EOS；失败或系统引擎走 Android 系统 TTS。
     pub(super) fn speak(&self, cfg: &Config, text: &str) {
+        self.speak_for_turn(cfg, text, 0);
+    }
+
+    pub(super) fn speak_for_turn(&self, cfg: &Config, text: &str, turn_id: u64) {
+        let cancelled = || turn_id != 0 && (!self.shared.is_turn(turn_id) || self.shared.interrupted());
+        if cancelled() {
+            return;
+        }
         let mut cloud_ok = false;
         let synth_res = if cfg.tts.engine == "doubao" {
             Some(doubao_tts::synthesize(
@@ -96,6 +104,10 @@ impl Brain {
             None
         };
 
+        // 查询或合成期间用户可能开始了新一轮，旧预报不能抢占新音频或回退朗读。
+        if cancelled() {
+            return;
+        }
         if let Some(res) = synth_res {
             match res {
                 Ok(out) if !out.pcm.is_empty() => {

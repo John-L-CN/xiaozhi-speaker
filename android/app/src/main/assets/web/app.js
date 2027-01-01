@@ -1815,14 +1815,20 @@
       api("/api/weather/refresh", { method: "POST" })
         .then(() => toast("天气已刷新")).catch((e) => toast(e.message));
     });
-    $("#btn-weather-locate").addEventListener("click", () => {
-      toast("正在按网络 IP 自动定位…");
-      api("/api/weather/locate", { method: "POST", json: {} })
-        .then((r) => {
-          state.cfg = r.config;
-          syncConfigToDom();
-          toast("已定位到 " + (r.locate && r.locate.city ? r.locate.city : "当前城市"));
-        }).catch((e) => toast(e.message));
+    $("#btn-weather-locate").addEventListener("click", async () => {
+      toast("正在查询音箱的网络出口位置…");
+      try {
+        const { locate } = await api("/api/weather/locate", { method: "POST", json: { preview: true } });
+        const { city, lat, lon } = locate;
+        uiConfirm("网络出口位于「" + city + "」，可能与实际位置不同。是否替换已保存的位置？", async () => {
+          try {
+            const r = await api("/api/weather/locate", { method: "POST", json: { city, lat, lon } });
+            state.cfg = r.config;
+            syncConfigToDom();
+            toast("已更新天气位置：" + city);
+          } catch (e) { toast(e.message); }
+        }, { title: "确认 IP 定位", okText: "使用此位置", cancelText: "保留原位置" });
+      } catch (e) { toast(e.message); }
     });
 
     // 闹钟 & 倒计时
